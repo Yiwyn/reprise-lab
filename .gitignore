@@ -8,5 +8,6 @@ e2e/.tmp-*/
 !spikes/m0/spike.log
 .env
 .env.*
+!.env.example
 
 e2e/results.json

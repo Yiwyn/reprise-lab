@@ -230,6 +230,14 @@ try {
   await mkdir(path.join(agentHome, "agent"), { recursive: true });
   await mkdir(path.join(workspace, ".pi/skills/e2e-skill"), { recursive: true });
   await mkdir(path.join(workspace, ".pi/skills/eval-skill"), { recursive: true });
+  // ADR-019: .env files under $AGENT_HOME and $AGENT_WORKSPACE are loaded into process.env at startup
+  // (workspace .env overrides $AGENT_HOME/.env; real environment variables such as E2E_MCP_TOKEN win).
+  await writeFile(path.join(agentHome, ".env"), "E2E_DOTENV_HOME=home-only-value\nE2E_DOTENV_TOKEN=dotenv-home-secret\n", "utf8");
+  await writeFile(
+    path.join(workspace, ".env"),
+    "# e2e dotenv\nE2E_DOTENV_TOKEN=\"dotenv-workspace-secret\"\nE2E_MCP_TOKEN=dotenv-should-not-win\n",
+    "utf8",
+  );
   const modelsJson = JSON.stringify(
     {
       providers: {
@@ -1055,6 +1063,38 @@ try {
     "DELETE unknown MCP server returns 404 NOT_FOUND",
     mcpDeleteMissing.status === 404 && mcpDeleteMissing.json?.code === "NOT_FOUND",
     mcpDeleteMissing.text,
+  );
+
+  // --- .env secrets feed MCP ${VAR} interpolation (ADR-019) ---
+  const mcpDotenv = await http(baseUrl, "/api/mcp/servers", {
+    method: "POST",
+    body: {
+      name: "dotenv-mcp",
+      scope: "project",
+      transport: "http",
+      url: mcpHttp.url,
+      headers: {
+        "X-Dotenv": "${E2E_DOTENV_TOKEN}",
+        "X-Dotenv-Home": "${E2E_DOTENV_HOME}",
+        Authorization: "Bearer ${E2E_MCP_TOKEN}",
+      },
+    },
+  });
+  const dotenvStatus = await waitMcpState(baseUrl, "dotenv-mcp", "connected");
+  const dotenvCall = mcpHttp.requests.find((r) => r.headers["x-dotenv"] === "dotenv-workspace-secret");
+  check(
+    ".env variables resolve in MCP ${VAR} interpolation (workspace .env overrides $AGENT_HOME/.env, real env wins)",
+    mcpDotenv.status === 201 &&
+      dotenvStatus?.servers?.find((s) => s.name === "dotenv-mcp")?.state === "connected" &&
+      dotenvCall?.headers["x-dotenv-home"] === "home-only-value" &&
+      dotenvCall?.headers.authorization === "Bearer static-secret",
+    JSON.stringify({ status: mcpDotenv.status, headers: dotenvCall?.headers }),
+  );
+  const mcpDotenvDeleted = await http(baseUrl, "/api/mcp/servers/dotenv-mcp", { method: "DELETE" });
+  check(
+    ".env-backed MCP server can be removed again",
+    mcpDotenvDeleted.status === 200 && !mcpDotenvDeleted.json?.servers?.some((s) => s.name === "dotenv-mcp"),
+    mcpDotenvDeleted.text.slice(0, 120),
   );
   await http(baseUrl, "/api/settings", { method: "PUT", body: { permissions: { allow: ["read", "grep", "find", "ls", "memory_read", "memory_search", "memory_write"], deny: [] } } });
 

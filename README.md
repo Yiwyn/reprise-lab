@@ -10,7 +10,7 @@
 [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=0b0b0b)](https://react.dev)
 [![HeroUI](https://img.shields.io/badge/UI-HeroUI%20v3-006FEE)](https://www.heroui.com)
 [![OpenAI compatible](https://img.shields.io/badge/API-OpenAI--compatible-10a37f)](docs/adr-007-openai-compatible-api.md)
-[![Tests](https://img.shields.io/badge/tests-123%20unit%20%C2%B7%20274%20e2e-3fb950)](#测试)
+[![Tests](https://img.shields.io/badge/tests-127%20unit%20%C2%B7%20276%20e2e-3fb950)](#测试)
 
 ![Reprise Lab 聊天工作台（深色主题）](docs/screenshots/chat-dark.jpg)
 
@@ -125,7 +125,7 @@ AGENT_WORKSPACE=/path/to/your/project pnpm start
 | --- | --- | --- |
 | `PORT` | `3000` | 服务监听端口 |
 | `HOST` | `127.0.0.1` | 监听地址（默认仅本机） |
-| `AGENT_HOME` | `~/.pi-web` | 运行时数据目录（配置、会话、记忆、评测等） |
+| `AGENT_HOME` | `~/.reprise-lab` | 运行时数据目录（配置、会话、记忆、评测等）；同时加载 `$AGENT_HOME/.env` |
 | `AGENT_WORKSPACE` | 启动目录 | Agent 工作区，同时决定记忆的 `workspaceId` |
 | `AGENT_TOKEN` | 未设置 | 设置后 `/api`、`/ws`、`/v1` 都需要 `Bearer` 令牌，优先于页面配置的 `apiServerKey` |
 | `AGENT_DEFAULT_MODEL` | 取自配置 | `provider/modelId`，优先于配置文件中的默认模型 |
@@ -135,7 +135,7 @@ AGENT_WORKSPACE=/path/to/your/project pnpm start
 ### 数据目录
 
 ```
-$AGENT_HOME（默认 ~/.pi-web）     # 运行时数据，跨项目共享
+$AGENT_HOME（默认 ~/.reprise-lab） # 运行时数据，跨项目共享
 ├─ config.json                    # 默认模型、权限策略、disabledSkills、apiServerKey
 ├─ agent/                         # 传给内核的 agentDir
 │  ├─ models.json                 # 自定义 Provider / 模型
@@ -152,6 +152,21 @@ $AGENT_HOME（默认 ~/.pi-web）     # 运行时数据，跨项目共享
 ```
 
 ## 配置示例
+
+### 密钥与环境变量（.env）
+
+把密钥写进工作区根目录的 `.env`（或 `$AGENT_HOME/.env` 供所有项目共享），服务启动时会自动加载到进程环境变量里：
+
+```bash
+cp .env.example .env   # 仓库已提供模板
+# 编辑 .env，取消注释并填入真实值：
+# CRM_TOKEN=your-crm-token
+```
+
+- 优先级：**进程环境变量 > 工作区 `.env` > `$AGENT_HOME/.env`**；不支持变量嵌套展开。
+- **MCP**：配置中的 `${VAR}`（请求头、URL、stdio 环境变量）会在连接时解析，例如 `"Authorization": "Bearer ${CRM_TOKEN}"`。
+- **Skills**：技能里的 bash 命令可直接使用 `$CRM_TOKEN` / `${CRM_TOKEN}`。
+- `.env` 已被 `.gitignore` 忽略，值不会在 API 或日志中回显；修改后需要重启服务生效。
 
 ### MCP 服务器
 
@@ -238,8 +253,8 @@ curl -s -X PUT http://127.0.0.1:3000/api/api-server \
 | `pnpm dev` | 构建 protocol/runtime/server 后并行启动服务端（:3000，`tsx watch`）与 Vite（:5173，代理 `/api`、`/ws`） |
 | `pnpm build && pnpm start` | 全量构建后单进程启动；同一进程托管 `packages/web/dist` |
 | `pnpm typecheck` | 全工作区 TypeScript 类型检查 |
-| `pnpm test` | 单元测试（protocol 18 / runtime 96 / web 9，共 123） |
-| `pnpm e2e` | 端到端冒烟（274 项，自带离线 mock LLM、mock MCP stdio 与 HTTP 服务器） |
+| `pnpm test` | 单元测试（protocol 18 / runtime 100 / web 9，共 127） |
+| `pnpm e2e` | 端到端冒烟（276 项，自带离线 mock LLM、mock MCP stdio 与 HTTP 服务器） |
 | `node e2e/demo.mjs` | 浏览器演示用服务（mock LLM + 临时 `AGENT_HOME` / `AGENT_WORKSPACE`，默认 :3000） |
 | `pnpm spike` | M0 接缝验证回归（升级内核版本后重跑） |
 
@@ -250,9 +265,10 @@ packages/
   protocol/   @reprise-lab/protocol — zod schema + 类型（命令、事件、DTO、WS 帧）
   runtime/    @reprise-lab/runtime  — AgentService：内核适配（仅 src/kernel/sdk.ts 导入 pi SDK 与 pi-mcp）、
                                       EventHub、PermissionBroker、SidecarWriter、斜杠命令与设置持久化、
-                                      fork / 导出、Skills、MCP 管理、memory/、evals/、models/、scenarios/
+                                      fork / 导出、Skills、MCP 管理、memory/、evals/、models/、scenarios/、env（.env 加载）
   server/     @reprise-lab/server   — Fastify：REST + WS(/ws) + OpenAI 兼容 /v1 + 异步 runs + 静态托管 + 鉴权
   web/        @reprise-lab/web      — Vite + React 19 + HeroUI v3 + Zustand + Tailwind v4 + react-markdown / Shiki
+.env.example  本地密钥 / 环境变量模板（复制为 .env 使用；.env 不入库）
 e2e/          mock-llm.mjs / mock-mcp-server.mjs / mock-mcp-http.mjs / smoke.mjs / demo.mjs
 spikes/m0/    M0 接缝验证（mock 模型 / mock MCP / 内联扩展）
 docs/         设计文档、ADR 与界面截图
@@ -269,17 +285,17 @@ docs/         设计文档、ADR 与界面截图
 
 ```bash
 pnpm typecheck
-pnpm test      # 123 项单元测试
-pnpm e2e       # 274 项端到端检查（离线 mock LLM / MCP）
+pnpm test      # 127 项单元测试
+pnpm e2e       # 276 项端到端检查（离线 mock LLM / MCP）
 ```
 
 ## 文档
 
-- [设计文档](docs/design.md)（v0.21）：需求、架构、协议与接口、前后端设计、存储、里程碑与决策记录
+- [设计文档](docs/design.md)（v0.22）：需求、架构、协议与接口、前后端设计、存储、里程碑与决策记录
 - 架构决策记录（ADR）：
 
 <details>
-<summary>ADR 列表（001–018）</summary>
+<summary>ADR 列表（001–019）</summary>
 
 | 编号 | 主题 |
 | --- | --- |
@@ -301,6 +317,7 @@ pnpm e2e       # 274 项端到端检查（离线 mock LLM / MCP）
 | [ADR-016](docs/adr-016-scenario-memory.md) | 场景级记忆 |
 | [ADR-017](docs/adr-017-hero-ui.md) | 前端迁移 HeroUI v3 与统一样式 |
 | [ADR-018](docs/adr-018-skills-mcp-page-config.md) | 页面内配置 Skills / MCP 与 Skills 拖拽上传 |
+| [ADR-019](docs/adr-019-dotenv-and-reprise-lab-home.md) | 默认数据目录改为 `~/.reprise-lab` 与 `.env` 密钥加载 |
 
 </details>
 
@@ -320,6 +337,7 @@ pnpm e2e       # 274 项端到端检查（离线 mock LLM / MCP）
 - [x] 记忆召回增强与场景级记忆
 - [x] 前端 HeroUI v3 统一组件与样式
 - [x] 页面内直接配置 MCP 与 Skills（拖拽上传）
+- [x] 默认数据目录迁移到 `~/.reprise-lab`，支持 `.env` 密钥加载
 - [ ] 轨迹挖掘自动生成提案、LLM 评审等演进项
 
 ## 参与贡献

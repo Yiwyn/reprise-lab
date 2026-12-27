@@ -94,7 +94,7 @@ export const zh = {
   settingsTabMcp: "MCP",
   skillsTitle: "Skills",
   skillsHint:
-    "技能来自工作区 .pi/skills 与用户级 $AGENT_HOME/agent/skills，可直接在页面新建、编辑、删除，或把技能文件夹拖到上传区。启用后可通过斜杠命令 /skill:<名称> 或由模型自动调用；停用状态保存在 config.json 的 disabledSkills。",
+    "技能来自工作区 .pi/skills 与用户级 $AGENT_HOME/agent/skills，可直接在页面新建、编辑、删除，或把技能文件夹拖到上传区。启用后可通过斜杠命令 /skill:<名称> 或由模型自动调用；停用状态保存在 config.json 的 disabledSkills。技能中的 bash 命令可读取工作区 .env / $AGENT_HOME/.env 里的密钥变量。",
   skillsEmpty: "未发现技能。把技能文件夹拖到上方上传区，或点击「新建技能」。",
   skillsLoading: "加载技能中…",
   skillSourceProject: "项目级",
@@ -142,7 +142,7 @@ export const zh = {
   skillFormError: "操作失败",
   mcpTitle: "MCP",
   mcpHint:
-    "服务器来自 $AGENT_HOME/agent/mcp.json（全局）与工作区 .pi/mcp.json（项目）。可直接在页面添加、编辑、删除与启停，保存后写回对应 mcp.json 并热加载；工具名为 mcp__<server>__<tool>，权限沿用设置页策略。HTTP 服务器支持 forwardHeaders / headersFromRequest 透传 API 请求头（支持 ${VAR} 环境变量插值）。",
+    "服务器来自 $AGENT_HOME/agent/mcp.json（全局）与工作区 .pi/mcp.json（项目）。可直接在页面添加、编辑、删除与启停，保存后写回对应 mcp.json 并热加载；工具名为 mcp__<server>__<tool>，权限沿用设置页策略。HTTP 服务器支持 forwardHeaders / headersFromRequest 透传 API 请求头；${VAR} 插值可读取进程环境变量、工作区 .env 或 $AGENT_HOME/.env 中的密钥（修改 .env 后需重启）。",
   mcpLoading: "加载 MCP 状态中…",
   mcpEmpty: "未配置 MCP 服务器。点击右上角「添加服务器」在页面内直接配置。",
   mcpRefresh: "刷新",
@@ -190,7 +190,7 @@ export const zh = {
   mcpFormSaving: "保存中…",
   mcpFormCancel: "取消",
   mcpFormSecretHint:
-    "敏感值（请求头 / 环境变量）以 •••• 显示：保持不变即保留原值，删除整行可清除；支持 ${VAR} 环境变量插值。",
+    "敏感值（请求头 / 环境变量）以 •••• 显示：保持不变即保留原值，删除整行可清除；支持 ${VAR} 插值，变量可来自工作区 .env、$AGENT_HOME/.env 或进程环境变量。",
   mcpFormInvalidHeader: "格式不正确（应为 Name: Value）",
   mcpTransportStdio: "stdio",
   mcpTransportHttp: "HTTP",
