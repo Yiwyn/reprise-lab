@@ -5,14 +5,17 @@ import type {
   CreateEvalProposalInput,
   CreateEvalRunInput,
   CreateEvalSuiteFromSessionInput,
+  CreateMcpServerInput,
   CreateMemoryInput,
   CreateSessionInput,
+  CreateSkillInput,
   EvalCandidateKind,
   EvalProposal,
   EvalRun,
   EvalSuite,
   EvalSuiteInput,
   ExportFormat,
+  McpServerConfigInput,
   McpStatus,
   MemoryQuery,
   MemoryRecord,
@@ -39,6 +42,8 @@ import type {
   UpdateEvalProposalInput,
   UpdateMemoryInput,
   UpdateSettingsInput,
+  UploadSkillsInput,
+  UploadSkillsResult,
 } from "@reprise-lab/protocol";
 
 const TOKEN_KEY = "pi-agent-web.token"; // legacy localStorage key kept so signed-in browsers stay signed in after the rename
@@ -156,12 +161,32 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify({ enabled }),
     }),
+  createSkill: (input: CreateSkillInput) =>
+    apiFetch<SkillDetail>("/api/skills", { method: "POST", body: JSON.stringify(input) }),
+  updateSkillContent: (name: string, content: string) =>
+    apiFetch<SkillDetail>(`/api/skills/${encodeURIComponent(name)}/content`, {
+      method: "PUT",
+      body: JSON.stringify({ content }),
+    }),
+  deleteSkill: (name: string) =>
+    apiFetch<{ ok: true }>(`/api/skills/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  uploadSkills: (input: UploadSkillsInput) =>
+    apiFetch<UploadSkillsResult>("/api/skills/upload", { method: "POST", body: JSON.stringify(input) }),
   getMcpStatus: () => apiFetch<McpStatus>("/api/mcp/status"),
   setMcpEnabled: (name: string, enabled: boolean) =>
     apiFetch<McpStatus>(`/api/mcp/servers/${encodeURIComponent(name)}`, {
       method: "PATCH",
       body: JSON.stringify({ enabled }),
     }),
+  createMcpServer: (input: CreateMcpServerInput) =>
+    apiFetch<McpStatus>("/api/mcp/servers", { method: "POST", body: JSON.stringify(input) }),
+  updateMcpServer: (name: string, input: McpServerConfigInput) =>
+    apiFetch<McpStatus>(`/api/mcp/servers/${encodeURIComponent(name)}`, {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+  deleteMcpServer: (name: string) =>
+    apiFetch<McpStatus>(`/api/mcp/servers/${encodeURIComponent(name)}`, { method: "DELETE" }),
   reconnectMcp: (name: string) =>
     apiFetch<McpStatus>(`/api/mcp/servers/${encodeURIComponent(name)}/reconnect`, { method: "POST" }),
   reloadMcp: () => apiFetch<McpStatus>("/api/mcp/reload", { method: "POST" }),

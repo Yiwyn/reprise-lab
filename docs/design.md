@@ -1,9 +1,9 @@
-# Reprise Lab · 设计文档（v0.20）
+# Reprise Lab · 设计文档（v0.21）
 
-- 状态：**M0、M1、M2、M3、M4、M5 已完成**（设计里程碑全部达成；R-12 的轨迹挖掘等 M5+ 演进项继续迭代），并新增 OpenAI 兼容 API 层（`/v1`，[ADR-007](adr-007-openai-compatible-api.md)）、轻量异步 Runs API（`/v1/runs`，[ADR-008](adr-008-async-runs-api.md)）、MCP 请求头透传 / 热加载（[ADR-009](adr-009-mcp-request-headers.md)）、场景配置（[ADR-010](adr-010-scenarios.md)）、模型配置管理（[ADR-011](adr-011-model-configuration.md)）、API Server 访问密钥管理（[ADR-012](adr-012-api-server-key.md)）、场景 RSI / MCP 离线回放（[ADR-013](adr-013-scenario-rsi.md)）、设置中心 / 模型检测（[ADR-014](adr-014-settings-and-model-probe.md)）、记忆召回增强（[ADR-015](adr-015-memory-recall-profile.md)）与场景级记忆隔离（[ADR-016](adr-016-scenario-memory.md)），并将前端迁移到 HeroUI v3 统一样式（[ADR-017](adr-017-hero-ui.md)）；核心设计已定稿
+- 状态：**M0、M1、M2、M3、M4、M5 已完成**（设计里程碑全部达成；R-12 的轨迹挖掘等 M5+ 演进项继续迭代），并新增 OpenAI 兼容 API 层（`/v1`，[ADR-007](adr-007-openai-compatible-api.md)）、轻量异步 Runs API（`/v1/runs`，[ADR-008](adr-008-async-runs-api.md)）、MCP 请求头透传 / 热加载（[ADR-009](adr-009-mcp-request-headers.md)）、场景配置（[ADR-010](adr-010-scenarios.md)）、模型配置管理（[ADR-011](adr-011-model-configuration.md)）、API Server 访问密钥管理（[ADR-012](adr-012-api-server-key.md)）、场景 RSI / MCP 离线回放（[ADR-013](adr-013-scenario-rsi.md)）、设置中心 / 模型检测（[ADR-014](adr-014-settings-and-model-probe.md)）、记忆召回增强（[ADR-015](adr-015-memory-recall-profile.md)）与场景级记忆隔离（[ADR-016](adr-016-scenario-memory.md)），将前端迁移到 HeroUI v3 统一样式（[ADR-017](adr-017-hero-ui.md)），并支持在页面内直接配置 MCP 与 Skills（Skills 支持拖拽上传，[ADR-018](adr-018-skills-mcp-page-config.md)）；核心设计已定稿
 - 日期：2026-12-27
 - 前置决策：内核采用 `@earendil-works/pi-coding-agent@1.12.0`（TypeScript / Node），Web 优先，不内置 TUI / CLI
-- 版本记录：v0.1 初稿 → v0.2 定稿（第 13 节默认决策）→ v0.3 同步 M0 接缝验证结论（[ADR-001](adr-001-seams.md)）→ v0.4 同步 M1 实现与验收（[ADR-002](adr-002-m1-implementation-notes.md)）→ v0.5 同步 M2 实现与验收（[ADR-003](adr-003-m2-implementation-notes.md)）→ v0.6 同步 M3 实现与验收（[ADR-004](adr-004-m3-implementation-notes.md)）→ v0.7 同步 M4 实现与验收（[ADR-005](adr-005-m4-implementation-notes.md)）→ v0.8 同步 M5 实现与验收（[ADR-006](adr-006-m5-implementation-notes.md)）→ v0.9 新增 OpenAI 兼容 API 层（`/v1`，[ADR-007](adr-007-openai-compatible-api.md)）→ v0.10 新增轻量异步 Runs API（`/v1/runs`，[ADR-008](adr-008-async-runs-api.md)）→ v0.11 新增 MCP 请求头透传、`${VAR}` 内联插值与配置热加载（[ADR-009](adr-009-mcp-request-headers.md)）→ v0.12 新增场景配置（Scenario，[ADR-010](adr-010-scenarios.md)）→ v0.13 新增模型配置管理（models.json CRUD、动态刷新与 `/settings/models` 页，[ADR-011](adr-011-model-configuration.md)）→ v0.14 新增 API Server 访问密钥管理（`config.json` 的 `apiServerKey`、热生效鉴权与 `/settings/api-server` 页，[ADR-012](adr-012-api-server-key.md)）→ v0.15 新增场景 RSI 与 MCP 离线回放（场景绑定评测集、从场景会话导入、离线回放桩工具与场景目录晋升，[ADR-013](adr-013-scenario-rsi.md)）→ v0.16 项目更名为 Reprise Lab，根包 `reprise-lab`、内部包改为 `@reprise-lab/*`（`~/.pi-web` 数据目录、`AGENT_*` 环境变量与 `pi-agent-web.scenario` 会话标记保持不变以兼容旧数据）→ v0.17 新增 magpie 风格设置中心与外观偏好、模型检测 / 获取模型 / 上下文默认值（[ADR-014](adr-014-settings-and-model-probe.md)）→ v0.18 记忆召回增强：身份 / 偏好问句查询扩展与核心画像记忆常驻注入（[ADR-015](adr-015-memory-recall-profile.md)）→ v0.19 记忆按场景区分：全局记忆 + 场景专属记忆，场景会话读写仅限自身场景与全局、场景间互不可见（[ADR-016](adr-016-scenario-memory.md)）→ v0.20 前端迁移到 HeroUI v3 并统一各页面视觉与交互组件（语义化令牌、共享适配层、明暗主题桥接，[ADR-017](adr-017-hero-ui.md)）
+- 版本记录：v0.1 初稿 → v0.2 定稿（第 13 节默认决策）→ v0.3 同步 M0 接缝验证结论（[ADR-001](adr-001-seams.md)）→ v0.4 同步 M1 实现与验收（[ADR-002](adr-002-m1-implementation-notes.md)）→ v0.5 同步 M2 实现与验收（[ADR-003](adr-003-m2-implementation-notes.md)）→ v0.6 同步 M3 实现与验收（[ADR-004](adr-004-m3-implementation-notes.md)）→ v0.7 同步 M4 实现与验收（[ADR-005](adr-005-m4-implementation-notes.md)）→ v0.8 同步 M5 实现与验收（[ADR-006](adr-006-m5-implementation-notes.md)）→ v0.9 新增 OpenAI 兼容 API 层（`/v1`，[ADR-007](adr-007-openai-compatible-api.md)）→ v0.10 新增轻量异步 Runs API（`/v1/runs`，[ADR-008](adr-008-async-runs-api.md)）→ v0.11 新增 MCP 请求头透传、`${VAR}` 内联插值与配置热加载（[ADR-009](adr-009-mcp-request-headers.md)）→ v0.12 新增场景配置（Scenario，[ADR-010](adr-010-scenarios.md)）→ v0.13 新增模型配置管理（models.json CRUD、动态刷新与 `/settings/models` 页，[ADR-011](adr-011-model-configuration.md)）→ v0.14 新增 API Server 访问密钥管理（`config.json` 的 `apiServerKey`、热生效鉴权与 `/settings/api-server` 页，[ADR-012](adr-012-api-server-key.md)）→ v0.15 新增场景 RSI 与 MCP 离线回放（场景绑定评测集、从场景会话导入、离线回放桩工具与场景目录晋升，[ADR-013](adr-013-scenario-rsi.md)）→ v0.16 项目更名为 Reprise Lab，根包 `reprise-lab`、内部包改为 `@reprise-lab/*`（`~/.pi-web` 数据目录、`AGENT_*` 环境变量与 `pi-agent-web.scenario` 会话标记保持不变以兼容旧数据）→ v0.17 新增 magpie 风格设置中心与外观偏好、模型检测 / 获取模型 / 上下文默认值（[ADR-014](adr-014-settings-and-model-probe.md)）→ v0.18 记忆召回增强：身份 / 偏好问句查询扩展与核心画像记忆常驻注入（[ADR-015](adr-015-memory-recall-profile.md)）→ v0.19 记忆按场景区分：全局记忆 + 场景专属记忆，场景会话读写仅限自身场景与全局、场景间互不可见（[ADR-016](adr-016-scenario-memory.md)）→ v0.20 前端迁移到 HeroUI v3 并统一各页面视觉与交互组件（语义化令牌、共享适配层、明暗主题桥接，[ADR-017](adr-017-hero-ui.md)）→ v0.21 页面内直接配置 MCP 与 Skills：MCP 服务器增删改（全局 / 项目作用域、密文脱敏保留）、Skills 新建 / 编辑 / 删除与拖拽上传（文件夹 / SKILL.md / .md，[ADR-018](adr-018-skills-mcp-page-config.md)）
 
 ---
 
@@ -589,6 +589,21 @@ type ServerFrame =
 - **配置解析**：`baseUrl`/`api` 优先级 表单覆盖 → models.json raw → SDK auth `baseUrl` → SDK Provider 默认端点（`kernel.getProviderEndpointDefaults`）；`apiKey` 为 表单覆盖 → models.json raw → SDK auth（`kernel.resolveProviderAuth`）；`headers` 合并 SDK auth、models.json raw 与表单值（`••••` 保留 raw 密文）；`$ENV`/`${ENV}` 与 `!command` 引用由 `resolveConfigValue` 解析（与 SDK 一致），解析失败直接返回 `ok:false` 与原因。
 - **元数据解析与默认值**：`parseModelsResponse` 归一化 `data[]` / Google `models[]`（id、名称、上下文窗口、最大输出、推理、图片输入、OpenRouter 风格定价/每百万 tokens 费用）；随后 `probeModelProvider` 用 `kernel.getModelRecords` 补全缺失字段并给出 `contextSource`：上游元数据 `provider` → 模型目录 `catalog` → 默认 `128000 / 16384` `default`。`resolveModelDefaults` 仅查本地目录（不触网），查不到返回 `default`。
 
+
+### 6.12 页面内 Skills / MCP 配置与拖拽上传（ADR-018）
+
+- **Skills**：
+  - `POST /api/skills`（`CreateSkillInput { name, description, content?, scope: "project" | "global" }`）→ 201 `SkillDetail`：生成 frontmatter（`name` / `description`）写入 `<scope>/<name>/SKILL.md`（project = `$AGENT_WORKSPACE/.pi/skills`，global = `$AGENT_HOME/agent/skills`）；技能名遵循 Agent Skills 规范（小写字母、数字、连字符，≤ 64 字符），跨作用域名唯一。
+  - `PUT /api/skills/:name/content`（`{ content }`）→ `SkillDetail`：校验 frontmatter（`description` 必填、`name` 必须等于路径中的技能名）后覆盖 `SKILL.md`。
+  - `DELETE /api/skills/:name` → `{ ok: true }`：仅允许删除 project / global 作用域内由页面管理的技能目录（根级 `.md` 技能则删除该文件），同时清理 `config.json` 的 `disabledSkills`。
+  - `POST /api/skills/upload`（路由级 `bodyLimit` 4 MB；`{ scope, overwrite?, files: [{ path, contentBase64 }] }`，单文件 ≤ 256 KB、单次 ≤ 100 个文件 / 2 MB 解码后）→ `{ skills, overwritten }`。按落点目录分组：技能文件夹（`my-skill/SKILL.md` + 支撑文件）→ 一个技能；含多个技能子目录的父文件夹 → 每个技能一个；直接拖入 `SKILL.md` / `.md` → 以 frontmatter `name`（或文件名）命名。路径拒绝 `..` 并忽略 `__MACOSX`、隐藏文件 / 目录与 `node_modules`；同名技能需 `overwrite: true` 才覆盖（跨作用域同名直接冲突），写入采用临时目录 + 重命名，覆盖时清理旧目录。
+  - 以上操作完成后 `reloadLiveSessions()` 使空闲在线会话重新加载技能与斜杠命令。
+- **MCP**：
+  - `GET /api/mcp/status` 的每个服务器新增 `config`（`McpServerConfigView`，按生效配置合并并脱敏：敏感请求头 / 环境变量字面量显示 `••••`，`${VAR}` 与环境变量引用保持可见）。
+  - `POST /api/mcp/servers`（`CreateMcpServerInput { name, scope?, transport, ... }`）→ 201 `McpStatus`；`PUT /api/mcp/servers/:name`（`McpServerConfigInput`）→ `McpStatus`；`DELETE /api/mcp/servers/:name` → `McpStatus`（同时移除 global / project 两个文件中的同名项）。`scope` 新建默认 project、更新默认保持原作用域，修改 `scope` 会迁移配置；写入前经 `validateMcpServerConfig` 与 `parseMcpForwardConfig` 校验，保留已有条目中的未知字段，`••••` 占位符保留已存密文，`enabled` 缺省沿用原值（新建为 true）；`mcp.json` 顶层其他字段与同文件其他服务器保持不变。
+  - 每次增删改后 `McpManager.reload()` 重连 / 重注册并 `reloadLiveSessions()`。
+- **Web**：`/settings/skills` 新增拖拽上传区（文件夹拖拽、`webkitdirectory` 文件夹选择、多文件选择、作用域选择与「同名时覆盖」）、新建技能表单、SKILL.md 行内编辑与删除确认；`/settings/mcp` 新增「添加服务器」/ 编辑表单（stdio / HTTP、参数、环境变量、请求头、forwardHeaders、headersFromRequest、启用开关）、密文提示与删除确认。
+
 ---
 
 ## 7. 前端设计（Vite + React + HeroUI）
@@ -617,8 +632,8 @@ type ServerFrame =
 | `/replay/:id` | 回放视图（只读时间线、逐条「从此分叉」、导出 Markdown/JSONL） | M3 ✅ |
 | `/settings`（及 `/settings/permissions` 别名） | 设置中心·常规：外观（主题 跟随系统/浅色/深色、强调色、文字大小）、默认模型、allow/deny 权限策略、运行信息（`/settings/permissions` 保留为别名） | M2 / ADR-014 ✅ |
 | `/settings/models` | 模型配置：模型列表（可用/缺少凭据、内置/覆盖内置/默认徽标）、新增/编辑/删除模型、设为默认；Provider 列表与配置（baseUrl/api/apiKey/headers，密钥脱敏）；Provider 卡片「检测」「获取模型」、Provider 表单「检测」、模型表单「获取模型列表」与「自动获取上下文」 | ADR-011 ✅ / ADR-014 ✅ |
-| `/settings/skills` | Skills 列表、查看内容、启停、斜杠命令触发 | M3 ✅ |
-| `/settings/mcp` | MCP server 状态、工具清单（含权限）、启停、重连、重载配置（热加载 `mcp.json`） | M3 ✅ / ADR-009 |
+| `/settings/skills` | Skills 列表、查看 / 编辑 SKILL.md、启停、新建、删除与拖拽上传（技能文件夹 / SKILL.md / .md，可选作用域与同名覆盖）、斜杠命令触发 | M3 ✅ / ADR-018 |
+| `/settings/mcp` | MCP server 状态、工具清单（含权限）、页面内新增 / 编辑 / 删除配置（stdio / HTTP、参数、环境变量、请求头、请求头透传，密文脱敏保留）、启停、重连、重载配置（热加载 `mcp.json`） | M3 ✅ / ADR-009 / ADR-018 |
 | `/settings/scenarios` | 场景列表、新建/编辑/删除（默认模型、MCP 子集、技能白名单、权限覆盖、规则） | ADR-010 |
 | `/settings/api-server` | API Server 访问密钥：认证状态、脱敏预览、来源（`AGENT_TOKEN` 只读优先 / `config.json` / 未设置）、设置自定义密钥、生成新密钥（仅显示一次 + 复制）、关闭认证、Base URL 与 `curl` 示例 | ADR-012 ✅ |
 | `/memory` | 记忆浏览、搜索、新建/编辑/删除（来源徽标、标签） | M4 ✅ |

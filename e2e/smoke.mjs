@@ -964,6 +964,98 @@ try {
     mcpMissing.status === 404 && mcpMissing.json?.code === "NOT_FOUND" && mcpMissingPatch.status === 404 && mcpMissingPatch.json?.code === "NOT_FOUND",
     `${mcpMissing.status}/${mcpMissingPatch.status}`,
   );
+
+  // --- MCP page-side configuration (ADR-018) ---
+  const mcpCreated = await http(baseUrl, "/api/mcp/servers", {
+    method: "POST",
+    body: {
+      name: "ui-server",
+      scope: "project",
+      transport: "http",
+      enabled: false,
+      url: "https://example.com/mcp",
+      headers: { Authorization: "Bearer very-secret", "X-Tenant-Id": "acme" },
+      forwardHeaders: ["X-Tenant-Id"],
+    },
+  });
+  const uiServer = mcpCreated.json?.servers?.find((s) => s.name === "ui-server");
+  check(
+    "POST /api/mcp/servers creates a server in project mcp.json with masked secrets",
+    mcpCreated.status === 201 &&
+      uiServer?.source === "project" &&
+      uiServer?.transport === "http" &&
+      uiServer?.enabled === false &&
+      uiServer?.config?.url === "https://example.com/mcp" &&
+      uiServer?.config?.headers?.Authorization === "••••" &&
+      uiServer?.config?.headers?.["X-Tenant-Id"] === "acme" &&
+      Array.isArray(uiServer?.config?.forwardHeaders),
+    JSON.stringify(uiServer?.config ?? {}),
+  );
+  const uiMcpFile = JSON.parse(await readFile(path.join(workspace, ".pi", "mcp.json"), "utf8"));
+  check(
+    "MCP page config is persisted to the workspace .pi/mcp.json",
+    uiMcpFile.mcpServers?.["ui-server"]?.url === "https://example.com/mcp" &&
+      uiMcpFile.mcpServers?.["ui-server"]?.headers?.Authorization === "Bearer very-secret" &&
+      uiMcpFile.mcpServers?.["ui-server"]?.enabled === false,
+    JSON.stringify(uiMcpFile.mcpServers?.["ui-server"] ?? {}),
+  );
+  const mcpUpdated = await http(baseUrl, "/api/mcp/servers/ui-server", {
+    method: "PUT",
+    body: {
+      transport: "http",
+      enabled: false,
+      url: "https://example.com/mcp/v2",
+      headers: { Authorization: "••••", "X-Tenant-Id": "acme2" },
+    },
+  });
+  const uiUpdated = mcpUpdated.json?.servers?.find((s) => s.name === "ui-server");
+  const uiMcpFileAfter = JSON.parse(await readFile(path.join(workspace, ".pi", "mcp.json"), "utf8"));
+  check(
+    "PUT /api/mcp/servers/:name keeps masked secrets and updates the config",
+    mcpUpdated.status === 200 &&
+      uiUpdated?.config?.url === "https://example.com/mcp/v2" &&
+      uiUpdated?.config?.headers?.Authorization === "••••" &&
+      uiUpdated?.config?.headers?.["X-Tenant-Id"] === "acme2" &&
+      uiUpdated?.config?.forwardHeaders === undefined &&
+      uiMcpFileAfter.mcpServers?.["ui-server"]?.headers?.Authorization === "Bearer very-secret",
+    JSON.stringify(uiUpdated?.config ?? {}),
+  );
+  const mcpBadCreate = await http(baseUrl, "/api/mcp/servers", {
+    method: "POST",
+    body: { name: "bad-http", transport: "http" },
+  });
+  const mcpBadUpdate = await http(baseUrl, "/api/mcp/servers/ui-server", {
+    method: "PUT",
+    body: { transport: "stdio", enabled: false },
+  });
+  const mcpDuplicate = await http(baseUrl, "/api/mcp/servers", {
+    method: "POST",
+    body: { name: "ui-server", transport: "stdio", command: "echo" },
+  });
+  check(
+    "MCP config validation rejects invalid or duplicate servers with 400",
+    mcpBadCreate.status === 400 &&
+      mcpBadCreate.json?.code === "INVALID_COMMAND" &&
+      mcpBadUpdate.status === 400 &&
+      mcpDuplicate.status === 400 &&
+      mcpDuplicate.json?.code === "INVALID_COMMAND",
+    `${mcpBadCreate.status}/${mcpBadUpdate.status}/${mcpDuplicate.status}`,
+  );
+  const mcpDeleted = await http(baseUrl, "/api/mcp/servers/ui-server", { method: "DELETE" });
+  const uiMcpFileAfterDelete = JSON.parse(await readFile(path.join(workspace, ".pi", "mcp.json"), "utf8"));
+  check(
+    "DELETE /api/mcp/servers/:name removes the server from mcp.json",
+    mcpDeleted.status === 200 &&
+      !mcpDeleted.json?.servers?.some((s) => s.name === "ui-server") &&
+      !("ui-server" in (uiMcpFileAfterDelete.mcpServers ?? {})),
+    JSON.stringify(Object.keys(uiMcpFileAfterDelete.mcpServers ?? {})),
+  );
+  const mcpDeleteMissing = await http(baseUrl, "/api/mcp/servers/ui-server", { method: "DELETE" });
+  check(
+    "DELETE unknown MCP server returns 404 NOT_FOUND",
+    mcpDeleteMissing.status === 404 && mcpDeleteMissing.json?.code === "NOT_FOUND",
+    mcpDeleteMissing.text,
+  );
   await http(baseUrl, "/api/settings", { method: "PUT", body: { permissions: { allow: ["read", "grep", "find", "ls", "memory_read", "memory_search", "memory_write"], deny: [] } } });
 
   // --- skills ---
@@ -1046,6 +1138,110 @@ try {
   );
   const missingSkill = await http(baseUrl, "/api/skills/nope");
   check("unknown skill returns 404 NOT_FOUND", missingSkill.status === 404 && missingSkill.json?.code === "NOT_FOUND", missingSkill.text);
+
+  // --- skills page-side management (ADR-018) ---
+  const createdSkill = await http(baseUrl, "/api/skills", {
+    method: "POST",
+    body: { name: "ui-skill", description: "Created from the page", content: "# UI skill\nDO_UI_THING", scope: "global" },
+  });
+  check(
+    "POST /api/skills creates a skill in the requested scope",
+    createdSkill.status === 201 &&
+      createdSkill.json?.name === "ui-skill" &&
+      createdSkill.json?.source === "global" &&
+      createdSkill.json?.enabled === true &&
+      createdSkill.json?.content?.includes("DO_UI_THING") &&
+      (await exists(path.join(agentHome, "agent", "skills", "ui-skill", "SKILL.md"))),
+    JSON.stringify({ status: createdSkill.status, source: createdSkill.json?.source }),
+  );
+  const editSkill = await http(baseUrl, "/api/skills/ui-skill/content", {
+    method: "PUT",
+    body: { content: "---\nname: ui-skill\ndescription: Edited from page\n---\n\n# Edited\nEDITED_BODY\n" },
+  });
+  check(
+    "PUT /api/skills/:name/content saves SKILL.md and updates the loader",
+    editSkill.status === 200 &&
+      editSkill.json?.description === "Edited from page" &&
+      editSkill.json?.content?.includes("EDITED_BODY"),
+    JSON.stringify({ status: editSkill.status, desc: editSkill.json?.description }),
+  );
+  const editSkillBad = await http(baseUrl, "/api/skills/ui-skill/content", {
+    method: "PUT",
+    body: { content: "---\nname: wrong-name\ndescription: x\n---\n" },
+  });
+  const skillsAfterCreate = await http(baseUrl, "/api/skills");
+  check(
+    "PUT /api/skills/:name/content rejects mismatched frontmatter names and lists the skill",
+    editSkillBad.status === 400 &&
+      editSkillBad.json?.code === "INVALID_COMMAND" &&
+      skillsAfterCreate.json?.some((s) => s.name === "ui-skill" && s.source === "global" && s.description === "Edited from page"),
+    editSkillBad.text,
+  );
+  const uploadBody = (skillMd, extraFiles = []) => ({
+    scope: "project",
+    files: [
+      { path: "upload-skill/SKILL.md", contentBase64: Buffer.from(skillMd).toString("base64") },
+      ...extraFiles.map((f) => ({ path: f.path, contentBase64: Buffer.from(f.content).toString("base64") })),
+    ],
+  });
+  const uploadedSkill = await http(baseUrl, "/api/skills/upload", {
+    method: "POST",
+    body: uploadBody("---\nname: upload-skill\ndescription: Uploaded via drop\n---\n\nUPLOAD_BODY\n", [
+      { path: "upload-skill/scripts/helper.sh", content: "echo helper\n" },
+    ]),
+  });
+  const uploadDir = path.join(workspace, ".pi", "skills", "upload-skill");
+  check(
+    "POST /api/skills/upload stores folder uploads with supporting files",
+    uploadedSkill.status === 200 &&
+      uploadedSkill.json?.skills?.some((s) => s.name === "upload-skill" && s.source === "project") &&
+      (await exists(path.join(uploadDir, "scripts", "helper.sh"))),
+    JSON.stringify(uploadedSkill.json?.skills?.map((s) => s.name)),
+  );
+  const uploadConflict = await http(baseUrl, "/api/skills/upload", {
+    method: "POST",
+    body: uploadBody("---\nname: upload-skill\ndescription: v2\n---\n"),
+  });
+  const uploadOverwrite = await http(baseUrl, "/api/skills/upload", {
+    method: "POST",
+    body: { ...uploadBody("---\nname: upload-skill\ndescription: v2\n---\n"), overwrite: true },
+  });
+  check(
+    "skill upload reports conflicts unless overwrite is set, then replaces the skill",
+    uploadConflict.status === 400 &&
+      uploadConflict.json?.code === "INVALID_COMMAND" &&
+      uploadOverwrite.status === 200 &&
+      uploadOverwrite.json?.overwritten?.includes("upload-skill") &&
+      uploadOverwrite.json?.skills?.some((s) => s.name === "upload-skill" && s.description === "v2") &&
+      !(await exists(path.join(uploadDir, "scripts", "helper.sh"))),
+    `${uploadConflict.status}/${uploadOverwrite.status}`,
+  );
+  const uploadTraversal = await http(baseUrl, "/api/skills/upload", {
+    method: "POST",
+    body: {
+      scope: "project",
+      files: [{ path: "../escape/SKILL.md", contentBase64: Buffer.from("---\nname: escape\ndescription: x\n---\n").toString("base64") }],
+    },
+  });
+  check(
+    "skill upload rejects path traversal",
+    uploadTraversal.status === 400 && uploadTraversal.json?.code === "INVALID_COMMAND",
+    uploadTraversal.text,
+  );
+  const deletedUiSkill = await http(baseUrl, "/api/skills/ui-skill", { method: "DELETE" });
+  const deletedUploadSkill = await http(baseUrl, "/api/skills/upload-skill", { method: "DELETE" });
+  const skillsAfterDelete = await http(baseUrl, "/api/skills");
+  check(
+    "DELETE /api/skills/:name removes page-managed skills",
+    deletedUiSkill.status === 200 &&
+      deletedUploadSkill.status === 200 &&
+      !skillsAfterDelete.json?.some((s) => s.name === "ui-skill" || s.name === "upload-skill") &&
+      !(await exists(path.join(agentHome, "agent", "skills", "ui-skill"))) &&
+      !(await exists(uploadDir)),
+    JSON.stringify(skillsAfterDelete.json?.map((s) => s.name)),
+  );
+  const deleteMissingSkill = await http(baseUrl, "/api/skills/ui-skill", { method: "DELETE" });
+  check("DELETE unknown skill returns 404 NOT_FOUND", deleteMissingSkill.status === 404 && deleteMissingSkill.json?.code === "NOT_FOUND", deleteMissingSkill.text);
 
   // --- fork ---
   const snapForkSrc = await http(baseUrl, `/api/sessions/${sessionId}`);

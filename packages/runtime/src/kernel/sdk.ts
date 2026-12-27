@@ -2,7 +2,7 @@
 // Kernel adapter — the ONLY module allowed to import the pi SDK (design D1 / 4.2).
 // All pi-specific wiring (createAgentSession, extensions, events, sessions, MCP, skills) lives here.
 // ---------------------------------------------------------------------------
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -12,6 +12,7 @@ import {
   DefaultResourceLoader,
   loadSkills,
   ModelRuntime,
+  parseFrontmatter,
   SessionManager,
   SettingsManager,
   type AgentSessionEvent,
@@ -34,7 +35,12 @@ import {
 } from "@earendil-works/pi-mcp";
 import type {
   ContentBlock,
+  CreateMcpServerInput,
+  CreateSkillInput,
   EvalMcpReplay,
+  McpScope,
+  McpServerConfigInput,
+  McpServerConfigView,
   McpServerStatus,
   McpStatus,
   MemoryRecord,
@@ -42,11 +48,24 @@ import type {
   SessionEventInput,
   SkillDetail,
   SkillInfo,
+  SkillScope,
+  UploadSkillsInput,
+  UploadSkillsResult,
   Usage,
   UsageInfo,
 } from "@reprise-lab/protocol";
 import { extractText, normalizeUsage } from "../sessions/entries.js";
 import { McpReplaySession } from "../evals/replay.js";
+import { classifyApiKey, isSensitiveHeader, MASKED_SECRET, mergeMaskedHeaders } from "../models/format.js";
+import {
+  buildSkillMarkdown,
+  decodeSkillUpload,
+  isValidSkillName,
+  MAX_SKILL_DESCRIPTION_LENGTH,
+  parseSkillMarkdown,
+  planSkillUploads,
+  skillDirFor,
+} from "../skills/manage.js";
 import {
   currentRequestHeaders,
   headersFingerprint,
@@ -239,11 +258,20 @@ export interface Kernel {
   /** Scenario id persisted in a session JSONL (custom entry), or null for default sessions. */
   readSessionScenarioId(file: string): Promise<string | null>;
   setSkillEnabled(name: string, enabled: boolean): boolean;
+  /** Page-side skill management (ADR-018): create/edit/delete/upload skills in the project or global scope. */
+  createSkill(input: CreateSkillInput): SkillDetail;
+  updateSkillContent(name: string, content: string): SkillDetail;
+  deleteSkill(name: string): void;
+  uploadSkills(input: UploadSkillsInput): UploadSkillsResult;
   getMcpStatus(): McpStatus;
   setMcpEnabled(name: string, enabled: boolean): Promise<McpStatus>;
   reconnectMcp(name: string): Promise<McpStatus>;
   /** Re-read mcp.json files and reconcile servers (add/remove/reconnect) without restarting. */
   reloadMcp(): Promise<void>;
+  /** Page-side MCP server configuration (ADR-018): create/update/delete entries in mcp.json. */
+  createMcpServer(input: CreateMcpServerInput): Promise<void>;
+  updateMcpServer(name: string, input: McpServerConfigInput): Promise<void>;
+  deleteMcpServer(name: string): Promise<void>;
   /** Best-effort warm-up of request-header-authenticated MCP connections for one inbound request. */
   prepareMcpForRequest(headers: Record<string, string>): Promise<void>;
   /** Run one prompt in an isolated eval session (auto-allow tools, no MCP/memory) and collect its trajectory. */
@@ -613,6 +641,111 @@ function loadMcpEntries(globalPath: string, projectPath: string): { entries: Mcp
   return { entries, errors };
 }
 
+/** Sensitive MCP header/env keys whose literal values are masked in management DTOs (ADR-018). */
+function isSensitiveMcpKey(key: string): boolean {
+  return isSensitiveHeader(key) || /passw(or)?d|pwd|private[-_]?key/i.test(key);
+}
+
+function maskMcpSecretMap(value: unknown): Record<string, string> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof raw !== "string") continue;
+    if (isSensitiveMcpKey(key) && classifyApiKey(raw).apiKeySource === "literal") out[key] = MASKED_SECRET;
+    else out[key] = raw;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function toStringRecord(value: unknown): Record<string, string> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof raw === "string") out[key] = raw;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function toMcpStringList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const list = value.filter((v): v is string => typeof v === "string");
+  return list.length > 0 ? list : undefined;
+}
+
+/** Effective (merged) server config shaped for the management UI, with secrets masked. */
+function toMcpConfigView(entry: McpConfigEntry): McpServerConfigView {
+  const raw = entry.config as Record<string, unknown>;
+  const view: McpServerConfigView = {
+    name: entry.name,
+    scope: entry.source,
+    transport: entry.transport,
+    enabled: entry.enabled,
+  };
+  if (typeof raw.description === "string" && raw.description) view.description = raw.description;
+  if (typeof raw.timeout === "number") view.timeout = raw.timeout;
+  if (entry.transport === "http") {
+    if (typeof raw.url === "string") view.url = raw.url;
+    const headers = maskMcpSecretMap(raw.headers);
+    if (headers) view.headers = headers;
+    const forwardHeaders = toMcpStringList(raw.forwardHeaders);
+    if (forwardHeaders) view.forwardHeaders = forwardHeaders;
+    const headersFromRequest = toStringRecord(raw.headersFromRequest);
+    if (headersFromRequest) view.headersFromRequest = headersFromRequest;
+  } else {
+    if (typeof raw.command === "string") view.command = raw.command;
+    const args = toMcpStringList(raw.args);
+    if (args) view.args = args;
+    if (typeof raw.cwd === "string" && raw.cwd) view.cwd = raw.cwd;
+    const env = maskMcpSecretMap(raw.env);
+    if (env) view.env = env;
+  }
+  return view;
+}
+
+/**
+ * Build the mcp.json entry for a create/update. Unknown fields from an existing hand-edited entry
+ * (e.g. oauth, protocol) are preserved; masked placeholders keep their stored secret values.
+ */
+function buildMcpRawConfig(
+  existingRaw: Record<string, unknown> | undefined,
+  input: McpServerConfigInput,
+  existingEnabled: boolean,
+): Record<string, unknown> {
+  if (input.transport === "stdio") {
+    if (!input.command) throw new KernelInputError("stdio 服务器需要填写 command");
+    if ((input.forwardHeaders && input.forwardHeaders.length > 0) || (input.headersFromRequest && Object.keys(input.headersFromRequest).length > 0)) {
+      throw new KernelInputError("请求头透传（forwardHeaders / headersFromRequest）仅支持 HTTP 服务器");
+    }
+  } else if (!input.url) {
+    throw new KernelInputError("HTTP 服务器需要填写 url");
+  }
+  const base: Record<string, unknown> = existingRaw ? { ...existingRaw } : {};
+  for (const key of ["type", "command", "args", "cwd", "env", "url", "headers", "forwardHeaders", "headersFromRequest"]) {
+    delete base[key];
+  }
+  base.enabled = input.enabled ?? existingEnabled;
+  if (input.description) base.description = input.description;
+  else delete base.description;
+  if (input.timeout !== undefined) base.timeout = input.timeout;
+  else delete base.timeout;
+  if (input.transport === "http") {
+    base.url = input.url;
+    const headers = mergeMaskedHeaders(input.headers ?? {}, existingRaw?.headers);
+    if (Object.keys(headers).length > 0) base.headers = headers;
+    if (input.forwardHeaders && input.forwardHeaders.length > 0) base.forwardHeaders = [...new Set(input.forwardHeaders)];
+    if (input.headersFromRequest && Object.keys(input.headersFromRequest).length > 0) {
+      base.headersFromRequest = { ...input.headersFromRequest };
+    }
+  } else {
+    base.command = input.command;
+    if (input.args && input.args.length > 0) base.args = [...input.args];
+    if (input.cwd) base.cwd = input.cwd;
+    const env = mergeMaskedHeaders(input.env ?? {}, existingRaw?.env);
+    if (Object.keys(env).length > 0) base.env = env;
+  }
+  return base;
+}
+
 class McpManager {
   private readonly states = new Map<string, McpState>();
   private configErrors: string[] = [];
@@ -654,6 +787,108 @@ class McpManager {
       pool: new Map(),
       poolPending: new Map(),
     };
+  }
+
+  // ---- page-side configuration management (ADR-018) ----------------------
+
+  private readDoc(file: string): { doc: Record<string, unknown>; servers: Record<string, unknown> } {
+    let doc: Record<string, unknown> = {};
+    if (existsSync(file)) {
+      try {
+        const parsed = JSON.parse(readFileSync(file, "utf8")) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) doc = parsed as Record<string, unknown>;
+      } catch {
+        doc = {};
+      }
+    }
+    const servers =
+      doc.mcpServers && typeof doc.mcpServers === "object" && !Array.isArray(doc.mcpServers)
+        ? { ...(doc.mcpServers as Record<string, unknown>) }
+        : {};
+    return { doc, servers };
+  }
+
+  private writeDoc(file: string, doc: Record<string, unknown>, servers: Record<string, unknown>): void {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, `${JSON.stringify({ ...doc, mcpServers: servers }, null, 2)}\n`, "utf8");
+  }
+
+  private validateRawConfig(name: string, raw: Record<string, unknown>): void {
+    const result = validateMcpServerConfig(name, raw);
+    if (result.kind === "invalid") throw new KernelInputError(result.error);
+    const forward = parseMcpForwardConfig(name, result.kind, raw);
+    if (!forward.ok) throw new KernelInputError(forward.error);
+  }
+
+  getConfigView(name: string): McpServerConfigView | undefined {
+    const st = this.states.get(name);
+    return st ? toMcpConfigView(st.entry) : undefined;
+  }
+
+  async createServer(input: CreateMcpServerInput): Promise<void> {
+    const scope: McpScope = input.scope ?? "project";
+    const targetPath = scope === "project" ? this.projectPath : this.globalPath;
+    const otherPath = scope === "project" ? this.globalPath : this.projectPath;
+    const target = this.readDoc(targetPath);
+    if (input.name in target.servers) throw new KernelInputError(`MCP 服务器已存在：${input.name}`);
+    if (input.name in this.readDoc(otherPath).servers) {
+      throw new KernelInputError(`同名 MCP 服务器已存在于${scope === "project" ? "全局" : "项目"}作用域：${input.name}`);
+    }
+    const raw = buildMcpRawConfig(undefined, input, true);
+    this.validateRawConfig(input.name, raw);
+    target.servers[input.name] = raw;
+    this.writeDoc(targetPath, target.doc, target.servers);
+    await this.reload();
+  }
+
+  async updateServer(name: string, input: McpServerConfigInput): Promise<void> {
+    const project = this.readDoc(this.projectPath);
+    const global = this.readDoc(this.globalPath);
+    const inProject = name in project.servers;
+    const inGlobal = name in global.servers;
+    if (!inProject && !inGlobal) throw new KernelInputError(`MCP 服务器不存在：${name}`, "not_found");
+    const currentScope: McpScope = inProject ? "project" : "global";
+    const targetScope: McpScope = input.scope ?? currentScope;
+    const targetDoc = targetScope === "project" ? project : global;
+    const currentDoc = currentScope === "project" ? project : global;
+    if (targetScope !== currentScope && name in targetDoc.servers) {
+      throw new KernelInputError(`目标作用域已存在同名 MCP 服务器：${name}`);
+    }
+    const st = this.states.get(name);
+    const fallback = currentDoc.servers[name];
+    const existingRaw = st
+      ? (st.entry.config as Record<string, unknown>)
+      : fallback && typeof fallback === "object" && !Array.isArray(fallback)
+        ? (fallback as Record<string, unknown>)
+        : undefined;
+    const existingEnabled = st ? st.entry.enabled : existingRaw?.enabled !== false;
+    const raw = buildMcpRawConfig(existingRaw, input, existingEnabled);
+    this.validateRawConfig(name, raw);
+    if (targetScope !== currentScope) {
+      delete currentDoc.servers[name];
+      this.writeDoc(currentScope === "project" ? this.projectPath : this.globalPath, currentDoc.doc, currentDoc.servers);
+    }
+    targetDoc.servers[name] = raw;
+    this.writeDoc(targetScope === "project" ? this.projectPath : this.globalPath, targetDoc.doc, targetDoc.servers);
+    await this.reload();
+  }
+
+  async removeServer(name: string): Promise<void> {
+    const project = this.readDoc(this.projectPath);
+    const global = this.readDoc(this.globalPath);
+    let removed = false;
+    if (name in project.servers) {
+      delete project.servers[name];
+      this.writeDoc(this.projectPath, project.doc, project.servers);
+      removed = true;
+    }
+    if (name in global.servers) {
+      delete global.servers[name];
+      this.writeDoc(this.globalPath, global.doc, global.servers);
+      removed = true;
+    }
+    if (!removed) throw new KernelInputError(`MCP 服务器不存在：${name}`, "not_found");
+    await this.reload();
   }
 
   private createTransport(
@@ -1438,27 +1673,32 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
   }
 
   function toMcpStatus(): McpStatus {
-    const servers: McpServerStatus[] = mcp.getStatus().map((s) => ({
-      name: s.name,
-      transport: s.transport,
-      source: s.source,
-      enabled: s.enabled,
-      state: s.state,
-      ...(s.error ? { error: s.error } : {}),
-      tools: s.tools.map((t) => ({
-        name: createMcpToolName(s.name, t.name),
-        ...(t.description ? { description: t.description } : {}),
-      })),
-    }));
+    const servers: McpServerStatus[] = mcp.getStatus().map((s) => {
+      const config = mcp.getConfigView(s.name);
+      return {
+        name: s.name,
+        transport: s.transport,
+        source: s.source,
+        enabled: s.enabled,
+        state: s.state,
+        ...(s.error ? { error: s.error } : {}),
+        ...(config ? { config } : {}),
+        tools: s.tools.map((t) => ({
+          name: createMcpToolName(s.name, t.name),
+          ...(t.description ? { description: t.description } : {}),
+        })),
+      };
+    });
     return { servers, errors: mcp.getErrors() };
   }
 
+  const projectSkillsDir = path.resolve(workspace, ".pi", "skills");
+  const globalSkillsDir = path.resolve(agentDir, "skills");
+
   function detectSkillSource(filePath: string): "project" | "global" | "other" {
     const resolved = path.resolve(filePath);
-    const projectDir = path.resolve(workspace, ".pi", "skills");
-    const globalDir = path.resolve(agentDir, "skills");
-    if (resolved === projectDir || resolved.startsWith(projectDir + path.sep)) return "project";
-    if (resolved === globalDir || resolved.startsWith(globalDir + path.sep)) return "global";
+    if (resolved === projectSkillsDir || resolved.startsWith(projectSkillsDir + path.sep)) return "project";
+    if (resolved === globalSkillsDir || resolved.startsWith(globalSkillsDir + path.sep)) return "global";
     return "other";
   }
 
@@ -1490,6 +1730,139 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
       content = "";
     }
     return { ...info, content };
+  }
+
+  // ---- page-side skill management (ADR-018) ------------------------------
+
+  function skillScopeDir(scope: SkillScope): string {
+    return scope === "project" ? projectSkillsDir : globalSkillsDir;
+  }
+
+  function skillScopeLabel(source: "project" | "global" | "other"): string {
+    return source === "project" ? "项目级" : source === "global" ? "用户级" : "其他来源";
+  }
+
+  function createSkill(input: CreateSkillInput): SkillDetail {
+    const name = input.name.trim();
+    const description = input.description.trim();
+    if (!isValidSkillName(name)) {
+      throw new KernelInputError(`技能名 "${name}" 不合法：仅支持小写字母、数字与连字符（≤64 字符）`);
+    }
+    if (!description) throw new KernelInputError("description 不能为空");
+    if (description.length > MAX_SKILL_DESCRIPTION_LENGTH) {
+      throw new KernelInputError(`description 不能超过 ${MAX_SKILL_DESCRIPTION_LENGTH} 个字符`);
+    }
+    const existing = listSkills().find((s) => s.name === name);
+    if (existing) throw new KernelInputError(`技能已存在：${name}（${skillScopeLabel(existing.source)}）`);
+    const dir = skillDirFor(skillScopeDir(input.scope), name);
+    try {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(path.join(dir, "SKILL.md"), buildSkillMarkdown(name, description, input.content), "utf8");
+    } catch (err) {
+      throw new KernelInputError(`写入技能失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+    const detail = readSkill(name);
+    if (!detail) throw new KernelInputError("技能文件已写入，但未能加载：请检查 SKILL.md 的 frontmatter（name / description）");
+    return detail;
+  }
+
+  function updateSkillContent(name: string, content: string): SkillDetail {
+    const info = listSkills().find((s) => s.name === name);
+    if (!info) throw new KernelInputError(`技能不存在：${name}`, "not_found");
+    if (info.source === "other") throw new KernelInputError("只能编辑项目级或用户级的技能");
+    const normalized = content.replace(/\r\n/g, "\n");
+    let parsed: ReturnType<typeof parseSkillMarkdown>;
+    try {
+      parsed = parseSkillMarkdown(normalized);
+    } catch (err) {
+      throw new KernelInputError(err instanceof Error ? err.message : String(err));
+    }
+    if (!parsed.name || parsed.name !== name) {
+      throw new KernelInputError(`SKILL.md frontmatter 的 name 必须是 "${name}"`);
+    }
+    try {
+      writeFileSync(info.filePath, normalized.endsWith("\n") ? normalized : `${normalized}\n`, "utf8");
+    } catch (err) {
+      throw new KernelInputError(`保存技能失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+    const detail = readSkill(name);
+    if (!detail) throw new KernelInputError("技能内容已保存，但未能加载：请检查 SKILL.md 的 frontmatter");
+    return detail;
+  }
+
+  function deleteSkill(name: string): void {
+    const info = listSkills().find((s) => s.name === name);
+    if (!info) throw new KernelInputError(`技能不存在：${name}`, "not_found");
+    if (info.source === "other") throw new KernelInputError("只能删除项目级或用户级的技能");
+    const scopeDir = skillScopeDir(info.source);
+    const file = path.resolve(info.filePath);
+    if (!file.startsWith(scopeDir + path.sep)) throw new KernelInputError("技能路径不在可管理目录内");
+    const dir = path.dirname(file);
+    try {
+      if (dir === scopeDir) rmSync(file, { force: true });
+      else rmSync(dir, { recursive: true, force: true });
+    } catch (err) {
+      throw new KernelInputError(`删除技能失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+    disabledSkills.delete(name);
+  }
+
+  function uploadSkills(input: UploadSkillsInput): UploadSkillsResult {
+    let groups: ReturnType<typeof planSkillUploads>;
+    try {
+      groups = planSkillUploads(decodeSkillUpload(input));
+    } catch (err) {
+      throw new KernelInputError(err instanceof Error ? err.message : String(err));
+    }
+    const scopeDir = skillScopeDir(input.scope);
+    const existing = listSkills();
+    for (const group of groups) {
+      const match = existing.find((s) => s.name === group.name);
+      if (!match) continue;
+      if (match.source !== input.scope) {
+        throw new KernelInputError(
+          `技能 "${group.name}" 已存在于${skillScopeLabel(match.source)}，不能上传到${input.scope === "project" ? "项目级" : "用户级"}作用域`,
+        );
+      }
+      if (!input.overwrite) throw new KernelInputError(`技能已存在：${group.name}（勾选「同名时覆盖」后可替换）`);
+    }
+    const overwritten: string[] = [];
+    for (const group of groups) {
+      const targetDir = skillDirFor(scopeDir, group.name);
+      mkdirSync(scopeDir, { recursive: true });
+      const tmpDir = path.join(scopeDir, `.upload-${group.name}-${crypto.randomBytes(4).toString("hex")}`);
+      try {
+        mkdirSync(tmpDir, { recursive: true });
+        for (const file of group.files) {
+          const dest = path.resolve(tmpDir, file.path);
+          if (dest !== tmpDir && !dest.startsWith(tmpDir + path.sep)) {
+            throw new KernelInputError(`文件路径不合法：${file.path}`);
+          }
+          mkdirSync(path.dirname(dest), { recursive: true });
+          writeFileSync(dest, file.data);
+        }
+        const previous = existing.find((s) => s.name === group.name && s.source === input.scope);
+        if (previous) {
+          const oldFile = path.resolve(previous.filePath);
+          if (!oldFile.startsWith(scopeDir + path.sep)) throw new KernelInputError(`技能路径不在可管理目录内：${group.name}`);
+          const oldDir = path.dirname(oldFile);
+          if (oldDir === scopeDir) rmSync(oldFile, { force: true });
+          else rmSync(oldDir, { recursive: true, force: true });
+          overwritten.push(group.name);
+        }
+        if (existsSync(targetDir)) rmSync(targetDir, { recursive: true, force: true });
+        renameSync(tmpDir, targetDir);
+      } catch (err) {
+        rmSync(tmpDir, { recursive: true, force: true });
+        if (err instanceof KernelInputError) throw err;
+        throw new KernelInputError(`上传技能 "${group.name}" 失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    const after = listSkills();
+    return {
+      skills: groups.map((g) => after.find((s) => s.name === g.name)).filter((s): s is SkillInfo => Boolean(s)),
+      overwritten,
+    };
   }
 
   async function readSessionScenarioId(file: string): Promise<string | null> {
@@ -1883,12 +2256,28 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
       else disabledSkills.add(name);
       return true;
     },
+    createSkill,
+    updateSkillContent,
+    deleteSkill,
+    uploadSkills,
 
     getMcpStatus: toMcpStatus,
 
     async setMcpEnabled(name: string, enabled: boolean): Promise<McpStatus> {
       await mcp.setEnabled(name, enabled);
       return toMcpStatus();
+    },
+
+    async createMcpServer(input: CreateMcpServerInput): Promise<void> {
+      await mcp.createServer(input);
+    },
+
+    async updateMcpServer(name: string, input: McpServerConfigInput): Promise<void> {
+      await mcp.updateServer(name, input);
+    },
+
+    async deleteMcpServer(name: string): Promise<void> {
+      await mcp.removeServer(name);
     },
 
     async reconnectMcp(name: string): Promise<McpStatus> {

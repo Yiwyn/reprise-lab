@@ -11,13 +11,16 @@ import {
   CreateEvalProposalInputSchema,
   CreateEvalRunInputSchema,
   CreateEvalSuiteFromSessionInputSchema,
+  CreateMcpServerInputSchema,
   CreateMemoryInputSchema,
   CreateSessionInputSchema,
+  CreateSkillInputSchema,
   EvalSuiteInputSchema,
   EvaluateProposalInputSchema,
   ExportFormatSchema,
   ForkSessionInputSchema,
   MAX_WS_PAYLOAD_BYTES,
+  McpServerConfigInputSchema,
   ModelDefaultsInputSchema,
   ModelInputSchema,
   ModelProbeInputSchema,
@@ -30,7 +33,9 @@ import {
   UpdateMemoryInputSchema,
   UpdateSessionInputSchema,
   UpdateSettingsInputSchema,
+  UpdateSkillContentInputSchema,
   UpdateSkillInputSchema,
+  UploadSkillsInputSchema,
   parseJsonSafe,
   type ErrorCode,
   type ServerFrame,
@@ -263,6 +268,27 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     }
   });
 
+  app.post("/api/skills", async (request, reply) => {
+    const parsed = parseJsonSafe(CreateSkillInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return reply.code(201).send(await runtime.createSkill(parsed.data));
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  // Drag-and-drop / folder upload (ADR-018): JSON with base64 files; raise the body limit for this route only.
+  app.post("/api/skills/upload", { bodyLimit: 4 * 1024 * 1024 }, async (request, reply) => {
+    const parsed = parseJsonSafe(UploadSkillsInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return await runtime.uploadSkills(parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
   app.get("/api/skills/:name", async (request, reply) => {
     const { name } = request.params as { name: string };
     try {
@@ -278,6 +304,27 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
     try {
       return await runtime.setSkillEnabled(name, parsed.data.enabled);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.put("/api/skills/:name/content", async (request, reply) => {
+    const { name } = request.params as { name: string };
+    const parsed = parseJsonSafe(UpdateSkillContentInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return await runtime.updateSkillContent(name, parsed.data.content);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.delete("/api/skills/:name", async (request, reply) => {
+    const { name } = request.params as { name: string };
+    try {
+      await runtime.deleteSkill(name);
+      return { ok: true };
     } catch (err) {
       return sendError(reply, err);
     }
@@ -314,6 +361,36 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   app.post("/api/mcp/reload", async (_request, reply) => {
     try {
       return await runtime.reloadMcp();
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/mcp/servers", async (request, reply) => {
+    const parsed = parseJsonSafe(CreateMcpServerInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return reply.code(201).send(await runtime.createMcpServer(parsed.data));
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.put("/api/mcp/servers/:name", async (request, reply) => {
+    const { name } = request.params as { name: string };
+    const parsed = parseJsonSafe(McpServerConfigInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return await runtime.updateMcpServer(name, parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.delete("/api/mcp/servers/:name", async (request, reply) => {
+    const { name } = request.params as { name: string };
+    try {
+      return await runtime.deleteMcpServer(name);
     } catch (err) {
       return sendError(reply, err);
     }

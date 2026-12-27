@@ -6,8 +6,10 @@ import type {
   CreateEvalProposalInput,
   CreateEvalRunInput,
   CreateEvalSuiteFromSessionInput,
+  CreateMcpServerInput,
   CreateMemoryInput,
   CreateSessionInput,
+  CreateSkillInput,
   EvalProposal,
   EvalRun,
   EvalSuite,
@@ -15,6 +17,7 @@ import type {
   EvaluateProposalInput,
   ExportFormat,
   ForkSessionInput,
+  McpServerConfigInput,
   McpStatus,
   MemoryQuery,
   MemoryRecord,
@@ -46,6 +49,8 @@ import type {
   UpdateMemoryInput,
   UpdateSessionInput,
   UpdateSettingsInput,
+  UploadSkillsInput,
+  UploadSkillsResult,
 } from "@reprise-lab/protocol";
 import { ModelProviderIdSchema } from "@reprise-lab/protocol";
 import { RuntimeError } from "./errors.js";
@@ -900,6 +905,60 @@ export class Runtime implements AgentService {
     return info;
   }
 
+  /** Map kernel input errors onto runtime error codes (not_found → 404, invalid → 400). */
+  private rethrowKernelError(err: unknown): never {
+    if (err instanceof KernelInputError) {
+      throw new RuntimeError(err.kind === "not_found" ? "NOT_FOUND" : "INVALID_COMMAND", err.message);
+    }
+    throw new RuntimeError("KERNEL_ERROR", err instanceof Error ? err.message : String(err));
+  }
+
+  // ---- Page-side skill management (ADR-018) --------------------------------
+
+  async createSkill(input: CreateSkillInput): Promise<SkillDetail> {
+    try {
+      const detail = this.kernel.createSkill(input);
+      await this.reloadLiveSessions();
+      return detail;
+    } catch (err) {
+      this.rethrowKernelError(err);
+    }
+  }
+
+  async updateSkillContent(name: string, content: string): Promise<SkillDetail> {
+    try {
+      const detail = this.kernel.updateSkillContent(name, content);
+      await this.reloadLiveSessions();
+      return detail;
+    } catch (err) {
+      this.rethrowKernelError(err);
+    }
+  }
+
+  async deleteSkill(name: string): Promise<void> {
+    try {
+      this.kernel.deleteSkill(name);
+    } catch (err) {
+      this.rethrowKernelError(err);
+    }
+    const prev = this.settings.disabledSkills;
+    if (prev.includes(name)) {
+      this.settings = { ...this.settings, disabledSkills: prev.filter((n) => n !== name) };
+      await this.persistConfig().catch(() => undefined);
+    }
+    await this.reloadLiveSessions();
+  }
+
+  async uploadSkills(input: UploadSkillsInput): Promise<UploadSkillsResult> {
+    try {
+      const result = this.kernel.uploadSkills(input);
+      await this.reloadLiveSessions();
+      return result;
+    } catch (err) {
+      this.rethrowKernelError(err);
+    }
+  }
+
   async getMcpStatus(): Promise<McpStatus> {
     const status = this.kernel.getMcpStatus();
     const policy = this.broker.getPolicy();
@@ -944,6 +1003,38 @@ export class Runtime implements AgentService {
         throw new RuntimeError(err.kind === "not_found" ? "NOT_FOUND" : "INVALID_COMMAND", err.message);
       }
       throw new RuntimeError("KERNEL_ERROR", err instanceof Error ? err.message : String(err));
+    }
+    await this.reloadLiveSessions();
+    return this.getMcpStatus();
+  }
+
+  // ---- Page-side MCP configuration (ADR-018) ------------------------------
+
+  async createMcpServer(input: CreateMcpServerInput): Promise<McpStatus> {
+    try {
+      await this.kernel.createMcpServer(input);
+    } catch (err) {
+      this.rethrowKernelError(err);
+    }
+    await this.reloadLiveSessions();
+    return this.getMcpStatus();
+  }
+
+  async updateMcpServer(name: string, input: McpServerConfigInput): Promise<McpStatus> {
+    try {
+      await this.kernel.updateMcpServer(name, input);
+    } catch (err) {
+      this.rethrowKernelError(err);
+    }
+    await this.reloadLiveSessions();
+    return this.getMcpStatus();
+  }
+
+  async deleteMcpServer(name: string): Promise<McpStatus> {
+    try {
+      await this.kernel.deleteMcpServer(name);
+    } catch (err) {
+      this.rethrowKernelError(err);
     }
     await this.reloadLiveSessions();
     return this.getMcpStatus();

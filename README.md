@@ -10,7 +10,7 @@
 [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=0b0b0b)](https://react.dev)
 [![HeroUI](https://img.shields.io/badge/UI-HeroUI%20v3-006FEE)](https://www.heroui.com)
 [![OpenAI compatible](https://img.shields.io/badge/API-OpenAI--compatible-10a37f)](docs/adr-007-openai-compatible-api.md)
-[![Tests](https://img.shields.io/badge/tests-116%20unit%20%C2%B7%20260%20e2e-3fb950)](#测试)
+[![Tests](https://img.shields.io/badge/tests-123%20unit%20%C2%B7%20274%20e2e-3fb950)](#测试)
 
 ![Reprise Lab 聊天工作台（深色主题）](docs/screenshots/chat-dark.jpg)
 
@@ -81,8 +81,10 @@ Reprise Lab 把编码 Agent 的内核（`@earendil-works/pi-coding-agent`）包�
 - `/evals` 管理页与完整 REST API
 
 ### 🛠 Skills 与 MCP
-- Skills：`$AGENT_HOME/agent/skills/` 与 `$AGENT_WORKSPACE/.pi/skills/`，支持查看、启停与 `/skill:<name>` 触发
+- Skills：`$AGENT_HOME/agent/skills/`（用户级）与 `$AGENT_WORKSPACE/.pi/skills/`（项目级），支持查看、启停与 `/skill:<name>` 触发
+- **Skills 页面直接管理**：新建、行内编辑 SKILL.md、删除；把技能文件夹（含 SKILL.md 与脚本 / 参考资料）或 SKILL.md / `.md` 文件**拖拽到页面即可上传**，也支持选择文件 / 文件夹，可选项目级或用户级作用域与同名覆盖
 - MCP：stdio / Streamable HTTP，状态、工具清单、启停、重连
+- **MCP 页面直接配置**：添加、编辑、删除服务器（作用域、传输方式、命令 / 参数 / 环境变量或 URL / 请求头 / 请求头透传 / 启用开关），保存即写回对应 `mcp.json` 并热加载；敏感值脱敏显示（`••••`），表单保持占位符即保留原密文
 - HTTP MCP 支持请求头透传：`forwardHeaders` / `headersFromRequest`，按调用方身份隔离连接池，`AGENT_TOKEN` 永不转发
 - `mcp.json` 支持 `${VAR}` 环境变量插值，`POST /api/mcp/reload` 热加载
 
@@ -236,8 +238,8 @@ curl -s -X PUT http://127.0.0.1:3000/api/api-server \
 | `pnpm dev` | 构建 protocol/runtime/server 后并行启动服务端（:3000，`tsx watch`）与 Vite（:5173，代理 `/api`、`/ws`） |
 | `pnpm build && pnpm start` | 全量构建后单进程启动；同一进程托管 `packages/web/dist` |
 | `pnpm typecheck` | 全工作区 TypeScript 类型检查 |
-| `pnpm test` | 单元测试（protocol 17 / runtime 90 / web 9，共 116） |
-| `pnpm e2e` | 端到端冒烟（260 项，自带离线 mock LLM、mock MCP stdio 与 HTTP 服务器） |
+| `pnpm test` | 单元测试（protocol 18 / runtime 96 / web 9，共 123） |
+| `pnpm e2e` | 端到端冒烟（274 项，自带离线 mock LLM、mock MCP stdio 与 HTTP 服务器） |
 | `node e2e/demo.mjs` | 浏览器演示用服务（mock LLM + 临时 `AGENT_HOME` / `AGENT_WORKSPACE`，默认 :3000） |
 | `pnpm spike` | M0 接缝验证回归（升级内核版本后重跑） |
 
@@ -267,17 +269,17 @@ docs/         设计文档、ADR 与界面截图
 
 ```bash
 pnpm typecheck
-pnpm test      # 116 项单元测试
-pnpm e2e       # 260 项端到端检查（离线 mock LLM / MCP）
+pnpm test      # 123 项单元测试
+pnpm e2e       # 274 项端到端检查（离线 mock LLM / MCP）
 ```
 
 ## 文档
 
-- [设计文档](docs/design.md)（v0.20）：需求、架构、协议与接口、前后端设计、存储、里程碑与决策记录
+- [设计文档](docs/design.md)（v0.21）：需求、架构、协议与接口、前后端设计、存储、里程碑与决策记录
 - 架构决策记录（ADR）：
 
 <details>
-<summary>ADR 列表（001–017）</summary>
+<summary>ADR 列表（001–018）</summary>
 
 | 编号 | 主题 |
 | --- | --- |
@@ -298,6 +300,7 @@ pnpm e2e       # 260 项端到端检查（离线 mock LLM / MCP）
 | [ADR-015](docs/adr-015-memory-recall-profile.md) | 记忆召回增强 |
 | [ADR-016](docs/adr-016-scenario-memory.md) | 场景级记忆 |
 | [ADR-017](docs/adr-017-hero-ui.md) | 前端迁移 HeroUI v3 与统一样式 |
+| [ADR-018](docs/adr-018-skills-mcp-page-config.md) | 页面内配置 Skills / MCP 与 Skills 拖拽上传 |
 
 </details>
 
@@ -316,6 +319,7 @@ pnpm e2e       # 260 项端到端检查（离线 mock LLM / MCP）
 - [x] 设置中心、外观偏好、模型检测与上下文默认值
 - [x] 记忆召回增强与场景级记忆
 - [x] 前端 HeroUI v3 统一组件与样式
+- [x] 页面内直接配置 MCP 与 Skills（拖拽上传）
 - [ ] 轨迹挖掘自动生成提案、LLM 评审等演进项
 
 ## 参与贡献

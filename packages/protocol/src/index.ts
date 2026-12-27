@@ -198,6 +198,18 @@ export const ExportFormatSchema = z.enum(["jsonl", "md"]);
 export type ExportFormat = z.infer<typeof ExportFormatSchema>;
 
 export const SkillSourceSchema = z.enum(["project", "global", "other"]);
+export const SkillScopeSchema = z.enum(["project", "global"]);
+export type SkillScope = z.infer<typeof SkillScopeSchema>;
+
+/** Agent Skills spec skill name: lowercase letters, digits and single hyphens (max 64 chars). */
+export const SKILL_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+export const SkillNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .regex(SKILL_NAME_PATTERN, "技能名只能包含小写字母、数字与连字符，且不能以连字符开头或结尾");
+
 export const SkillInfoSchema = z.object({
   name: z.string(),
   description: z.string(),
@@ -214,6 +226,44 @@ export type SkillDetail = z.infer<typeof SkillDetailSchema>;
 export const UpdateSkillInputSchema = z.object({ enabled: z.boolean() });
 export type UpdateSkillInput = z.infer<typeof UpdateSkillInputSchema>;
 
+/** Page-side skill management (ADR-018): create a skill from the form (body only; frontmatter is generated). */
+export const CreateSkillInputSchema = z.object({
+  name: SkillNameSchema,
+  description: z.string().trim().min(1, "description 不能为空").max(1024, "description 不能超过 1024 个字符"),
+  /** Markdown body below the generated frontmatter. */
+  content: z.string().max(100_000).optional(),
+  scope: SkillScopeSchema.default("project"),
+});
+export type CreateSkillInput = z.infer<typeof CreateSkillInputSchema>;
+
+/** Replace a skill's SKILL.md content (frontmatter included). */
+export const UpdateSkillContentInputSchema = z.object({
+  content: z.string().min(1).max(200_000),
+});
+export type UpdateSkillContentInput = z.infer<typeof UpdateSkillContentInputSchema>;
+
+/** One file from a drag-and-drop / folder-picker upload; content is base64 encoded. */
+export const SkillUploadFileSchema = z.object({
+  /** Relative path as provided by the browser (e.g. "my-skill/SKILL.md" or "my-skill/scripts/run.sh"). */
+  path: z.string().min(1).max(512),
+  contentBase64: z.string().max(400_000),
+});
+export type SkillUploadFile = z.infer<typeof SkillUploadFileSchema>;
+
+export const UploadSkillsInputSchema = z.object({
+  scope: SkillScopeSchema.default("project"),
+  /** Replace same-name skills in the target scope instead of reporting a conflict. */
+  overwrite: z.boolean().optional(),
+  files: z.array(SkillUploadFileSchema).min(1, "没有可上传的文件").max(100, "一次最多上传 100 个文件"),
+});
+export type UploadSkillsInput = z.infer<typeof UploadSkillsInputSchema>;
+
+export const UploadSkillsResultSchema = z.object({
+  skills: z.array(SkillInfoSchema),
+  overwritten: z.array(z.string()),
+});
+export type UploadSkillsResult = z.infer<typeof UploadSkillsResultSchema>;
+
 export const McpToolInfoSchema = z.object({
   name: z.string(),
   description: z.string().optional(),
@@ -224,14 +274,44 @@ export type McpToolInfo = z.infer<typeof McpToolInfoSchema>;
 export const McpServerStateSchema = z.enum(["disabled", "connecting", "connected", "failed", "disconnected"]);
 export type McpServerState = z.infer<typeof McpServerStateSchema>;
 
+export const McpScopeSchema = z.enum(["global", "project"]);
+export type McpScope = z.infer<typeof McpScopeSchema>;
+
+export const McpTransportSchema = z.enum(["stdio", "http"]);
+export type McpTransport = z.infer<typeof McpTransportSchema>;
+
+/**
+ * Effective MCP server configuration for the management UI (ADR-018).
+ * Sensitive literal header/env values are masked as "••••" (env/command references like "${VAR}" stay visible).
+ */
+export const McpServerConfigViewSchema = z.object({
+  name: z.string(),
+  scope: McpScopeSchema,
+  transport: McpTransportSchema,
+  enabled: z.boolean(),
+  description: z.string().optional(),
+  timeout: z.number().optional(),
+  command: z.string().optional(),
+  args: z.array(z.string()).optional(),
+  cwd: z.string().optional(),
+  env: z.record(z.string(), z.string()).optional(),
+  url: z.string().optional(),
+  headers: z.record(z.string(), z.string()).optional(),
+  forwardHeaders: z.array(z.string()).optional(),
+  headersFromRequest: z.record(z.string(), z.string()).optional(),
+});
+export type McpServerConfigView = z.infer<typeof McpServerConfigViewSchema>;
+
 export const McpServerStatusSchema = z.object({
   name: z.string(),
-  transport: z.enum(["stdio", "http"]),
-  source: z.enum(["global", "project"]),
+  transport: McpTransportSchema,
+  source: McpScopeSchema,
   enabled: z.boolean(),
   state: McpServerStateSchema,
   error: z.string().optional(),
   tools: z.array(McpToolInfoSchema),
+  /** Masked effective configuration for the page-side editor. */
+  config: McpServerConfigViewSchema.optional(),
 });
 export type McpServerStatus = z.infer<typeof McpServerStatusSchema>;
 
@@ -243,6 +323,66 @@ export type McpStatus = z.infer<typeof McpStatusSchema>;
 
 export const UpdateMcpServerInputSchema = z.object({ enabled: z.boolean() });
 export type UpdateMcpServerInput = z.infer<typeof UpdateMcpServerInputSchema>;
+
+export const McpServerNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .regex(/^[A-Za-z0-9_-]+$/, "服务器名只能包含字母、数字、下划线和中划线");
+
+const McpServerConfigFields = {
+  /** Target mcp.json file; omitted on create defaults to project, omitted on update keeps the current file. */
+  scope: McpScopeSchema.optional(),
+  enabled: z.boolean().optional(),
+  transport: McpTransportSchema,
+  description: z.string().trim().max(500).optional(),
+  /** Connection timeout in seconds. */
+  timeout: z.number().positive().max(3600).optional(),
+  command: z.string().trim().min(1).max(1000).optional(),
+  args: z.array(z.string().max(2000)).max(100).optional(),
+  cwd: z.string().trim().max(1000).optional(),
+  env: z.record(z.string().trim().min(1).max(128), z.string().max(8000)).optional(),
+  url: z
+    .string()
+    .trim()
+    .max(2000)
+    .refine((value) => URL.canParse(value) && /^https?:$/.test(new URL(value).protocol), "url 必须是 http 或 https 地址")
+    .optional(),
+  headers: z.record(z.string().trim().min(1).max(128), z.string().max(8000)).optional(),
+  forwardHeaders: z.array(z.string().trim().min(1).max(128)).max(64).optional(),
+  headersFromRequest: z.record(z.string().trim().min(1).max(128), z.string().trim().min(1).max(128)).optional(),
+};
+
+function refineMcpTransport(
+  value: {
+    transport: "stdio" | "http";
+    command?: string;
+    url?: string;
+    forwardHeaders?: string[];
+    headersFromRequest?: Record<string, string>;
+  },
+  ctx: z.RefinementCtx,
+): void {
+  if (value.transport === "stdio") {
+    if (!value.command) ctx.addIssue({ code: "custom", path: ["command"], message: "stdio 服务器需要填写 command" });
+    if ((value.forwardHeaders && value.forwardHeaders.length > 0) || (value.headersFromRequest && Object.keys(value.headersFromRequest).length > 0)) {
+      ctx.addIssue({ code: "custom", path: ["forwardHeaders"], message: "请求头透传（forwardHeaders / headersFromRequest）仅支持 HTTP 服务器" });
+    }
+  } else if (!value.url) {
+    ctx.addIssue({ code: "custom", path: ["url"], message: "HTTP 服务器需要填写 url" });
+  }
+}
+
+/** Update an existing server's configuration (name comes from the URL path). */
+export const McpServerConfigInputSchema = z.object(McpServerConfigFields).superRefine(refineMcpTransport);
+export type McpServerConfigInput = z.infer<typeof McpServerConfigInputSchema>;
+
+/** Create a new MCP server entry in the chosen mcp.json scope. */
+export const CreateMcpServerInputSchema = z
+  .object({ name: McpServerNameSchema, ...McpServerConfigFields })
+  .superRefine(refineMcpTransport);
+export type CreateMcpServerInput = z.infer<typeof CreateMcpServerInputSchema>;
 
 export const MemorySourceSchema = z.enum(["user", "tool", "reflection"]);
 export type MemorySource = z.infer<typeof MemorySourceSchema>;

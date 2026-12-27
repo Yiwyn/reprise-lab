@@ -3,8 +3,10 @@ import type {
   CreateEvalProposalInput,
   CreateEvalRunInput,
   CreateEvalSuiteFromSessionInput,
+  CreateMcpServerInput,
   CreateMemoryInput,
   CreateSessionInput,
+  CreateSkillInput,
   EvalProposal,
   EvalRun,
   EvalSuite,
@@ -12,6 +14,7 @@ import type {
   EvaluateProposalInput,
   ExportFormat,
   ForkSessionInput,
+  McpServerConfigInput,
   McpStatus,
   MemoryQuery,
   MemoryRecord,
@@ -41,6 +44,8 @@ import type {
   UpdateMemoryInput,
   UpdateSessionInput,
   UpdateSettingsInput,
+  UploadSkillsInput,
+  UploadSkillsResult,
 } from "@reprise-lab/protocol";
 
 export interface Subscription {
@@ -76,10 +81,17 @@ export interface AgentService {
   getSkills(): Promise<SkillInfo[]>;
   getSkill(name: string): Promise<SkillDetail>;
   setSkillEnabled(name: string, enabled: boolean): Promise<SkillInfo>;
+  createSkill(input: CreateSkillInput): Promise<SkillDetail>;
+  updateSkillContent(name: string, content: string): Promise<SkillDetail>;
+  deleteSkill(name: string): Promise<void>;
+  uploadSkills(input: UploadSkillsInput): Promise<UploadSkillsResult>;
   getMcpStatus(): Promise<McpStatus>;
   setMcpEnabled(name: string, enabled: boolean): Promise<McpStatus>;
   reconnectMcp(name: string): Promise<McpStatus>;
   reloadMcp(): Promise<McpStatus>;
+  createMcpServer(input: CreateMcpServerInput): Promise<McpStatus>;
+  updateMcpServer(name: string, input: McpServerConfigInput): Promise<McpStatus>;
+  deleteMcpServer(name: string): Promise<McpStatus>;
   // API Server 访问密钥（ADR-012；持久化在 config.json 的 apiServerKey）
   getApiServerKey(): Promise<string | null>;
   updateApiServerKey(input: ApiServerKeyUpdate): Promise<{ key: string | null }>;

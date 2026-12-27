@@ -7,6 +7,8 @@ import {
   CreateEvalProposalInputSchema,
   CreateEvalRunInputSchema,
   CreateEvalSuiteFromSessionInputSchema,
+  CreateMcpServerInputSchema,
+  CreateSkillInputSchema,
   EvalMcpReplaySchema,
   CreateMemoryInputSchema,
   CreateSessionInputSchema,
@@ -18,6 +20,8 @@ import {
   EvalTaskSchema,
   ExportFormatSchema,
   ForkSessionInputSchema,
+  McpServerConfigInputSchema,
+  McpServerStatusSchema,
   McpStatusSchema,
   MemoryRecordSchema,
   MemorySourceSchema,
@@ -44,7 +48,9 @@ import {
   UpdateMcpServerInputSchema,
   UpdateSessionInputSchema,
   UpdateSettingsInputSchema,
+  UpdateSkillContentInputSchema,
   UpdateSkillInputSchema,
+  UploadSkillsInputSchema,
   parseJsonSafe,
 } from "../src/index.js";
 
@@ -630,5 +636,59 @@ describe("protocol schemas", () => {
     expect(parseJsonSafe(ModelDefaultsSchema, defaults).ok).toBe(true);
     expect(parseJsonSafe(ModelDefaultsSchema, { ...defaults, source: "provider" }).ok).toBe(false);
     expect(parseJsonSafe(ModelDefaultsSchema, { provider: "openai", id: "gpt-4o", contextWindow: 0, maxTokens: 1, source: "default" }).ok).toBe(false);
+  });
+
+  it("validates page-side skill and MCP management schemas", () => {
+    const created = parseJsonSafe(CreateSkillInputSchema, { name: "my-skill", description: "Demo" });
+    expect(created.ok).toBe(true);
+    if (created.ok) expect(created.data.scope).toBe("project");
+    expect(parseJsonSafe(CreateSkillInputSchema, { name: "Bad Name", description: "Demo" }).ok).toBe(false);
+    expect(parseJsonSafe(CreateSkillInputSchema, { name: "ok", description: " " }).ok).toBe(false);
+    expect(parseJsonSafe(UpdateSkillContentInputSchema, { content: "---\nname: x\ndescription: y\n---\n" }).ok).toBe(true);
+    expect(parseJsonSafe(UpdateSkillContentInputSchema, { content: "" }).ok).toBe(false);
+
+    const upload = parseJsonSafe(UploadSkillsInputSchema, {
+      files: [{ path: "my-skill/SKILL.md", contentBase64: "aGVsbG8=" }],
+    });
+    expect(upload.ok).toBe(true);
+    if (upload.ok) expect(upload.data.scope).toBe("project");
+    expect(parseJsonSafe(UploadSkillsInputSchema, { files: [] }).ok).toBe(false);
+    expect(parseJsonSafe(UploadSkillsInputSchema, { files: [{ path: "", contentBase64: "" }] }).ok).toBe(false);
+
+    expect(parseJsonSafe(McpServerConfigInputSchema, { transport: "stdio", command: "npx" }).ok).toBe(true);
+    expect(parseJsonSafe(McpServerConfigInputSchema, { transport: "stdio", command: "npx", forwardHeaders: ["X-Tenant-Id"] }).ok).toBe(false);
+    expect(parseJsonSafe(McpServerConfigInputSchema, { transport: "stdio" }).ok).toBe(false);
+    expect(parseJsonSafe(McpServerConfigInputSchema, { transport: "http", url: "https://example.com/mcp", forwardHeaders: ["X-Tenant-Id"] }).ok).toBe(true);
+    expect(parseJsonSafe(McpServerConfigInputSchema, { transport: "http", url: "ftp://example.com" }).ok).toBe(false);
+    expect(parseJsonSafe(McpServerConfigInputSchema, { transport: "http" }).ok).toBe(false);
+
+    const mcpCreate = parseJsonSafe(CreateMcpServerInputSchema, {
+      name: "crm",
+      transport: "http",
+      url: "https://example.com/mcp",
+      headers: { Authorization: "Bearer x" },
+    });
+    expect(mcpCreate.ok).toBe(true);
+    expect(parseJsonSafe(CreateMcpServerInputSchema, { name: "bad name", transport: "http", url: "https://example.com/mcp" }).ok).toBe(false);
+    expect(
+      parseJsonSafe(CreateMcpServerInputSchema, {
+        name: "crm",
+        transport: "stdio",
+        command: "x",
+        headersFromRequest: { Authorization: "X-Corp-Token" },
+      }).ok,
+    ).toBe(false);
+
+    const status = {
+      name: "crm",
+      transport: "http",
+      source: "project",
+      enabled: true,
+      state: "disabled",
+      tools: [],
+      config: { name: "crm", scope: "project", transport: "http", enabled: true, url: "https://example.com/mcp", headers: { Authorization: "••••" } },
+    };
+    expect(parseJsonSafe(McpServerStatusSchema, status).ok).toBe(true);
+    expect(parseJsonSafe(McpServerStatusSchema, { ...status, config: { ...status.config, scope: "other" } }).ok).toBe(false);
   });
 });
