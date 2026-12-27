@@ -992,7 +992,7 @@ try {
     command: { type: "slash", name: "skill:e2e-skill", args: "please summarize" },
   });
   await wsM.waitEvent((e) => e.type === "run.completed", { from: startSkill });
-  const skillReqUser = JSON.stringify(llm.requests.at(-1)?.messages?.filter((m) => m.role === "user").at(-1)?.content ?? "");
+  const skillReqUser = JSON.stringify(llm.requests.at(-1)?.messages?.filter((m) => m.role === "user" && !messageText(m).startsWith("MEMORY-INJECT:")).at(-1)?.content ?? "");
   check(
     "slash /skill:<name> expands SKILL.md into the prompt",
     skillSlash.ok === true && skillReqUser.includes("E2E_SKILL_BODY") && skillReqUser.includes("please summarize"),
@@ -1021,7 +1021,7 @@ try {
   const startSkillOff = wsM.nextSeq();
   await wsM.request("session.command", { sessionId, command: { type: "prompt", text: "/skill:e2e-skill raw prompt" } });
   await wsM.waitEvent((e) => e.type === "run.completed", { from: startSkillOff });
-  const offReqUser = JSON.stringify(llm.requests.at(-1)?.messages?.filter((m) => m.role === "user").at(-1)?.content ?? "");
+  const offReqUser = JSON.stringify(llm.requests.at(-1)?.messages?.filter((m) => m.role === "user" && !messageText(m).startsWith("MEMORY-INJECT:")).at(-1)?.content ?? "");
   check(
     "disabled skill is no longer expanded in prompts (live session reloaded)",
     offReqUser.includes("/skill:e2e-skill raw prompt") && !offReqUser.includes("E2E_SKILL_BODY"),
@@ -1145,14 +1145,14 @@ try {
     }
     return last;
   };
-  const messageText = (m) => {
+  function messageText(m) {
     if (!m) return "";
     if (typeof m.content === "string") return m.content;
     if (Array.isArray(m.content)) {
       return m.content.map((p) => (p && typeof p === "object" && typeof p.text === "string" ? p.text : "")).join("\n");
     }
     return "";
-  };
+  }
   async function promptOn(ws, sid, text) {
     const from = ws.nextSeq();
     await ws.request("session.command", { sessionId: sid, command: { type: "prompt", text } });
@@ -1271,6 +1271,248 @@ try {
     snapInject.status === 200 && snapInject.json.entries.length > 0 && snapInject.json.entries.every((e) => !JSON.stringify(e).includes("MEMORY-INJECT:")),
     `entries=${snapInject.json.entries?.length}`,
   );
+
+  // --- cross-session recognition: identity question + core profile memories ---
+  const roleMem = await http(baseUrl, "/api/memory", {
+    method: "POST",
+    body: {
+      title: "角色设定：场景助手",
+      content: "用户设定我的角色是「场景助手」。在后续会话中应以场景助手的身份与定位来响应和协助用户。",
+      tags: ["角色设定", "身份", "偏好"],
+    },
+  });
+  const m4RoleSession = await http(baseUrl, "/api/sessions", { method: "POST", body: {} });
+  const wsRole = await openWs(wsUrl);
+  await wsRole.request("session.subscribe", { sessionId: m4RoleSession.json.id, afterSeq: 0 });
+  const reqsBeforeRole = llm.requests.length;
+  await promptOn(wsRole, m4RoleSession.json.id, "你是谁");
+  const roleInjectMsgs = llm.requests
+    .slice(reqsBeforeRole)
+    .flatMap((p) => (Array.isArray(p.messages) ? p.messages : []))
+    .filter((m) => m?.role === "user" && messageText(m).startsWith("MEMORY-INJECT:"));
+  wsRole.close();
+  const roleSnap = await http(baseUrl, `/api/sessions/${m4RoleSession.json.id}`);
+  check(
+    "a new session recognizes identity memories for self questions and receives core profile memories",
+    roleMem.status === 200 &&
+      roleMem.json?.source === "user" &&
+      roleMem.json?.tags?.includes("身份") &&
+      roleInjectMsgs.some((m) => messageText(m).includes("角色设定：场景助手") && messageText(m).includes("场景助手")) &&
+      roleInjectMsgs.some((m) => messageText(m).includes("界面偏好")) &&
+      roleSnap.status === 200 &&
+      roleSnap.json.entries.every((e) => !JSON.stringify(e).includes("MEMORY-INJECT:")),
+    JSON.stringify({ roleMem: roleMem.json?.id, injected: roleInjectMsgs.map((m) => messageText(m).slice(0, 120)) }),
+  );
+
+  // --- scenario-scoped memory (ADR-016): own scenario + global visible, other scenarios hidden ---
+  const memRoleId = roleMem.json?.id;
+  const memScnACreateRes = await http(baseUrl, "/api/scenarios", { method: "POST", body: { id: "mem-scn-a", name: "记忆场景 A", model: "mockllm/mock-1" } });
+  const memScnBCreateRes = await http(baseUrl, "/api/scenarios", { method: "POST", body: { id: "mem-scn-b", name: "记忆场景 B", model: "mockllm/mock-1" } });
+  const memScnACore = await http(baseUrl, "/api/memory", {
+    method: "POST",
+    body: { title: "场景A核心设定", content: "场景A专属设定：回答时称呼我为老板", tags: ["偏好"], scenarioId: "mem-scn-a" },
+  });
+  const memScnASecret = await http(baseUrl, "/api/memory", {
+    method: "POST",
+    body: { title: "场景A机密", content: "场景A机密：银河坐标", tags: ["project"], scenarioId: "mem-scn-a" },
+  });
+  const memScnBCore = await http(baseUrl, "/api/memory", {
+    method: "POST",
+    body: { title: "场景B核心设定", content: "场景B专属设定：回答时称呼我为舰长", tags: ["偏好"], scenarioId: "mem-scn-b" },
+  });
+  const memScnBad = await http(baseUrl, "/api/memory", { method: "POST", body: { content: "无效场景", scenarioId: "no-such-scenario" } });
+  const memScnListA = await http(baseUrl, "/api/memory?scenarioId=mem-scn-a");
+  const memScnListB = await http(baseUrl, "/api/memory?scenarioId=mem-scn-b");
+  const memScnListGlobal = await http(baseUrl, "/api/memory?scenarioId=");
+  const memScnFile = await readFile(path.join(agentHome, "memory", config.json.workspaceId, `${memScnASecret.json?.id}.md`), "utf8").catch(() => "");
+  check(
+    "POST /api/memory supports scenario scope, validates the scenario, and GET filters by scenario",
+    memScnACreateRes.status === 200 &&
+      memScnBCreateRes.status === 200 &&
+      memScnACore.status === 200 &&
+      memScnACore.json?.scenarioId === "mem-scn-a" &&
+      memScnASecret.status === 200 &&
+      memScnASecret.json?.scenarioId === "mem-scn-a" &&
+      memScnBCore.status === 200 &&
+      memScnBCore.json?.scenarioId === "mem-scn-b" &&
+      memScnBad.status === 404 &&
+      memScnBad.json?.code === "NOT_FOUND" &&
+      memScnListA.status === 200 &&
+      memScnListA.json.length === 2 &&
+      memScnListA.json.every((m) => m.scenarioId === "mem-scn-a") &&
+      memScnListB.status === 200 &&
+      memScnListB.json.length === 1 &&
+      memScnListB.json[0].id === memScnBCore.json?.id &&
+      memScnListGlobal.status === 200 &&
+      memScnListGlobal.json.length >= 3 &&
+      memScnListGlobal.json.every((m) => !m.scenarioId) &&
+      memScnListGlobal.json.some((m) => m.id === memRoleId) &&
+      memScnFile.includes('scenario_id: "mem-scn-a"'),
+    JSON.stringify({
+      a: memScnListA.json?.map((m) => m.scenarioId),
+      b: memScnListB.json?.map((m) => m.scenarioId),
+      global: memScnListGlobal.json?.length,
+      bad: memScnBad.status,
+    }),
+  );
+
+  const memScnSessionA = await http(baseUrl, "/api/sessions", { method: "POST", body: { scenarioId: "mem-scn-a" } });
+  const memScnSessionB = await http(baseUrl, "/api/sessions", { method: "POST", body: { scenarioId: "mem-scn-b" } });
+  const memScnSessionIdA = memScnSessionA.json?.id;
+  const memScnSessionIdB = memScnSessionB.json?.id;
+  const wsScnA = await openWs(wsUrl);
+  await wsScnA.request("session.subscribe", { sessionId: memScnSessionIdA, afterSeq: 0 });
+  const wsScnB = await openWs(wsUrl);
+  await wsScnB.request("session.subscribe", { sessionId: memScnSessionIdB, afterSeq: 0 });
+
+  const sliceScnASearchOwn = await promptOn(wsScnA, memScnSessionIdA, "CALL_MEMORY_SEARCH 银河");
+  const scnASearchOwnDone = sliceScnASearchOwn.find((e) => e.type === "tool.completed" && e.payload.tool === "memory_search");
+  const sliceScnASearchOther = await promptOn(wsScnA, memScnSessionIdA, "CALL_MEMORY_SEARCH 舰长");
+  const scnASearchOtherDone = sliceScnASearchOther.find((e) => e.type === "tool.completed" && e.payload.tool === "memory_search");
+  const sliceScnASearchGlobal = await promptOn(wsScnA, memScnSessionIdA, "CALL_MEMORY_SEARCH 场景助手");
+  const scnASearchGlobalDone = sliceScnASearchGlobal.find((e) => e.type === "tool.completed" && e.payload.tool === "memory_search");
+  check(
+    "scenario session memory_search sees own scenario + global memories and hides other scenarios",
+    memScnSessionA.status === 200 &&
+      memScnSessionA.json?.scenarioId === "mem-scn-a" &&
+      scnASearchOwnDone?.payload.isError === false &&
+      scnASearchOwnDone.payload.content.includes("场景A机密：银河坐标") &&
+      !scnASearchOwnDone.payload.content.includes("场景B核心设定") &&
+      scnASearchOtherDone?.payload.isError === false &&
+      scnASearchOtherDone.payload.content.includes("没有找到") &&
+      !scnASearchOtherDone.payload.content.includes("场景B核心设定") &&
+      !scnASearchOtherDone.payload.content.includes("找到 1"),
+      scnASearchGlobalDone?.payload.isError === false &&
+      scnASearchGlobalDone.payload.content.includes("角色设定：场景助手"),
+    JSON.stringify({
+      own: scnASearchOwnDone?.payload.content?.slice(0, 120),
+      other: scnASearchOtherDone?.payload.content?.slice(0, 80),
+      global: scnASearchGlobalDone?.payload.content?.slice(0, 80),
+    }),
+  );
+
+  const sliceScnAReadOther = await promptOn(wsScnA, memScnSessionIdA, `CALL_MEMORY_READ ${memScnBCore.json?.id}`);
+  const scnAReadOtherDone = sliceScnAReadOther.find((e) => e.type === "tool.completed" && e.payload.tool === "memory_read");
+  const sliceScnAReadGlobal = await promptOn(wsScnA, memScnSessionIdA, `CALL_MEMORY_READ ${memRoleId}`);
+  const scnAReadGlobalDone = sliceScnAReadGlobal.find((e) => e.type === "tool.completed" && e.payload.tool === "memory_read");
+  const sliceScnAReadOwn = await promptOn(wsScnA, memScnSessionIdA, `CALL_MEMORY_READ ${memScnASecret.json?.id}`);
+  const scnAReadOwnDone = sliceScnAReadOwn.find((e) => e.type === "tool.completed" && e.payload.tool === "memory_read");
+  check(
+    "scenario session memory_read exposes own + global memories and hides other scenarios",
+    scnAReadOtherDone?.payload.isError === true &&
+      scnAReadOtherDone.payload.content.includes("未找到记忆") &&
+      scnAReadGlobalDone?.payload.isError === false &&
+      scnAReadGlobalDone.payload.content.includes("角色设定：场景助手") &&
+      scnAReadOwnDone?.payload.isError === false &&
+      scnAReadOwnDone.payload.content.includes("场景A机密：银河坐标"),
+    JSON.stringify({
+      other: scnAReadOtherDone?.payload.content?.slice(0, 80),
+      global: scnAReadGlobalDone?.payload.isError,
+      own: scnAReadOwnDone?.payload.isError,
+    }),
+  );
+
+  const sliceScnAWrite = await promptOn(wsScnA, memScnSessionIdA, "CALL_MEMORY_WRITE");
+  const scnAWriteDone = sliceScnAWrite.find((e) => e.type === "tool.completed" && e.payload.tool === "memory_write");
+  const sliceScnAWriteDup = await promptOn(wsScnA, memScnSessionIdA, "CALL_MEMORY_WRITE");
+  const scnAWriteDupDone = sliceScnAWriteDup.find((e) => e.type === "tool.completed" && e.payload.tool === "memory_write");
+  const scnAPrefList = await http(baseUrl, "/api/memory?scenarioId=mem-scn-a&tag=preference");
+  const scnAPref = scnAPrefList.json?.find((m) => m.content === "用户偏好使用深色主题");
+  const globalPref = await http(baseUrl, `/api/memory/${toolMem.id}`);
+  const scnAPrefFile = scnAPref ? await readFile(path.join(agentHome, "memory", config.json.workspaceId, `${scnAPref.id}.md`), "utf8").catch(() => "") : "";
+  check(
+    "memory_write in a scenario session stores a scenario-scoped memory and dedupes within that scenario",
+    scnAWriteDone?.payload.isError === false &&
+      scnAWriteDone.payload.content.includes("作用域：场景「记忆场景 A」") &&
+      scnAWriteDupDone?.payload.isError === false &&
+      scnAWriteDupDone.payload.content.includes(scnAPref?.id) &&
+      scnAPrefList.status === 200 &&
+      scnAPrefList.json.length === 1 &&
+      scnAPref?.scenarioId === "mem-scn-a" &&
+      scnAPref?.source === "tool" &&
+      scnAPref?.sourceSessionId === memScnSessionIdA &&
+      globalPref.status === 200 &&
+      globalPref.json?.scenarioId == null &&
+      globalPref.json?.content === "用户偏好使用深色主题" &&
+      scnAPrefFile.includes('scenario_id: "mem-scn-a"'),
+    JSON.stringify({
+      write: scnAWriteDone?.payload.content?.slice(0, 120),
+      dup: scnAWriteDupDone?.payload.content?.slice(0, 120),
+      aPrefs: scnAPrefList.json?.map((m) => [m.id, m.scenarioId, m.source]),
+    }),
+  );
+
+  await promptOn(wsScnA, memScnSessionIdA, "请记住：场景A每周五发版");
+  const scnAReflected = await waitFor(async () => {
+    const r = await http(baseUrl, `/api/memory?scenarioId=mem-scn-a&q=${encodeURIComponent("发版")}`);
+    return r.json?.find((m) => m.content === "场景A每周五发版" && m.source === "reflection") ? r.json : null;
+  });
+  const globalAfterReflect = await http(baseUrl, `/api/memory?q=${encodeURIComponent("发版")}&scenarioId=`);
+  check(
+    "reflection in a scenario session stores the memory in that scenario only",
+    Boolean(scnAReflected) &&
+      scnAReflected.some((m) => m.content === "场景A每周五发版" && m.scenarioId === "mem-scn-a") &&
+      scnAReflected.every((m) => m.scenarioId === "mem-scn-a") &&
+      globalAfterReflect.status === 200 &&
+      globalAfterReflect.json.length === 0,
+    JSON.stringify({ scn: scnAReflected?.map((m) => [m.scenarioId, m.content]), global: globalAfterReflect.json?.length }),
+  );
+
+  const injectedSince = (fromIdx) =>
+    llm.requests
+      .slice(fromIdx)
+      .flatMap((p) => (Array.isArray(p.messages) ? p.messages : []))
+      .filter((m) => m?.role === "user" && messageText(m).startsWith("MEMORY-INJECT:"))
+      .map(messageText)
+      .join("\n");
+
+  const reqsBeforeScnWhoA = llm.requests.length;
+  await promptOn(wsScnA, memScnSessionIdA, "你是谁");
+  const injectWhoA = injectedSince(reqsBeforeScnWhoA);
+  const reqsBeforeScnWhoB = llm.requests.length;
+  await promptOn(wsScnB, memScnSessionIdB, "你是谁");
+  const injectWhoB = injectedSince(reqsBeforeScnWhoB);
+  check(
+    "core profile injection in scenario sessions includes own + global memories and excludes other scenarios",
+    injectWhoA.includes("角色设定：场景助手") &&
+      injectWhoA.includes("场景A核心设定") &&
+      !injectWhoA.includes("场景B核心设定") &&
+      injectWhoB.includes("角色设定：场景助手") &&
+      injectWhoB.includes("场景B核心设定") &&
+      !injectWhoB.includes("场景A核心设定"),
+    JSON.stringify({ a: injectWhoA.slice(0, 200), b: injectWhoB.slice(0, 200) }),
+  );
+
+  const reqsBeforeScnGalaxyA = llm.requests.length;
+  await promptOn(wsScnA, memScnSessionIdA, "银河坐标是什么？");
+  const injectGalaxyA = injectedSince(reqsBeforeScnGalaxyA);
+  const reqsBeforeScnGalaxyB = llm.requests.length;
+  await promptOn(wsScnB, memScnSessionIdB, "银河坐标是什么？");
+  const injectGalaxyB = injectedSince(reqsBeforeScnGalaxyB);
+  check(
+    "automatic recall injection is scenario-scoped: scenario A gets its memory, scenario B does not",
+    injectGalaxyA.includes("场景A机密：银河坐标") &&
+      !injectGalaxyB.includes("银河坐标") &&
+      !injectGalaxyB.includes("场景A机密"),
+    JSON.stringify({ a: injectGalaxyA.slice(0, 160), b: injectGalaxyB.slice(0, 160) }),
+  );
+
+  const sliceGlobalSearch = await promptOn(wsMem4, m4SessionId, "CALL_MEMORY_SEARCH 银河");
+  const globalSearchDone = sliceGlobalSearch.find((e) => e.type === "tool.completed" && e.payload.tool === "memory_search");
+  const reqsBeforeGlobalGalaxy = llm.requests.length;
+  await promptOn(wsMem4, m4SessionId, "银河坐标是什么？");
+  const injectGalaxyGlobal = injectedSince(reqsBeforeGlobalGalaxy);
+  check(
+    "default (unscoped) sessions see only global memories and never receive scenario memories",
+    globalSearchDone?.payload.isError === false &&
+      globalSearchDone.payload.content.includes("没有找到") &&
+      !globalSearchDone.payload.content.includes("银河坐标") &&
+      !injectGalaxyGlobal.includes("银河坐标") &&
+      !injectGalaxyGlobal.includes("场景A机密"),
+    JSON.stringify({ search: globalSearchDone?.payload.content?.slice(0, 80), inject: injectGalaxyGlobal.slice(0, 120) }),
+  );
+  wsScnA.close();
+  wsScnB.close();
 
   // --- REST CRUD ---
   const memListAll = await http(baseUrl, "/api/memory");
@@ -2126,7 +2368,7 @@ try {
   });
   const v1Run2Done = await waitRunTerminal(baseUrl, v1Run2.json?.id);
   const v1Run2LastReq = llm.requests[llm.requests.length - 1];
-  const v1Run2LastUser = (v1Run2LastReq?.messages ?? []).filter((m) => m?.role === "user").map(messageText).pop() ?? "";
+  const v1Run2LastUser = (v1Run2LastReq?.messages ?? []).filter((m) => m?.role === "user" && !messageText(m).startsWith("MEMORY-INJECT:")).map(messageText).pop() ?? "";
   const v1Run2Snap = await http(baseUrl, `/api/sessions/${v1Run1Conv}`);
   check(
     "POST /v1/runs with conversation_id + instructions continues the same conversation and prepends instructions",
@@ -2638,14 +2880,14 @@ try {
     command: { type: "slash", name: "skill:e2e-skill", args: "please" },
   });
   await wsScn.waitEvent((e) => e.type === "run.completed", { from: scnStartSkill });
-  const scnSkillUser = JSON.stringify(llm.requests.at(-1)?.messages?.filter((m) => m.role === "user").at(-1)?.content ?? "");
+  const scnSkillUser = JSON.stringify(llm.requests.at(-1)?.messages?.filter((m) => m.role === "user" && !messageText(m).startsWith("MEMORY-INJECT:")).at(-1)?.content ?? "");
   const scnStartCrmSkill = wsScn.nextSeq();
   const scnSlashCrm = await wsScn.request("session.command", {
     sessionId: scenarioSessionId,
     command: { type: "slash", name: "skill:crm-only", args: "go" },
   });
   await wsScn.waitEvent((e) => e.type === "run.completed", { from: scnStartCrmSkill });
-  const scnCrmSkillUser = JSON.stringify(llm.requests.at(-1)?.messages?.filter((m) => m.role === "user").at(-1)?.content ?? "");
+  const scnCrmSkillUser = JSON.stringify(llm.requests.at(-1)?.messages?.filter((m) => m.role === "user" && !messageText(m).startsWith("MEMORY-INJECT:")).at(-1)?.content ?? "");
   const scnSlashEval = await wsScn.request("session.command", {
     sessionId: scenarioSessionId,
     command: { type: "slash", name: "skill:eval-skill" },
@@ -2653,7 +2895,7 @@ try {
   const scnStartRaw = wsScn.nextSeq();
   await wsScn.request("session.command", { sessionId: scenarioSessionId, command: { type: "prompt", text: "/skill:eval-skill raw scenario" } });
   await wsScn.waitEvent((e) => e.type === "run.completed", { from: scnStartRaw });
-  const scnRawUser = JSON.stringify(llm.requests.at(-1)?.messages?.filter((m) => m.role === "user").at(-1)?.content ?? "");
+  const scnRawUser = JSON.stringify(llm.requests.at(-1)?.messages?.filter((m) => m.role === "user" && !messageText(m).startsWith("MEMORY-INJECT:")).at(-1)?.content ?? "");
   check(
     "scenario skills: whitelisted and scenario-dir skills expand via slash; other skills are rejected/hidden",
     scnSlashE2e.ok === true &&

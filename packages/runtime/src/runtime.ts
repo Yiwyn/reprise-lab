@@ -238,11 +238,29 @@ export class Runtime implements AgentService {
       emit: (sessionId, draft) => this.handleDraft(sessionId, draft),
       memory: {
         write: async (sessionId, input) => this.writeMemoryFromTool(sessionId, input),
-        search: async (query, limit) => this.memory.search(query, limit ?? 5),
-        read: async (id) => this.memory.get(id),
-        recall: async (text, limit) => this.memory.recall(text, limit ?? 3),
+        search: async (sessionId, query, limit) =>
+          this.memory.search(query, limit ?? 5, { scenarioId: this.scenarioIdForSession(sessionId) }),
+        read: async (sessionId, id) => this.memory.getVisible(id, this.scenarioIdForSession(sessionId)),
+        recall: async (sessionId, text, limit) =>
+          this.memory.recall(text, limit ?? 3, { scenarioId: this.scenarioIdForSession(sessionId) }),
+        coreMemories: async (sessionId, limit) =>
+          this.memory.coreMemories(limit ?? 2, { scenarioId: this.scenarioIdForSession(sessionId) }),
       },
     };
+  }
+
+  /** Memory scope of a live session: its bound scenario id, or null for default (global-only) sessions. */
+  private scenarioIdForSession(sessionId: string): string | null {
+    const live = this.live.get(sessionId);
+    return live ? live.scenarioId : null;
+  }
+
+  private resolveMemoryScenario(scenarioId: string | null | undefined): string | null {
+    if (scenarioId === undefined || scenarioId === null) return null;
+    const id = scenarioId.trim();
+    if (!id) return null;
+    if (!this.scenarios.get(id)) throw new RuntimeError("NOT_FOUND", `场景不存在：${id}`);
+    return id;
   }
 
   private async handleGate(sessionId: string, req: KernelGateRequest): Promise<KernelGateDecision> {
@@ -252,6 +270,7 @@ export class Runtime implements AgentService {
 
   private handleDraft(sessionId: string, draft: Parameters<EventHub["emit"]>[1]): void {
     let reflectionTexts: string[] = [];
+    let reflectionScenarioId: string | null = null;
     let staleLive: LiveSession | null = null;
     if (draft.type === "run.completed") {
       const live = this.live.get(sessionId);
@@ -259,7 +278,10 @@ export class Runtime implements AgentService {
         live.running = false;
         const texts = live.userTexts;
         live.userTexts = [];
-        if (draft.payload.stopReason === "completed") reflectionTexts = texts;
+        if (draft.payload.stopReason === "completed") {
+          reflectionTexts = texts;
+          reflectionScenarioId = live.scenarioId;
+        }
         if (live.scenarioStale) {
           live.scenarioStale = false;
           staleLive = live;
@@ -273,12 +295,13 @@ export class Runtime implements AgentService {
         void this.recreateLive(sessionId, stale);
       }, 0);
     }
-    if (reflectionTexts.length > 0) this.scheduleReflection(sessionId, reflectionTexts);
+    if (reflectionTexts.length > 0) this.scheduleReflection(sessionId, reflectionTexts, reflectionScenarioId);
   }
 
   private scenarioKernelConfig(scenario: Scenario): KernelScenarioConfig {
     return {
       id: scenario.id,
+      name: scenario.name,
       systemPrompt: scenario.systemPrompt,
       promptsDir: this.scenarios.promptsDir(scenario.id),
       skills: scenario.skills,
@@ -323,7 +346,8 @@ export class Runtime implements AgentService {
 
   private writeMemoryFromTool(sessionId: string, input: KernelMemoryWriteInput): MemoryRecord {
     const content = input.content.trim();
-    const existing = this.memory.findByContent(content);
+    const scenarioId = this.scenarioIdForSession(sessionId);
+    const existing = this.memory.findByContent(content, scenarioId);
     if (existing) return existing;
     const record = this.memory.create({
       content,
@@ -331,6 +355,7 @@ export class Runtime implements AgentService {
       tags: input.tags,
       source: "tool",
       sourceSessionId: sessionId,
+      scenarioId,
     });
     this.emitMemoryWritten(sessionId, record);
     return record;
@@ -340,7 +365,7 @@ export class Runtime implements AgentService {
    * Session-end reflection (M4 v1): after a completed run, extract explicit
    * "记住 X" requests from the run's user texts and persist them as memories.
    */
-  private scheduleReflection(sessionId: string, texts: string[]): void {
+  private scheduleReflection(sessionId: string, texts: string[], scenarioId: string | null): void {
     const items: string[] = [];
     for (const text of texts) {
       const content = extractRememberContent(text);
@@ -350,12 +375,13 @@ export class Runtime implements AgentService {
     setTimeout(() => {
       for (const content of items) {
         try {
-          if (this.memory.findByContent(content)) continue;
+          if (this.memory.findByContent(content, scenarioId)) continue;
           const record = this.memory.create({
             content,
             source: "reflection",
             sourceSessionId: sessionId,
             tags: ["reflection"],
+            scenarioId,
           });
           this.emitMemoryWritten(sessionId, record);
         } catch {
@@ -1366,12 +1392,14 @@ export class Runtime implements AgentService {
   async createMemory(input: CreateMemoryInput): Promise<MemoryRecord> {
     const content = input.content.trim();
     if (!content) throw new RuntimeError("INVALID_COMMAND", "记忆内容不能为空");
+    const scenarioId = this.resolveMemoryScenario(input.scenarioId);
     try {
       return this.memory.create({
         content,
         ...(input.title?.trim() ? { title: input.title.trim() } : {}),
         ...(input.tags ? { tags: input.tags } : {}),
         source: "user",
+        scenarioId,
       });
     } catch (err) {
       throw new RuntimeError("INTERNAL", `写入记忆失败：${err instanceof Error ? err.message : String(err)}`);
@@ -1379,12 +1407,15 @@ export class Runtime implements AgentService {
   }
 
   async updateMemory(id: string, input: UpdateMemoryInput): Promise<MemoryRecord> {
+    const scenarioId =
+      input.scenarioId !== undefined ? this.resolveMemoryScenario(input.scenarioId) : undefined;
     let record: MemoryRecord | null;
     try {
       record = this.memory.update(id, {
         ...(input.title !== undefined ? { title: input.title } : {}),
         ...(input.content !== undefined ? { content: input.content } : {}),
         ...(input.tags !== undefined ? { tags: input.tags } : {}),
+        ...(scenarioId !== undefined ? { scenarioId } : {}),
       });
     } catch (err) {
       throw new RuntimeError("INTERNAL", `更新记忆失败：${err instanceof Error ? err.message : String(err)}`);

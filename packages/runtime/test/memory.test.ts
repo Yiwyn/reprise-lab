@@ -1,12 +1,16 @@
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   MemoryStore,
   deriveMemoryTitle,
+  expandRecallTokens,
   extractRememberContent,
   injectMemoryContext,
+  isCoreMemory,
+  isMemoryVisible,
   normalizeMemoryTags,
   tokenizeForRecall,
 } from "../src/index.js";
@@ -83,6 +87,27 @@ describe("MemoryStore", () => {
     expect(store.recall("a")).toHaveLength(0);
     expect(store.search("深色主题", 5).map((r) => r.id)).toEqual([theme.id]);
     expect(store.search("", 1)).toHaveLength(1);
+    store.dispose();
+  });
+
+  it("recalls identity/preference memories for self questions and exposes core profile memories", () => {
+    const store = openStore();
+    const role = store.create({
+      title: "角色设定：场景助手",
+      content: "用户设定我的角色是「场景助手」。在后续会话中应以场景助手的身份与定位来响应和协助用户。",
+      tags: ["角色设定", "身份", "偏好"],
+      source: "tool",
+    });
+    const project = store.create({ content: "项目代号是凤凰", tags: ["project"], source: "user" });
+    expect(store.recall("你是谁").map((r) => r.id)).toEqual([role.id]);
+    expect(store.recall("你是谁？").map((r) => r.id)).toEqual([role.id]);
+    expect(store.recall("帮我把这段代码重构一下")).toHaveLength(0);
+    expect(store.coreMemories().map((r) => r.id)).toEqual([role.id]);
+    expect(isCoreMemory(role)).toBe(true);
+    expect(isCoreMemory(project)).toBe(false);
+    expect(expandRecallTokens("你是谁")).toEqual(expect.arrayContaining(["角色", "身份", "设定"]));
+    expect(expandRecallTokens("我的偏好是什么")).toEqual(expect.arrayContaining(["偏好", "习惯"]));
+    expect(expandRecallTokens("今天天气怎么样")).toEqual([]);
     store.dispose();
   });
 
@@ -173,6 +198,140 @@ describe("MemoryStore", () => {
     a2.dispose();
   });
 
+  it("scopes memories by scenario: global + own visible, other scenarios hidden", () => {
+    const store = openStore("w_scoped");
+    const globalRole = store.create({
+      title: "角色设定：通用助手",
+      content: "用户设定我的角色是「通用助手」。",
+      tags: ["角色设定", "身份"],
+      source: "user",
+    });
+    const secretA = store.create({
+      title: "场景A机密",
+      content: "场景A机密：银河坐标",
+      tags: ["project"],
+      source: "user",
+      scenarioId: "scenario-a",
+    });
+    const roleA = store.create({
+      title: "场景A核心设定",
+      content: "场景A专属设定：回答时称呼我为老板",
+      tags: ["偏好"],
+      source: "tool",
+      scenarioId: "scenario-a",
+    });
+    const secretB = store.create({
+      title: "场景B机密",
+      content: "场景B机密：猎户座",
+      tags: ["project"],
+      source: "reflection",
+      scenarioId: "scenario-b",
+    });
+
+    expect(globalRole.scenarioId).toBeNull();
+    expect(secretA.scenarioId).toBe("scenario-a");
+    expect(readFileSync(path.join(store.dir, `${secretA.id}.md`), "utf8")).toContain('scenario_id: "scenario-a"');
+    expect(readFileSync(path.join(store.dir, `${globalRole.id}.md`), "utf8")).toContain("scenario_id: null");
+
+    // Management listing filters: exact scope or all.
+    expect(store.list().map((r) => r.id)).toEqual([secretB.id, roleA.id, secretA.id, globalRole.id]);
+    expect(store.list({ scenarioId: "scenario-a" }).map((r) => r.id)).toEqual([roleA.id, secretA.id]);
+    expect(store.list({ scenarioId: "scenario-b" }).map((r) => r.id)).toEqual([secretB.id]);
+    expect(store.list({ scenarioId: null }).map((r) => r.id)).toEqual([globalRole.id]);
+    expect(store.list({ scenarioId: "scenario-a", q: "银河" }).map((r) => r.id)).toEqual([secretA.id]);
+
+    // Visibility helper + getVisible.
+    expect(isMemoryVisible(globalRole, null)).toBe(true);
+    expect(isMemoryVisible(globalRole, "scenario-a")).toBe(true);
+    expect(isMemoryVisible(secretA, null)).toBe(false);
+    expect(isMemoryVisible(secretA, "scenario-a")).toBe(true);
+    expect(isMemoryVisible(secretA, "scenario-b")).toBe(false);
+    expect(store.getVisible(secretA.id, "scenario-a")?.id).toBe(secretA.id);
+    expect(store.getVisible(secretA.id, "scenario-b")).toBeNull();
+    expect(store.getVisible(secretA.id, null)).toBeNull();
+    expect(store.getVisible(globalRole.id, null)?.id).toBe(globalRole.id);
+
+    // Session-scoped search/recall: own scenario + global, never another scenario.
+    const scopeA = { scenarioId: "scenario-a" };
+    const scopeB = { scenarioId: "scenario-b" };
+    const globalOnly = { scenarioId: null };
+    expect(store.search("银河", 5, scopeA).map((r) => r.id)).toEqual([secretA.id]);
+    expect(store.search("银河", 5, scopeB)).toHaveLength(0);
+    expect(store.search("银河", 5, globalOnly)).toHaveLength(0);
+    expect(store.search("猎户座", 5, scopeA)).toHaveLength(0);
+    expect(store.recall("通用助手是什么", 5, scopeA).map((r) => r.id)).toEqual([globalRole.id]);
+    expect(store.recall("通用助手是什么", 5, globalOnly).map((r) => r.id)).toEqual([globalRole.id]);
+    expect(store.recall("通用助手是什么", 5, scopeB).map((r) => r.id)).toEqual([globalRole.id]);
+    expect(store.search("", 2, scopeA).every((r) => isMemoryVisible(r, "scenario-a"))).toBe(true);
+
+    // Core profile memories: scenario-specific first, global inherited, other scenario excluded.
+    expect(store.coreMemories(2, scopeA).map((r) => r.id)).toEqual([roleA.id, globalRole.id]);
+    expect(store.coreMemories(5, scopeA).map((r) => r.id)).toEqual([roleA.id, globalRole.id]);
+    expect(store.coreMemories(5, scopeB).map((r) => r.id)).toEqual([globalRole.id]);
+    expect(store.coreMemories(5, globalOnly).map((r) => r.id)).toEqual([globalRole.id]);
+
+    // Content dedupe is scoped by scenario.
+    expect(store.findByContent("场景A机密：银河坐标", "scenario-a")?.id).toBe(secretA.id);
+    expect(store.findByContent("场景A机密：银河坐标", "scenario-b")).toBeNull();
+    expect(store.findByContent("场景A机密：银河坐标")).toBeNull();
+    expect(store.findByContent("用户设定我的角色是「通用助手」。")?.id).toBe(globalRole.id);
+
+    // Update can move a memory to another scope; Markdown + index stay in sync after reopen.
+    const moved = store.update(secretB.id, { scenarioId: "scenario-a" });
+    expect(moved?.scenarioId).toBe("scenario-a");
+    expect(store.list({ scenarioId: "scenario-b" })).toHaveLength(0);
+    expect(store.list({ scenarioId: "scenario-a" }).map((r) => r.id)).toEqual([secretB.id, roleA.id, secretA.id]);
+    store.dispose();
+
+    const reopened = openStore("w_scoped");
+    const restored = reopened.get(secretA.id);
+    expect(restored?.scenarioId).toBe("scenario-a");
+    expect(reopened.get(roleA.id)?.scenarioId).toBe("scenario-a");
+    expect(reopened.coreMemories(5, scopeA).map((r) => r.id)).toEqual([roleA.id, globalRole.id]);
+    expect(reopened.search("猎户座", 5, scopeA).map((r) => r.id)).toEqual([secretB.id]);
+    reopened.dispose();
+  });
+
+  it("migrates a legacy index without scenario_id and treats old Markdown memories as global", () => {
+    const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+    const home = path.join(tmp, "legacy-home");
+    const storeDir = path.join(home, "memory", "w_legacy");
+    mkdirSync(storeDir, { recursive: true });
+    writeFileSync(
+      path.join(storeDir, "mem_old.md"),
+      '---\nid: "mem_old"\ntitle: "旧记忆"\ntags: []\ncreated_at: 1\nupdated_at: 1\nsource: "user"\nsource_session_id: null\n---\n旧内容\n',
+      "utf8",
+    );
+    const db = new DatabaseSync(path.join(home, "index.sqlite"));
+    db.exec(`
+      CREATE TABLE memories (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        content TEXT NOT NULL,
+        tags TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        source_session_id TEXT
+      );
+    `);
+    db.prepare(
+      "INSERT INTO memories (id, workspace_id, title, content, tags, created_at, updated_at, source, source_session_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    ).run("mem_stale", "w_legacy", "stale", "stale", "[]", 1, 1, "user", null);
+    db.close();
+
+    const store = openStore("w_legacy", home);
+    expect(store.get("mem_old")?.scenarioId).toBeNull();
+    expect(store.get("mem_stale")).toBeNull();
+    expect(store.list({ scenarioId: null }).map((r) => r.id)).toEqual(["mem_old"]);
+    const scoped = store.create({ content: "新场景记忆", source: "user", scenarioId: "crm" });
+    expect(store.get(scoped.id)?.scenarioId).toBe("crm");
+    expect(store.search("旧内容", 5, { scenarioId: "crm" }).map((r) => r.id)).toEqual(["mem_old"]);
+    expect(store.search("旧内容", 5, { scenarioId: null }).map((r) => r.id)).toEqual(["mem_old"]);
+    store.dispose();
+  });
+
   it("handles content with frontmatter-like delimiters and quotes", () => {
     const store = openStore();
     const rec = store.create({ content: '多行内容\n---\n"引号" 与 \\ 反斜杠\n---\n结尾', title: '标题 "引号": 冒号', source: "user" });
@@ -210,9 +369,11 @@ describe("memory helpers", () => {
   });
 
   it("injectMemoryContext appends a MEMORY-INJECT message only when recall hits", async () => {
+    const seenSessions: string[] = [];
     const memory = {
-      recall: async (text: string) =>
-        text.includes("项目代号")
+      recall: async (sessionId: string, text: string) => {
+        seenSessions.push(sessionId);
+        return text.includes("项目代号")
           ? [
               {
                 id: "mem_1",
@@ -224,15 +385,17 @@ describe("memory helpers", () => {
                 source: "reflection" as const,
               },
             ]
-          : [],
+          : [];
+      },
     };
     const messages = [
       { role: "user", content: "早上好" },
       { role: "assistant", content: "早上好！" },
       { role: "user", content: [{ type: "text", text: "项目代号是什么？" }] },
     ];
-    const injected = await injectMemoryContext(messages, memory);
+    const injected = await injectMemoryContext(messages, memory, "sess-1");
     expect(injected).not.toBeNull();
+    expect(seenSessions).toEqual(["sess-1"]);
     expect(injected!.length).toBe(messages.length + 1);
     const last = injected![injected!.length - 1] as { role: string; content: Array<{ text: string }> };
     expect(last.role).toBe("user");
@@ -241,12 +404,55 @@ describe("memory helpers", () => {
     expect(injected!.slice(0, messages.length)).toEqual(messages);
 
     // Injected messages are never treated as the "real" user text, so re-running does not loop on itself.
-    const again = await injectMemoryContext(injected!, memory);
+    const again = await injectMemoryContext(injected!, memory, "sess-1");
     expect((again![again!.length - 1] as { content: Array<{ text: string }> }).content[0].text).toContain("凤凰");
 
-    const none = await injectMemoryContext([{ role: "user", content: "今天天气不错" }], memory);
+    const none = await injectMemoryContext([{ role: "user", content: "今天天气不错" }], memory, "sess-1");
     expect(none).toBeNull();
-    const empty = await injectMemoryContext([], memory);
+    const empty = await injectMemoryContext([], memory, "sess-1");
     expect(empty).toBeNull();
+  });
+
+  it("injects core profile memories without lexical hits, forwards the session id, and dedupes with recall hits", async () => {
+    const role = {
+      id: "mem_role",
+      title: "角色设定：场景助手",
+      content: "用户设定我的角色是「场景助手」。",
+      tags: ["角色设定", "身份", "偏好"],
+      createdAt: 1,
+      updatedAt: 1,
+      source: "tool" as const,
+    };
+    const messages = [{ role: "user", content: "你是谁" }];
+    const coreSessions: string[] = [];
+
+    const coreOnly = await injectMemoryContext(
+      messages,
+      {
+        recall: async () => [],
+        coreMemories: async (sessionId: string) => {
+          coreSessions.push(sessionId);
+          return [role];
+        },
+      },
+      "sess-scn-a",
+    );
+    expect(coreSessions).toEqual(["sess-scn-a"]);
+    expect(coreOnly).not.toBeNull();
+    const coreText = (coreOnly![coreOnly!.length - 1] as { content: Array<{ text: string }> }).content[0].text;
+    expect(coreText.startsWith("MEMORY-INJECT:")).toBe(true);
+    expect(coreText).toContain("角色设定：场景助手");
+    expect(coreText).toContain("场景助手");
+
+    const both = await injectMemoryContext(
+      messages,
+      { recall: async () => [role], coreMemories: async () => [role] },
+      "sess-scn-a",
+    );
+    const bothText = (both![both!.length - 1] as { content: Array<{ text: string }> }).content[0].text;
+    expect(bothText.split("角色设定：场景助手").length - 1).toBe(1);
+
+    const none = await injectMemoryContext(messages, { recall: async () => [] }, "sess-scn-a");
+    expect(none).toBeNull();
   });
 });

@@ -14,6 +14,7 @@ import type {
   EvalSuiteInput,
   ExportFormat,
   McpStatus,
+  MemoryQuery,
   MemoryRecord,
   ModelCatalog,
   ModelDefaults,
@@ -198,10 +199,12 @@ export const api = {
   getApiServerSettings: () => apiFetch<ApiServerSettings>("/api/api-server"),
   updateApiServerKey: (input: ApiServerKeyUpdate) =>
     apiFetch<ApiServerKeyUpdateResult>("/api/api-server", { method: "PUT", body: JSON.stringify(input) }),
-  listMemories: (query: { q?: string; tag?: string } = {}) => {
+  listMemories: (query: MemoryQuery = {}) => {
     const params = new URLSearchParams();
     if (query.q) params.set("q", query.q);
     if (query.tag) params.set("tag", query.tag);
+    if (query.scenarioId === null) params.set("scenarioId", "");
+    else if (query.scenarioId) params.set("scenarioId", query.scenarioId);
     const qs = params.toString();
     return apiFetch<MemoryRecord[]>(`/api/memory${qs ? `?${qs}` : ""}`);
   },

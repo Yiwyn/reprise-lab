@@ -472,10 +472,17 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     const query = request.query as Record<string, unknown>;
     const q = typeof query.q === "string" ? query.q.slice(0, 200) : undefined;
     const tag = typeof query.tag === "string" ? query.tag.slice(0, 40) : undefined;
+    // scenarioId absent = all scopes; empty string = global only; otherwise exact scenario filter.
+    let scenarioId: string | null | undefined;
+    if (query.scenarioId !== undefined) {
+      const raw = typeof query.scenarioId === "string" ? query.scenarioId.trim() : "";
+      scenarioId = raw ? raw.slice(0, 60) : null;
+    }
     try {
       return await runtime.listMemories({
         ...(q !== undefined ? { q } : {}),
         ...(tag !== undefined ? { tag } : {}),
+        ...(scenarioId !== undefined ? { scenarioId } : {}),
       });
     } catch (err) {
       return sendError(reply, err);

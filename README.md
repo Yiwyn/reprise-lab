@@ -183,8 +183,8 @@ curl -s http://127.0.0.1:3000/api/evals/runs -H "Content-Type: application/json"
 | --- | --- |
 | `pnpm dev` | 构建 protocol/runtime/server 后并行启动服务端（:3000，`tsx watch`）与 Vite（:5173，代理 `/api`、`/ws`） |
 | `pnpm build && pnpm start` | 全量构建后单进程启动；同一进程托管 `packages/web/dist` |
-| `pnpm test` | 单元测试（protocol 17 / runtime 86 / web 9，共 112） |
-| `pnpm e2e` | 端到端冒烟（251 项，自带离线 mock LLM、mock MCP stdio 与 HTTP 服务器） |
+| `pnpm test` | 单元测试（protocol 17 / runtime 90 / web 9，共 116） |
+| `pnpm e2e` | 端到端冒烟（260 项，自带离线 mock LLM、mock MCP stdio 与 HTTP 服务器） |
 | `node e2e/demo.mjs` | 浏览器演示用服务（mock LLM + 临时 `AGENT_HOME`/`AGENT_WORKSPACE`，默认 :3000） |
 | `pnpm spike` | M0 接缝验证回归（升级 SDK 后重跑） |
 
@@ -195,7 +195,7 @@ packages/
   protocol/   @reprise-lab/protocol — zod schema + 类型（命令、事件、DTO、WS 帧）
   runtime/    @reprise-lab/runtime  — AgentService：kernel 适配（仅 src/kernel/sdk.ts 导入 pi SDK 与 pi-mcp）、
                                  EventHub、PermissionBroker、SidecarWriter、斜杠命令与设置持久化、fork/导出、Skills、MCP 管理、
-                                 memory/（MemoryStore：Markdown + node:sqlite 索引，会话反思规则）、
+                                 memory/（MemoryStore：Markdown + node:sqlite 索引，工作区 + 场景作用域，会话反思规则）、
                                  evals/（EvalStore + 评分器 + EvalCenter：任务集、隔离运行、提案门禁与晋升；场景绑定评测、离线 MCP 回放 McpReplaySession 与 from-session 导入）、
                                  mcp/（请求头透传/环境变量插值/头指纹等工具函数与请求上下文）、
                                  models/（ModelConfigStore：models.json 读写/校验/回滚 + API Key/请求头脱敏与占位合并；probe.ts：Provider 检测/获取模型/元数据解析）、
@@ -211,7 +211,7 @@ docs/         设计文档与 ADR
 
 | 文档 | 内容 |
 | --- | --- |
-| [docs/design.md](docs/design.md) | 设计文档 v0.17：需求清单、关键决策、总体架构、协议与接口（含 §6.6 OpenAI 兼容 `/v1`、异步 `/v1/runs` 与 MCP 请求头透传；§6.7 场景配置；§6.8 模型配置管理；§6.9 API Server 访问密钥管理；§6.10 场景 RSI 与离线 MCP 回放；§6.11 模型检测/获取模型/上下文默认值；§7.6 设置中心与外观偏好）、前后端设计、存储、里程碑、已确认决策 |
+| [docs/design.md](docs/design.md) | 设计文档 v0.19：需求清单、关键决策、总体架构、协议与接口（含 §6.6 OpenAI 兼容 `/v1`、异步 `/v1/runs` 与 MCP 请求头透传；§6.7 场景配置；§6.8 模型配置管理；§6.9 API Server 访问密钥管理；§6.10 场景 RSI 与离线 MCP 回放；§6.11 模型检测/获取模型/上下文默认值；§9.5 记忆召回增强与场景级记忆作用域）、前后端设计、存储、里程碑、已确认决策 |
 | [docs/adr-001-seams.md](docs/adr-001-seams.md) | ADR-001：M0 接缝验证结论（SDK 1.12.0 实测，48/48） |
 | [docs/adr-002-m1-implementation-notes.md](docs/adr-002-m1-implementation-notes.md) | ADR-002：M1 实现说明、与设计的差异、验收记录（单元 29 + e2e 41 + 浏览器实测） |
 | [docs/adr-003-m2-implementation-notes.md](docs/adr-003-m2-implementation-notes.md) | ADR-003：M2 实现说明、口径澄清（`allow_session`、上下文占用字段、设置路由）、验收记录（单元 37 + e2e 81 + 浏览器实测） |
@@ -226,6 +226,8 @@ docs/         设计文档与 ADR
 | [docs/adr-012-api-server-key.md](docs/adr-012-api-server-key.md) | ADR-012：API Server 访问密钥管理（`config.json` 的 `apiServerKey` 与 `AGENT_TOKEN` 优先级、`GET/PUT /api/api-server` 设置/生成/关闭、热生效常量时间鉴权与脱敏预览、`/settings/api-server` 管理页与浏览器令牌/WS 同步）、限制与验收记录（单元 95 + e2e 237 + 实机与浏览器验证） |
 | [docs/adr-013-scenario-rsi.md](docs/adr-013-scenario-rsi.md) | ADR-013：场景 RSI 与 MCP 离线回放（任务集绑定场景与场景上下文评测、`mcpReplay` 离线回放桩工具、`POST /api/evals/suites/from-session` 从场景会话导入、场景提示词目录与场景目录晋升、`/evals` 场景筛选/导入/徽标）、限制与验收记录（单元 105 + e2e 248 + 实机与浏览器验证） |
 | [docs/adr-014-settings-and-model-probe.md](docs/adr-014-settings-and-model-probe.md) | ADR-014：设置中心（magpie 风格）与模型检测 / 获取模型 / 上下文默认值（共享 `SettingsLayout` 分组导航与卡片行式布局、主题/强调色/字号外观偏好、`POST /api/models/probe` 与 `/api/models/defaults`、OpenAI/Anthropic/Google 模型列表探测与元数据归一化、`/settings/models` 检测/获取模型/自动填充）、限制与验收记录（单元 112 + e2e 251 + 实机与浏览器验证） |
+| [docs/adr-015-memory-recall-profile.md](docs/adr-015-memory-recall-profile.md) | ADR-015：记忆召回增强（身份 / 偏好问句查询扩展 `expandRecallTokens`、核心画像记忆 `coreMemories` 与 `MEMORY-INJECT:` 合并注入、去重与条数上限、不影响普通查询）、限制与验收记录（单元 114 + e2e 252 + 真实记忆复验） |
+| [docs/adr-016-scenario-memory.md](docs/adr-016-scenario-memory.md) | ADR-016：场景级记忆（`MemoryRecord.scenarioId` 全局 / 场景专属、Markdown + SQLite `scenario_id` 迁移、场景会话可见自身场景 + 全局、工具/召回/核心画像/反思按会话作用域、`GET/POST/PATCH /api/memory` 场景筛选与归属、`/memory` 场景筛选与作用域徽标）、限制与验收记录（单元 116 + e2e 260 + 真实数据副本迁移复验） |
 
 ## 当前状态
 
@@ -243,4 +245,6 @@ docs/         设计文档与 ADR
 - ✅ API Server 访问密钥管理（`config.json` 的 `apiServerKey`、`AGENT_TOKEN` 优先、`GET/PUT /api/api-server` 设置/生成/关闭密钥、脱敏预览、`/api`/`/ws`/`/v1` 热生效常量时间鉴权、`/settings/api-server` 管理页与浏览器令牌/WS 同步）
 - ✅ 场景 RSI 与 MCP 离线回放（任务集绑定场景并在场景模型/技能白名单与场景技能目录/规则与场景提示词下评测；`POST /api/evals/suites/from-session` 从场景会话导入任务与 `mcpReplay` 夹具；隔离沙箱桩工具离线回放录制的 MCP 返回值；场景任务集提案晋升到 `scenarios/<id>/skills/` 或 `prompts/`；`/evals` 场景筛选、导入表单与场景徽标）
 - ✅ 设置中心与模型检测（magpie 风格设置布局：面包屑 + 查找设置 + 左侧分组导航 + 卡片行式设置项；主题/强调色/字号外观偏好；模型 Provider 检测、获取模型列表、自动获取模型上下文默认值（Provider 元数据 → 模型目录 → 默认 128000/16384），支持未保存 Provider 表单检测）
+- ✅ 记忆召回增强（「你是谁」等身份/偏好问句的查询扩展；角色/身份/偏好类核心画像记忆常驻 `MEMORY-INJECT:` 注入并按 workspace 隔离，词面召回与核心画像合并且去重、最多 4 条）
+- ✅ 场景级记忆（全局记忆 + 场景专属记忆；场景会话只读写自身场景与全局、场景间互不可见；`memory_write`/反思按会话场景落入对应作用域，搜索/读取/自动召回/核心画像按会话作用域过滤；`/memory` 支持场景筛选、作用域徽标与归属编辑）
 - ⏭ M5+：轨迹挖掘自动生成提案、LLM 评审等演进项（R-12 后续）

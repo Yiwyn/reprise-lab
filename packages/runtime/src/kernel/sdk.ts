@@ -88,9 +88,12 @@ export interface KernelMemoryWriteInput {
 /** Memory hooks injected by the runtime: the kernel adapts them into pi tools + context injection. */
 export interface KernelMemoryHooks {
   write(sessionId: string, input: KernelMemoryWriteInput): Promise<MemoryRecord>;
-  search(query: string, limit?: number): Promise<MemoryRecord[]>;
-  read(id: string): Promise<MemoryRecord | null>;
-  recall(text: string, limit?: number): Promise<MemoryRecord[]>;
+  /** Scope is resolved by the runtime from the session's bound scenario (ADR-016). */
+  search(sessionId: string, query: string, limit?: number): Promise<MemoryRecord[]>;
+  read(sessionId: string, id: string): Promise<MemoryRecord | null>;
+  recall(sessionId: string, text: string, limit?: number): Promise<MemoryRecord[]>;
+  /** Core profile memories (role / identity / preferences) injected even without lexical overlap. */
+  coreMemories?(sessionId: string, limit?: number): Promise<MemoryRecord[]>;
 }
 
 export interface KernelHooks {
@@ -160,6 +163,8 @@ export interface KernelSessionMeta {
 
 export interface KernelScenarioConfig {
   id: string;
+  /** Display name used in tool descriptions (optional; falls back to the id). */
+  name?: string;
   /** Appended to the system prompt after global active prompt snippets on every agent loop. */
   systemPrompt?: string;
   /** Scenario-specific prompt snippets directory (`<name>.md`), appended after systemPrompt (ADR-013). */
@@ -1120,7 +1125,8 @@ function contentText(content: unknown): string {
 
 export async function injectMemoryContext(
   messages: readonly unknown[],
-  memory: Pick<KernelMemoryHooks, "recall">,
+  memory: Pick<KernelMemoryHooks, "recall" | "coreMemories">,
+  sessionId: string,
 ): Promise<unknown[] | null> {
   if (messages.length === 0) return null;
   let lastUserText = "";
@@ -1136,12 +1142,28 @@ export async function injectMemoryContext(
   if (!lastUserText) return null;
   let hits: MemoryRecord[] = [];
   try {
-    hits = await memory.recall(lastUserText, 3);
+    hits = await memory.recall(sessionId, lastUserText, 3);
   } catch {
-    return null;
+    hits = [];
   }
-  if (!hits || hits.length === 0) return null;
-  const lines = hits.map((r) => `- [${r.title}] ${truncate(r.content, 400)}`);
+  let core: MemoryRecord[] = [];
+  if (memory.coreMemories) {
+    try {
+      core = await memory.coreMemories(sessionId, 2);
+    } catch {
+      core = [];
+    }
+  }
+  const combined: MemoryRecord[] = [];
+  const seen = new Set<string>();
+  for (const record of [...hits, ...core]) {
+    if (!record || seen.has(record.id)) continue;
+    seen.add(record.id);
+    combined.push(record);
+    if (combined.length >= 4) break;
+  }
+  if (combined.length === 0) return null;
+  const lines = combined.map((r) => `- [${r.title}] ${truncate(r.content, 400)}`);
   const injected = {
     role: "user",
     content: [
@@ -1164,12 +1186,15 @@ function formatMemoryList(records: MemoryRecord[]): string {
     .join("\n");
 }
 
-function createMemoryWriteTool(memory: KernelMemoryHooks, getSessionId: () => string): ToolDefinition {
+function createMemoryWriteTool(memory: KernelMemoryHooks, getSessionId: () => string, scenarioName: string | null): ToolDefinition {
+  const scopeText = scenarioName ? `场景「${scenarioName}」` : "全局";
+  const description = scenarioName
+    ? `把值得跨会话保留的信息写入${scopeText}的专属长期记忆（仅绑定该场景的会话可见）。当用户明确要求“记住/记下 …”、透露长期偏好或事实、或做出后续会话需要遵守的决定时使用；content 应完整、自包含。`
+    : `把值得跨会话保留的信息写入当前项目的全局长期记忆（所有场景共享）。当用户明确要求“记住/记下 …”、透露长期偏好或事实、或做出后续会话需要遵守的决定时使用；content 应完整、自包含。`;
   return {
     name: "memory_write",
     label: "写入记忆",
-    description:
-      "把值得跨会话保留的信息写入当前项目的长期记忆。当用户明确要求“记住/记下 …”、透露长期偏好或事实、或做出后续会话需要遵守的决定时使用；content 应完整、自包含。",
+    description,
     parameters: normalizeMcpInputSchema({
       type: "object",
       properties: {
@@ -1197,7 +1222,7 @@ function createMemoryWriteTool(memory: KernelMemoryHooks, getSessionId: () => st
           content: [
             {
               type: "text" as const,
-              text: `已写入记忆 [${rec.id}] ${rec.title}${rec.tags.length ? `（标签：${rec.tags.join("、")}）` : ""}`,
+              text: `已写入记忆 [${rec.id}] ${rec.title}${rec.tags.length ? `（标签：${rec.tags.join("、")}）` : ""}（作用域：${scopeText}）`,
             },
           ],
           details: { id: rec.id, title: rec.title },
@@ -1212,11 +1237,13 @@ function createMemoryWriteTool(memory: KernelMemoryHooks, getSessionId: () => st
   } as unknown as ToolDefinition;
 }
 
-function createMemorySearchTool(memory: KernelMemoryHooks): ToolDefinition {
+function createMemorySearchTool(memory: KernelMemoryHooks, getSessionId: () => string, scenarioName: string | null): ToolDefinition {
   return {
     name: "memory_search",
     label: "搜索记忆",
-    description: "在当前项目的长期记忆中搜索相关信息（按关键词、中文二元组与标签匹配）。回答依赖历史偏好、约定或事实的问题前可先搜索。",
+    description: scenarioName
+      ? `在场景「${scenarioName}」专属与全局的长期记忆中搜索相关信息（按关键词、中文二元组与标签匹配）。回答依赖历史偏好、约定或事实的问题前可先搜索。`
+      : "在当前项目的全局长期记忆中搜索相关信息（按关键词、中文二元组与标签匹配）。回答依赖历史偏好、约定或事实的问题前可先搜索。",
     parameters: normalizeMcpInputSchema({
       type: "object",
       properties: {
@@ -1235,7 +1262,7 @@ function createMemorySearchTool(memory: KernelMemoryHooks): ToolDefinition {
       const rawLimit = typeof raw.limit === "number" && Number.isFinite(raw.limit) ? Math.floor(raw.limit) : 5;
       const limit = Math.min(20, Math.max(1, rawLimit));
       try {
-        const hits = await memory.search(query, limit);
+        const hits = await memory.search(getSessionId(), query, limit);
         if (hits.length === 0) {
           return { content: [{ type: "text" as const, text: `没有找到与“${query}”相关的记忆。` }], details: { count: 0 } };
         }
@@ -1253,11 +1280,11 @@ function createMemorySearchTool(memory: KernelMemoryHooks): ToolDefinition {
   } as unknown as ToolDefinition;
 }
 
-function createMemoryReadTool(memory: KernelMemoryHooks): ToolDefinition {
+function createMemoryReadTool(memory: KernelMemoryHooks, getSessionId: () => string): ToolDefinition {
   return {
     name: "memory_read",
     label: "读取记忆",
-    description: "按 id 读取一条长期记忆的完整内容（id 可从 memory_search 结果中获得）。",
+    description: "按 id 读取当前会话可见的一条长期记忆的完整内容（当前场景专属或全局；id 可从 memory_search 结果中获得）。",
     parameters: normalizeMcpInputSchema({
       type: "object",
       properties: { id: { type: "string", description: "记忆 id" } },
@@ -1271,7 +1298,7 @@ function createMemoryReadTool(memory: KernelMemoryHooks): ToolDefinition {
         return { content: [{ type: "text" as const, text: "memory_read 需要非空的 id 参数" }], isError: true };
       }
       try {
-        const rec = await memory.read(id);
+        const rec = await memory.read(getSessionId(), id);
         if (!rec) {
           return { content: [{ type: "text" as const, text: `未找到记忆：${id}` }], isError: true };
         }
@@ -1725,11 +1752,12 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
         });
         const memory = hooks.memory;
         if (memory) {
-          pi.registerTool(createMemoryWriteTool(memory, () => sessionId));
-          pi.registerTool(createMemorySearchTool(memory));
-          pi.registerTool(createMemoryReadTool(memory));
+          const scenarioName = scenario?.name ?? scenario?.id ?? null;
+          pi.registerTool(createMemoryWriteTool(memory, () => sessionId, scenarioName));
+          pi.registerTool(createMemorySearchTool(memory, () => sessionId, scenarioName));
+          pi.registerTool(createMemoryReadTool(memory, () => sessionId));
           pi.on("context", async (event) => {
-            const next = await injectMemoryContext(event.messages, memory);
+            const next = await injectMemoryContext(event.messages, memory, sessionId);
             if (!next) return undefined;
             return { messages: next } as ContextEventResult;
           });

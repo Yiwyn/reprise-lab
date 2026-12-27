@@ -26,8 +26,16 @@ export {
 export type { ProbeHttpResult, ProbeStyle, RawDiscoveredModel } from "./models/probe.js";
 export type { ApiKeyClassification, ApiKeySource } from "./models/format.js";
 export { KernelInputError, injectMemoryContext } from "./kernel/sdk.js";
-export { MemoryStore, deriveMemoryTitle, normalizeMemoryTags, tokenizeForRecall } from "./memory/store.js";
-export type { MemoryStoreOptions, CreateMemoryData, UpdateMemoryData } from "./memory/store.js";
+export {
+  MemoryStore,
+  deriveMemoryTitle,
+  expandRecallTokens,
+  isCoreMemory,
+  isMemoryVisible,
+  normalizeMemoryTags,
+  tokenizeForRecall,
+} from "./memory/store.js";
+export type { MemoryStoreOptions, CreateMemoryData, UpdateMemoryData, MemorySearchOptions } from "./memory/store.js";
 export { extractRememberContent } from "./memory/reflect.js";
 export {
   MAX_FORWARD_HEADER_VALUE,

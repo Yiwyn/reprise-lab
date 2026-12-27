@@ -256,12 +256,23 @@ export const MemoryRecordSchema = z.object({
   updatedAt: z.number(),
   source: MemorySourceSchema,
   sourceSessionId: z.string().nullable().optional(),
+  /** Owning scenario (ADR-016); null/undefined = workspace-wide memory shared across scenarios. */
+  scenarioId: z.string().nullable().optional(),
 });
 export type MemoryRecord = z.infer<typeof MemoryRecordSchema>;
+
+const MemoryScenarioIdSchema = z
+  .string()
+  .trim()
+  .regex(SCENARIO_ID_PATTERN, "无效的场景 ID")
+  .nullable()
+  .optional();
 
 export const MemoryQuerySchema = z.object({
   q: z.string().trim().max(200).optional(),
   tag: z.string().trim().max(40).optional(),
+  /** undefined = all scopes; null = global only; string = exact scenario. */
+  scenarioId: MemoryScenarioIdSchema,
 });
 export type MemoryQuery = z.infer<typeof MemoryQuerySchema>;
 
@@ -271,6 +282,7 @@ export const CreateMemoryInputSchema = z.object({
   title: z.string().trim().max(120).optional(),
   content: z.string().trim().min(1).max(20_000),
   tags: MemoryTagsSchema.optional(),
+  scenarioId: MemoryScenarioIdSchema,
 });
 export type CreateMemoryInput = z.infer<typeof CreateMemoryInputSchema>;
 
@@ -278,6 +290,7 @@ export const UpdateMemoryInputSchema = z.object({
   title: z.string().trim().min(1).max(120).optional(),
   content: z.string().trim().min(1).max(20_000).optional(),
   tags: MemoryTagsSchema.optional(),
+  scenarioId: MemoryScenarioIdSchema,
 });
 export type UpdateMemoryInput = z.infer<typeof UpdateMemoryInputSchema>;
 

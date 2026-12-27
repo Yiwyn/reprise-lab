@@ -211,6 +211,23 @@ describe("protocol schemas", () => {
     expect(parseJsonSafe(UpdateMemoryInputSchema, { title: "新标题" }).ok).toBe(true);
     expect(parseJsonSafe(UpdateMemoryInputSchema, { title: "" }).ok).toBe(false);
     expect(parseJsonSafe(UpdateMemoryInputSchema, {}).ok).toBe(true);
+    expect(parseJsonSafe(CreateMemoryInputSchema, { content: "场景记忆", scenarioId: "crm" }).ok).toBe(true);
+    expect(parseJsonSafe(CreateMemoryInputSchema, { content: "全局记忆", scenarioId: null }).ok).toBe(true);
+    expect(parseJsonSafe(CreateMemoryInputSchema, { content: "坏场景", scenarioId: "../escape" }).ok).toBe(false);
+    expect(parseJsonSafe(UpdateMemoryInputSchema, { scenarioId: null }).ok).toBe(true);
+    expect(parseJsonSafe(UpdateMemoryInputSchema, { scenarioId: "bad id" }).ok).toBe(false);
+    expect(
+      parseJsonSafe(MemoryRecordSchema, {
+        id: "mem_1",
+        title: "t",
+        content: "c",
+        tags: [],
+        createdAt: 1,
+        updatedAt: 2,
+        source: "user",
+        scenarioId: "crm",
+      }).ok,
+    ).toBe(true);
     expect(
       parseJsonSafe(SessionEventEnvelopeSchema, {
         seq: 1,
