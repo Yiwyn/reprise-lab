@@ -1,0 +1,178 @@
+import { readFile } from "node:fs/promises";
+import type { ContentBlock, SessionEntryMeta, SessionEntryView, Usage } from "@reprise-lab/protocol";
+
+export function normalizeUsage(raw: unknown): Usage | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const u = raw as Record<string, unknown>;
+  const num = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+  let cost: number | undefined;
+  if (typeof u.cost === "number") cost = u.cost;
+  else if (u.cost && typeof u.cost === "object") {
+    const total = (u.cost as Record<string, unknown>).total;
+    if (typeof total === "number") cost = total;
+  }
+  return {
+    input: num(u.input),
+    output: num(u.output),
+    cacheRead: num(u.cacheRead),
+    cacheWrite: num(u.cacheWrite),
+    totalTokens: num(u.totalTokens) ?? num(u.total),
+    cost,
+  };
+}
+
+export function extractText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => {
+      if (typeof part === "string") return part;
+      if (part && typeof part === "object") {
+        const p = part as Record<string, unknown>;
+        if (typeof p.text === "string") return p.text;
+        if (p.type === "image") return "[image]";
+      }
+      return "";
+    })
+    .filter((s) => s.length > 0)
+    .join("\n");
+}
+
+function mapAssistantBlocks(content: unknown): ContentBlock[] {
+  if (!Array.isArray(content)) {
+    const text = extractText(content);
+    return text ? [{ type: "text", text }] : [];
+  }
+  const blocks: ContentBlock[] = [];
+  for (const raw of content) {
+    if (!raw || typeof raw !== "object") continue;
+    const b = raw as Record<string, unknown>;
+    if (b.type === "thinking") {
+      const thinking = typeof b.thinking === "string" ? b.thinking : "";
+      if (thinking) blocks.push({ type: "thinking", thinking });
+    } else if (b.type === "text") {
+      const text = typeof b.text === "string" ? b.text : "";
+      if (text) blocks.push({ type: "text", text });
+    } else if (b.type === "toolCall") {
+      blocks.push({
+        type: "tool_call",
+        id: String(b.id ?? ""),
+        name: String(b.name ?? ""),
+        arguments: b.arguments ?? {},
+      });
+    }
+  }
+  return blocks;
+}
+
+/**
+ * Normalize the pi session JSONL into UI-facing SessionEntryView values.
+ * Linear file order is sufficient for M1 (no branching yet).
+ */
+export async function readSessionEntriesFile(filePath: string): Promise<SessionEntryView[]> {
+  let raw: string;
+  try {
+    raw = await readFile(filePath, "utf8");
+  } catch {
+    return [];
+  }
+  return parseSessionEntriesJsonl(raw);
+}
+
+export function parseSessionEntriesJsonl(raw: string): SessionEntryView[] {
+  const out: SessionEntryView[] = [];
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    let entry: Record<string, unknown>;
+    try {
+      entry = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const view = toEntryView(entry);
+    if (view) out.push(view);
+  }
+  return out;
+}
+
+/** Show SDK-expanded `/skill:name` user blocks compactly in transcripts. */
+function displayUserText(text: string): string {
+  if (!text.startsWith("<skill name=")) return text;
+  const m = /^<skill name="([^"]+)"[^>]*>[\s\S]*?<\/skill>([\s\S]*)$/.exec(text);
+  if (!m) return text;
+  const rest = m[2].trim();
+  return rest ? `/skill:${m[1]} ${rest}` : `/skill:${m[1]}`;
+}
+
+function toEntryView(entry: Record<string, unknown>): SessionEntryView | null {
+  const type = entry.type;
+  const id = typeof entry.id === "string" ? entry.id : null;
+  if (!id) return null;
+  const parentId = typeof entry.parentId === "string" ? entry.parentId : null;
+  const entryTs = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : 0;
+
+  if (type === "compaction") {
+    const summary = typeof entry.summary === "string" ? entry.summary : "";
+    return {
+      id,
+      parentId,
+      ts: Number.isFinite(entryTs) ? entryTs : 0,
+      author: "summary",
+      blocks: [{ type: "summary", summary }],
+    };
+  }
+
+  if (type !== "message") return null;
+  const msg = entry.message as Record<string, unknown> | undefined;
+  if (!msg) return null;
+  const role = msg.role;
+  const ts = typeof msg.timestamp === "number" ? msg.timestamp : Number.isFinite(entryTs) ? entryTs : 0;
+
+  if (role === "user") {
+    const text = displayUserText(extractText(msg.content));
+    return { id, parentId, ts, author: "user", blocks: text ? [{ type: "text", text }] : [] };
+  }
+
+  if (role === "assistant") {
+    const blocks = mapAssistantBlocks(msg.content);
+    const meta: SessionEntryMeta = {
+      model: typeof msg.model === "string" ? msg.model : undefined,
+      provider: typeof msg.provider === "string" ? msg.provider : undefined,
+      usage: normalizeUsage(msg.usage),
+      stopReason: typeof msg.stopReason === "string" ? msg.stopReason : undefined,
+    };
+    if (blocks.length === 0) return null;
+    return { id, parentId, ts, author: "assistant", blocks, meta };
+  }
+
+  if (role === "toolResult") {
+    const contentText = extractText(msg.content);
+    const toolCallId = String(msg.toolCallId ?? "");
+    const toolName = String(msg.toolName ?? "");
+    const isError = Boolean(msg.isError);
+    return {
+      id,
+      parentId,
+      ts,
+      author: "tool",
+      blocks: [{ type: "tool_result", toolCallId, toolName, content: contentText, isError }],
+      meta: { toolName, toolCallId, isError },
+    };
+  }
+
+  return null;
+}
+
+export function titleFromEntries(entries: SessionEntryView[]): string | null {
+  for (const e of entries) {
+    if (e.author !== "user") continue;
+    const text = e.blocks
+      .filter((b): b is Extract<ContentBlock, { type: "text" }> => b.type === "text")
+      .map((b) => b.text)
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (text) return text.length > 60 ? `${text.slice(0, 60)}…` : text;
+  }
+  return null;
+}

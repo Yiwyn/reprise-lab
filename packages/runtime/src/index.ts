@@ -1,0 +1,47 @@
+export { createRuntime, Runtime } from "./runtime.js";
+export { RuntimeError, toErrorPayload } from "./errors.js";
+export { EventHub } from "./events/event-hub.js";
+export { renderSessionMarkdown } from "./sessions/export.js";
+export {
+  PermissionBroker,
+  DEFAULT_PERMISSION_POLICY,
+  evaluatePolicy,
+  matchesToolPattern,
+  summarizeToolCall,
+} from "./permissions/broker.js";
+export type { PermissionPolicyConfig, PermissionPolicyOverlay, PolicyDecision } from "./permissions/broker.js";
+export { ScenarioStore } from "./scenarios/store.js";
+export type { ScenarioStoreOptions } from "./scenarios/store.js";
+export { ModelConfigStore, isChatModelEntry } from "./models/store.js";
+export type { ModelBaseEntry, ModelConfigStoreOptions, ModelsFileSnapshot } from "./models/store.js";
+export { MASKED_SECRET, classifyApiKey, isSensitiveHeader, maskHeaders, mergeMaskedHeaders } from "./models/format.js";
+export type { ApiKeyClassification, ApiKeySource } from "./models/format.js";
+export { KernelInputError, injectMemoryContext } from "./kernel/sdk.js";
+export { MemoryStore, deriveMemoryTitle, normalizeMemoryTags, tokenizeForRecall } from "./memory/store.js";
+export type { MemoryStoreOptions, CreateMemoryData, UpdateMemoryData } from "./memory/store.js";
+export { extractRememberContent } from "./memory/reflect.js";
+export {
+  MAX_FORWARD_HEADER_VALUE,
+  currentRequestHeaders,
+  headersFingerprint,
+  interpolateEnv,
+  mergeHeaders,
+  normalizeIncomingHeaders,
+  parseMcpForwardConfig,
+  resolveForwardedHeaders,
+  runWithRequestHeaders,
+} from "./mcp/forward.js";
+export type { McpForwardConfigResult, McpForwardRule } from "./mcp/forward.js";
+export { EvalCenter, isSafeRelativePath, validateSuiteInput } from "./evals/center.js";
+export type { EvalCenterKernel, EvalCenterOptions } from "./evals/center.js";
+export { EvalStore, isSafeEvalId } from "./evals/store.js";
+export type { EvalStoreOptions } from "./evals/store.js";
+export { McpReplaySession } from "./evals/replay.js";
+export type { ReplayToolSpec } from "./evals/replay.js";
+export { extractEvalTasksFromSession } from "./evals/from-session.js";
+export type { ExtractSessionTasksOptions } from "./evals/from-session.js";
+export { describeCheck, gradeTask } from "./evals/grader.js";
+export type { GradedTask } from "./evals/grader.js";
+// Re-export protocol types so consumers only need @reprise-lab/runtime for the service surface.
+export type * from "@reprise-lab/protocol";
+export type { AgentService, RuntimeOptions, Subscription, SendResult, SessionExport } from "./types.js";

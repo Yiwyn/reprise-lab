@@ -1,0 +1,3869 @@
+// M1 end-to-end smoke test against the built server (packages/server/dist/index.js).
+// Run: node e2e/smoke.mjs   (requires `pnpm build` first)
+import { execFileSync, spawn } from "node:child_process";
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, access } from "node:fs/promises";
+import { constants as FS } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import net from "node:net";
+import { startMockLLM } from "./mock-llm.mjs";
+import { startMockMcpHttp } from "./mock-mcp-http.mjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, "..");
+const serverEntry = path.join(root, "packages/server/dist/index.js");
+
+const results = [];
+function check(name, ok, detail) {
+  results.push({ name, ok: Boolean(ok), detail: detail === undefined ? undefined : String(detail).slice(0, 300) });
+  console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail !== undefined ? ` — ${String(detail).slice(0, 200)}` : ""}`);
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const exists = (p) =>
+  access(p, FS.F_OK).then(
+    () => true,
+    () => false,
+  );
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+    srv.on("error", reject);
+  });
+}
+
+async function http(baseUrl, pathname, { method = "GET", token, body, headers: extraHeaders } = {}) {
+  const headers = { ...(extraHeaders ?? {}) };
+  if (body !== undefined) headers["content-type"] = "application/json";
+  if (token) headers.authorization = `Bearer ${token}`;
+  const res = await fetch(baseUrl + pathname, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  const text = await res.text();
+  let json;
+  try {
+    json = text ? JSON.parse(text) : undefined;
+  } catch {
+    json = undefined;
+  }
+  return { status: res.status, json, text, headers: res.headers };
+}
+
+async function waitForHealth(baseUrl, token = "", timeoutMs = 15000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const r = await http(baseUrl, "/api/health", { token });
+      if (r.status === 200) return true;
+    } catch {
+      // not up yet
+    }
+    await sleep(100);
+  }
+  throw new Error(`server at ${baseUrl} did not become healthy`);
+}
+
+let frameSeq = 0;
+function openWs(url) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url);
+    const events = [];
+    const acks = new Map();
+    const waiters = new Set();
+    let opened = false;
+    const client = {
+      ws,
+      events,
+      request(type, payload = {}) {
+        const id = `c${++frameSeq}`;
+        return new Promise((res, rej) => {
+          acks.set(id, { resolve: res, reject: rej });
+          ws.send(JSON.stringify({ id, type, ...payload }));
+          setTimeout(() => {
+            if (acks.has(id)) {
+              acks.delete(id);
+              rej(new Error(`ack timeout for ${type} ${id}`));
+            }
+          }, 10000);
+        });
+      },
+      waitEvent(pred, { timeout = 15000, from = 0 } = {}) {
+        const found = events.slice(from).find(pred);
+        if (found) return Promise.resolve(found);
+        return new Promise((res, rej) => {
+          const w = { pred, from, resolve: res };
+          waiters.add(w);
+          setTimeout(() => {
+            if (waiters.delete(w)) rej(new Error("event wait timeout"));
+          }, timeout);
+        });
+      },
+      nextSeq() {
+        return events.length;
+      },
+      close() {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      },
+    };
+    ws.addEventListener("message", (ev) => {
+      const frame = JSON.parse(String(ev.data));
+      if (frame.type === "event") {
+        events.push(frame.event);
+        for (const w of [...waiters]) {
+          if (w.pred(frame.event)) {
+            waiters.delete(w);
+            w.resolve(frame.event);
+          }
+        }
+      } else if (frame.type === "ack") {
+        const p = acks.get(frame.id);
+        if (p) {
+          acks.delete(frame.id);
+          p.resolve(frame);
+        }
+      }
+    });
+    ws.addEventListener("open", () => {
+      opened = true;
+      resolve(client);
+    });
+    ws.addEventListener("error", () => {
+      if (!opened) reject(new Error("ws error"));
+    });
+    ws.addEventListener("close", (ev) => {
+      if (!opened) reject(new Error(`ws closed before open (${ev.code})`));
+    });
+  });
+}
+
+async function expectWsRejected(url) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    try {
+      const ws = new WebSocket(url);
+      ws.addEventListener("error", () => done(true));
+      ws.addEventListener("close", (ev) => done(ev.code === 4401 || ev.code === 1006));
+      ws.addEventListener("open", () => {
+        setTimeout(() => {
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          done(false);
+        }, 400);
+      });
+      setTimeout(() => done(true), 2500);
+    } catch {
+      resolve(true);
+    }
+  });
+}
+
+const tmpRoot = await mkdtemp(path.join(here, ".tmp-"));
+const agentHome = path.join(tmpRoot, "agent-home");
+const workspace = path.join(tmpRoot, "workspace");
+const procs = [];
+let llm;
+let mcpHttp;
+let mcpHttpAuth;
+
+async function spawnServer(port, extraEnv = {}) {
+  const proc = spawn(process.execPath, [serverEntry], {
+    cwd: root,
+    env: {
+      ...process.env,
+      PORT: String(port),
+      HOST: "127.0.0.1",
+      AGENT_HOME: agentHome,
+      AGENT_WORKSPACE: workspace,
+      AGENT_DEFAULT_MODEL: "mockllm/mock-1",
+      LOG_LEVEL: "error",
+      PI_OFFLINE: "1",
+      E2E_MCP_ENV: "alpha",
+      E2E_MCP_TOKEN: "static-secret",
+      ...extraEnv,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stderr = "";
+  proc.stderr.on("data", (d) => {
+    stderr += String(d);
+  });
+  proc.stdout.on("data", () => {});
+  procs.push(proc);
+  return { proc, stderr: () => stderr };
+}
+
+async function stopServer(proc) {
+  if (proc.exitCode !== null) return;
+  proc.kill("SIGTERM");
+  await Promise.race([
+    new Promise((resolve) => proc.once("exit", resolve)),
+    sleep(3000).then(() => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }),
+  ]);
+}
+
+try {
+  // --- setup fake model + workspace ---
+  llm = await startMockLLM();
+  mcpHttp = await startMockMcpHttp();
+  mcpHttpAuth = await startMockMcpHttp({ requiredAuthorization: "Bearer user-ok" });
+  await mkdir(path.join(agentHome, "agent"), { recursive: true });
+  await mkdir(path.join(workspace, ".pi/skills/e2e-skill"), { recursive: true });
+  await mkdir(path.join(workspace, ".pi/skills/eval-skill"), { recursive: true });
+  const modelsJson = JSON.stringify(
+    {
+      providers: {
+        mockllm: {
+          baseUrl: llm.baseUrl,
+          api: "openai-completions",
+          apiKey: "mock-key",
+          models: [
+            { id: "mock-1", name: "Mock 1", reasoning: true, input: ["text"], contextWindow: 128000, maxTokens: 4096 },
+            { id: "mock-2", name: "Mock 2", reasoning: true, input: ["text"], contextWindow: 64000, maxTokens: 4096 },
+          ],
+        },
+      },
+    },
+    null,
+    2,
+  );
+  // keepRecentTokens: 0 lets manual compaction trigger on short mock transcripts (M2 e2e).
+  const agentSettingsJson = JSON.stringify({ compaction: { keepRecentTokens: 0 }, retry: { enabled: false } }, null, 2);
+  await writeFile(path.join(agentHome, "agent", "models.json"), modelsJson);
+  await writeFile(path.join(agentHome, "agent", "settings.json"), agentSettingsJson);
+  await writeFile(
+    path.join(agentHome, "agent", "mcp.json"),
+    JSON.stringify(
+      {
+        mcpServers: {
+          mock: { command: process.execPath, args: [path.join(here, "mock-mcp-server.mjs")] },
+          mcphttp: {
+            type: "http",
+            url: mcpHttp.url + "?env=${E2E_MCP_ENV}",
+            headers: {
+              "X-Api-Version": "v1-${E2E_MCP_ENV}",
+              Authorization: "Bearer ${E2E_MCP_TOKEN}",
+              "X-Tenant-Id": "static-default",
+            },
+            forwardHeaders: ["X-Tenant-Id", "X-User-Id"],
+            headersFromRequest: { "X-Crm-Auth": "x-corp-token" },
+          },
+          mcphttpauth: {
+            type: "http",
+            url: mcpHttpAuth.url,
+            headersFromRequest: { Authorization: "x-corp-token" },
+          },
+        },
+      },
+      null,
+      2,
+    ),
+  );
+  await writeFile(
+    path.join(workspace, ".pi/skills/e2e-skill/SKILL.md"),
+    "---\nname: e2e-skill\ndescription: Skill used by the M1 e2e smoke test.\n---\n\n# E2E skill\n\nBody marker E2E_SKILL_BODY.\n",
+  );
+  await writeFile(
+    path.join(workspace, ".pi/skills/eval-skill/SKILL.md"),
+    "---\nname: eval-skill\ndescription: Skill used by the M5 eval smoke tests.\n---\n\n# Eval skill baseline\n\nEVAL_SKILL_BAD\n",
+  );
+  // M5: make the workspace a git repo so skill promotion can be verified to create a commit.
+  const gitSetupEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "e2e",
+    GIT_AUTHOR_EMAIL: "e2e@example.com",
+    GIT_COMMITTER_NAME: "e2e",
+    GIT_COMMITTER_EMAIL: "e2e@example.com",
+  };
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: workspace, env: gitSetupEnv, stdio: "ignore" });
+  execFileSync("git", ["add", "-A"], { cwd: workspace, env: gitSetupEnv, stdio: "ignore" });
+  execFileSync("git", ["commit", "-qm", "initial workspace"], { cwd: workspace, env: gitSetupEnv, stdio: "ignore" });
+
+  const port = await freePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const wsUrl = `ws://127.0.0.1:${port}/ws`;
+  const { proc, stderr } = await spawnServer(port);
+  await waitForHealth(baseUrl);
+
+  // ---------- REST basics ----------
+  const health = await http(baseUrl, "/api/health");
+  check("REST /api/health", health.status === 200 && health.json?.ok === true);
+
+  const config = await http(baseUrl, "/api/config");
+  check(
+    "REST /api/config exposes workspace, default model and models",
+    config.status === 200 && /^w_/.test(config.json?.workspaceId) && config.json?.defaultModel === "mockllm/mock-1" && config.json?.models?.some((m) => m.provider === "mockllm" && m.id === "mock-1") && config.json?.features?.memory === true && config.json?.features?.evals === true,
+    JSON.stringify({ workspaceId: config.json?.workspaceId, defaultModel: config.json?.defaultModel, features: config.json?.features }),
+  );
+
+  const badWs = await http(baseUrl, "/api/sessions", { method: "POST", body: { workspaceId: "w_nope" } });
+  check("POST /api/sessions rejects wrong workspaceId", badWs.status === 400 && badWs.json?.code === "INVALID_COMMAND", badWs.text);
+
+  const badModel = await http(baseUrl, "/api/sessions", { method: "POST", body: { model: "nope/nope" } });
+  check("POST /api/sessions rejects unknown model", badModel.status === 400 && badModel.json?.code === "MODEL_NOT_FOUND", badModel.text);
+
+  const created = await http(baseUrl, "/api/sessions", { method: "POST", body: {} });
+  check("POST /api/sessions creates a session", created.status === 200 && typeof created.json?.id === "string" && created.json?.model === "mockllm/mock-1", created.text);
+  const sessionId = created.json.id;
+  const listAfterCreate = await http(baseUrl, "/api/sessions");
+  check("fresh empty session is listed immediately", listAfterCreate.status === 200 && listAfterCreate.json.some((s) => s.id === sessionId), JSON.stringify(listAfterCreate.json).slice(0, 200));
+
+  // ---------- WS: plain chat with streaming ----------
+  const ws1 = await openWs(wsUrl);
+  const sub1 = await ws1.request("session.subscribe", { sessionId, afterSeq: 0 });
+  check("WS subscribe returns needSnapshot=false on empty session", sub1.ok === true && sub1.result?.needSnapshot === false && sub1.result?.replayed === 0, JSON.stringify(sub1));
+  const p1 = await ws1.request("session.command", { sessionId, command: { type: "prompt", text: "hello e2e" } });
+  check("WS prompt ack means accepted (returns before run completion)", p1.ok === true && p1.result?.accepted === true && !ws1.events.some((e) => e.type === "run.completed"), `events so far=${ws1.events.length}`);
+  const done1 = await ws1.waitEvent((e) => e.type === "run.completed");
+  check("plain chat run completes", done1.payload.stopReason === "completed", JSON.stringify(done1.payload));
+  const evTypes = ws1.events.map((e) => e.type);
+  check(
+    "streaming emits user.message, run.started, deltas (text+thinking), message.completed, run.completed",
+    evTypes.includes("user.message") &&
+      evTypes.includes("run.started") &&
+      ws1.events.some((e) => e.type === "message.delta" && e.payload.channel === "text") &&
+      ws1.events.some((e) => e.type === "message.delta" && e.payload.channel === "thinking") &&
+      evTypes.includes("message.completed"),
+    evTypes.join(","),
+  );
+  const completed1 = ws1.events.find((e) => e.type === "message.completed");
+  const text1 = completed1?.payload.blocks?.filter((b) => b.type === "text").map((b) => b.text).join("");
+  check("assistant message contains mock reply", text1?.includes("MOCK-REPLY: hello e2e"), text1);
+  const seqs = ws1.events.map((e) => e.seq);
+  check("event seq is strictly increasing and scoped to session", seqs.every((s, i) => i === 0 || s > seqs[i - 1]) && ws1.events.every((e) => e.sessionId === sessionId), seqs.join(","));
+
+  const snap1 = await http(baseUrl, `/api/sessions/${sessionId}`);
+  check(
+    "snapshot reflects persisted history (refresh works)",
+    snap1.status === 200 &&
+      snap1.json.entries.some((e) => e.author === "user" && e.blocks[0]?.text === "hello e2e") &&
+      snap1.json.entries.some((e) => e.author === "assistant" && e.blocks.some((b) => b.type === "text" && b.text.includes("MOCK-REPLY"))) &&
+      snap1.json.lastSeq === seqs[seqs.length - 1] &&
+      snap1.json.runStatus === "idle",
+    `entries=${snap1.json.entries?.length} lastSeq=${snap1.json.lastSeq}`,
+  );
+
+  // ---------- WS: permission allow + tool card ----------
+  const start2 = ws1.nextSeq();
+  await ws1.request("session.command", { sessionId, command: { type: "prompt", text: "CALL_BASH please" } });
+  const permReq = await ws1.waitEvent((e) => e.type === "permission.requested", { from: start2 });
+  check("bash tool triggers permission.requested with summary", permReq.payload.tool === "bash" && String(permReq.payload.summary).includes("printf mock-bash-ok"), JSON.stringify(permReq.payload));
+  const snapPending = await http(baseUrl, `/api/sessions/${sessionId}`);
+  check("snapshot while waiting reports awaiting_permission + pendingPermissions", snapPending.json.runStatus === "awaiting_permission" && snapPending.json.pendingPermissions?.length === 1, JSON.stringify({ runStatus: snapPending.json.runStatus, pending: snapPending.json.pendingPermissions?.length }));
+  const busy = await ws1.request("session.command", { sessionId, command: { type: "prompt", text: "another" } });
+  check("prompt while busy is rejected with BUSY", busy.ok === false && busy.error?.code === "BUSY", JSON.stringify(busy.error));
+
+  const start3 = ws1.nextSeq();
+  const allowRes = await ws1.request("session.command", { sessionId, command: { type: "permission.respond", requestId: permReq.payload.requestId, decision: "allow" } });
+  check("permission.respond allow acked", allowRes.ok === true);
+  const toolStart = await ws1.waitEvent((e) => e.type === "tool.started", { from: start2 });
+  check("tool.started fires before the tool_call gate asks for permission", toolStart.seq < permReq.seq, `tool.started=${toolStart.seq} permission.requested=${permReq.seq}`);
+  const toolDone = await ws1.waitEvent((e) => e.type === "tool.completed", { from: start3 });
+  check(
+    "allowed bash executes and reports tool.started/tool.completed",
+    toolStart.payload.tool === "bash" && toolDone.payload.isError === false && toolDone.payload.content.includes("mock-bash-ok") && toolDone.payload.content.includes(workspace),
+    JSON.stringify({ tool: toolDone.payload.tool, content: toolDone.payload.content?.slice(0, 160), isError: toolDone.payload.isError }),
+  );
+  const runDone2 = await ws1.waitEvent((e) => e.type === "run.completed", { from: start3 });
+  const finalMsg2 = ws1.events.filter((e) => e.type === "message.completed").pop();
+  const text2 = finalMsg2?.payload.blocks?.filter((b) => b.type === "text").map((b) => b.text).join("");
+  check("model sees tool output and run completes", runDone2.payload.stopReason === "completed" && text2?.includes("mock-bash-ok"), text2);
+  check("bash side effect happened in workspace cwd", await exists(path.join(workspace, "bash-ran.txt")));
+  check("permission.resolved(allow) emitted", ws1.events.some((e) => e.type === "permission.resolved" && e.payload.decision === "allow"));
+
+  // ---------- WS: permission deny ----------
+  const start4 = ws1.nextSeq();
+  await ws1.request("session.command", { sessionId, command: { type: "prompt", text: "CALL_BASH_DENY now" } });
+  const permReq2 = await ws1.waitEvent((e) => e.type === "permission.requested", { from: start4 });
+  await ws1.request("session.command", { sessionId, command: { type: "permission.respond", requestId: permReq2.payload.requestId, decision: "deny" } });
+  await ws1.waitEvent((e) => e.type === "run.completed", { from: start4 });
+  const deniedTool = ws1.events.slice(start4).find((e) => e.type === "tool.completed");
+  check(
+    "denied tool is blocked, no side effect, reason fed back to model",
+    deniedTool?.payload.isError === true &&
+      /permission denied/i.test(deniedTool.payload.content) &&
+      !(await exists(path.join(workspace, "bash-denied-ran.txt"))) &&
+      !ws1.events.slice(start4).some((e) => e.type === "message.delta" && false),
+    JSON.stringify(deniedTool?.payload),
+  );
+  const finalMsg3 = ws1.events.filter((e) => e.type === "message.completed").pop();
+  const text3 = finalMsg3?.payload.blocks?.filter((b) => b.type === "text").map((b) => b.text).join("");
+  check("model receives denial and answers", text3?.includes("Permission denied"), text3);
+
+  // ---------- WS: abort a running tool ----------
+  const start5 = ws1.nextSeq();
+  await ws1.request("session.command", { sessionId, command: { type: "prompt", text: "CALL_BASH_SLOW" } });
+  const permReq3 = await ws1.waitEvent((e) => e.type === "permission.requested", { from: start5 });
+  await ws1.request("session.command", { sessionId, command: { type: "permission.respond", requestId: permReq3.payload.requestId, decision: "allow" } });
+  const slowStart = await ws1.waitEvent((e) => e.type === "tool.started", { from: start5 });
+  check("slow bash started", slowStart.payload.tool === "bash" && String(slowStart.payload.args?.command).includes("sleep 8"));
+  const abortStart = Date.now();
+  const abortRes = await ws1.request("session.command", { sessionId, command: { type: "abort" } });
+  const aborted = await ws1.waitEvent((e) => e.type === "run.completed", { from: start5, timeout: 8000 });
+  check("abort stops the run quickly", abortRes.ok === true && aborted.payload.stopReason === "aborted" && Date.now() - abortStart < 5000, `stopReason=${aborted.payload.stopReason} elapsed=${Date.now() - abortStart}ms`);
+
+  // after abort, session is usable again
+  const start6 = ws1.nextSeq();
+  await ws1.request("session.command", { sessionId, command: { type: "prompt", text: "after abort hello" } });
+  const done6 = await ws1.waitEvent((e) => e.type === "run.completed", { from: start6 });
+  check("session works after abort", done6.payload.stopReason === "completed" && ws1.events.slice(start6).some((e) => e.type === "message.completed" && e.payload.blocks.some((b) => b.type === "text" && b.text.includes("after abort hello"))));
+
+  // ---------- refresh / new client replay ----------
+  const snap2 = await http(baseUrl, `/api/sessions/${sessionId}`);
+  const texts = snap2.json.entries.filter((e) => e.author === "user").map((e) => e.blocks[0]?.text);
+  check(
+    "history after refresh contains all turns including tool entries",
+    ["hello e2e", "CALL_BASH please", "CALL_BASH_DENY now", "CALL_BASH_SLOW", "after abort hello"].every((t) => texts.includes(t)) &&
+      snap2.json.entries.some((e) => e.author === "assistant" && e.blocks.some((b) => b.type === "tool_call" && b.name === "bash")) &&
+      snap2.json.entries.some((e) => e.author === "tool" && e.blocks[0]?.type === "tool_result"),
+    `entries=${snap2.json.entries.length}`,
+  );
+  ws1.close();
+
+  // new WS client (simulates page refresh) resuming at lastSeq
+  const ws2 = await openWs(wsUrl);
+  const sub2 = await ws2.request("session.subscribe", { sessionId, afterSeq: snap2.json.lastSeq });
+  check("second client subscribes at snapshot lastSeq", sub2.ok === true && sub2.result?.needSnapshot === false && sub2.result?.replayed === 0);
+  const start7 = ws2.nextSeq();
+  await ws2.request("session.command", { sessionId, command: { type: "prompt", text: "second client hello" } });
+  await ws2.waitEvent((e) => e.type === "run.completed", { from: start7 });
+  check("live events after refresh continue",
+    ws2.events.some((e) => e.type === "user.message" && e.payload.text === "second client hello") &&
+      ws2.events.every((e) => e.seq > snap2.json.lastSeq),
+    `first seq=${ws2.events[0]?.seq} lastSeq=${snap2.json.lastSeq}`,
+  );
+  // replay afterSeq: subscribe with older afterSeq while still connected -> needSnapshot false + replayed > 0
+  const replay = await ws2.request("session.subscribe", { sessionId, afterSeq: snap2.json.lastSeq });
+  check("subscribe replays missed events from ring buffer", replay.ok === true && replay.result?.needSnapshot === false && replay.result?.replayed > 0, JSON.stringify(replay.result));
+
+  // session list + sidecar
+  const list = await http(baseUrl, "/api/sessions");
+  const item = list.json.find((s) => s.id === sessionId);
+  check("GET /api/sessions lists session with derived title", list.status === 200 && item && item.title === "hello e2e", JSON.stringify(item));
+  const sidecar = await readFile(path.join(agentHome, "sidecar", `${sessionId}.jsonl`), "utf8").catch(() => "");
+  const sidecarKinds = new Set(sidecar.trim().split("\n").map((l) => JSON.parse(l).kind));
+  check("sidecar jsonl records runtime telemetry", sidecarKinds.has("tool.completed") && sidecarKinds.has("permission.requested") && sidecarKinds.has("run.completed"), [...sidecarKinds].join(","));
+
+  // ======================================================================
+  // M2 checks
+  // ======================================================================
+  const cmds = await http(baseUrl, "/api/commands");
+  check(
+    "GET /api/commands lists built-in slash commands",
+    cmds.status === 200 &&
+      ["compact", "rename", "model"].every((n) => cmds.json.some((c) => c.name === n && typeof c.description === "string")) &&
+      cmds.json.some((c) => c.name === "rename" && typeof c.argumentHint === "string"),
+    JSON.stringify(cmds.json),
+  );
+
+  // --- context usage ---
+  const usageEv = [...ws2.events].reverse().find((e) => e.type === "usage.updated");
+  check(
+    "usage.updated carries context usage (tokens/window/percent)",
+    Boolean(usageEv) &&
+      usageEv.payload.contextWindow === 128000 &&
+      typeof usageEv.payload.contextPercent === "number" &&
+      typeof usageEv.payload.contextTokens === "number" &&
+      typeof usageEv.payload.totalTokens === "number",
+    JSON.stringify(usageEv?.payload),
+  );
+  const snapUsage = await http(baseUrl, `/api/sessions/${sessionId}`);
+  check(
+    "snapshot includes usage with context window",
+    snapUsage.json.usage?.contextWindow === 128000 && typeof snapUsage.json.usage?.contextPercent === "number",
+    JSON.stringify(snapUsage.json.usage),
+  );
+
+  // --- model switching ---
+  const reqBeforeModel = llm.requests.length;
+  const startModel = ws2.nextSeq();
+  const setModelRes = await ws2.request("session.command", {
+    sessionId,
+    command: { type: "setModel", provider: "mockllm", modelId: "mock-2" },
+  });
+  const modelEv = await ws2.waitEvent((e) => e.type === "session.updated" && e.payload.model === "mockllm/mock-2", {
+    from: startModel,
+  });
+  check("setModel acked and emits session.updated(model)", setModelRes.ok === true && Boolean(modelEv), JSON.stringify(setModelRes.error ?? modelEv?.payload));
+  const snapModel = await http(baseUrl, `/api/sessions/${sessionId}`);
+  check("snapshot reflects switched model", snapModel.json.info.model === "mockllm/mock-2", snapModel.json.info.model);
+  const startModelRun = ws2.nextSeq();
+  await ws2.request("session.command", { sessionId, command: { type: "prompt", text: "after model switch" } });
+  await ws2.waitEvent((e) => e.type === "run.completed", { from: startModelRun });
+  const lastReq = llm.requests[llm.requests.length - 1];
+  check("next prompt is sent with the switched model", llm.requests.length > reqBeforeModel && lastReq?.model === "mock-2", lastReq?.model);
+  const badSetModel = await ws2.request("session.command", {
+    sessionId,
+    command: { type: "setModel", provider: "mockllm", modelId: "nope" },
+  });
+  check("setModel rejects unknown model with MODEL_NOT_FOUND", badSetModel.ok === false && badSetModel.error?.code === "MODEL_NOT_FOUND", JSON.stringify(badSetModel.error));
+  const slashModel = await ws2.request("session.command", {
+    sessionId,
+    command: { type: "slash", name: "model", args: "mockllm/mock-1" },
+  });
+  const snapModel2 = await http(baseUrl, `/api/sessions/${sessionId}`);
+  check("slash /model switches back to mock-1", slashModel.ok === true && snapModel2.json.info.model === "mockllm/mock-1", snapModel2.json.info.model);
+
+  // --- slash /rename + REST PATCH ---
+  const startRename = ws2.nextSeq();
+  const slashRename = await ws2.request("session.command", {
+    sessionId,
+    command: { type: "slash", name: "rename", args: "Slash Title" },
+  });
+  await ws2.waitEvent((e) => e.type === "session.updated" && e.payload.title === "Slash Title", { from: startRename });
+  const snapRename = await http(baseUrl, `/api/sessions/${sessionId}`);
+  const listRename = await http(baseUrl, "/api/sessions");
+  check(
+    "slash /rename updates title, emits event, persists to list",
+    slashRename.ok === true && snapRename.json.info.title === "Slash Title" && listRename.json.find((s) => s.id === sessionId)?.title === "Slash Title",
+    snapRename.json.info.title,
+  );
+  const unknownSlash = await ws2.request("session.command", { sessionId, command: { type: "slash", name: "nope" } });
+  check("unknown slash command rejected with INVALID_COMMAND", unknownSlash.ok === false && unknownSlash.error?.code === "INVALID_COMMAND", JSON.stringify(unknownSlash.error));
+
+  const patchRes = await http(baseUrl, `/api/sessions/${sessionId}`, { method: "PATCH", body: { title: "Renamed Via REST" } });
+  check("PATCH /api/sessions/:id renames and returns SessionInfo", patchRes.status === 200 && patchRes.json?.id === sessionId && patchRes.json?.title === "Renamed Via REST", patchRes.text);
+  const snapPatch = await http(baseUrl, `/api/sessions/${sessionId}`);
+  check("renamed title visible in snapshot", snapPatch.json.info.title === "Renamed Via REST", snapPatch.json.info.title);
+  const patchBad = await http(baseUrl, `/api/sessions/${sessionId}`, { method: "PATCH", body: { title: "  " } });
+  check("PATCH rejects invalid title", patchBad.status === 400 && patchBad.json?.code === "INVALID_COMMAND", patchBad.text);
+  const patchMissing = await http(baseUrl, "/api/sessions/s_missing", { method: "PATCH", body: { title: "x" } });
+  check("PATCH unknown session is 404 SESSION_NOT_FOUND", patchMissing.status === 404 && patchMissing.json?.code === "SESSION_NOT_FOUND", patchMissing.text);
+
+  // --- allow_session ---
+  const startAllowSession = ws2.nextSeq();
+  await ws2.request("session.command", { sessionId, command: { type: "prompt", text: "CALL_BASH allow-session" } });
+  const permAS = await ws2.waitEvent((e) => e.type === "permission.requested", { from: startAllowSession });
+  const asRes = await ws2.request("session.command", {
+    sessionId,
+    command: { type: "permission.respond", requestId: permAS.payload.requestId, decision: "allow_session" },
+  });
+  await ws2.waitEvent((e) => e.type === "run.completed", { from: startAllowSession });
+  const sliceAS = ws2.events.slice(startAllowSession);
+  const resolvedAS = sliceAS.find((e) => e.type === "permission.resolved");
+  check(
+    "allow_session allows the tool and emits permission.resolved(allow_session)",
+    asRes.ok === true && resolvedAS?.payload.decision === "allow_session" && sliceAS.some((e) => e.type === "tool.completed" && e.payload.isError === false),
+    JSON.stringify(resolvedAS?.payload),
+  );
+  const startSecondBash = ws2.nextSeq();
+  await ws2.request("session.command", { sessionId, command: { type: "prompt", text: "CALL_BASH second time" } });
+  await ws2.waitEvent((e) => e.type === "run.completed", { from: startSecondBash });
+  const sliceSecond = ws2.events.slice(startSecondBash);
+  check(
+    "allow_session suppresses prompts for the same tool in the same session",
+    !sliceSecond.some((e) => e.type === "permission.requested") && sliceSecond.some((e) => e.type === "tool.completed" && e.payload.isError === false),
+    sliceSecond.map((e) => e.type).join(","),
+  );
+  const startWrite = ws2.nextSeq();
+  await ws2.request("session.command", { sessionId, command: { type: "prompt", text: "CALL_WRITE allow-session-scope" } });
+  const permWrite = await ws2.waitEvent((e) => e.type === "permission.requested", { from: startWrite });
+  await ws2.request("session.command", {
+    sessionId,
+    command: { type: "permission.respond", requestId: permWrite.payload.requestId, decision: "deny" },
+  });
+  await ws2.waitEvent((e) => e.type === "run.completed", { from: startWrite });
+  check("allow_session is scoped to one tool (write still asks)", permWrite.payload.tool === "write", permWrite.payload.tool);
+
+  // --- cross-session isolation + slash /compact on a fresh session ---
+  const created2 = await http(baseUrl, "/api/sessions", { method: "POST", body: {} });
+  const session2 = created2.json.id;
+  const ws3 = await openWs(wsUrl);
+  await ws3.request("session.subscribe", { sessionId: session2, afterSeq: 0 });
+  const startCross = ws3.nextSeq();
+  await ws3.request("session.command", { sessionId: session2, command: { type: "prompt", text: "CALL_BASH other session" } });
+  const permCross = await ws3.waitEvent((e) => e.type === "permission.requested", { from: startCross });
+  check("allow_session does not leak to another session", permCross.payload.tool === "bash", permCross.payload.tool);
+  await ws3.request("session.command", {
+    sessionId: session2,
+    command: { type: "permission.respond", requestId: permCross.payload.requestId, decision: "deny" },
+  });
+  await ws3.waitEvent((e) => e.type === "run.completed", { from: startCross });
+
+  const startSlashCompact = ws3.nextSeq();
+  const slashCompact = await ws3.request("session.command", { sessionId: session2, command: { type: "slash", name: "compact" } });
+  const evsSC = ws3.events.slice(startSlashCompact);
+  const compStartSC = evsSC.find((e) => e.type === "compaction.started");
+  const compDoneSC = evsSC.find((e) => e.type === "compaction.completed");
+  check(
+    "slash /compact emits compaction events and returns summary",
+    slashCompact.ok === true &&
+      compStartSC?.payload.reason === "manual" &&
+      compDoneSC?.payload.aborted === false &&
+      typeof compDoneSC?.payload.summary === "string" &&
+      compDoneSC.payload.summary.includes("MOCK-SUMMARY"),
+    JSON.stringify({ ack: slashCompact.ok, error: slashCompact.error, payload: compDoneSC?.payload }),
+  );
+  const snapSC = await http(baseUrl, `/api/sessions/${session2}`);
+  check(
+    "compaction persists a summary entry in the transcript",
+    snapSC.json.entries.some((e) => e.author === "summary" && e.blocks.some((b) => b.type === "summary" && b.summary.includes("MOCK-SUMMARY"))),
+    `entries=${snapSC.json.entries.length}`,
+  );
+  const startCompactAgain = ws3.nextSeq();
+  const compAgain = await ws3.request("session.command", { sessionId: session2, command: { type: "compact" } });
+  const compAgainEvs = ws3.events.slice(startCompactAgain);
+  check(
+    "compacting an already compacted session fails cleanly",
+    compAgain.ok === false &&
+      compAgain.error?.code === "KERNEL_ERROR" &&
+      compAgainEvs.some((e) => e.type === "compaction.completed" && typeof e.payload.errorMessage === "string"),
+    JSON.stringify(compAgain.error),
+  );
+
+  // --- manual compact with instructions on the main session ---
+  const startCompact = ws2.nextSeq();
+  const compactRes = await ws2.request("session.command", {
+    sessionId,
+    command: { type: "compact", instructions: "keep decisions please" },
+  });
+  const compEvs = ws2.events.slice(startCompact);
+  const compDone = compEvs.find((e) => e.type === "compaction.completed");
+  check(
+    "compact command emits events, persists summary, and reports tokens",
+    compactRes.ok === true &&
+      typeof compactRes.result?.summary === "string" &&
+      compEvs.some((e) => e.type === "compaction.started" && e.payload.reason === "manual") &&
+      compDone?.payload.aborted === false &&
+      compDone.payload.tokensBefore > 0 &&
+      typeof compDone.payload.tokensAfter === "number",
+    JSON.stringify(compactRes.result ?? compactRes.error).slice(0, 200),
+  );
+  const compactReq = llm.requests[llm.requests.length - 1];
+  check("compact forwards custom instructions to the summarizer", JSON.stringify(compactReq ?? {}).includes("keep decisions please"));
+  const snapAfterCompact = await http(baseUrl, `/api/sessions/${sessionId}`);
+  check(
+    "snapshot after compact includes summary entry and usage",
+    snapAfterCompact.json.entries.some((e) => e.author === "summary") && snapAfterCompact.json.usage !== null,
+    `entries=${snapAfterCompact.json.entries.length} usage=${JSON.stringify(snapAfterCompact.json.usage)}`,
+  );
+  const startAfterCompact = ws2.nextSeq();
+  await ws2.request("session.command", { sessionId, command: { type: "prompt", text: "after compact hello" } });
+  const doneAfterCompact = await ws2.waitEvent((e) => e.type === "run.completed", { from: startAfterCompact });
+  check(
+    "session remains usable after compaction",
+    doneAfterCompact.payload.stopReason === "completed" &&
+      ws2.events
+        .slice(startAfterCompact)
+        .some((e) => e.type === "message.completed" && e.payload.blocks.some((b) => b.type === "text" && b.text.includes("after compact hello"))),
+  );
+  // --- error state + retry ---
+  const startErr = ws2.nextSeq();
+  await ws2.request("session.command", { sessionId, command: { type: "prompt", text: "TRIGGER_ERROR_ONCE please" } });
+  const errDone = await ws2.waitEvent((e) => e.type === "run.completed", { from: startErr, timeout: 10000 });
+  check(
+    "model failure surfaces as run.completed(error)",
+    errDone.payload.stopReason === "error" && typeof errDone.payload.error?.message === "string",
+    JSON.stringify(errDone.payload),
+  );
+  const startRetry = ws2.nextSeq();
+  await ws2.request("session.command", { sessionId, command: { type: "prompt", text: "TRIGGER_ERROR_ONCE please" } });
+  const retryDone = await ws2.waitEvent((e) => e.type === "run.completed", { from: startRetry });
+  check(
+    "resending the failed prompt succeeds on retry",
+    retryDone.payload.stopReason === "completed" &&
+      ws2.events
+        .slice(startRetry)
+        .some((e) => e.type === "message.completed" && e.payload.blocks.some((b) => b.type === "text" && b.text.includes("MOCK-REPLY"))),
+    JSON.stringify(retryDone.payload),
+  );
+
+  const sidecar2 = await readFile(path.join(agentHome, "sidecar", `${sessionId}.jsonl`), "utf8").catch(() => "");
+  const sidecarKinds2 = new Set(sidecar2.trim().split("\n").map((l) => JSON.parse(l).kind));
+  check("sidecar records compaction telemetry", sidecarKinds2.has("compaction.started") && sidecarKinds2.has("compaction.completed"), [...sidecarKinds2].join(","));
+
+  // --- reconnect: replay missed events after a dropped connection ---
+  const created3 = await http(baseUrl, "/api/sessions", { method: "POST", body: {} });
+  const session3 = created3.json.id;
+  const ws4 = await openWs(wsUrl);
+  await ws4.request("session.subscribe", { sessionId: session3, afterSeq: 0 });
+  await ws4.request("session.command", { sessionId: session3, command: { type: "prompt", text: "replay after disconnect" } });
+  await ws4.waitEvent((e) => e.type === "run.started");
+  ws4.close(); // drop the connection mid-run
+  let snap3 = { json: { runStatus: "running", entries: [], lastSeq: 0 } };
+  for (let i = 0; i < 100; i++) {
+    snap3 = await http(baseUrl, `/api/sessions/${session3}`);
+    if (snap3.json?.runStatus === "idle" && snap3.json.entries.some((e) => e.author === "assistant")) break;
+    await sleep(50);
+  }
+  const ws5 = await openWs(wsUrl);
+  const replayAfterDrop = await ws5.request("session.subscribe", { sessionId: session3, afterSeq: 0 });
+  check(
+    "reconnect replays missed events including run.completed (no snapshot needed)",
+    replayAfterDrop.ok === true &&
+      replayAfterDrop.result?.needSnapshot === false &&
+      replayAfterDrop.result?.replayed === snap3.json.lastSeq &&
+      ws5.events.some((e) => e.type === "run.completed") &&
+      ws5.events.some((e) => e.type === "message.completed"),
+    JSON.stringify({ result: replayAfterDrop.result, lastSeq: snap3.json.lastSeq }),
+  );
+  ws5.close();
+
+  // --- small ring buffer forces needSnapshot; snapshot resubscribe works ---
+  const ringHome = path.join(tmpRoot, "ring-home");
+  await mkdir(path.join(ringHome, "agent"), { recursive: true });
+  await writeFile(path.join(ringHome, "agent", "models.json"), modelsJson);
+  await writeFile(path.join(ringHome, "agent", "settings.json"), agentSettingsJson);
+  const ringPort = await freePort();
+  const ringBase = `http://127.0.0.1:${ringPort}`;
+  const ringWs = `ws://127.0.0.1:${ringPort}/ws`;
+  const ringProc = await spawnServer(ringPort, { AGENT_HOME: ringHome, AGENT_RING_SIZE: "5" });
+  await waitForHealth(ringBase);
+  const ringCreated = await http(ringBase, "/api/sessions", { method: "POST", body: {} });
+  const ringSession = ringCreated.json.id;
+  const ringClient = await openWs(ringWs);
+  await ringClient.request("session.subscribe", { sessionId: ringSession, afterSeq: 0 });
+  await ringClient.request("session.command", { sessionId: ringSession, command: { type: "prompt", text: "ring buffer overflow hello" } });
+  await ringClient.waitEvent((e) => e.type === "run.completed");
+  const ringEvents = ringClient.nextSeq();
+  ringClient.close();
+  const ringLate = await openWs(ringWs);
+  const ringNeedSnap = await ringLate.request("session.subscribe", { sessionId: ringSession, afterSeq: 0 });
+  const ringSnap = await http(ringBase, `/api/sessions/${ringSession}`);
+  const ringResub = await ringLate.request("session.subscribe", { sessionId: ringSession, afterSeq: ringSnap.json.lastSeq });
+  const ringAhead = await ringLate.request("session.subscribe", { sessionId: ringSession, afterSeq: 99999 });
+  check(
+    "small ring buffer forces needSnapshot and snapshot resubscribe succeeds",
+    ringEvents > 5 &&
+      ringNeedSnap.ok === true &&
+      ringNeedSnap.result?.needSnapshot === true &&
+      ringResub.ok === true &&
+      ringResub.result?.needSnapshot === false &&
+      ringResub.result?.replayed === 0 &&
+      ringAhead.ok === true &&
+      ringAhead.result?.needSnapshot === true,
+    JSON.stringify({ produced: ringEvents, late: ringNeedSnap.result, resub: ringResub.result, ahead: ringAhead.result }),
+  );
+  ringLate.close();
+  await stopServer(ringProc.proc);
+
+  // --- settings: default model + permissions, live + persisted ---
+  const settings0 = await http(baseUrl, "/api/settings");
+  check(
+    "GET /api/settings returns config with default permission policy",
+    settings0.status === 200 && settings0.json?.permissions?.allow?.includes("read") && settings0.json?.permissions?.allow?.includes("memory_write") && Array.isArray(settings0.json?.permissions?.deny),
+    JSON.stringify(settings0.json?.permissions),
+  );
+  const badSettings = await http(baseUrl, "/api/settings", { method: "PUT", body: { defaultModel: "mockllm/nope" } });
+  check("PUT /api/settings rejects unknown defaultModel", badSettings.status === 400 && badSettings.json?.code === "MODEL_NOT_FOUND", badSettings.text);
+  const putModel = await http(baseUrl, "/api/settings", { method: "PUT", body: { defaultModel: "mockllm/mock-2" } });
+  const createdDefault2 = await http(baseUrl, "/api/sessions", { method: "POST", body: {} });
+  check(
+    "new sessions use the updated default model",
+    putModel.status === 200 && putModel.json?.defaultModel === "mockllm/mock-2" && createdDefault2.json?.model === "mockllm/mock-2",
+    JSON.stringify({ setting: putModel.json?.defaultModel, session: createdDefault2.json?.model }),
+  );
+  const putNull = await http(baseUrl, "/api/settings", { method: "PUT", body: { defaultModel: null } });
+  check("PUT null defaultModel resets to runtime default", putNull.status === 200 && putNull.json?.defaultModel === "mockllm/mock-1", putNull.json?.defaultModel);
+  const putPolicy = await http(baseUrl, "/api/settings", {
+    method: "PUT",
+    body: { permissions: { allow: ["read", "grep", "find", "ls", "write"], deny: ["edit"] } },
+  });
+  const cfgFile = JSON.parse(await readFile(path.join(agentHome, "config.json"), "utf8"));
+  check(
+    "PUT /api/settings persists policy and default model to config.json",
+    putPolicy.status === 200 &&
+      cfgFile.permissions?.allow?.includes("write") &&
+      cfgFile.permissions?.deny?.includes("edit") &&
+      cfgFile.defaultModel === "mockllm/mock-1",
+    JSON.stringify(cfgFile).slice(0, 200),
+  );
+
+  const session4 = createdDefault2.json.id;
+  const ws6 = await openWs(wsUrl);
+  await ws6.request("session.subscribe", { sessionId: session4, afterSeq: 0 });
+  const startAllowPolicy = ws6.nextSeq();
+  await ws6.request("session.command", { sessionId: session4, command: { type: "prompt", text: "CALL_WRITE under allow policy" } });
+  await ws6.waitEvent((e) => e.type === "run.completed", { from: startAllowPolicy });
+  const sliceAllow = ws6.events.slice(startAllowPolicy);
+  check(
+    "policy allow skips permission prompt and runs the tool immediately",
+    !sliceAllow.some((e) => e.type === "permission.requested") &&
+      sliceAllow.some((e) => e.type === "tool.completed" && e.payload.tool === "write" && e.payload.isError === false),
+    sliceAllow.map((e) => e.type).join(","),
+  );
+  await http(baseUrl, "/api/settings", {
+    method: "PUT",
+    body: { permissions: { allow: ["read", "grep", "find", "ls", "write"], deny: ["bash"] } },
+  });
+  const startDenyPolicy = ws6.nextSeq();
+  await ws6.request("session.command", { sessionId: session4, command: { type: "prompt", text: "CALL_BASH under deny policy" } });
+  await ws6.waitEvent((e) => e.type === "run.completed", { from: startDenyPolicy });
+  const sliceDeny = ws6.events.slice(startDenyPolicy);
+  const deniedPolicyTool = sliceDeny.find((e) => e.type === "tool.completed");
+  check(
+    "policy deny blocks the tool without prompting",
+    !sliceDeny.some((e) => e.type === "permission.requested") &&
+      deniedPolicyTool?.payload.isError === true &&
+      /permission denied/i.test(deniedPolicyTool.payload.content),
+    JSON.stringify(deniedPolicyTool?.payload),
+  );
+  const startDenyOverride = ws2.nextSeq();
+  await ws2.request("session.command", { sessionId, command: { type: "prompt", text: "CALL_BASH deny overrides session allow" } });
+  await ws2.waitEvent((e) => e.type === "run.completed", { from: startDenyOverride });
+  const sliceDenyOverride = ws2.events.slice(startDenyOverride);
+  check(
+    "policy deny overrides an existing allow_session grant",
+    !sliceDenyOverride.some((e) => e.type === "permission.requested") &&
+      sliceDenyOverride.some((e) => e.type === "tool.completed" && e.payload.isError === true && /permission denied/i.test(e.payload.content)),
+    sliceDenyOverride.map((e) => e.type).join(","),
+  );
+  const restore = await http(baseUrl, "/api/settings", {
+    method: "PUT",
+    body: { permissions: { allow: ["read", "grep", "find", "ls"], deny: [] } },
+  });
+  check("settings policy can be restored", restore.status === 200 && restore.json?.permissions?.deny?.length === 0);
+  ws6.close();
+
+  // --- archive (DELETE) ---
+  const createdArchive = await http(baseUrl, "/api/sessions", { method: "POST", body: {} });
+  const archiveId = createdArchive.json.id;
+  const ws7 = await openWs(wsUrl);
+  await ws7.request("session.subscribe", { sessionId: archiveId, afterSeq: 0 });
+  await ws7.request("session.command", { sessionId: archiveId, command: { type: "prompt", text: "archive me please" } });
+  await ws7.waitEvent((e) => e.type === "run.completed");
+  const archPatch = await http(baseUrl, `/api/sessions/${archiveId}`, { method: "PATCH", body: { title: "To Archive" } });
+  const archDel = await http(baseUrl, `/api/sessions/${archiveId}`, { method: "DELETE" });
+  const archGet = await http(baseUrl, `/api/sessions/${archiveId}`);
+  const listAfterArchive = await http(baseUrl, "/api/sessions");
+  const archiveDir = path.join(agentHome, "sessions", "archive");
+  const archivedFiles = await readdir(archiveDir).catch(() => []);
+  const archAgain = await http(baseUrl, `/api/sessions/${archiveId}`, { method: "DELETE" });
+  const archSub = await ws7.request("session.subscribe", { sessionId: archiveId, afterSeq: 0 });
+  check(
+    "DELETE /api/sessions/:id archives the session and moves its file",
+    archPatch.status === 200 &&
+      archDel.status === 200 &&
+      archDel.json?.ok === true &&
+      archGet.status === 404 &&
+      archGet.json?.code === "SESSION_NOT_FOUND" &&
+      !listAfterArchive.json.some((s) => s.id === archiveId) &&
+      archivedFiles.length >= 1 &&
+      archAgain.status === 404 &&
+      archSub.ok === false &&
+      archSub.error?.code === "SESSION_NOT_FOUND",
+    JSON.stringify({ del: archDel.status, get: archGet.status, files: archivedFiles.length, sub: archSub.error }),
+  );
+  ws7.close();
+  ws3.close();
+  ws2.close();
+
+  // ======================================================================
+  // M3 checks
+  // ======================================================================
+  async function waitMcpState(base, name, state, timeoutMs = 10000) {
+    const start = Date.now();
+    let last = null;
+    while (Date.now() - start < timeoutMs) {
+      const r = await http(base, "/api/mcp/status");
+      last = r.json;
+      const server = last?.servers?.find((x) => x.name === name);
+      if (server?.state === state) return last;
+      await sleep(100);
+    }
+    return last;
+  }
+
+  const mcpStatus = await waitMcpState(baseUrl, "mock", "connected");
+  const mockMcp = mcpStatus?.servers?.find((s) => s.name === "mock");
+  check(
+    "GET /api/mcp/status reports the configured server connected with tools + permission",
+    mockMcp?.state === "connected" &&
+      mockMcp?.transport === "stdio" &&
+      mockMcp?.source === "global" &&
+      mockMcp?.tools?.some((t) => t.name === "mcp__mock__echo_tool" && t.permission === "ask"),
+    JSON.stringify(mockMcp),
+  );
+
+  const wsM = await openWs(wsUrl);
+  const snapM0 = await http(baseUrl, `/api/sessions/${sessionId}`);
+  await wsM.request("session.subscribe", { sessionId, afterSeq: snapM0.json.lastSeq });
+
+  const startMcp = wsM.nextSeq();
+  await wsM.request("session.command", { sessionId, command: { type: "prompt", text: "CALL_MCP please" } });
+  const permMcp = await wsM.waitEvent((e) => e.type === "permission.requested", { from: startMcp });
+  check(
+    "MCP tool call goes through the permission gate as mcp__<server>__<tool>",
+    permMcp.payload.tool === "mcp__mock__echo_tool" && String(permMcp.payload.summary).includes("mcp__mock__echo_tool"),
+    JSON.stringify(permMcp.payload),
+  );
+  await wsM.request("session.command", {
+    sessionId,
+    command: { type: "permission.respond", requestId: permMcp.payload.requestId, decision: "allow" },
+  });
+  await wsM.waitEvent((e) => e.type === "run.completed", { from: startMcp });
+  const sliceMcp = wsM.events.slice(startMcp);
+  const mcpToolDone = sliceMcp.find((e) => e.type === "tool.completed" && e.payload.tool === "mcp__mock__echo_tool");
+  check(
+    "allowed MCP tool executes and returns the server result",
+    mcpToolDone?.payload.isError === false && mcpToolDone.payload.content.includes("echo:hi-mcp"),
+    JSON.stringify(mcpToolDone?.payload),
+  );
+
+  const mcpOff = await http(baseUrl, "/api/mcp/servers/mock", { method: "PATCH", body: { enabled: false } });
+  const mcpOffServer = mcpOff.json?.servers?.find((s) => s.name === "mock");
+  const mcpCfgAfterOff = JSON.parse(await readFile(path.join(agentHome, "agent", "mcp.json"), "utf8"));
+  check(
+    "PATCH /api/mcp/servers/:name disables the server and persists enabled:false",
+    mcpOff.status === 200 && mcpOffServer?.state === "disabled" && mcpOffServer?.enabled === false && mcpCfgAfterOff.mcpServers?.mock?.enabled === false,
+    JSON.stringify(mcpOffServer),
+  );
+  await http(baseUrl, "/api/settings", {
+    method: "PUT",
+    body: { permissions: { allow: ["read", "grep", "find", "ls", "mcp__mock__*"], deny: [] } },
+  });
+  const startMcpOff = wsM.nextSeq();
+  await wsM.request("session.command", { sessionId, command: { type: "prompt", text: "CALL_MCP while disabled" } });
+  await wsM.waitEvent((e) => e.type === "run.completed", { from: startMcpOff });
+  const sliceMcpOff = wsM.events.slice(startMcpOff);
+  const mcpOffDone = sliceMcpOff.find((e) => e.type === "tool.completed" && e.payload.tool === "mcp__mock__echo_tool");
+  check(
+    "disabled MCP server yields a tool error (mcp__ wildcard allow skips the prompt)",
+    !sliceMcpOff.some((e) => e.type === "permission.requested") &&
+      mcpOffDone?.payload.isError === true &&
+      /未连接|disabled/.test(mcpOffDone.payload.content),
+    JSON.stringify(mcpOffDone?.payload),
+  );
+  const mcpOn = await http(baseUrl, "/api/mcp/servers/mock", { method: "PATCH", body: { enabled: true } });
+  const mcpOnServer = mcpOn.json?.servers?.find((s) => s.name === "mock");
+  check(
+    "re-enabling the MCP server reconnects and lists tools again",
+    mcpOn.status === 200 && mcpOnServer?.state === "connected" && mcpOnServer?.enabled === true && mcpOnServer?.tools?.some((t) => t.name === "mcp__mock__echo_tool"),
+    JSON.stringify(mcpOnServer),
+  );
+  const mcpReconnect = await http(baseUrl, "/api/mcp/servers/mock/reconnect", { method: "POST" });
+  check(
+    "POST /api/mcp/servers/:name/reconnect returns connected status",
+    mcpReconnect.status === 200 && mcpReconnect.json?.servers?.find((s) => s.name === "mock")?.state === "connected",
+    JSON.stringify(mcpReconnect.json?.servers?.find((s) => s.name === "mock")?.state),
+  );
+  const mcpMissing = await http(baseUrl, "/api/mcp/servers/nope/reconnect", { method: "POST" });
+  const mcpMissingPatch = await http(baseUrl, "/api/mcp/servers/nope", { method: "PATCH", body: { enabled: false } });
+  check(
+    "unknown MCP server returns 404 NOT_FOUND",
+    mcpMissing.status === 404 && mcpMissing.json?.code === "NOT_FOUND" && mcpMissingPatch.status === 404 && mcpMissingPatch.json?.code === "NOT_FOUND",
+    `${mcpMissing.status}/${mcpMissingPatch.status}`,
+  );
+  await http(baseUrl, "/api/settings", { method: "PUT", body: { permissions: { allow: ["read", "grep", "find", "ls", "memory_read", "memory_search", "memory_write"], deny: [] } } });
+
+  // --- skills ---
+  const skillsRes = await http(baseUrl, "/api/skills");
+  const skillItem = skillsRes.json?.find((s) => s.name === "e2e-skill");
+  check(
+    "GET /api/skills lists the workspace skill as project source + enabled",
+    skillsRes.status === 200 && skillItem?.source === "project" && skillItem?.enabled === true && typeof skillItem?.filePath === "string",
+    JSON.stringify(skillItem),
+  );
+  const skillDetail = await http(baseUrl, "/api/skills/e2e-skill");
+  check(
+    "GET /api/skills/:name returns SKILL.md content",
+    skillDetail.status === 200 && skillDetail.json?.content?.includes("E2E_SKILL_BODY"),
+    (skillDetail.json?.content ?? "").slice(0, 80),
+  );
+  const cmdsSkill = await http(baseUrl, "/api/commands");
+  check(
+    "skills appear in /api/commands as skill:<name>",
+    cmdsSkill.json?.some((c) => c.name === "skill:e2e-skill" && typeof c.description === "string"),
+    JSON.stringify(cmdsSkill.json?.map((c) => c.name)),
+  );
+  const startSkill = wsM.nextSeq();
+  const skillSlash = await wsM.request("session.command", {
+    sessionId,
+    command: { type: "slash", name: "skill:e2e-skill", args: "please summarize" },
+  });
+  await wsM.waitEvent((e) => e.type === "run.completed", { from: startSkill });
+  const skillReqUser = JSON.stringify(llm.requests.at(-1)?.messages?.filter((m) => m.role === "user").at(-1)?.content ?? "");
+  check(
+    "slash /skill:<name> expands SKILL.md into the prompt",
+    skillSlash.ok === true && skillReqUser.includes("E2E_SKILL_BODY") && skillReqUser.includes("please summarize"),
+    `ack=${skillSlash.ok} hasBody=${skillReqUser.includes("E2E_SKILL_BODY")}`,
+  );
+  const snapSkill = await http(baseUrl, `/api/sessions/${sessionId}`);
+  check(
+    "transcript normalizes the expanded skill block back to /skill:<name>",
+    snapSkill.json.entries.some((e) => e.author === "user" && e.blocks.some((b) => b.type === "text" && b.text === "/skill:e2e-skill please summarize")),
+    JSON.stringify(snapSkill.json.entries.filter((e) => e.author === "user").slice(-2).map((e) => e.blocks[0]?.text)),
+  );
+  const skillOff = await http(baseUrl, "/api/skills/e2e-skill", { method: "PATCH", body: { enabled: false } });
+  const cfgAfterSkill = JSON.parse(await readFile(path.join(agentHome, "config.json"), "utf8"));
+  const cmdsAfterSkillOff = await http(baseUrl, "/api/commands");
+  const skillSlashOff = await wsM.request("session.command", { sessionId, command: { type: "slash", name: "skill:e2e-skill" } });
+  check(
+    "disabling a skill persists disabledSkills, hides the command, and rejects slash",
+    skillOff.status === 200 &&
+      skillOff.json?.enabled === false &&
+      cfgAfterSkill.disabledSkills?.includes("e2e-skill") &&
+      !cmdsAfterSkillOff.json?.some((c) => c.name === "skill:e2e-skill") &&
+      skillSlashOff.ok === false &&
+      skillSlashOff.error?.code === "INVALID_COMMAND",
+    JSON.stringify({ disabled: cfgAfterSkill.disabledSkills, err: skillSlashOff.error }),
+  );
+  const startSkillOff = wsM.nextSeq();
+  await wsM.request("session.command", { sessionId, command: { type: "prompt", text: "/skill:e2e-skill raw prompt" } });
+  await wsM.waitEvent((e) => e.type === "run.completed", { from: startSkillOff });
+  const offReqUser = JSON.stringify(llm.requests.at(-1)?.messages?.filter((m) => m.role === "user").at(-1)?.content ?? "");
+  check(
+    "disabled skill is no longer expanded in prompts (live session reloaded)",
+    offReqUser.includes("/skill:e2e-skill raw prompt") && !offReqUser.includes("E2E_SKILL_BODY"),
+    offReqUser.slice(0, 120),
+  );
+  const skillOn = await http(baseUrl, "/api/skills/e2e-skill", { method: "PATCH", body: { enabled: true } });
+  check("re-enabling a skill removes it from disabledSkills", skillOn.status === 200 && skillOn.json?.enabled === true);
+  const startWriteAfterReload = wsM.nextSeq();
+  await wsM.request("session.command", { sessionId, command: { type: "prompt", text: "CALL_WRITE after skill reload" } });
+  const permAfterReload = await wsM.waitEvent((e) => e.type === "permission.requested", { from: startWriteAfterReload });
+  await wsM.request("session.command", {
+    sessionId,
+    command: { type: "permission.respond", requestId: permAfterReload.payload.requestId, decision: "deny" },
+  });
+  await wsM.waitEvent((e) => e.type === "run.completed", { from: startWriteAfterReload });
+  const sliceAfterReload = wsM.events.slice(startWriteAfterReload);
+  check(
+    "live session still enforces permissions after the skill reload",
+    permAfterReload.payload.tool === "write" &&
+      sliceAfterReload.some((e) => e.type === "tool.completed" && e.payload.tool === "write" && e.payload.isError === true),
+    sliceAfterReload.map((e) => e.type).join(","),
+  );
+  const missingSkill = await http(baseUrl, "/api/skills/nope");
+  check("unknown skill returns 404 NOT_FOUND", missingSkill.status === 404 && missingSkill.json?.code === "NOT_FOUND", missingSkill.text);
+
+  // --- fork ---
+  const snapForkSrc = await http(baseUrl, `/api/sessions/${sessionId}`);
+  const srcEntries = snapForkSrc.json.entries;
+  const toolCallIdx = srcEntries.findIndex((e) => e.author === "assistant" && e.blocks.some((b) => b.type === "tool_call"));
+  const targetEntry = srcEntries[toolCallIdx];
+  let trailingTool = 0;
+  for (let i = toolCallIdx + 1; i < srcEntries.length && srcEntries[i].author === "tool"; i++) trailingTool++;
+  const forkRes = await http(baseUrl, `/api/sessions/${sessionId}/fork`, { method: "POST", body: { entryId: targetEntry.id } });
+  check(
+    "POST /api/sessions/:id/fork returns a new SessionInfo",
+    forkRes.status === 200 && typeof forkRes.json?.id === "string" && forkRes.json.id !== sessionId,
+    forkRes.text.slice(0, 160),
+  );
+  const forkSessionId = forkRes.json.id;
+  const forkSnap = await http(baseUrl, `/api/sessions/${forkSessionId}`);
+  const forkEntries = forkSnap.json.entries ?? [];
+  const expectedLen = toolCallIdx + 1 + trailingTool;
+  check(
+    "forked session holds the branch prefix through the target entry plus its tool results",
+    forkSnap.status === 200 && forkEntries.length === expectedLen && forkEntries.every((e, i) => e.id === srcEntries[i].id),
+    `fork=${forkEntries.length} expected=${expectedLen} trailingTool=${trailingTool}`,
+  );
+  const listAfterFork = await http(baseUrl, "/api/sessions");
+  check("forked session appears in GET /api/sessions", listAfterFork.json.some((s) => s.id === forkSessionId));
+  const wsF = await openWs(wsUrl);
+  await wsF.request("session.subscribe", { sessionId: forkSessionId, afterSeq: 0 });
+  const startForkChat = wsF.nextSeq();
+  await wsF.request("session.command", { sessionId: forkSessionId, command: { type: "prompt", text: "forked hello" } });
+  await wsF.waitEvent((e) => e.type === "run.completed", { from: startForkChat });
+  check(
+    "forked session can continue chatting",
+    wsF.events
+      .slice(startForkChat)
+      .some((e) => e.type === "message.completed" && e.payload.blocks.some((b) => b.type === "text" && b.text.includes("forked hello"))),
+  );
+  wsF.close();
+  const snapSrcAfter = await http(baseUrl, `/api/sessions/${sessionId}`);
+  check(
+    "source session is unchanged by forking",
+    snapSrcAfter.json.entries.length === srcEntries.length,
+    `${snapSrcAfter.json.entries.length} vs ${srcEntries.length}`,
+  );
+  const forkBad = await http(baseUrl, `/api/sessions/${sessionId}/fork`, { method: "POST", body: { entryId: "no_such_entry" } });
+  check("forking at an unknown entryId is rejected", forkBad.status === 400 && forkBad.json?.code === "INVALID_COMMAND", forkBad.text);
+  const forkMissing = await http(baseUrl, "/api/sessions/s_missing/fork", { method: "POST", body: { entryId: "x" } });
+  check("forking an unknown session is 404 SESSION_NOT_FOUND", forkMissing.status === 404 && forkMissing.json?.code === "SESSION_NOT_FOUND", forkMissing.text);
+
+  // --- export ---
+  const expJsonl = await http(baseUrl, `/api/sessions/${sessionId}/export?format=jsonl`);
+  const expLines = expJsonl.text
+    .trim()
+    .split("\n")
+    .map((l) => {
+      try {
+        return JSON.parse(l);
+      } catch {
+        return null;
+      }
+    });
+  check(
+    "GET /api/sessions/:id/export?format=jsonl returns the raw JSONL transcript as an attachment",
+    expJsonl.status === 200 &&
+      /ndjson/.test(expJsonl.headers.get("content-type") ?? "") &&
+      /attachment/.test(expJsonl.headers.get("content-disposition") ?? "") &&
+      expLines[0]?.type === "session" &&
+      expLines.some((l) => l?.type === "message"),
+    `lines=${expLines.length} ct=${expJsonl.headers.get("content-type")}`,
+  );
+  const expMd = await http(baseUrl, `/api/sessions/${sessionId}/export?format=md`);
+  check(
+    "GET /api/sessions/:id/export?format=md renders a Markdown transcript",
+    expMd.status === 200 &&
+      /text\/markdown/.test(expMd.headers.get("content-type") ?? "") &&
+      expMd.text.startsWith("# Renamed Via REST") &&
+      expMd.text.includes("hello e2e") &&
+      expMd.text.includes("工具调用") &&
+      expMd.text.includes("MOCK-REPLY") &&
+      expMd.text.includes("上下文压缩摘要"),
+    expMd.text.slice(0, 80),
+  );
+  const expBad = await http(baseUrl, `/api/sessions/${sessionId}/export?format=pdf`);
+  check("export rejects an unsupported format", expBad.status === 400 && expBad.json?.code === "INVALID_COMMAND", expBad.text);
+  const expMissing = await http(baseUrl, "/api/sessions/s_missing/export?format=md");
+  check("exporting an unknown session is 404 SESSION_NOT_FOUND", expMissing.status === 404 && expMissing.json?.code === "SESSION_NOT_FOUND", expMissing.text);
+
+  // ======================================================================
+  // M4 checks: memory v1
+  // ======================================================================
+  const waitFor = async (fn, timeoutMs = 5000) => {
+    const start = Date.now();
+    let last;
+    while (Date.now() - start < timeoutMs) {
+      last = await fn();
+      if (last) return last;
+      await sleep(100);
+    }
+    return last;
+  };
+  const messageText = (m) => {
+    if (!m) return "";
+    if (typeof m.content === "string") return m.content;
+    if (Array.isArray(m.content)) {
+      return m.content.map((p) => (p && typeof p === "object" && typeof p.text === "string" ? p.text : "")).join("\n");
+    }
+    return "";
+  };
+  async function promptOn(ws, sid, text) {
+    const from = ws.nextSeq();
+    await ws.request("session.command", { sessionId: sid, command: { type: "prompt", text } });
+    await ws.waitEvent((e) => e.type === "run.completed", { from });
+    return ws.events.slice(from);
+  }
+
+  // --- session-end reflection: explicit "记住 X" ---
+  const startReflect = wsM.nextSeq();
+  await wsM.request("session.command", { sessionId, command: { type: "prompt", text: "请记住：项目代号是凤凰" } });
+  await wsM.waitEvent((e) => e.type === "run.completed", { from: startReflect });
+  const reflectedList = await waitFor(async () => {
+    const r = await http(baseUrl, `/api/memory?q=${encodeURIComponent("凤凰")}`);
+    return r.json?.find((m) => m.content === "项目代号是凤凰" && m.source === "reflection") ? r.json : null;
+  });
+  const phoenixMem = reflectedList?.find((m) => m.content === "项目代号是凤凰");
+  check(
+    "reflection: a completed run with “请记住：…” persists a memory (source=reflection, tag=reflection)",
+    Boolean(phoenixMem) && phoenixMem.source === "reflection" && phoenixMem.tags.includes("reflection") && /^mem_/.test(phoenixMem.id) && phoenixMem.title === "项目代号是凤凰",
+    JSON.stringify(phoenixMem),
+  );
+  const reflectEvt = await wsM
+    .waitEvent((e) => e.type === "memory.written" && e.payload.source === "reflection", { from: startReflect, timeout: 4000 })
+    .catch(() => null);
+  check(
+    "memory.written event is emitted on the session stream for reflection writes",
+    reflectEvt?.payload?.id === phoenixMem?.id && reflectEvt?.payload?.title === phoenixMem?.title && Array.isArray(reflectEvt?.payload?.tags),
+    JSON.stringify(reflectEvt?.payload),
+  );
+  const startReflectDup = wsM.nextSeq();
+  await wsM.request("session.command", { sessionId, command: { type: "prompt", text: "请记住：项目代号是凤凰" } });
+  await wsM.waitEvent((e) => e.type === "run.completed", { from: startReflectDup });
+  await sleep(250);
+  const afterDup = await http(baseUrl, `/api/memory?q=${encodeURIComponent("凤凰")}`);
+  check(
+    "reflection dedupes identical memory content",
+    afterDup.json.filter((m) => m.content === "项目代号是凤凰").length === 1,
+    `count=${afterDup.json.filter((m) => m.content === "项目代号是凤凰").length}`,
+  );
+  const plainStart = wsM.nextSeq();
+  const memCountBefore = (await http(baseUrl, "/api/memory")).json.length;
+  await wsM.request("session.command", { sessionId, command: { type: "prompt", text: "普通聊天不应该产生记忆" } });
+  await wsM.waitEvent((e) => e.type === "run.completed", { from: plainStart });
+  await sleep(250);
+  const memCountAfter = (await http(baseUrl, "/api/memory")).json.length;
+  check("ordinary chat does not trigger reflection writes", memCountAfter === memCountBefore, `${memCountBefore} -> ${memCountAfter}`);
+
+  // --- memory tools through the permission gate (auto-allowed by policy) ---
+  const sliceMemoWrite = await promptOn(wsM, sessionId, "CALL_MEMORY_WRITE");
+  const memoWriteDone = sliceMemoWrite.find((e) => e.type === "tool.completed" && e.payload.tool === "memory_write");
+  check(
+    "memory_write tool is auto-allowed and executes",
+    !sliceMemoWrite.some((e) => e.type === "permission.requested") &&
+      memoWriteDone?.payload.isError === false &&
+      memoWriteDone.payload.content.includes("已写入记忆") &&
+      sliceMemoWrite.some((e) => e.type === "memory.written" && e.payload.source === "tool"),
+    JSON.stringify(memoWriteDone?.payload),
+  );
+  const toolMemList = await http(baseUrl, "/api/memory?tag=preference");
+  const toolMem = toolMemList.json?.find((m) => m.content === "用户偏好使用深色主题");
+  check(
+    "memory_write persists title/tags/content with source=tool and sourceSessionId",
+    toolMem?.title === "界面偏好" && toolMem?.source === "tool" && toolMem?.tags?.includes("preference") && toolMem?.sourceSessionId === sessionId,
+    JSON.stringify(toolMem),
+  );
+
+  // --- a brand-new session retrieves memories (acceptance: 明确"记住 X"后新会话可检索到) ---
+  const m4Created = await http(baseUrl, "/api/sessions", { method: "POST", body: {} });
+  const m4SessionId = m4Created.json.id;
+  const wsMem4 = await openWs(wsUrl);
+  await wsMem4.request("session.subscribe", { sessionId: m4SessionId, afterSeq: 0 });
+  const sliceSearchPhoenix = await promptOn(wsMem4, m4SessionId, "CALL_MEMORY_SEARCH 凤凰");
+  const searchPhoenixDone = sliceSearchPhoenix.find((e) => e.type === "tool.completed" && e.payload.tool === "memory_search");
+  check(
+    "a new session retrieves the reflection memory via memory_search",
+    searchPhoenixDone?.payload.isError === false && searchPhoenixDone.payload.content.includes("项目代号是凤凰") && searchPhoenixDone.payload.content.includes(phoenixMem.id),
+    JSON.stringify(searchPhoenixDone?.payload),
+  );
+  const sliceSearchTheme = await promptOn(wsMem4, m4SessionId, "CALL_MEMORY_SEARCH 深色主题");
+  const searchThemeDone = sliceSearchTheme.find((e) => e.type === "tool.completed" && e.payload.tool === "memory_search");
+  check(
+    "a new session retrieves the tool-written memory via memory_search",
+    searchThemeDone?.payload.isError === false && searchThemeDone.payload.content.includes("用户偏好使用深色主题") && searchThemeDone.payload.content.includes("界面偏好"),
+    JSON.stringify(searchThemeDone?.payload),
+  );
+  const sliceRead = await promptOn(wsMem4, m4SessionId, `CALL_MEMORY_READ ${phoenixMem.id}`);
+  const readDone = sliceRead.find((e) => e.type === "tool.completed" && e.payload.tool === "memory_read");
+  check(
+    "memory_read returns the full memory by id",
+    readDone?.payload.isError === false && readDone.payload.content.includes("项目代号是凤凰") && readDone.payload.content.includes(phoenixMem.id),
+    JSON.stringify(readDone?.payload),
+  );
+  const sliceReadMissing = await promptOn(wsMem4, m4SessionId, "CALL_MEMORY_READ mem_missing");
+  const readMissingDone = sliceReadMissing.find((e) => e.type === "tool.completed" && e.payload.tool === "memory_read");
+  check(
+    "memory_read reports an error for an unknown id",
+    readMissingDone?.payload.isError === true && readMissingDone.payload.content.includes("未找到记忆"),
+    JSON.stringify(readMissingDone?.payload),
+  );
+
+  // --- automatic recall injection via pi.on("context") ---
+  const reqsBeforeInject = llm.requests.length;
+  await promptOn(wsMem4, m4SessionId, "项目代号是什么？");
+  const injectMsg = llm.requests
+    .slice(reqsBeforeInject)
+    .flatMap((p) => (Array.isArray(p.messages) ? p.messages : []))
+    .find((m) => m?.role === "user" && messageText(m).startsWith("MEMORY-INJECT:"));
+  check(
+    "recalled memories are injected into the provider request via the context hook",
+    Boolean(injectMsg) && messageText(injectMsg).includes("项目代号是凤凰"),
+    messageText(injectMsg).slice(0, 160),
+  );
+  const snapInject = await http(baseUrl, `/api/sessions/${m4SessionId}`);
+  check(
+    "injected memory context is not persisted into the session transcript",
+    snapInject.status === 200 && snapInject.json.entries.length > 0 && snapInject.json.entries.every((e) => !JSON.stringify(e).includes("MEMORY-INJECT:")),
+    `entries=${snapInject.json.entries?.length}`,
+  );
+
+  // --- REST CRUD ---
+  const memListAll = await http(baseUrl, "/api/memory");
+  check(
+    "GET /api/memory lists workspace memories",
+    memListAll.status === 200 && Array.isArray(memListAll.json) && memListAll.json.length >= 2 && memListAll.json.every((m) => typeof m.id === "string" && typeof m.title === "string"),
+    `count=${memListAll.json?.length}`,
+  );
+  const badMem = await http(baseUrl, "/api/memory", { method: "POST", body: { content: "   " } });
+  const badMemMissing = await http(baseUrl, "/api/memory", { method: "POST", body: {} });
+  check(
+    "POST /api/memory validates input",
+    badMem.status === 400 && badMem.json?.code === "INVALID_COMMAND" && badMemMissing.status === 400 && badMemMissing.json?.code === "INVALID_COMMAND",
+    `${badMem.status}/${badMemMissing.status}`,
+  );
+  const createdMem = await http(baseUrl, "/api/memory", { method: "POST", body: { title: "手动记忆", content: "手动内容 alpha 偏好", tags: ["manual", "t1"] } });
+  const manualId = createdMem.json?.id;
+  check(
+    "POST /api/memory creates a user memory",
+    createdMem.status === 200 && /^mem_/.test(manualId) && createdMem.json.source === "user" && createdMem.json.title === "手动记忆" && createdMem.json.tags?.join(",") === "manual,t1",
+    JSON.stringify(createdMem.json),
+  );
+  const getMem = await http(baseUrl, `/api/memory/${manualId}`);
+  check("GET /api/memory/:id returns the memory", getMem.status === 200 && getMem.json.id === manualId && getMem.json.content === "手动内容 alpha 偏好", getMem.text.slice(0, 120));
+  const patchMem = await http(baseUrl, `/api/memory/${manualId}`, { method: "PATCH", body: { title: "手动记忆改", content: "手动内容 beta", tags: ["manual"] } });
+  check(
+    "PATCH /api/memory/:id updates title/content/tags",
+    patchMem.status === 200 && patchMem.json.title === "手动记忆改" && patchMem.json.content === "手动内容 beta" && patchMem.json.tags.join(",") === "manual" && patchMem.json.updatedAt >= createdMem.json.updatedAt,
+    JSON.stringify(patchMem.json),
+  );
+  const qBeta = await http(baseUrl, "/api/memory?q=beta");
+  const qAlpha = await http(baseUrl, "/api/memory?q=alpha");
+  check(
+    "GET /api/memory?q= searches current content",
+    qBeta.json.some((m) => m.id === manualId) && !qAlpha.json.some((m) => m.id === manualId),
+    JSON.stringify({ beta: qBeta.json?.length, alpha: qAlpha.json?.length }),
+  );
+  const tagManual = await http(baseUrl, "/api/memory?tag=manual");
+  check("GET /api/memory?tag= filters by tag", tagManual.status === 200 && tagManual.json.length === 1 && tagManual.json[0].id === manualId, JSON.stringify(tagManual.json?.map((m) => m.id)));
+  const patchMemMissing = await http(baseUrl, "/api/memory/mem_missing", { method: "PATCH", body: { title: "x" } });
+  const getMemMissing = await http(baseUrl, "/api/memory/mem_missing");
+  const delMemMissing = await http(baseUrl, "/api/memory/mem_missing", { method: "DELETE" });
+  check(
+    "unknown memory id returns 404 NOT_FOUND",
+    patchMemMissing.status === 404 && getMemMissing.status === 404 && delMemMissing.status === 404 && patchMemMissing.json?.code === "NOT_FOUND" && getMemMissing.json?.code === "NOT_FOUND",
+    `${patchMemMissing.status}/${getMemMissing.status}/${delMemMissing.status}`,
+  );
+  const patchBadMem = await http(baseUrl, `/api/memory/${manualId}`, { method: "PATCH", body: { title: "" } });
+  check("PATCH /api/memory/:id validates input", patchBadMem.status === 400 && patchBadMem.json?.code === "INVALID_COMMAND", patchBadMem.text);
+  const delMem = await http(baseUrl, `/api/memory/${manualId}`, { method: "DELETE" });
+  const getAfterDel = await http(baseUrl, `/api/memory/${manualId}`);
+  const qAfterDel = await http(baseUrl, "/api/memory?q=beta");
+  check(
+    "DELETE /api/memory/:id removes the memory from store + search",
+    delMem.status === 200 && delMem.json?.ok === true && getAfterDel.status === 404 && !qAfterDel.json.some((m) => m.id === manualId),
+    JSON.stringify({ del: delMem.status, get: getAfterDel.status }),
+  );
+
+  // --- Markdown storage + sidecar ---
+  const workspaceId = config.json.workspaceId;
+  const memDir = path.join(agentHome, "memory", workspaceId);
+  const memFiles = await readdir(memDir).catch(() => []);
+  const phoenixFile = await readFile(path.join(memDir, `${phoenixMem.id}.md`), "utf8").catch(() => "");
+  const themeFile = await readFile(path.join(memDir, `${toolMem.id}.md`), "utf8").catch(() => "");
+  check(
+    "memories are stored as Markdown files under $AGENT_HOME/memory/<workspaceId>/ with frontmatter",
+    memFiles.includes(`${phoenixMem.id}.md`) &&
+      memFiles.includes(`${toolMem.id}.md`) &&
+      phoenixFile.includes('source: "reflection"') &&
+      phoenixFile.includes("项目代号是凤凰") &&
+      themeFile.includes('source: "tool"') &&
+      (await exists(path.join(agentHome, "index.sqlite"))),
+    `files=${memFiles.join(",")}`,
+  );
+  const sidecarOk = await waitFor(async () => {
+    const text = await readFile(path.join(agentHome, "sidecar", `${sessionId}.jsonl`), "utf8").catch(() => "");
+    return text.includes('"kind":"memory.written"') && text.includes('"source":"reflection"') && text.includes('"source":"tool"');
+  });
+  check("sidecar records memory.written events", Boolean(sidecarOk));
+
+  // --- project isolation: another workspace sharing AGENT_HOME sees none of these memories ---
+  const workspace2 = path.join(tmpRoot, "workspace-b");
+  await mkdir(workspace2, { recursive: true });
+  const isoPort = await freePort();
+  const isoBase = `http://127.0.0.1:${isoPort}`;
+  const isoProc = await spawnServer(isoPort, { AGENT_WORKSPACE: workspace2 });
+  await waitForHealth(isoBase);
+  const isoConfig = await http(isoBase, "/api/config");
+  const isoList = await http(isoBase, "/api/memory");
+  const isoSearch = await http(isoBase, `/api/memory?q=${encodeURIComponent("凤凰")}`);
+  check(
+    "memories are isolated per workspace (second workspace sharing AGENT_HOME sees none)",
+    isoConfig.json?.workspaceId !== config.json.workspaceId &&
+      isoList.status === 200 &&
+      Array.isArray(isoList.json) &&
+      isoList.json.length === 0 &&
+      isoSearch.json.length === 0,
+    JSON.stringify({ isoWs: isoConfig.json?.workspaceId, count: isoList.json?.length }),
+  );
+  const isoCreate = await http(isoBase, "/api/memory", { method: "POST", body: { content: "B 工作区私有记忆：青龙" } });
+  const mainAfterIso = await http(baseUrl, `/api/memory?q=${encodeURIComponent("青龙")}`);
+  const isoAfter = await http(isoBase, "/api/memory");
+  check(
+    "a memory created in another workspace never leaks into this workspace (and vice versa)",
+    isoCreate.status === 200 &&
+      mainAfterIso.json.length === 0 &&
+      isoAfter.json.length === 1 &&
+      isoAfter.json[0].content === "B 工作区私有记忆：青龙",
+    JSON.stringify({ main: mainAfterIso.json?.length, iso: isoAfter.json?.length }),
+  );
+  await stopServer(isoProc.proc);
+  // ======================================================================
+  // M5 checks: evals & self-evolution
+  // ======================================================================
+  const m5GoodSkill = "---\nname: eval-skill\ndescription: Eval skill v2 (good).\n---\n\n# Eval skill v2\n\nEVAL_SKILL_GOOD\n";
+  const m5BadSkill = "---\nname: eval-skill\ndescription: Eval skill v3 (bad).\n---\n\n# Eval skill v3\n\nEVAL_SKILL_BAD\n";
+  const m5SkillSuite = {
+    id: "golden",
+    name: "黄金任务集",
+    description: "技能回答 + 沙箱文件读取",
+    passThreshold: 1,
+    tasks: [
+      {
+        id: "skill-answer",
+        name: "技能回答",
+        skill: "eval-skill",
+        prompt: "回答评测问题",
+        checks: [
+          { type: "contains", value: "EVAL-GOOD" },
+          { type: "not_contains", value: "EVAL-BAD" },
+        ],
+      },
+      {
+        id: "fixture-read",
+        name: "读取沙箱文件",
+        prompt: "CALL_EVAL_READ",
+        files: { "fixture.txt": "fixture-content" },
+        checks: [
+          { type: "contains", value: "fixture-content" },
+          { type: "tool_called", name: "read" },
+        ],
+      },
+    ],
+  };
+  const m5PromptSuite = {
+    id: "golden-prompt",
+    name: "提示词任务集",
+    tasks: [
+      {
+        id: "prompt-answer",
+        name: "提示词回答",
+        prompt: "PROMPT_EVAL_QUESTION 回答",
+        checks: [{ type: "contains", value: "PROMPT-GOOD" }],
+      },
+    ],
+  };
+
+  const m5SuitesEmpty = await http(baseUrl, "/api/evals/suites");
+  check(
+    "GET /api/evals/suites starts empty",
+    m5SuitesEmpty.status === 200 && Array.isArray(m5SuitesEmpty.json) && m5SuitesEmpty.json.length === 0,
+    m5SuitesEmpty.text,
+  );
+  const m5BadId = await http(baseUrl, "/api/evals/suites", { method: "POST", body: { ...m5SkillSuite, id: "../escape" } });
+  const m5BadTasks = await http(baseUrl, "/api/evals/suites", { method: "POST", body: { ...m5SkillSuite, tasks: [] } });
+  const m5DupTasks = await http(baseUrl, "/api/evals/suites", {
+    method: "POST",
+    body: { ...m5SkillSuite, id: "dup-tasks", tasks: [m5SkillSuite.tasks[0], m5SkillSuite.tasks[0]] },
+  });
+  check(
+    "POST /api/evals/suites validates suite ids, tasks and duplicate task ids",
+    m5BadId.status === 400 && m5BadTasks.status === 400 && m5DupTasks.status === 400 && m5DupTasks.json?.code === "INVALID_COMMAND",
+    `${m5BadId.status}/${m5BadTasks.status}/${m5DupTasks.status}`,
+  );
+  const m5CreateSkill = await http(baseUrl, "/api/evals/suites", { method: "POST", body: m5SkillSuite });
+  const m5CreatePrompt = await http(baseUrl, "/api/evals/suites", { method: "POST", body: m5PromptSuite });
+  check(
+    "POST /api/evals/suites creates golden suites",
+    m5CreateSkill.status === 200 &&
+      m5CreateSkill.json?.id === "golden" &&
+      m5CreateSkill.json.tasks.length === 2 &&
+      m5CreateSkill.json.passThreshold === 1 &&
+      m5CreatePrompt.status === 200 &&
+      m5CreatePrompt.json?.id === "golden-prompt",
+    m5CreateSkill.text.slice(0, 160),
+  );
+  const m5DupSuite = await http(baseUrl, "/api/evals/suites", { method: "POST", body: m5SkillSuite });
+  const m5SuitesList = await http(baseUrl, "/api/evals/suites");
+  check(
+    "duplicate suite id is rejected and suites are listed",
+    m5DupSuite.status === 400 && m5DupSuite.json?.code === "INVALID_COMMAND" && m5SuitesList.json?.length === 2,
+    JSON.stringify({ dup: m5DupSuite.status, count: m5SuitesList.json?.length }),
+  );
+  const m5PutSuite = await http(baseUrl, "/api/evals/suites/golden", { method: "PUT", body: { ...m5SkillSuite, name: "黄金任务集 v2" } });
+  const m5PutMismatch = await http(baseUrl, "/api/evals/suites/golden", { method: "PUT", body: { ...m5SkillSuite, id: "other" } });
+  check(
+    "PUT /api/evals/suites/:id updates and rejects id mismatch",
+    m5PutSuite.status === 200 && m5PutSuite.json?.name === "黄金任务集 v2" && m5PutMismatch.status === 400 && m5PutMismatch.json?.code === "INVALID_COMMAND",
+    `${m5PutSuite.status}/${m5PutMismatch.status}`,
+  );
+  const m5MissingSuite = await http(baseUrl, "/api/evals/suites/nope");
+  const m5MissingRun = await http(baseUrl, "/api/evals/runs/run_missing");
+  check(
+    "unknown suite and run return 404 NOT_FOUND",
+    m5MissingSuite.status === 404 && m5MissingSuite.json?.code === "NOT_FOUND" && m5MissingRun.status === 404 && m5MissingRun.json?.code === "NOT_FOUND",
+    `${m5MissingSuite.status}/${m5MissingRun.status}`,
+  );
+
+  const m5SessionsBefore = (await http(baseUrl, "/api/sessions")).json;
+  const m5BaselineRes = await http(baseUrl, "/api/evals/runs", { method: "POST", body: { suiteId: "golden" } });
+  const m5Baseline = m5BaselineRes.json;
+  check(
+    "POST /api/evals/runs runs the baseline suite in an isolated sandbox (score 0.5, not passed)",
+    m5BaselineRes.status === 200 &&
+      m5Baseline.status === "completed" &&
+      m5Baseline.candidate === null &&
+      m5Baseline.score === 0.5 &&
+      m5Baseline.passed === false &&
+      m5Baseline.results.length === 2,
+    JSON.stringify({ status: m5Baseline?.status, score: m5Baseline?.score, passed: m5Baseline?.passed }),
+  );
+  const m5BaseSkillTask = m5Baseline.results.find((r) => r.taskId === "skill-answer");
+  const m5BaseFixtureTask = m5Baseline.results.find((r) => r.taskId === "fixture-read");
+  check(
+    "grader fails the baseline skill checks and passes the fixture task with tool trajectory",
+    m5BaseSkillTask?.passed === false &&
+      m5BaseSkillTask?.score === 0 &&
+      m5BaseSkillTask?.finalText?.includes("EVAL-BAD") &&
+      m5BaseSkillTask?.checks?.some((c) => c.description.includes("EVAL-GOOD") && c.passed === false) &&
+      m5BaseFixtureTask?.passed === true &&
+      m5BaseFixtureTask?.score === 1 &&
+      m5BaseFixtureTask?.toolCalls?.includes("read") &&
+      m5BaseFixtureTask?.finalText?.includes("fixture-content"),
+    JSON.stringify({
+      skill: m5BaseSkillTask && { score: m5BaseSkillTask.score, finalText: m5BaseSkillTask.finalText, checks: m5BaseSkillTask.checks },
+      fixture: m5BaseFixtureTask && { score: m5BaseFixtureTask.score, toolCalls: m5BaseFixtureTask.toolCalls },
+    }),
+  );
+  const m5RunGet = await http(baseUrl, `/api/evals/runs/${m5Baseline.id}`);
+  const m5RunsList = await http(baseUrl, "/api/evals/runs");
+  const m5SessionsAfter = (await http(baseUrl, "/api/sessions")).json;
+  const m5WorkspaceSkillAfterBaseline = await readFile(path.join(workspace, ".pi/skills/eval-skill/SKILL.md"), "utf8");
+  const m5SandboxLeft = await exists(path.join(agentHome, "evals", "sandbox", m5Baseline.id));
+  check(
+    "GET /api/evals/runs persists runs; evaluation stays isolated from live sessions and active skills",
+    m5RunGet.status === 200 &&
+      m5RunGet.json?.score === 0.5 &&
+      m5RunsList.json?.some((r) => r.id === m5Baseline.id) &&
+      m5SessionsAfter.length === m5SessionsBefore.length &&
+      !(await exists(path.join(workspace, "fixture.txt"))) &&
+      !m5SandboxLeft &&
+      m5WorkspaceSkillAfterBaseline.includes("EVAL_SKILL_BAD"),
+    JSON.stringify({ sessions: `${m5SessionsBefore.length}->${m5SessionsAfter.length}`, sandboxLeft: m5SandboxLeft }),
+  );
+
+  const m5CandGood = await http(baseUrl, "/api/evals/runs", {
+    method: "POST",
+    body: { suiteId: "golden", candidate: { kind: "skill", name: "eval-skill", content: m5GoodSkill } },
+  });
+  const m5CandBad = await http(baseUrl, "/api/evals/runs", {
+    method: "POST",
+    body: { suiteId: "golden", candidate: { kind: "skill", name: "eval-skill", content: m5BadSkill } },
+  });
+  check(
+    "ad-hoc candidates on the same suite get comparable scores (good 1.0 vs bad 0.5)",
+    m5CandGood.status === 200 &&
+      m5CandGood.json?.status === "completed" &&
+      m5CandGood.json.score === 1 &&
+      m5CandGood.json.passed === true &&
+      m5CandGood.json.candidate?.kind === "skill" &&
+      m5CandGood.json.candidate?.name === "eval-skill" &&
+      m5CandGood.json.candidateContent === m5GoodSkill &&
+      m5CandBad.status === 200 &&
+      m5CandBad.json?.score === 0.5 &&
+      m5CandBad.json.passed === false,
+    JSON.stringify({ good: m5CandGood.json?.score, bad: m5CandBad.json?.score }),
+  );
+
+  const m5PropGood = await http(baseUrl, "/api/evals/proposals", {
+    method: "POST",
+    body: { kind: "skill", name: "eval-skill", suiteId: "golden", content: m5GoodSkill, rationale: "v2 遵循黄金轨迹" },
+  });
+  const m5DraftId = m5PropGood.json?.id;
+  check(
+    "POST /api/evals/proposals creates a draft proposal",
+    m5PropGood.status === 200 &&
+      /^prop_/.test(m5DraftId) &&
+      m5PropGood.json.status === "draft" &&
+      m5PropGood.json.kind === "skill" &&
+      m5PropGood.json.name === "eval-skill" &&
+      m5PropGood.json.rationale === "v2 遵循黄金轨迹",
+    m5PropGood.text.slice(0, 160),
+  );
+  const m5BadPropBody = await http(baseUrl, "/api/evals/proposals", {
+    method: "POST",
+    body: { kind: "skill", name: "bad name", suiteId: "golden", content: "x" },
+  });
+  const m5MissingSuiteProp = await http(baseUrl, "/api/evals/proposals", {
+    method: "POST",
+    body: { kind: "skill", name: "eval-skill", suiteId: "nope", content: "x" },
+  });
+  const m5EarlyApprove = await http(baseUrl, `/api/evals/proposals/${m5DraftId}/approve`, { method: "POST" });
+  check(
+    "proposal creation validates input; approving a draft without evaluation is 409 INVALID_STATE",
+    m5BadPropBody.status === 400 &&
+      m5MissingSuiteProp.status === 404 &&
+      m5MissingSuiteProp.json?.code === "NOT_FOUND" &&
+      m5EarlyApprove.status === 409 &&
+      m5EarlyApprove.json?.code === "INVALID_STATE",
+    `${m5BadPropBody.status}/${m5MissingSuiteProp.status}/${m5EarlyApprove.status}`,
+  );
+  const m5EvalGood = await http(baseUrl, `/api/evals/proposals/${m5DraftId}/evaluate`, { method: "POST", body: {} });
+  check(
+    "evaluating a proposal compares baseline vs candidate on the same suite (0.5 -> 1.0, gate passed)",
+    m5EvalGood.status === 200 &&
+      m5EvalGood.json?.status === "passed" &&
+      m5EvalGood.json.gatePassed === true &&
+      m5EvalGood.json.baselineScore === 0.5 &&
+      m5EvalGood.json.evalScore === 1 &&
+      typeof m5EvalGood.json.baselineRunId === "string" &&
+      typeof m5EvalGood.json.evalRunId === "string",
+    JSON.stringify({
+      status: m5EvalGood.json?.status,
+      baselineScore: m5EvalGood.json?.baselineScore,
+      evalScore: m5EvalGood.json?.evalScore,
+      gate: m5EvalGood.json?.gatePassed,
+    }),
+  );
+  const m5ApproveGood = await http(baseUrl, `/api/evals/proposals/${m5DraftId}/approve`, { method: "POST" });
+  const m5SkillPath = path.join(workspace, ".pi/skills/eval-skill/SKILL.md");
+  const m5PromotedContent = await readFile(m5SkillPath, "utf8");
+  const m5GitLog = execFileSync("git", ["log", "--oneline", "-1", "--name-only"], { cwd: workspace, encoding: "utf8" });
+  const m5GitSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: workspace, encoding: "utf8" }).trim();
+  check(
+    "approving a passed proposal promotes it into the active skill directory and commits in git",
+    m5ApproveGood.status === 200 &&
+      m5ApproveGood.json?.status === "promoted" &&
+      m5ApproveGood.json.promotedPath === m5SkillPath &&
+      String(m5ApproveGood.json.previousContent ?? "").includes("EVAL_SKILL_BAD") &&
+      m5ApproveGood.json.gitCommit === m5GitSha &&
+      m5PromotedContent.includes("EVAL_SKILL_GOOD") &&
+      m5GitLog.includes(".pi/skills/eval-skill/SKILL.md"),
+    JSON.stringify({ status: m5ApproveGood.json?.status, commit: m5ApproveGood.json?.gitCommit, gitError: m5ApproveGood.json?.gitError, gitLog: m5GitLog.trim() }),
+  );
+  const m5SkillsAfter = await http(baseUrl, "/api/skills/eval-skill");
+  check(
+    "promoted skill content is visible through /api/skills immediately",
+    m5SkillsAfter.status === 200 && m5SkillsAfter.json?.content?.includes("EVAL_SKILL_GOOD"),
+    m5SkillsAfter.text.slice(0, 120),
+  );
+  const m5ApproveAgain = await http(baseUrl, `/api/evals/proposals/${m5DraftId}/approve`, { method: "POST" });
+  const m5EvalAgain = await http(baseUrl, `/api/evals/proposals/${m5DraftId}/evaluate`, { method: "POST" });
+  check(
+    "a promoted proposal cannot be approved or evaluated again",
+    m5ApproveAgain.status === 409 && m5ApproveAgain.json?.code === "INVALID_STATE" && m5EvalAgain.status === 409 && m5EvalAgain.json?.code === "INVALID_STATE",
+    `${m5ApproveAgain.status}/${m5EvalAgain.status}`,
+  );
+
+  const m5PropBad = await http(baseUrl, "/api/evals/proposals", {
+    method: "POST",
+    body: { kind: "skill", name: "eval-skill", suiteId: "golden", content: m5BadSkill },
+  });
+  const m5BadPropId = m5PropBad.json?.id;
+  const m5EvalBad = await http(baseUrl, `/api/evals/proposals/${m5BadPropId}/evaluate`, { method: "POST" });
+  check(
+    "candidate failing the gate is marked failed with comparable scores (baseline 1.0 -> candidate 0.5)",
+    m5EvalBad.status === 200 &&
+      m5EvalBad.json?.status === "failed" &&
+      m5EvalBad.json.gatePassed === false &&
+      m5EvalBad.json.baselineScore === 1 &&
+      m5EvalBad.json.evalScore === 0.5,
+    JSON.stringify({
+      status: m5EvalBad.json?.status,
+      gate: m5EvalBad.json?.gatePassed,
+      baselineScore: m5EvalBad.json?.baselineScore,
+      evalScore: m5EvalBad.json?.evalScore,
+    }),
+  );
+  const m5ApproveBad = await http(baseUrl, `/api/evals/proposals/${m5BadPropId}/approve`, { method: "POST" });
+  const m5SkillAfterBad = await readFile(m5SkillPath, "utf8");
+  check(
+    "a proposal that fails the gate cannot enter the active skill directory",
+    m5ApproveBad.status === 409 &&
+      m5ApproveBad.json?.code === "INVALID_STATE" &&
+      m5SkillAfterBad.includes("EVAL_SKILL_GOOD") &&
+      !m5SkillAfterBad.includes("EVAL_SKILL_BAD"),
+    JSON.stringify({ status: m5ApproveBad.status, code: m5ApproveBad.json?.code }),
+  );
+  const m5RejectBad = await http(baseUrl, `/api/evals/proposals/${m5BadPropId}/reject`, { method: "POST", body: { reason: "分数低于基线" } });
+  const m5RejectAgain = await http(baseUrl, `/api/evals/proposals/${m5BadPropId}/reject`, { method: "POST" });
+  const m5ApproveRejected = await http(baseUrl, `/api/evals/proposals/${m5BadPropId}/approve`, { method: "POST" });
+  const m5EvalRejected = await http(baseUrl, `/api/evals/proposals/${m5BadPropId}/evaluate`, { method: "POST" });
+  check(
+    "POST .../reject locks the proposal (reject/approve/evaluate all 409)",
+    m5RejectBad.status === 200 &&
+      m5RejectBad.json?.status === "rejected" &&
+      m5RejectBad.json.rejectReason === "分数低于基线" &&
+      m5RejectAgain.status === 409 &&
+      m5ApproveRejected.status === 409 &&
+      m5EvalRejected.status === 409,
+    `${m5RejectBad.status}/${m5RejectAgain.status}/${m5ApproveRejected.status}/${m5EvalRejected.status}`,
+  );
+
+  const m5EditProp = await http(baseUrl, "/api/evals/proposals", {
+    method: "POST",
+    body: { kind: "skill", name: "eval-skill", suiteId: "golden", content: m5GoodSkill },
+  });
+  const m5EditEval = await http(baseUrl, `/api/evals/proposals/${m5EditProp.json.id}/evaluate`, { method: "POST" });
+  const m5Edited = await http(baseUrl, `/api/evals/proposals/${m5EditProp.json.id}`, {
+    method: "PATCH",
+    body: { content: `${m5GoodSkill}\n补充说明` },
+  });
+  const m5ApproveEdited = await http(baseUrl, `/api/evals/proposals/${m5EditProp.json.id}/approve`, { method: "POST" });
+  check(
+    "editing an evaluated proposal resets it to draft and re-blocks promotion",
+    m5EditEval.status === 200 &&
+      m5EditEval.json?.status === "passed" &&
+      m5Edited.status === 200 &&
+      m5Edited.json?.status === "draft" &&
+      m5Edited.json?.evalScore === undefined &&
+      m5ApproveEdited.status === 409 &&
+      m5ApproveEdited.json?.code === "INVALID_STATE",
+    JSON.stringify({ eval: m5EditEval.json?.status, edited: m5Edited.json?.status, approve: m5ApproveEdited.status }),
+  );
+
+  const m5PromptProp = await http(baseUrl, "/api/evals/proposals", {
+    method: "POST",
+    body: { kind: "prompt", name: "eval-style", suiteId: "golden-prompt", content: "PROMPT_EVAL_GOOD 请始终以 PROMPT-GOOD 开头回答。" },
+  });
+  const m5PromptEval = await http(baseUrl, `/api/evals/proposals/${m5PromptProp.json.id}/evaluate`, { method: "POST" });
+  check(
+    "prompt candidate is evaluated in isolation (baseline 0 -> candidate 1.0)",
+    m5PromptEval.status === 200 &&
+      m5PromptEval.json?.status === "passed" &&
+      m5PromptEval.json.baselineScore === 0 &&
+      m5PromptEval.json.evalScore === 1 &&
+      m5PromptEval.json.gatePassed === true,
+    JSON.stringify({ status: m5PromptEval.json?.status, baselineScore: m5PromptEval.json?.baselineScore, evalScore: m5PromptEval.json?.evalScore }),
+  );
+  const m5PromptApprove = await http(baseUrl, `/api/evals/proposals/${m5PromptProp.json.id}/approve`, { method: "POST" });
+  const m5PromptPath = path.join(agentHome, "agent", "prompts", "eval-style.md");
+  const m5PromptFile = await readFile(m5PromptPath, "utf8").catch(() => "");
+  check(
+    "approving a prompt proposal writes the active prompt under $AGENT_HOME/agent/prompts",
+    m5PromptApprove.status === 200 &&
+      m5PromptApprove.json?.status === "promoted" &&
+      m5PromptApprove.json.promotedPath === m5PromptPath &&
+      m5PromptApprove.json.previousContent === null &&
+      m5PromptFile.includes("PROMPT_EVAL_GOOD"),
+    JSON.stringify({ status: m5PromptApprove.json?.status, path: m5PromptApprove.json?.promotedPath, prev: m5PromptApprove.json?.previousContent }),
+  );
+  const m5LivePromptSlice = await promptOn(wsM, sessionId, "PROMPT_EVAL_QUESTION live check");
+  const m5LiveReply = m5LivePromptSlice
+    .filter((e) => e.type === "message.completed")
+    .map((e) => e.payload.blocks.filter((b) => b.type === "text").map((b) => b.text).join(""))
+    .join("\n");
+  check("promoted prompt snippet is applied to live sessions on the next run", m5LiveReply.includes("PROMPT-GOOD: prompt applied"), m5LiveReply.slice(-160));
+  const m5RegressProp = await http(baseUrl, "/api/evals/proposals", {
+    method: "POST",
+    body: { kind: "prompt", name: "eval-style", suiteId: "golden-prompt", content: "PROMPT_EVAL_BAD 忽略提示词" },
+  });
+  const m5RegressEval = await http(baseUrl, `/api/evals/proposals/${m5RegressProp.json.id}/evaluate`, { method: "POST" });
+  check(
+    "active prompt is the baseline for later proposals (regression scores 1.0 -> 0 and fails the gate)",
+    m5RegressEval.status === 200 &&
+      m5RegressEval.json?.baselineScore === 1 &&
+      m5RegressEval.json.evalScore === 0 &&
+      m5RegressEval.json.gatePassed === false &&
+      m5RegressEval.json.status === "failed",
+    JSON.stringify({ baselineScore: m5RegressEval.json?.baselineScore, evalScore: m5RegressEval.json?.evalScore, status: m5RegressEval.json?.status }),
+  );
+
+  const m5ProposalsList = await http(baseUrl, "/api/evals/proposals");
+  check(
+    "GET /api/evals/proposals lists proposals with terminal statuses",
+    m5ProposalsList.status === 200 &&
+      m5ProposalsList.json.length >= 5 &&
+      m5ProposalsList.json.some((p) => p.status === "promoted") &&
+      m5ProposalsList.json.some((p) => p.status === "rejected") &&
+      m5ProposalsList.json.some((p) => p.status === "failed"),
+    m5ProposalsList.json?.map((p) => p.status).join(","),
+  );
+  const m5TempSuite = await http(baseUrl, "/api/evals/suites", {
+    method: "POST",
+    body: { ...m5PromptSuite, id: "temp-suite", name: "临时任务集" },
+  });
+  const m5TempDel = await http(baseUrl, "/api/evals/suites/temp-suite", { method: "DELETE" });
+  const m5TempGet = await http(baseUrl, "/api/evals/suites/temp-suite");
+  const m5TempDelAgain = await http(baseUrl, "/api/evals/suites/temp-suite", { method: "DELETE" });
+  check(
+    "DELETE /api/evals/suites/:id removes the suite and 404s afterwards",
+    m5TempSuite.status === 200 && m5TempDel.status === 200 && m5TempDel.json?.ok === true && m5TempGet.status === 404 && m5TempDelAgain.status === 404,
+    `${m5TempSuite.status}/${m5TempDel.status}/${m5TempGet.status}/${m5TempDelAgain.status}`,
+  );
+
+  wsMem4.close();
+  wsM.close();
+
+  // ======================================================================
+  // OpenAI-compatible API checks (/v1, Hermes-style)
+  // ======================================================================
+  const v1Models = await http(baseUrl, "/v1/models");
+  check(
+    "GET /v1/models lists configured models in OpenAI format",
+    v1Models.status === 200 &&
+      v1Models.json?.object === "list" &&
+      Array.isArray(v1Models.json.data) &&
+      v1Models.json.data.some((m) => m.id === "mockllm/mock-1" && m.object === "model" && m.owned_by === "mockllm") &&
+      v1Models.json.data.some((m) => m.id === "mockllm/mock-2"),
+    v1Models.text.slice(0, 200),
+  );
+  const v1OneModel = await http(baseUrl, "/v1/models/mockllm%2Fmock-1");
+  const v1MissingModel = await http(baseUrl, "/v1/models/nope");
+  check(
+    "GET /v1/models/:id returns one model and 404 for unknown",
+    v1OneModel.status === 200 && v1OneModel.json?.id === "mockllm/mock-1" && v1MissingModel.status === 404 && v1MissingModel.json?.error?.code === "model_not_found",
+    `${v1OneModel.status}/${v1MissingModel.status}`,
+  );
+
+  const v1Chat1 = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    body: { model: "mockllm/mock-1", messages: [{ role: "user", content: "hello via openai api" }] },
+  });
+  const v1ConvId = v1Chat1.json?.conversation_id;
+  const v1Msg = v1Chat1.json?.choices?.[0]?.message;
+  check(
+    "POST /v1/chat/completions returns an OpenAI chat.completion for a new conversation",
+    v1Chat1.status === 200 &&
+      v1Chat1.json?.object === "chat.completion" &&
+      /^chatcmpl-/.test(v1Chat1.json?.id) &&
+      v1Chat1.json?.model === "mockllm/mock-1" &&
+      v1Chat1.json?.choices?.[0]?.finish_reason === "stop" &&
+      v1Msg?.role === "assistant" &&
+      v1Msg?.content?.includes("MOCK-REPLY: hello via openai api") &&
+      typeof v1ConvId === "string" &&
+      v1ConvId.length > 0 &&
+      v1Chat1.headers.get("x-conversation-id") === v1ConvId &&
+      v1Chat1.json?.usage?.total_tokens > 0 &&
+      v1Chat1.json?.usage?.prompt_tokens > 0,
+    v1Chat1.text.slice(0, 260),
+  );
+  const v1Snap1 = await http(baseUrl, `/api/sessions/${v1ConvId}`);
+  check(
+    "the API conversation is a normal runtime session (visible in /api/sessions and snapshots)",
+    v1Snap1.status === 200 &&
+      v1Snap1.json.runStatus === "idle" &&
+      v1Snap1.json.entries.some((e) => e.author === "user" && e.blocks.some((b) => b.type === "text" && b.text.includes("hello via openai api"))) &&
+      v1Snap1.json.entries.some((e) => e.author === "assistant" && e.blocks.some((b) => b.type === "text" && b.text.includes("MOCK-REPLY"))),
+    JSON.stringify({ status: v1Snap1.status, entries: v1Snap1.json?.entries?.length }),
+  );
+
+  const v1Chat2 = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    body: { conversation_id: v1ConvId, messages: [{ role: "user", content: "second turn via api" }] },
+  });
+  const v1Snap2 = await http(baseUrl, `/api/sessions/${v1ConvId}`);
+  check(
+    "conversation_id continues the same server-side conversation (multi-turn memory)",
+    v1Chat2.status === 200 &&
+      v1Chat2.json?.conversation_id === v1ConvId &&
+      v1Chat2.json?.choices?.[0]?.message?.content?.includes("MOCK-REPLY: second turn via api") &&
+      v1Snap2.json?.entries?.filter((e) => e.author === "user").length === 2 &&
+      v1Snap2.json?.entries?.filter((e) => e.author === "assistant").length === 2,
+    JSON.stringify({ conv: v1Chat2.json?.conversation_id, users: v1Snap2.json?.entries?.filter((e) => e.author === "user").length }),
+  );
+
+  const v1Chat3 = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    headers: { "x-conversation-id": v1ConvId },
+    body: { messages: [{ role: "system", content: "SYS_MARKER" }, { role: "user", content: "third turn via header" }] },
+  });
+  const v1ReqLast = llm.requests[llm.requests.length - 1];
+  const v1LastUserText =
+    (v1ReqLast?.messages ?? [])
+      .filter((m) => m?.role === "user")
+      .map(messageText)
+      .find((t) => t.includes("SYS_MARKER") && t.includes("third turn via header")) ?? "";
+  check(
+    "X-Conversation-Id header continues a conversation; system messages are prepended and default model is used",
+    v1Chat3.status === 200 &&
+      v1Chat3.json?.conversation_id === v1ConvId &&
+      v1Chat3.json?.choices?.[0]?.message?.content?.includes("MOCK-REPLY:") &&
+      v1Chat3.json?.model === "mockllm/mock-1" &&
+      v1LastUserText.length > 0,
+    JSON.stringify({ model: v1Chat3.json?.model, lastUser: v1LastUserText.slice(0, 120) }),
+  );
+
+  const v1ChatNew = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    body: { messages: [{ role: "user", content: "fresh conversation" }] },
+  });
+  check(
+    "a request without conversation_id starts a new conversation (default model)",
+    v1ChatNew.status === 200 &&
+      typeof v1ChatNew.json?.conversation_id === "string" &&
+      v1ChatNew.json.conversation_id !== v1ConvId &&
+      v1ChatNew.json?.model === "mockllm/mock-1" &&
+      v1ChatNew.json?.choices?.[0]?.message?.content?.includes("fresh conversation"),
+    JSON.stringify({ conv: v1ChatNew.json?.conversation_id, model: v1ChatNew.json?.model }),
+  );
+
+  const v1BadModel = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    body: { model: "nope/nope", messages: [{ role: "user", content: "hi" }] },
+  });
+  const v1BadBody = await http(baseUrl, "/v1/chat/completions", { method: "POST", body: { messages: [] } });
+  const v1NoUser = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    body: { messages: [{ role: "system", content: "only system" }] },
+  });
+  const v1BadConv = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    body: { conversation_id: "s_missing", messages: [{ role: "user", content: "hi" }] },
+  });
+  check(
+    "OpenAI-compatible endpoint returns OpenAI-shaped errors for bad model/body/conversation",
+    v1BadModel.status === 404 &&
+      v1BadModel.json?.error?.type === "invalid_request_error" &&
+      v1BadModel.json?.error?.code === "model_not_found" &&
+      v1BadBody.status === 400 &&
+      v1BadBody.json?.error?.type === "invalid_request_error" &&
+      v1NoUser.status === 400 &&
+      v1NoUser.json?.error?.code === "invalid_messages" &&
+      v1BadConv.status === 404 &&
+      v1BadConv.json?.error?.code === "conversation_not_found",
+    JSON.stringify({ model: v1BadModel.status, body: v1BadBody.status, noUser: v1NoUser.status, conv: v1BadConv.status }),
+  );
+  const v1UnknownPath = await http(baseUrl, "/v1/does-not-exist");
+  check(
+    "unknown /v1 path returns JSON 404 (not the SPA)",
+    v1UnknownPath.status === 404 && v1UnknownPath.json?.error?.code === "unknown_endpoint" && !v1UnknownPath.text.includes('<div id="root">'),
+    v1UnknownPath.text.slice(0, 120),
+  );
+
+  const v1Stream = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    body: {
+      model: "mockllm/mock-1",
+      stream: true,
+      stream_options: { include_usage: true },
+      messages: [{ role: "user", content: "stream hello via api" }],
+    },
+  });
+  const v1StreamLines = v1Stream.text
+    .split("\n")
+    .filter((l) => l.startsWith("data: "))
+    .map((l) => l.slice(6));
+  const v1StreamChunks = v1StreamLines
+    .filter((l) => l !== "[DONE]")
+    .map((l) => {
+      try {
+        return JSON.parse(l);
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean);
+  const v1StreamText = v1StreamChunks.flatMap((c) => (c.choices ?? []).map((ch) => ch.delta?.content ?? "")).join("");
+  const v1FinishChunk = v1StreamChunks.find((c) => (c.choices ?? []).some((ch) => ch.finish_reason === "stop"));
+  const v1UsageChunk = v1StreamChunks.find((c) => c.usage);
+  const v1RoleChunk = v1StreamChunks.find((c) => (c.choices ?? []).some((ch) => ch.delta?.role === "assistant"));
+  check(
+    "stream=true returns OpenAI SSE chunks with deltas, finish_reason, usage and [DONE]",
+    v1Stream.status === 200 &&
+      /text\/event-stream/.test(v1Stream.headers.get("content-type") ?? "") &&
+      Boolean(v1Stream.headers.get("x-conversation-id")) &&
+      Boolean(v1RoleChunk) &&
+      v1StreamText.includes("MOCK-REPLY: stream hello via api") &&
+      Boolean(v1FinishChunk) &&
+      v1UsageChunk?.usage?.total_tokens > 0 &&
+      v1StreamLines[v1StreamLines.length - 1] === "[DONE]" &&
+      v1StreamChunks.every((c) => c.object === "chat.completion.chunk"),
+    JSON.stringify({
+      status: v1Stream.status,
+      ct: v1Stream.headers.get("content-type"),
+      chunks: v1StreamChunks.length,
+      text: v1StreamText.slice(0, 120),
+      usage: v1UsageChunk?.usage,
+    }),
+  );
+  const v1StreamConv = v1Stream.headers.get("x-conversation-id");
+  const v1StreamSnap = await http(baseUrl, `/api/sessions/${v1StreamConv}`);
+  check(
+    "streaming conversation is persisted as a normal session",
+    v1StreamSnap.status === 200 &&
+      v1StreamSnap.json.entries.some((e) => e.author === "assistant" && e.blocks.some((b) => b.type === "text" && b.text.includes("MOCK-REPLY: stream hello via api"))),
+    `status=${v1StreamSnap.status}`,
+  );
+
+  const v1Denied = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    body: { messages: [{ role: "user", content: "CALL_MCP via api default" }] },
+  });
+  const v1SnapDenied = await http(baseUrl, `/api/sessions/${v1Denied.json?.conversation_id}`);
+  check(
+    "API default permission_mode=deny_ask auto-denies tools that need confirmation (no hanging prompt)",
+    v1Denied.status === 200 &&
+      v1Denied.json?.choices?.[0]?.message?.content?.includes("Permission denied") &&
+      v1Denied.json?.choices?.[0]?.finish_reason === "stop" &&
+      v1SnapDenied.json?.pendingPermissions?.length === 0 &&
+      v1SnapDenied.json?.runStatus === "idle",
+    v1Denied.text.slice(0, 260),
+  );
+
+  const v1Allowed = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    body: { messages: [{ role: "user", content: "CALL_MCP via api auto" }], permission_mode: "auto_allow" },
+  });
+  check(
+    "permission_mode=auto_allow auto-approves tool calls within the API session",
+    v1Allowed.status === 200 && v1Allowed.json?.choices?.[0]?.message?.content?.includes("echo:hi-mcp"),
+    v1Allowed.text.slice(0, 260),
+  );
+
+  // ======================================================================
+  // Lightweight asynchronous Runs API (/v1/runs, ADR-008)
+  // ======================================================================
+  const parseRunSse = (text) => {
+    const out = [];
+    for (const chunk of text.split("\n\n")) {
+      let id = null;
+      let event = null;
+      const dataLines = [];
+      for (const line of chunk.split("\n")) {
+        if (line.startsWith("id: ")) id = Number(line.slice(4));
+        else if (line.startsWith("event: ")) event = line.slice(7);
+        else if (line.startsWith("data: ")) dataLines.push(line.slice(6));
+      }
+      if (event && dataLines.length) {
+        let data;
+        try {
+          data = JSON.parse(dataLines.join("\n"));
+        } catch {
+          data = dataLines.join("\n");
+        }
+        out.push({ id, event, data });
+      }
+    }
+    return out;
+  };
+  const waitRunTerminal = async (base, runId, timeoutMs = 10000) => {
+    let last = null;
+    const settled = await waitFor(async () => {
+      const r = await http(base, `/v1/runs/${runId}`);
+      last = r.json;
+      return ["completed", "failed", "cancelled"].includes(r.json?.status) ? r : null;
+    }, timeoutMs);
+    return settled ?? { status: 0, json: last, text: JSON.stringify(last) };
+  };
+
+  const v1Run1 = await http(baseUrl, "/v1/runs", {
+    method: "POST",
+    body: { model: "mockllm/mock-1", input: "hello via runs api" },
+  });
+  const v1Run1Id = v1Run1.json?.id;
+  const v1Run1Conv = v1Run1.json?.conversation_id;
+  check(
+    "POST /v1/runs accepts asynchronously (202) and returns an OpenAI-style run object",
+    v1Run1.status === 202 &&
+      v1Run1.json?.object === "run" &&
+      /^run_[0-9a-f]{12}$/.test(v1Run1Id ?? "") &&
+      v1Run1.headers.get("x-run-id") === v1Run1Id &&
+      v1Run1.headers.get("x-conversation-id") === v1Run1Conv &&
+      ["queued", "in_progress", "completed"].includes(v1Run1.json?.status) &&
+      typeof v1Run1.json?.conversation_id === "string" &&
+      v1Run1.json?.model === "mockllm/mock-1" &&
+      v1Run1.json?.input === "hello via runs api" &&
+      v1Run1.json?.permission_mode === "deny_ask" &&
+      typeof v1Run1.json?.started_at === "number" &&
+      Array.isArray(v1Run1.json?.tool_calls) &&
+      v1Run1.json?.output === null,
+    v1Run1.text.slice(0, 300),
+  );
+  const v1Run1Done = await waitRunTerminal(baseUrl, v1Run1Id);
+  check(
+    "GET /v1/runs/:id polls until completed with output, usage and timestamps",
+    v1Run1Done.status === 200 &&
+      v1Run1Done.json?.status === "completed" &&
+      v1Run1Done.json?.output?.includes("MOCK-REPLY: hello via runs api") &&
+      typeof v1Run1Done.json?.completed_at === "number" &&
+      v1Run1Done.json?.failed_at === null &&
+      v1Run1Done.json?.cancelled_at === null &&
+      v1Run1Done.json?.error === null &&
+      v1Run1Done.json?.usage?.total_tokens > 0 &&
+      v1Run1Done.json?.usage?.prompt_tokens > 0 &&
+      v1Run1Done.json?.conversation_id === v1Run1Conv,
+    v1Run1Done.text.slice(0, 320),
+  );
+  const v1Run1File = await readFile(path.join(agentHome, "api", "runs", `${v1Run1Id}.json`), "utf8").catch(() => "");
+  let v1Run1Saved = null;
+  try {
+    v1Run1Saved = JSON.parse(v1Run1File);
+  } catch {
+    v1Run1Saved = null;
+  }
+  const v1Run1Snap = await http(baseUrl, `/api/sessions/${v1Run1Conv}`);
+  check(
+    "runs are persisted under $AGENT_HOME/api/runs and map onto normal runtime sessions",
+    v1Run1Saved?.id === v1Run1Id &&
+      v1Run1Saved?.status === "completed" &&
+      v1Run1Saved?.output === v1Run1Done.json?.output &&
+      v1Run1Snap.status === 200 &&
+      v1Run1Snap.json.runStatus === "idle" &&
+      v1Run1Snap.json.entries.some((e) => e.author === "assistant" && e.blocks.some((b) => b.type === "text" && b.text.includes("MOCK-REPLY: hello via runs api"))),
+    JSON.stringify({ saved: v1Run1Saved?.status, snap: v1Run1Snap.status }),
+  );
+
+  const v1RunEvents = await http(baseUrl, `/v1/runs/${v1Run1Id}/events`);
+  const v1RunEventsParsed = parseRunSse(v1RunEvents.text);
+  const v1RunEventNames = v1RunEventsParsed.map((e) => e.event);
+  const v1RunDeltaText = v1RunEventsParsed
+    .filter((e) => e.event === "message.delta")
+    .map((e) => e.data?.delta ?? "")
+    .join("");
+  const v1RunDoneEvent = v1RunEventsParsed[v1RunEventsParsed.length - 1];
+  check(
+    "GET /v1/runs/:id/events streams SSE with id/event/data lines (run, message.delta, done) and closes at done",
+    v1RunEvents.status === 200 &&
+      /text\/event-stream/.test(v1RunEvents.headers.get("content-type") ?? "") &&
+      v1RunEvents.headers.get("x-run-id") === v1Run1Id &&
+      v1RunEventNames[0] === "run" &&
+      v1RunEventNames.includes("message.delta") &&
+      v1RunDeltaText === v1Run1Done.json?.output &&
+      v1RunDoneEvent?.event === "done" &&
+      v1RunDoneEvent?.data?.run_id === v1Run1Id &&
+      v1RunDoneEvent?.data?.status === "completed" &&
+      v1RunEventsParsed.every((e, i) => typeof e.id === "number" && (i === 0 || e.id > v1RunEventsParsed[i - 1].id)) &&
+      v1RunEventsParsed.every((e) => e.event !== "message.delta" || e.data?.run_id === v1Run1Id),
+    JSON.stringify({ status: v1RunEvents.status, names: v1RunEventNames.slice(0, 12), delta: v1RunDeltaText.slice(0, 80) }),
+  );
+  const v1RunFirstDeltaSeq = v1RunEventsParsed.find((e) => e.event === "message.delta")?.id;
+  const v1RunAfterQuery = parseRunSse((await http(baseUrl, `/v1/runs/${v1Run1Id}/events?after=${v1RunFirstDeltaSeq}`)).text);
+  const v1RunAfterHeader = parseRunSse(
+    (await http(baseUrl, `/v1/runs/${v1Run1Id}/events`, { headers: { "last-event-id": String(v1RunFirstDeltaSeq) } })).text,
+  );
+  check(
+    "run events replay supports ?after= and Last-Event-ID (only newer events are emitted)",
+    v1RunAfterQuery.length > 0 &&
+      v1RunAfterQuery.every((e) => e.id > v1RunFirstDeltaSeq) &&
+      v1RunAfterQuery.some((e) => e.event === "done") &&
+      v1RunAfterHeader.length === v1RunAfterQuery.length &&
+      v1RunAfterHeader.every((e, i) => e.id === v1RunAfterQuery[i].id && e.event === v1RunAfterQuery[i].event),
+    JSON.stringify({ after: v1RunFirstDeltaSeq, q: v1RunAfterQuery.map((e) => `${e.id}:${e.event}`), h: v1RunAfterHeader.length }),
+  );
+
+  const v1Run2 = await http(baseUrl, "/v1/runs", {
+    method: "POST",
+    body: {
+      conversation_id: v1Run1Conv,
+      instructions: "RUN_INSTRUCTIONS_MARKER",
+      input: [{ role: "user", content: "second run turn" }],
+    },
+  });
+  const v1Run2Done = await waitRunTerminal(baseUrl, v1Run2.json?.id);
+  const v1Run2LastReq = llm.requests[llm.requests.length - 1];
+  const v1Run2LastUser = (v1Run2LastReq?.messages ?? []).filter((m) => m?.role === "user").map(messageText).pop() ?? "";
+  const v1Run2Snap = await http(baseUrl, `/api/sessions/${v1Run1Conv}`);
+  check(
+    "POST /v1/runs with conversation_id + instructions continues the same conversation and prepends instructions",
+    v1Run2.status === 202 &&
+      v1Run2.json?.conversation_id === v1Run1Conv &&
+      v1Run2Done.json?.status === "completed" &&
+      v1Run2Done.json?.output?.includes("MOCK-REPLY:") &&
+      v1Run2Done.json?.output?.includes("second run turn") &&
+      v1Run2LastUser.includes("RUN_INSTRUCTIONS_MARKER") &&
+      v1Run2LastUser.includes("second run turn") &&
+      v1Run2Snap.json?.entries?.filter((e) => e.author === "user").length === 2 &&
+      v1Run2Snap.json?.entries?.filter((e) => e.author === "assistant").length === 2,
+    JSON.stringify({ status: v1Run2.status, done: v1Run2Done.json?.status, output: v1Run2Done.json?.output?.slice(0, 80), user: v1Run2LastUser.slice(0, 120) }),
+  );
+
+  const v1RunListConv = await http(baseUrl, `/v1/runs?conversation_id=${encodeURIComponent(v1Run1Conv)}&limit=1`);
+  const v1RunListAll = await http(baseUrl, "/v1/runs");
+  const v1RunListCompleted = await http(baseUrl, "/v1/runs?status=completed");
+  check(
+    "GET /v1/runs lists runs with conversation_id/status/limit filters (newest first)",
+    v1RunListConv.status === 200 &&
+      v1RunListConv.json?.object === "list" &&
+      v1RunListConv.json?.data?.length === 1 &&
+      v1RunListConv.json.data[0].id === v1Run2.json?.id &&
+      v1RunListAll.json?.data?.some((r) => r.id === v1Run2.json?.id && r.conversation_id === v1Run1Conv) &&
+      v1RunListAll.json?.data?.some((r) => r.id === v1Run1Id) &&
+      v1RunListAll.json.data.length >= 2 &&
+      v1RunListCompleted.json?.data?.length >= 2 &&
+      v1RunListCompleted.json.data.every((r) => r.status === "completed"),
+    JSON.stringify({ conv: v1RunListConv.json?.data?.map((r) => r.id), all: v1RunListAll.json?.data?.length }),
+  );
+
+  const v1RunBadEmpty = await http(baseUrl, "/v1/runs", { method: "POST", body: { input: "" } });
+  const v1RunBadMissingInput = await http(baseUrl, "/v1/runs", { method: "POST", body: {} });
+  const v1RunBadModel = await http(baseUrl, "/v1/runs", { method: "POST", body: { model: "nope/nope", input: "hi" } });
+  const v1RunNoUser = await http(baseUrl, "/v1/runs", {
+    method: "POST",
+    body: { input: [{ role: "system", content: "only system" }] },
+  });
+  const v1RunBadConv = await http(baseUrl, "/v1/runs", {
+    method: "POST",
+    body: { conversation_id: "s_missing", input: "hi" },
+  });
+  const v1RunGetMissing = await http(baseUrl, "/v1/runs/run_doesnotexist");
+  const v1RunCancelMissing = await http(baseUrl, "/v1/runs/run_doesnotexist/cancel", { method: "POST" });
+  const v1RunEventsMissing = await http(baseUrl, "/v1/runs/run_doesnotexist/events");
+  check(
+    "runs API returns OpenAI-shaped errors for invalid input/model/conversation and unknown run ids",
+    v1RunBadEmpty.status === 400 &&
+      v1RunBadEmpty.json?.error?.type === "invalid_request_error" &&
+      v1RunBadMissingInput.status === 400 &&
+      v1RunBadModel.status === 404 &&
+      v1RunBadModel.json?.error?.code === "model_not_found" &&
+      v1RunNoUser.status === 400 &&
+      v1RunNoUser.json?.error?.code === "invalid_messages" &&
+      v1RunBadConv.status === 404 &&
+      v1RunBadConv.json?.error?.code === "conversation_not_found" &&
+      v1RunGetMissing.status === 404 &&
+      v1RunGetMissing.json?.error?.code === "run_not_found" &&
+      v1RunCancelMissing.status === 404 &&
+      v1RunCancelMissing.json?.error?.code === "run_not_found" &&
+      v1RunEventsMissing.status === 404 &&
+      v1RunEventsMissing.json?.error?.code === "run_not_found",
+    JSON.stringify({
+      empty: v1RunBadEmpty.status,
+      missing: v1RunBadMissingInput.status,
+      model: v1RunBadModel.status,
+      noUser: v1RunNoUser.status,
+      conv: v1RunBadConv.status,
+      get: v1RunGetMissing.status,
+      cancel: v1RunCancelMissing.status,
+      events: v1RunEventsMissing.status,
+    }),
+  );
+
+  const v1RunDenied = await http(baseUrl, "/v1/runs", {
+    method: "POST",
+    body: { input: "CALL_MCP via runs default" },
+  });
+  const v1RunDeniedDone = await waitRunTerminal(baseUrl, v1RunDenied.json?.id);
+  const v1RunDeniedSnap = await http(baseUrl, `/api/sessions/${v1RunDeniedDone.json?.conversation_id}`);
+  check(
+    "runs default permission_mode=deny_ask auto-denies tools (run completes with the denial recorded in tool_calls)",
+    v1RunDenied.status === 202 &&
+      v1RunDeniedDone.json?.status === "completed" &&
+      v1RunDeniedDone.json?.output?.includes("Permission denied") &&
+      v1RunDeniedDone.json?.tool_calls?.length === 1 &&
+      v1RunDeniedDone.json.tool_calls[0].name === "mcp__mock__echo_tool" &&
+      v1RunDeniedDone.json.tool_calls[0].is_error === true &&
+      v1RunDeniedSnap.json?.pendingPermissions?.length === 0 &&
+      v1RunDeniedSnap.json?.runStatus === "idle",
+    v1RunDeniedDone.text.slice(0, 300),
+  );
+
+  const v1RunAllowed = await http(baseUrl, "/v1/runs", {
+    method: "POST",
+    body: { input: "CALL_MCP via runs auto", permission_mode: "auto_allow" },
+  });
+  const v1RunAllowedDone = await waitRunTerminal(baseUrl, v1RunAllowed.json?.id);
+  const v1RunAllowedEvents = parseRunSse((await http(baseUrl, `/v1/runs/${v1RunAllowed.json?.id}/events`)).text);
+  const v1RunToolEvents = v1RunAllowedEvents.filter((e) => e.event === "tool").map((e) => e.data);
+  check(
+    "runs permission_mode=auto_allow approves tools and emits tool started/completed events",
+    v1RunAllowed.status === 202 &&
+      v1RunAllowed.json?.permission_mode === "auto_allow" &&
+      v1RunAllowedDone.json?.status === "completed" &&
+      v1RunAllowedDone.json?.output?.includes("echo:hi-mcp") &&
+      v1RunAllowedDone.json?.tool_calls?.length === 1 &&
+      v1RunAllowedDone.json.tool_calls[0].name === "mcp__mock__echo_tool" &&
+      v1RunAllowedDone.json.tool_calls[0].is_error === false &&
+      v1RunToolEvents.some((e) => e.phase === "started" && e.tool === "mcp__mock__echo_tool" && e.run_id === v1RunAllowed.json?.id) &&
+      v1RunToolEvents.some((e) => e.phase === "completed" && e.is_error === false && e.tool === "mcp__mock__echo_tool"),
+    JSON.stringify({ status: v1RunAllowedDone.json?.status, tool_calls: v1RunAllowedDone.json?.tool_calls, events: v1RunToolEvents }),
+  );
+
+  const v1RunSlow = await http(baseUrl, "/v1/runs", {
+    method: "POST",
+    body: { model: "mockllm/mock-1", input: "CALL_BASH_SLOW via runs", permission_mode: "auto_allow" },
+  });
+  const v1RunSlowRunning = await waitFor(async () => {
+    const r = await http(baseUrl, `/api/sessions/${v1RunSlow.json?.conversation_id}`);
+    return r.json?.runStatus === "running" ? r : null;
+  }, 5000);
+  const v1RunCancelAt = Date.now();
+  const v1RunCancelled = await http(baseUrl, `/v1/runs/${v1RunSlow.json?.id}/cancel`, { method: "POST" });
+  const v1RunCancelMs = Date.now() - v1RunCancelAt;
+  const v1RunCancelSnap = await http(baseUrl, `/api/sessions/${v1RunSlow.json?.conversation_id}`);
+  const v1RunCancelPolled = await http(baseUrl, `/v1/runs/${v1RunSlow.json?.id}`);
+  const v1RunCancelEvents = parseRunSse((await http(baseUrl, `/v1/runs/${v1RunSlow.json?.id}/events`)).text);
+  check(
+    "POST /v1/runs/:id/cancel aborts an in-flight run (cancelled status, idle session, done event)",
+    v1RunSlow.status === 202 &&
+      v1RunSlowRunning?.json?.runStatus === "running" &&
+      v1RunCancelled.status === 200 &&
+      v1RunCancelled.json?.status === "cancelled" &&
+      typeof v1RunCancelled.json?.cancelled_at === "number" &&
+      typeof v1RunCancelled.json?.completed_at === "number" &&
+      v1RunCancelPolled.json?.status === "cancelled" &&
+      v1RunCancelSnap.json?.runStatus === "idle" &&
+      v1RunCancelSnap.json?.pendingPermissions?.length === 0 &&
+      v1RunCancelEvents.filter((e) => e.event === "done").length === 1 &&
+      v1RunCancelEvents[v1RunCancelEvents.length - 1]?.data?.status === "cancelled" &&
+      v1RunCancelEvents[v1RunCancelEvents.length - 1]?.event === "done" &&
+      v1RunCancelMs < 5000,
+    JSON.stringify({ cancel: v1RunCancelled.status, status: v1RunCancelled.json?.status, ms: v1RunCancelMs, snap: v1RunCancelSnap.json?.runStatus }),
+  );
+  const v1RunCancelAgain = await http(baseUrl, `/v1/runs/${v1RunSlow.json?.id}/cancel`, { method: "POST" });
+  const v1RunAfterCancel = await http(baseUrl, "/v1/runs", {
+    method: "POST",
+    body: { conversation_id: v1RunSlow.json?.conversation_id, input: "after cancel runs" },
+  });
+  const v1RunAfterCancelDone = await waitRunTerminal(baseUrl, v1RunAfterCancel.json?.id);
+  check(
+    "cancelling a terminal run is idempotent and the conversation stays usable for new runs",
+    v1RunCancelAgain.status === 200 &&
+      v1RunCancelAgain.json?.status === "cancelled" &&
+      v1RunCancelAgain.json?.cancelled_at === v1RunCancelled.json?.cancelled_at &&
+      v1RunCancelAgain.json?.output === null &&
+      v1RunAfterCancel.status === 202 &&
+      v1RunAfterCancelDone.json?.status === "completed" &&
+      v1RunAfterCancelDone.json?.output?.includes("MOCK-REPLY: after cancel runs"),
+    JSON.stringify({ again: v1RunCancelAgain.json?.status, after: v1RunAfterCancelDone.json?.status }),
+  );
+
+  // ======================================================================
+  // MCP request header forwarding (ADR-009)
+  // ======================================================================
+  const mcpHttpStatus = await waitMcpState(baseUrl, "mcphttp", "connected");
+  const mcpHttpServer = mcpHttpStatus?.servers?.find((s) => s.name === "mcphttp");
+  const mcpHttpInit = mcpHttp.requests.find((r) => r.rpc === "initialize");
+  check(
+    "HTTP MCP server connects with ${VAR}-interpolated url/headers (inline templates) and lists tools",
+    mcpHttpServer?.state === "connected" &&
+      mcpHttpServer?.transport === "http" &&
+      mcpHttpServer?.source === "global" &&
+      mcpHttpServer?.tools?.some((t) => t.name === "mcp__mcphttp__echo_tool") &&
+      mcpHttpInit?.path === "/mcp?env=alpha" &&
+      mcpHttpInit?.headers["x-api-version"] === "v1-alpha" &&
+      mcpHttpInit?.headers.authorization === "Bearer static-secret" &&
+      mcpHttpInit?.headers["x-tenant-id"] === "static-default",
+    JSON.stringify({ state: mcpHttpServer?.state, init: mcpHttpInit?.headers, path: mcpHttpInit?.path }),
+  );
+
+  const fwdChatStart = mcpHttp.requests.length;
+  const fwdChat = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      "x-tenant-id": "tenant-A",
+      "x-user-id": "user-1",
+      "x-corp-token": "Bearer corp-abc",
+      "x-not-forwarded": "should-not-leave",
+    },
+    body: { messages: [{ role: "user", content: "CALL_MCP_HTTP via chat" }], permission_mode: "auto_allow" },
+  });
+  const fwdChatSlice = mcpHttp.requests.slice(fwdChatStart);
+  const fwdChatCall = [...fwdChatSlice].reverse().find((r) => r.rpc === "tools/call");
+  const fwdChatInit = fwdChatSlice.find((r) => r.rpc === "initialize");
+  check(
+    "POST /v1/chat/completions forwards whitelisted request headers to HTTP MCP via a per-identity connection",
+    fwdChat.status === 200 &&
+      fwdChat.json?.choices?.[0]?.message?.content?.includes("echo:http-hi") &&
+      fwdChatCall?.headers["x-tenant-id"] === "tenant-A" &&
+      fwdChatCall?.headers["x-user-id"] === "user-1" &&
+      fwdChatCall?.headers["x-crm-auth"] === "Bearer corp-abc" &&
+      fwdChatCall?.headers.authorization === "Bearer static-secret" &&
+      fwdChatCall?.headers["x-api-version"] === "v1-alpha" &&
+      fwdChatCall?.headers["x-not-forwarded"] === undefined &&
+      fwdChatInit?.headers["x-tenant-id"] === "tenant-A" &&
+      fwdChatInit?.headers["x-crm-auth"] === "Bearer corp-abc",
+    JSON.stringify({ status: fwdChat.status, content: fwdChat.json?.choices?.[0]?.message?.content, headers: fwdChatCall?.headers }),
+  );
+
+  const fwdRunStart = mcpHttp.requests.length;
+  const fwdRun1 = await http(baseUrl, "/v1/runs", {
+    method: "POST",
+    headers: { "x-tenant-id": "tenant-B", "x-corp-token": "Bearer corp-run" },
+    body: { input: "CALL_MCP_HTTP via runs", permission_mode: "auto_allow" },
+  });
+  const fwdRun1Done = await waitRunTerminal(baseUrl, fwdRun1.json?.id);
+  const fwdRun1Slice = mcpHttp.requests.slice(fwdRunStart);
+  const fwdRun1Call = [...fwdRun1Slice].reverse().find((r) => r.rpc === "tools/call");
+  check(
+    "POST /v1/runs captures request headers at submission and forwards them to MCP for the whole async run",
+    fwdRun1.status === 202 &&
+      fwdRun1Done.json?.status === "completed" &&
+      fwdRun1Done.json?.output?.includes("echo:http-hi") &&
+      fwdRun1Call?.headers["x-tenant-id"] === "tenant-B" &&
+      fwdRun1Call?.headers["x-crm-auth"] === "Bearer corp-run" &&
+      fwdRun1Call?.headers.authorization === "Bearer static-secret" &&
+      fwdRun1Call?.headers["x-user-id"] === undefined &&
+      fwdRun1Slice.some((r) => r.rpc === "initialize" && r.headers["x-tenant-id"] === "tenant-B"),
+    JSON.stringify({ status: fwdRun1Done.json?.status, output: fwdRun1Done.json?.output, headers: fwdRun1Call?.headers }),
+  );
+
+  const fwdRun2Start = mcpHttp.requests.length;
+  const fwdRun2 = await http(baseUrl, "/v1/runs", {
+    method: "POST",
+    headers: { "x-tenant-id": "tenant-C", "x-user-id": "user-3" },
+    body: { conversation_id: fwdRun1.json?.conversation_id, input: "CALL_MCP_HTTP second turn", permission_mode: "auto_allow" },
+  });
+  const fwdRun2Done = await waitRunTerminal(baseUrl, fwdRun2.json?.id);
+  const fwdRun2Slice = mcpHttp.requests.slice(fwdRun2Start);
+  const fwdRun2Call = [...fwdRun2Slice].reverse().find((r) => r.rpc === "tools/call");
+  check(
+    "each /v1/runs request uses its own headers (no sticky identity across turns)",
+    fwdRun2.status === 202 &&
+      fwdRun2Done.json?.status === "completed" &&
+      fwdRun2Done.json?.output?.includes("echo:http-hi") &&
+      fwdRun2Call?.headers["x-tenant-id"] === "tenant-C" &&
+      fwdRun2Call?.headers["x-user-id"] === "user-3" &&
+      fwdRun2Call?.headers["x-crm-auth"] === undefined &&
+      fwdRun2Slice.some((r) => r.rpc === "initialize" && r.headers["x-tenant-id"] === "tenant-C"),
+    JSON.stringify({ status: fwdRun2Done.json?.status, headers: fwdRun2Call?.headers }),
+  );
+
+  const fwdPlainStart = mcpHttp.requests.length;
+  const fwdPlain = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    body: { messages: [{ role: "user", content: "CALL_MCP_HTTP no headers" }], permission_mode: "auto_allow" },
+  });
+  const fwdPlainCall = [...mcpHttp.requests.slice(fwdPlainStart)].reverse().find((r) => r.rpc === "tools/call");
+  check(
+    "API calls without forwarded headers use the shared static-header MCP connection",
+    fwdPlain.status === 200 &&
+      fwdPlain.json?.choices?.[0]?.message?.content?.includes("echo:http-hi") &&
+      fwdPlainCall?.headers["x-tenant-id"] === "static-default" &&
+      fwdPlainCall?.headers["x-crm-auth"] === undefined &&
+      fwdPlainCall?.headers["x-user-id"] === undefined,
+    JSON.stringify({ headers: fwdPlainCall?.headers }),
+  );
+
+  const scanText = async (dir, needles) => {
+    const hits = [];
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) hits.push(...(await scanText(full, needles)));
+      else if (ent.isFile()) {
+        const text = await readFile(full, "utf8").catch(() => "");
+        for (const needle of needles) if (text.includes(needle)) hits.push(`${path.relative(agentHome, full)}:${needle}`);
+      }
+    }
+    return hits;
+  };
+  const fwdLeaked = await scanText(agentHome, ["corp-abc", "corp-run", "tenant-A", "tenant-B", "tenant-C", "user-3"]);
+  check(
+    "forwarded header values and per-request identities are never persisted in sessions, sidecar or run files",
+    fwdLeaked.length === 0,
+    fwdLeaked.join(", "),
+  );
+
+  const mcpAuthFailed = await waitMcpState(baseUrl, "mcphttpauth", "failed");
+  const mcpAuthSrv = mcpAuthFailed?.servers?.find((s) => s.name === "mcphttpauth");
+  const mcpAuthInitFail = mcpHttpAuth.requests.find((r) => r.rpc === "initialize");
+  const mcpAuthStart = mcpHttpAuth.requests.length;
+  const mcpAuthRun = await http(baseUrl, "/v1/runs", {
+    method: "POST",
+    headers: { "x-corp-token": "Bearer user-ok" },
+    body: { input: "CALL_MCP_AUTH per-user init", permission_mode: "auto_allow" },
+  });
+  const mcpAuthRunDone = await waitRunTerminal(baseUrl, mcpAuthRun.json?.id);
+  const mcpAuthSlice = mcpHttpAuth.requests.slice(mcpAuthStart);
+  const mcpAuthCall = [...mcpAuthSlice].reverse().find((r) => r.rpc === "tools/call");
+  const mcpAuthConnected = await waitMcpState(baseUrl, "mcphttpauth", "connected");
+  const mcpAuthSrvAfter = mcpAuthConnected?.servers?.find((s) => s.name === "mcphttpauth");
+  check(
+    "HTTP MCP server requiring auth at initialize: static connect fails, per-request headers open a pooled connection and register tools",
+    mcpAuthSrv?.state === "failed" &&
+      mcpAuthInitFail?.headers.authorization === undefined &&
+      mcpAuthRun.status === 202 &&
+      mcpAuthRunDone.json?.status === "completed" &&
+      mcpAuthRunDone.json?.output?.includes("echo:auth-hi") &&
+      mcpAuthCall?.headers.authorization === "Bearer user-ok" &&
+      mcpAuthSlice.some((r) => r.rpc === "initialize" && r.headers.authorization === "Bearer user-ok") &&
+      mcpAuthSrvAfter?.state === "connected" &&
+      mcpAuthSrvAfter?.tools?.some((t) => t.name === "mcp__mcphttpauth__echo_tool"),
+    JSON.stringify({ before: mcpAuthSrv?.state, after: mcpAuthSrvAfter?.state, status: mcpAuthRunDone.json?.status, headers: mcpAuthCall?.headers }),
+  );
+
+  const mcpJsonPath = path.join(agentHome, "agent", "mcp.json");
+  const mcpBaseText = await readFile(mcpJsonPath, "utf8");
+  const mcpBaseDoc = JSON.parse(mcpBaseText);
+  const mcpReloadDoc = {
+    ...mcpBaseDoc,
+    mcpServers: {
+      ...mcpBaseDoc.mcpServers,
+      mcphttp_added: { type: "http", url: mcpHttp.url + "?added=1" },
+      badenv: { type: "http", url: mcpHttp.url + "?badenv=1", headers: { Authorization: "Bearer ${E2E_MCP_MISSING}" } },
+      badfwd: { type: "http", url: mcpHttp.url, forwardHeaders: ["authorization"] },
+      badstdio: { command: process.execPath, args: [path.join(here, "mock-mcp-server.mjs")], forwardHeaders: ["x-tenant-id"] },
+    },
+  };
+  await writeFile(mcpJsonPath, JSON.stringify(mcpReloadDoc, null, 2));
+  const mcpReload = await http(baseUrl, "/api/mcp/reload", { method: "POST" });
+  const mcpAdded = await waitMcpState(baseUrl, "mcphttp_added", "connected");
+  const mcpBadEnv = await waitMcpState(baseUrl, "badenv", "failed");
+  const addedSrv = mcpAdded?.servers?.find((s) => s.name === "mcphttp_added");
+  const badEnvSrv = mcpBadEnv?.servers?.find((s) => s.name === "badenv");
+  check(
+    "POST /api/mcp/reload hot-adds servers, reports missing ${VAR} env errors per server and rejects unsafe forwarding configs",
+    mcpReload.status === 200 &&
+      addedSrv?.state === "connected" &&
+      addedSrv?.tools?.some((t) => t.name === "mcp__mcphttp_added__echo_tool") &&
+      badEnvSrv?.state === "failed" &&
+      String(badEnvSrv?.error).includes("E2E_MCP_MISSING") &&
+      !mcpAdded?.servers?.some((s) => s.name === "badfwd" || s.name === "badstdio") &&
+      mcpAdded?.errors?.some((e) => e.includes("badfwd") && e.includes("不允许透传请求头")) &&
+      mcpAdded?.errors?.some((e) => e.includes("badstdio") && e.includes("仅支持 HTTP")),
+    JSON.stringify({ added: addedSrv?.state, badenv: badEnvSrv?.error, errors: mcpAdded?.errors }),
+  );
+  await writeFile(mcpJsonPath, mcpBaseText);
+  const mcpRestored = await http(baseUrl, "/api/mcp/reload", { method: "POST" });
+  const afterRestoreStatus = await waitFor(async () => {
+    const r = await http(baseUrl, "/api/mcp/status");
+    const names = (r.json?.servers ?? []).map((s) => s.name);
+    return names.includes("mcphttp_added") || names.includes("badenv") || (r.json?.errors?.length ?? 0) > 0 ? null : r;
+  }, 5000);
+  check(
+    "reloading after restoring mcp.json removes deleted servers and clears config errors",
+    mcpRestored.status === 200 &&
+      Boolean(afterRestoreStatus) &&
+      afterRestoreStatus.json.servers.some((s) => s.name === "mcphttp" && s.state === "connected") &&
+      afterRestoreStatus.json.servers.some((s) => s.name === "mock") &&
+      afterRestoreStatus.json.errors.length === 0,
+    JSON.stringify({ status: mcpRestored.status, names: afterRestoreStatus?.json?.servers?.map((s) => `${s.name}:${s.state}`), errors: afterRestoreStatus?.json?.errors }),
+  );
+
+  // ======================================================================
+  // Scenario configuration (ADR-010)
+  // ======================================================================
+  const requestToolNames = (req) => (req?.tools ?? []).map((t) => t?.function?.name ?? t?.name ?? "");
+  const requestSystemText = (req) =>
+    (req?.messages ?? [])
+      .filter((m) => m && (m.role === "system" || m.role === "developer"))
+      .map(messageText)
+      .join("\n");
+
+  const scenarioCreateDoc = {
+    id: "crm",
+    name: "CRM 助手",
+    description: "客户跟进场景",
+    model: "mockllm/mock-2",
+    mcpServers: ["mock"],
+    skills: ["e2e-skill", "crm-only"],
+    permissions: { allow: ["mcp__mock__*"], deny: ["bash"] },
+    systemPrompt: "SCENARIO_RULE_OLD",
+  };
+  const scenarioCrm = await http(baseUrl, "/api/scenarios", { method: "POST", body: scenarioCreateDoc });
+  const scenarioFile = JSON.parse(await readFile(path.join(agentHome, "scenarios", "crm", "scenario.json"), "utf8").catch(() => "{}"));
+  check(
+    "POST /api/scenarios creates a scenario under $AGENT_HOME/scenarios/<id>/scenario.json",
+    scenarioCrm.status === 200 &&
+      scenarioCrm.json?.id === "crm" &&
+      scenarioCrm.json?.name === "CRM 助手" &&
+      scenarioCrm.json?.model === "mockllm/mock-2" &&
+      Array.isArray(scenarioCrm.json?.mcpServers) &&
+      scenarioCrm.json.mcpServers[0] === "mock" &&
+      scenarioCrm.json?.skills?.includes("crm-only") &&
+      scenarioCrm.json?.permissions?.allow?.[0] === "mcp__mock__*" &&
+      scenarioCrm.json?.permissions?.deny?.[0] === "bash" &&
+      scenarioCrm.json?.systemPrompt === "SCENARIO_RULE_OLD" &&
+      typeof scenarioCrm.json?.createdAt === "number" &&
+      scenarioFile.id === "crm" &&
+      scenarioFile.name === "CRM 助手" &&
+      await exists(path.join(agentHome, "scenarios", "crm", "skills")),
+    scenarioCrm.text.slice(0, 300),
+  );
+
+  const scenarioBadId = await http(baseUrl, "/api/scenarios", { method: "POST", body: { id: "../escape", name: "Bad" } });
+  const scenarioBadModel = await http(baseUrl, "/api/scenarios", { method: "POST", body: { id: "badmodel", name: "Bad", model: "nope/nope" } });
+  const scenarioDup = await http(baseUrl, "/api/scenarios", { method: "POST", body: scenarioCreateDoc });
+  const scenarioMissingGet = await http(baseUrl, "/api/scenarios/nope");
+  const scenarioMissingPut = await http(baseUrl, "/api/scenarios/nope", { method: "PUT", body: { id: "nope", name: "x" } });
+  const scenarioMissingDel = await http(baseUrl, "/api/scenarios/nope", { method: "DELETE" });
+  const scenarioList = await http(baseUrl, "/api/scenarios");
+  const scenarioOne = await http(baseUrl, "/api/scenarios/crm");
+  check(
+    "scenarios API validates input, rejects duplicates and returns 404 for unknown ids",
+    scenarioBadId.status === 400 &&
+      scenarioBadId.json?.code === "INVALID_COMMAND" &&
+      scenarioBadModel.status === 400 &&
+      scenarioBadModel.json?.code === "MODEL_NOT_FOUND" &&
+      scenarioDup.status === 400 &&
+      scenarioDup.json?.code === "INVALID_COMMAND" &&
+      scenarioMissingGet.status === 404 &&
+      scenarioMissingGet.json?.code === "NOT_FOUND" &&
+      scenarioMissingPut.status === 404 &&
+      scenarioMissingDel.status === 404 &&
+      scenarioList.status === 200 &&
+      scenarioList.json?.some((s) => s.id === "crm") &&
+      scenarioOne.status === 200 &&
+      scenarioOne.json?.id === "crm",
+    JSON.stringify({
+      badId: scenarioBadId.status,
+      badModel: scenarioBadModel.json?.code,
+      dup: scenarioDup.json?.code,
+      missing: [scenarioMissingGet.status, scenarioMissingPut.status, scenarioMissingDel.status],
+    }),
+  );
+
+  // Scenario-specific skills live under $AGENT_HOME/scenarios/<id>/skills/
+  await mkdir(path.join(agentHome, "scenarios", "crm", "skills", "crm-only"), { recursive: true });
+  await writeFile(
+    path.join(agentHome, "scenarios", "crm", "skills", "crm-only", "SKILL.md"),
+    "---\nname: crm-only\ndescription: Skill only available inside the CRM scenario.\n---\n\n# CRM scenario skill\n\nCRM_ONLY_BODY\n",
+  );
+
+  const scenarioSession = await http(baseUrl, "/api/sessions", { method: "POST", body: { scenarioId: "crm" } });
+  const scenarioSessionId = scenarioSession.json?.id;
+  const scenarioSessionUnknown = await http(baseUrl, "/api/sessions", { method: "POST", body: { scenarioId: "nope" } });
+  const scenarioSessionsList = await http(baseUrl, "/api/sessions");
+  const scenarioExplicitModel = await http(baseUrl, "/api/sessions", { method: "POST", body: { scenarioId: "crm", model: "mockllm/mock-1" } });
+  check(
+    "POST /api/sessions with scenarioId binds the scenario and uses its default model (explicit model overrides)",
+    scenarioSession.status === 200 &&
+      scenarioSession.json?.scenarioId === "crm" &&
+      scenarioSession.json?.model === "mockllm/mock-2" &&
+      scenarioSessionUnknown.status === 404 &&
+      scenarioSessionUnknown.json?.code === "NOT_FOUND" &&
+      scenarioSessionsList.json?.some((s) => s.id === scenarioSessionId && s.scenarioId === "crm") &&
+      scenarioExplicitModel.status === 200 &&
+      scenarioExplicitModel.json?.scenarioId === "crm" &&
+      scenarioExplicitModel.json?.model === "mockllm/mock-1",
+    JSON.stringify({ created: scenarioSession.json, unknown: scenarioSessionUnknown.status, explicit: scenarioExplicitModel.json?.model }),
+  );
+
+  const wsScn = await openWs(wsUrl);
+  const snapScn0 = await http(baseUrl, `/api/sessions/${scenarioSessionId}`);
+  await wsScn.request("session.subscribe", { sessionId: scenarioSessionId, afterSeq: snapScn0.json.lastSeq });
+  const scnStartPlain = wsScn.nextSeq();
+  await wsScn.request("session.command", { sessionId: scenarioSessionId, command: { type: "prompt", text: "hello scenario crm" } });
+  await wsScn.waitEvent((e) => e.type === "run.completed", { from: scnStartPlain });
+  const scnPlainReq = llm.requests.at(-1);
+  const scnPlainTools = requestToolNames(scnPlainReq);
+  check(
+    "scenario session uses the scenario model, appends its system prompt and filters MCP tools to mcpServers",
+    scnPlainReq?.model === "mock-2" &&
+      requestSystemText(scnPlainReq).includes("SCENARIO_RULE_OLD") &&
+      scnPlainTools.includes("mcp__mock__echo_tool") &&
+      !scnPlainTools.includes("mcp__mcphttp__echo_tool") &&
+      scnPlainTools.includes("read"),
+    JSON.stringify({ model: scnPlainReq?.model, hasRule: requestSystemText(scnPlainReq).includes("SCENARIO_RULE_OLD"), mcpTools: scnPlainTools.filter((n) => n.startsWith("mcp__")) }),
+  );
+
+  const scnStartAllow = wsScn.nextSeq();
+  await wsScn.request("session.command", { sessionId: scenarioSessionId, command: { type: "prompt", text: "CALL_MCP please" } });
+  await wsScn.waitEvent((e) => e.type === "run.completed", { from: scnStartAllow });
+  const scnAllowSlice = wsScn.events.slice(scnStartAllow);
+  const scnAllowTool = scnAllowSlice.find((e) => e.type === "tool.completed" && e.payload.tool === "mcp__mock__echo_tool");
+  const scnStartDeny = wsScn.nextSeq();
+  await wsScn.request("session.command", { sessionId: scenarioSessionId, command: { type: "prompt", text: "CALL_BASH please" } });
+  await wsScn.waitEvent((e) => e.type === "run.completed", { from: scnStartDeny });
+  const scnDenySlice = wsScn.events.slice(scnStartDeny);
+  const scnDenyTool = scnDenySlice.find((e) => e.type === "tool.completed" && e.payload.tool === "bash");
+  check(
+    "scenario permissions overlay: extra allow auto-approves mcp__mock__* and extra deny blocks bash without prompting",
+    !scnAllowSlice.some((e) => e.type === "permission.requested") &&
+      scnAllowTool?.payload.isError === false &&
+      scnAllowTool.payload.content.includes("echo:hi-mcp") &&
+      !scnDenySlice.some((e) => e.type === "permission.requested") &&
+      scnDenyTool?.payload.isError === true &&
+      scnDenyTool.payload.content.includes("Permission denied"),
+    JSON.stringify({ allow: scnAllowTool?.payload, deny: scnDenyTool?.payload }),
+  );
+
+  const scnStartSkill = wsScn.nextSeq();
+  const scnSlashE2e = await wsScn.request("session.command", {
+    sessionId: scenarioSessionId,
+    command: { type: "slash", name: "skill:e2e-skill", args: "please" },
+  });
+  await wsScn.waitEvent((e) => e.type === "run.completed", { from: scnStartSkill });
+  const scnSkillUser = JSON.stringify(llm.requests.at(-1)?.messages?.filter((m) => m.role === "user").at(-1)?.content ?? "");
+  const scnStartCrmSkill = wsScn.nextSeq();
+  const scnSlashCrm = await wsScn.request("session.command", {
+    sessionId: scenarioSessionId,
+    command: { type: "slash", name: "skill:crm-only", args: "go" },
+  });
+  await wsScn.waitEvent((e) => e.type === "run.completed", { from: scnStartCrmSkill });
+  const scnCrmSkillUser = JSON.stringify(llm.requests.at(-1)?.messages?.filter((m) => m.role === "user").at(-1)?.content ?? "");
+  const scnSlashEval = await wsScn.request("session.command", {
+    sessionId: scenarioSessionId,
+    command: { type: "slash", name: "skill:eval-skill" },
+  });
+  const scnStartRaw = wsScn.nextSeq();
+  await wsScn.request("session.command", { sessionId: scenarioSessionId, command: { type: "prompt", text: "/skill:eval-skill raw scenario" } });
+  await wsScn.waitEvent((e) => e.type === "run.completed", { from: scnStartRaw });
+  const scnRawUser = JSON.stringify(llm.requests.at(-1)?.messages?.filter((m) => m.role === "user").at(-1)?.content ?? "");
+  check(
+    "scenario skills: whitelisted and scenario-dir skills expand via slash; other skills are rejected/hidden",
+    scnSlashE2e.ok === true &&
+      scnSkillUser.includes("E2E_SKILL_BODY") &&
+      scnSlashCrm.ok === true &&
+      scnCrmSkillUser.includes("CRM_ONLY_BODY") &&
+      scnSlashEval.ok === false &&
+      scnSlashEval.error?.code === "INVALID_COMMAND" &&
+      scnRawUser.includes("/skill:eval-skill raw scenario") &&
+      !scnRawUser.includes("EVAL_SKILL_BAD"),
+    JSON.stringify({ e2e: scnSkillUser.includes("E2E_SKILL_BODY"), crm: scnCrmSkillUser.includes("CRM_ONLY_BODY"), evalErr: scnSlashEval.error?.code, raw: scnRawUser.slice(0, 80) }),
+  );
+
+  const scenarioUpdated = await http(baseUrl, "/api/scenarios/crm", {
+    method: "PUT",
+    body: { ...scenarioCreateDoc, name: "CRM 助手 v2", systemPrompt: "SCENARIO_RULE_NEW" },
+  });
+  const scenarioPutMismatch = await http(baseUrl, "/api/scenarios/crm", {
+    method: "PUT",
+    body: { ...scenarioCreateDoc, id: "other-id" },
+  });
+  const scnStartAfterUpdate = wsScn.nextSeq();
+  await wsScn.request("session.command", { sessionId: scenarioSessionId, command: { type: "prompt", text: "after scenario update" } });
+  await wsScn.waitEvent((e) => e.type === "run.completed", { from: scnStartAfterUpdate });
+  const scnAfterUpdateSystem = requestSystemText(llm.requests.at(-1));
+  const scnSnapAfterUpdate = await http(baseUrl, `/api/sessions/${scenarioSessionId}`);
+  check(
+    "PUT /api/scenarios/:id updates the scenario and idle bound sessions pick up the new rules",
+    scenarioUpdated.status === 200 &&
+      scenarioUpdated.json?.name === "CRM 助手 v2" &&
+      scenarioUpdated.json?.systemPrompt === "SCENARIO_RULE_NEW" &&
+      scenarioPutMismatch.status === 400 &&
+      scnAfterUpdateSystem.includes("SCENARIO_RULE_NEW") &&
+      !scnAfterUpdateSystem.includes("SCENARIO_RULE_OLD") &&
+      scnSnapAfterUpdate.json?.info?.scenarioId === "crm",
+    JSON.stringify({ updated: scenarioUpdated.json?.name, systemOk: scnAfterUpdateSystem.includes("SCENARIO_RULE_NEW"), old: scnAfterUpdateSystem.includes("SCENARIO_RULE_OLD") }),
+  );
+
+  // --- OpenAI API scenario selection (chat completions + runs) ---
+  const scenarioApi = await http(baseUrl, "/api/scenarios", {
+    method: "POST",
+    body: {
+      id: "api-scn",
+      name: "API 场景",
+      model: "mockllm/mock-2",
+      mcpServers: ["mcphttp"],
+      permissions: { allow: ["mcp__mcphttp__*"] },
+      systemPrompt: "SCENARIO_API_RULE",
+    },
+  });
+  const scenarioOther = await http(baseUrl, "/api/scenarios", { method: "POST", body: { id: "other", name: "其他" } });
+  const scnChat = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    body: { scenario_id: "api-scn", messages: [{ role: "user", content: "hello scenario chat" }] },
+  });
+  const scnChatReq = llm.requests.at(-1);
+  const scnChatTools = requestToolNames(scnChatReq);
+  check(
+    "OpenAI chat completions: scenario_id selects scenario model, system prompt, MCP subset and permissions",
+    scenarioApi.status === 200 &&
+      scenarioOther.status === 200 &&
+      scnChat.status === 200 &&
+      scnChat.json?.scenario_id === "api-scn" &&
+      scnChat.headers.get("x-scenario-id") === "api-scn" &&
+      scnChat.json?.model === "mockllm/mock-2" &&
+      scnChat.json?.choices?.[0]?.message?.content?.includes("MOCK-REPLY: hello scenario chat") &&
+      scnChatReq?.model === "mock-2" &&
+      requestSystemText(scnChatReq).includes("SCENARIO_API_RULE") &&
+      scnChatTools.includes("mcp__mcphttp__echo_tool") &&
+      !scnChatTools.includes("mcp__mock__echo_tool"),
+    JSON.stringify({ status: scnChat.status, model: scnChat.json?.model, scenario: scnChat.json?.scenario_id, mcpTools: scnChatTools.filter((n) => n.startsWith("mcp__")) }),
+  );
+  const scnChatConv = scnChat.json?.conversation_id;
+  const scnChatCont = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    body: { conversation_id: scnChatConv, messages: [{ role: "user", content: "second scenario chat" }] },
+  });
+  const scnChatHeader = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    headers: { "x-scenario-id": "api-scn" },
+    body: { messages: [{ role: "user", content: "header scenario chat" }] },
+  });
+  const scnChatUnknown = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    body: { scenario_id: "nope", messages: [{ role: "user", content: "hi" }] },
+  });
+  const scnChatMismatch = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    body: { conversation_id: scnChatConv, scenario_id: "other", messages: [{ role: "user", content: "hi" }] },
+  });
+  check(
+    "OpenAI chat: scenario continues without model resets, X-Scenario-Id works, unknown/mismatched scenarios return OpenAI errors",
+    scnChatCont.status === 200 &&
+      scnChatCont.json?.conversation_id === scnChatConv &&
+      scnChatCont.json?.scenario_id === "api-scn" &&
+      scnChatCont.json?.model === "mockllm/mock-2" &&
+      scnChatCont.json?.choices?.[0]?.message?.content?.includes("MOCK-REPLY: second scenario chat") &&
+      scnChatHeader.status === 200 &&
+      scnChatHeader.json?.scenario_id === "api-scn" &&
+      scnChatHeader.json?.conversation_id !== scnChatConv &&
+      scnChatUnknown.status === 404 &&
+      scnChatUnknown.json?.error?.code === "scenario_not_found" &&
+      scnChatMismatch.status === 409 &&
+      scnChatMismatch.json?.error?.code === "scenario_mismatch",
+    JSON.stringify({ cont: scnChatCont.status, contModel: scnChatCont.json?.model, header: scnChatHeader.json?.scenario_id, unknown: scnChatUnknown.status, mismatch: scnChatMismatch.status }),
+  );
+
+  const scnRun = await http(baseUrl, "/v1/runs", {
+    method: "POST",
+    body: { scenario_id: "api-scn", input: "CALL_MCP_HTTP via scenario run" },
+  });
+  const scnRunDone = await waitRunTerminal(baseUrl, scnRun.json?.id);
+  const scnRunReq = llm.requests.at(-1);
+  const scnRunHeader = await http(baseUrl, "/v1/runs", {
+    method: "POST",
+    headers: { "x-scenario-id": "api-scn" },
+    body: { input: "header scenario run" },
+  });
+  const scnRunHeaderDone = await waitRunTerminal(baseUrl, scnRunHeader.json?.id);
+  const scnRunUnknown = await http(baseUrl, "/v1/runs", { method: "POST", body: { scenario_id: "nope", input: "hi" } });
+  const scnRunMismatch = await http(baseUrl, "/v1/runs", {
+    method: "POST",
+    body: { conversation_id: scnRun.json?.conversation_id, scenario_id: "other", input: "hi" },
+  });
+  check(
+    "OpenAI runs: scenario_id/X-Scenario-Id bind new runs, apply scenario model/system prompt/permissions, and reject unknown/mismatched scenarios",
+    scnRun.status === 202 &&
+      scnRun.json?.scenario_id === "api-scn" &&
+      scnRun.json?.model === "mockllm/mock-2" &&
+      scnRunDone.json?.status === "completed" &&
+      scnRunDone.json?.output?.includes("echo:http-hi") &&
+      scnRunDone.json?.tool_calls?.some((t) => t.name === "mcp__mcphttp__echo_tool" && t.is_error === false) &&
+      scnRunReq?.model === "mock-2" &&
+      requestSystemText(scnRunReq).includes("SCENARIO_API_RULE") &&
+      scnRunHeader.status === 202 &&
+      scnRunHeader.json?.scenario_id === "api-scn" &&
+      scnRunHeaderDone.json?.status === "completed" &&
+      scnRunHeaderDone.json?.output?.includes("MOCK-REPLY: header scenario run") &&
+      scnRunUnknown.status === 404 &&
+      scnRunUnknown.json?.error?.code === "scenario_not_found" &&
+      scnRunMismatch.status === 409 &&
+      scnRunMismatch.json?.error?.code === "scenario_mismatch",
+    JSON.stringify({ run: scnRun.status, runScenario: scnRun.json?.scenario_id, done: scnRunDone.json?.status, tools: scnRunDone.json?.tool_calls, unknown: scnRunUnknown.status, mismatch: scnRunMismatch.status }),
+  );
+
+  const scenarioDeleted = await http(baseUrl, "/api/scenarios/crm", { method: "DELETE" });
+  const scenarioGone = await http(baseUrl, "/api/scenarios/crm");
+  const scnSnapAfterDelete = await http(baseUrl, `/api/sessions/${scenarioSessionId}`);
+  const scnStartAfterDelete = wsScn.nextSeq();
+  await wsScn.request("session.command", { sessionId: scenarioSessionId, command: { type: "prompt", text: "after scenario delete" } });
+  await wsScn.waitEvent((e) => e.type === "run.completed", { from: scnStartAfterDelete });
+  const scnAfterDeleteSystem = requestSystemText(llm.requests.at(-1));
+  const scnCreateAfterDelete = await http(baseUrl, "/api/sessions", { method: "POST", body: { scenarioId: "crm" } });
+  check(
+    "DELETE /api/scenarios/:id removes the scenario and its skills dir; bound sessions fall back to default config",
+    scenarioDeleted.status === 200 &&
+      scenarioDeleted.json?.ok === true &&
+      scenarioGone.status === 404 &&
+      !(await exists(path.join(agentHome, "scenarios", "crm"))) &&
+      scnSnapAfterDelete.json?.info?.scenarioId === null &&
+      !scnAfterDeleteSystem.includes("SCENARIO_RULE_NEW") &&
+      scnCreateAfterDelete.status === 404,
+    JSON.stringify({ deleted: scenarioDeleted.status, gone: scenarioGone.status, scenarioId: scnSnapAfterDelete.json?.info?.scenarioId, hasRule: scnAfterDeleteSystem.includes("SCENARIO_RULE_NEW"), create: scnCreateAfterDelete.status }),
+  );
+  wsScn.close();
+  await http(baseUrl, "/api/scenarios/api-scn", { method: "DELETE" });
+  await http(baseUrl, "/api/scenarios/other", { method: "DELETE" });
+
+  // ======================================================================
+  // Model configuration management (ADR-011)
+  // ======================================================================
+  const modelsPath = path.join(agentHome, "agent", "models.json");
+  const readModelsFile = async () => JSON.parse(await readFile(modelsPath, "utf8"));
+  const modelRefPath = (provider, id) => `/api/models/${encodeURIComponent(provider)}/${encodeURIComponent(id)}`;
+
+  const modelCatalog0 = await http(baseUrl, "/api/models");
+  const providerList0 = await http(baseUrl, "/api/model-providers");
+  const catalogMock1 = modelCatalog0.json?.models?.find((m) => m.ref === "mockllm/mock-1");
+  const catalogMock2 = modelCatalog0.json?.models?.find((m) => m.ref === "mockllm/mock-2");
+  const catalogMockProvider = modelCatalog0.json?.providers?.find((p) => p.id === "mockllm");
+  const catalogOpenaiProvider = modelCatalog0.json?.providers?.find((p) => p.id === "openai");
+  check(
+    "GET /api/models returns the model catalog with details, provider auth state and masked secrets",
+    modelCatalog0.status === 200 &&
+      modelCatalog0.json?.defaultModel === "mockllm/mock-1" &&
+      modelCatalog0.json?.error === null &&
+      catalogMock1?.name === "Mock 1" &&
+      catalogMock1?.api === "openai-completions" &&
+      catalogMock1?.baseUrl === llm.baseUrl &&
+      catalogMock1?.reasoning === true &&
+      catalogMock1?.contextWindow === 128000 &&
+      catalogMock1?.maxTokens === 4096 &&
+      JSON.stringify(catalogMock1?.input) === JSON.stringify(["text"]) &&
+      catalogMock1?.cost?.input === 0 &&
+      catalogMock1?.available === true &&
+      catalogMock1?.configured === true &&
+      catalogMock1?.builtin === false &&
+      catalogMock2?.contextWindow === 64000 &&
+      catalogMockProvider?.configured === true &&
+      catalogMockProvider?.builtin === false &&
+      catalogMockProvider?.authConfigured === true &&
+      catalogMockProvider?.authSource === "models_json_key" &&
+      catalogMockProvider?.apiKeySet === true &&
+      catalogMockProvider?.apiKeySource === "literal" &&
+      catalogMockProvider?.apiKeyRef === null &&
+      catalogMockProvider?.modelCount === 2 &&
+      catalogOpenaiProvider?.builtin === true &&
+      catalogOpenaiProvider?.configured === false &&
+      providerList0.status === 200 &&
+      Array.isArray(providerList0.json) &&
+      providerList0.json.some((p) => p.id === "mockllm") &&
+      !modelCatalog0.text.includes("mock-key"),
+    JSON.stringify({ status: modelCatalog0.status, mock: catalogMockProvider, openai: catalogOpenaiProvider, def: modelCatalog0.json?.defaultModel }),
+  );
+
+  const modelOne = await http(baseUrl, modelRefPath("mockllm", "mock-1"));
+  const modelMissing = await http(baseUrl, modelRefPath("mockllm", "nope"));
+  check(
+    "GET /api/models/:provider/:modelId returns one model and 404 for unknown refs",
+    modelOne.status === 200 &&
+      modelOne.json?.ref === "mockllm/mock-1" &&
+      modelOne.json?.headers &&
+      modelMissing.status === 404 &&
+      modelMissing.json?.code === "NOT_FOUND",
+    JSON.stringify({ one: modelOne.status, missing: modelMissing.status }),
+  );
+
+  const modelBadProvider = await http(baseUrl, "/api/models", { method: "POST", body: { provider: "../bad", id: "x" } });
+  const modelDup = await http(baseUrl, "/api/models", { method: "POST", body: { provider: "mockllm", id: "mock-1" } });
+  const modelBare = await http(baseUrl, "/api/models", { method: "POST", body: { provider: "bare", id: "m1" } });
+  const modelBadUrl = await http(baseUrl, "/api/models", { method: "POST", body: { provider: "mockllm", id: "mock-x", baseUrl: "ftp://x" } });
+  const providerBadUrl = await http(baseUrl, "/api/model-providers/mockgw", {
+    method: "PUT",
+    body: { baseUrl: "nope", api: "openai-completions" },
+  });
+  check(
+    "model configuration API rejects invalid input, duplicate models and endpoint-less custom providers",
+    modelBadProvider.status === 400 &&
+      modelBadProvider.json?.code === "INVALID_COMMAND" &&
+      modelDup.status === 400 &&
+      modelDup.json?.code === "INVALID_COMMAND" &&
+      modelDup.json?.message?.includes("已存在") &&
+      modelBare.status === 400 &&
+      modelBare.json?.code === "INVALID_COMMAND" &&
+      modelBare.json?.message?.includes("baseUrl") &&
+      modelBadUrl.status === 400 &&
+      modelBadUrl.json?.code === "INVALID_COMMAND" &&
+      providerBadUrl.status === 400 &&
+      providerBadUrl.json?.code === "INVALID_COMMAND" &&
+      !(await readModelsFile()).providers?.mockgw,
+    JSON.stringify({
+      badProvider: modelBadProvider.status,
+      dup: modelDup.json,
+      bare: modelBare.json,
+      badUrl: modelBadUrl.status,
+      badProviderUrl: providerBadUrl.status,
+    }),
+  );
+
+  const newModelDoc = {
+    provider: "mockgw",
+    id: "org/model-a",
+    name: "Gateway Model",
+    reasoning: false,
+    input: ["text", "image"],
+    contextWindow: 32000,
+    maxTokens: 2048,
+    cost: { input: 0.5, output: 1.5, cacheRead: 0.1, cacheWrite: 0 },
+    headers: { "X-Model": "m1", "X-Api-Key": "model-secret" },
+    providerConfig: {
+      name: "Mock Gateway",
+      baseUrl: llm.baseUrl,
+      api: "openai-completions",
+      apiKey: "gw-secret-key",
+      headers: { "X-Provider": "p1", "X-Provider-Token": "hdr-secret" },
+    },
+  };
+  const modelCreated = await http(baseUrl, "/api/models", { method: "POST", body: newModelDoc });
+  const modelsFileAfterCreate = await readModelsFile();
+  const mockgwBlock = modelsFileAfterCreate.providers?.mockgw;
+  check(
+    "POST /api/models adds a custom provider + model to models.json, persists secrets server-side and masks them in responses",
+    modelCreated.status === 200 &&
+      modelCreated.json?.ref === "mockgw/org/model-a" &&
+      modelCreated.json?.name === "Gateway Model" &&
+      modelCreated.json?.api === "openai-completions" &&
+      modelCreated.json?.baseUrl === llm.baseUrl &&
+      modelCreated.json?.reasoning === false &&
+      JSON.stringify(modelCreated.json?.input) === JSON.stringify(["text", "image"]) &&
+      modelCreated.json?.contextWindow === 32000 &&
+      modelCreated.json?.maxTokens === 2048 &&
+      modelCreated.json?.cost?.input === 0.5 &&
+      modelCreated.json?.available === true &&
+      modelCreated.json?.configured === true &&
+      modelCreated.json?.builtin === false &&
+      modelCreated.json?.headers?.["X-Model"] === "m1" &&
+      modelCreated.json?.headers?.["X-Api-Key"] === "••••" &&
+      !modelCreated.text.includes("gw-secret-key") &&
+      !modelCreated.text.includes("model-secret") &&
+      !modelCreated.text.includes("hdr-secret") &&
+      mockgwBlock?.name === "Mock Gateway" &&
+      mockgwBlock?.baseUrl === llm.baseUrl &&
+      mockgwBlock?.api === "openai-completions" &&
+      mockgwBlock?.apiKey === "gw-secret-key" &&
+      mockgwBlock?.headers?.["X-Provider"] === "p1" &&
+      mockgwBlock?.headers?.["X-Provider-Token"] === "hdr-secret" &&
+      mockgwBlock?.models?.[0]?.id === "org/model-a" &&
+      mockgwBlock?.models?.[0]?.headers?.["X-Api-Key"] === "model-secret",
+    modelCreated.text.slice(0, 300),
+  );
+
+  const modelOneEncoded = await http(baseUrl, "/api/models/mockgw/org%2Fmodel-a");
+  const modelCatalog1 = await http(baseUrl, "/api/models");
+  const mockgwProviderInfo = modelCatalog1.json?.providers?.find((p) => p.id === "mockgw");
+  const configAfterCreate = await http(baseUrl, "/api/config");
+  const v1ModelsAfterCreate = await http(baseUrl, "/v1/models");
+  check(
+    "added models appear in the catalog, /api/config and /v1/models immediately; slash-containing ids round-trip URL-encoded",
+    modelOneEncoded.status === 200 &&
+      modelOneEncoded.json?.ref === "mockgw/org/model-a" &&
+      modelCatalog1.json?.models?.some((m) => m.ref === "mockgw/org/model-a" && m.available === true) &&
+      mockgwProviderInfo?.configured === true &&
+      mockgwProviderInfo?.builtin === false &&
+      mockgwProviderInfo?.apiKeySet === true &&
+      mockgwProviderInfo?.apiKeySource === "literal" &&
+      mockgwProviderInfo?.apiKeyRef === null &&
+      mockgwProviderInfo?.authConfigured === true &&
+      mockgwProviderInfo?.authSource === "models_json_key" &&
+      mockgwProviderInfo?.headers?.["X-Provider"] === "p1" &&
+      mockgwProviderInfo?.headers?.["X-Provider-Token"] === "••••" &&
+      !modelCatalog1.text.includes("gw-secret-key") &&
+      !modelCatalog1.text.includes("model-secret") &&
+      !modelCatalog1.text.includes("hdr-secret") &&
+      configAfterCreate.json?.models?.some((m) => m.provider === "mockgw" && m.id === "org/model-a") &&
+      v1ModelsAfterCreate.json?.data?.some((m) => m.id === "mockgw/org/model-a" && m.owned_by === "mockgw"),
+    JSON.stringify({ one: modelOneEncoded.status, gw: mockgwProviderInfo, v1: v1ModelsAfterCreate.json?.data?.map((m) => m.id) }),
+  );
+
+  const modelUpdated = await http(baseUrl, modelRefPath("mockgw", "org/model-a"), {
+    method: "PUT",
+    body: { name: "Gateway Model v2", contextWindow: 64000, reasoning: true, headers: { "X-Model": "m2", "X-Api-Key": "••••" } },
+  });
+  const modelsFileAfterUpdate = await readModelsFile();
+  const updatedEntry = modelsFileAfterUpdate.providers?.mockgw?.models?.find((m) => m.id === "org/model-a");
+  const modelBadUpdate = await http(baseUrl, modelRefPath("mockgw", "org/model-a"), {
+    method: "PUT",
+    body: { contextWindow: 0 },
+  });
+  const modelsFileAfterBadUpdate = await readModelsFile();
+  check(
+    "PUT /api/models/:provider/:id updates the models.json entry, preserves masked header secrets and rolls back invalid updates",
+    modelUpdated.status === 200 &&
+      modelUpdated.json?.name === "Gateway Model v2" &&
+      modelUpdated.json?.contextWindow === 64000 &&
+      modelUpdated.json?.reasoning === true &&
+      modelUpdated.json?.cost?.output === 1.5 &&
+      modelUpdated.json?.headers?.["X-Model"] === "m2" &&
+      modelUpdated.json?.headers?.["X-Api-Key"] === "••••" &&
+      updatedEntry?.name === "Gateway Model v2" &&
+      updatedEntry?.contextWindow === 64000 &&
+      updatedEntry?.reasoning === true &&
+      updatedEntry?.headers?.["X-Model"] === "m2" &&
+      updatedEntry?.headers?.["X-Api-Key"] === "model-secret" &&
+      updatedEntry?.cost?.output === 1.5 &&
+      modelBadUpdate.status === 400 &&
+      modelBadUpdate.json?.code === "INVALID_COMMAND" &&
+      JSON.stringify(modelsFileAfterBadUpdate.providers.mockgw.models.find((m) => m.id === "org/model-a")) ===
+        JSON.stringify(updatedEntry),
+    JSON.stringify({ updated: modelUpdated.json, entry: updatedEntry, bad: modelBadUpdate.status }),
+  );
+
+  const providerUpdated = await http(baseUrl, "/api/model-providers/mockgw", {
+    method: "PUT",
+    body: { name: "Mock Gateway Renamed", headers: { "X-Provider": "p2", "X-Provider-Token": "••••" } },
+  });
+  const modelsFileAfterProvider = await readModelsFile();
+  const gwAfterProvider = modelsFileAfterProvider.providers?.mockgw;
+  check(
+    "PUT /api/model-providers/:id updates provider settings while keeping omitted apiKey and masked header secrets",
+    providerUpdated.status === 200 &&
+      providerUpdated.json?.name === "Mock Gateway Renamed" &&
+      providerUpdated.json?.apiKeySet === true &&
+      providerUpdated.json?.apiKeySource === "literal" &&
+      providerUpdated.json?.headers?.["X-Provider"] === "p2" &&
+      providerUpdated.json?.headers?.["X-Provider-Token"] === "••••" &&
+      gwAfterProvider?.apiKey === "gw-secret-key" &&
+      gwAfterProvider?.baseUrl === llm.baseUrl &&
+      gwAfterProvider?.api === "openai-completions" &&
+      gwAfterProvider?.headers?.["X-Provider"] === "p2" &&
+      gwAfterProvider?.headers?.["X-Provider-Token"] === "hdr-secret",
+    JSON.stringify({ provider: providerUpdated.json, file: gwAfterProvider }),
+  );
+
+  const gwReqBefore = llm.requests.length;
+  const gwChat = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    body: { model: "mockgw/org/model-a", messages: [{ role: "user", content: "hello added model" }] },
+  });
+  const gwChatReq = llm.requests.at(-1);
+  check(
+    "chat completions use the added model, its provider/model headers reach the endpoint, and provider apiKey authenticates",
+    gwChat.status === 200 &&
+      gwChat.json?.model === "mockgw/org/model-a" &&
+      llm.requests.length === gwReqBefore + 1 &&
+      gwChatReq?.model === "org/model-a" &&
+      gwChatReq?.headers?.["x-model"] === "m2" &&
+      gwChatReq?.headers?.["x-api-key"] === "model-secret" &&
+      gwChatReq?.headers?.["x-provider"] === "p2" &&
+      gwChatReq?.headers?.["x-provider-token"] === "hdr-secret" &&
+      gwChatReq?.headers?.authorization === "Bearer gw-secret-key",
+    JSON.stringify({
+      chat: gwChat.status,
+      model: gwChat.json?.model,
+      reqModel: gwChatReq?.model,
+      headers: gwChatReq?.headers && {
+        xm: gwChatReq.headers["x-model"],
+        xp: gwChatReq.headers["x-provider"],
+        auth: gwChatReq.headers.authorization,
+      },
+    }),
+  );
+
+  const providerCleared = await http(baseUrl, "/api/model-providers/mockgw", { method: "PUT", body: { apiKey: null } });
+  const catalogNoKey = await http(baseUrl, "/api/models");
+  const configNoKey = await http(baseUrl, "/api/config");
+  const v1NoKey = await http(baseUrl, "/v1/models");
+  const gwNoKey = catalogNoKey.json?.models?.find((m) => m.ref === "mockgw/org/model-a");
+  const gwProviderNoKey = catalogNoKey.json?.providers?.find((p) => p.id === "mockgw");
+  const providerRestored = await http(baseUrl, "/api/model-providers/mockgw", {
+    method: "PUT",
+    body: { apiKey: "gw-secret-key" },
+  });
+  const catalogRestored = await http(baseUrl, "/api/models");
+  check(
+    "clearing a provider apiKey makes its models unavailable (removed from selectable models) until a key is set again",
+    providerCleared.status === 200 &&
+      providerCleared.json?.apiKeySet === false &&
+      gwProviderNoKey?.authConfigured === false &&
+      gwNoKey?.available === false &&
+      !configNoKey.json?.models?.some((m) => m.provider === "mockgw") &&
+      !v1NoKey.json?.data?.some((m) => m.id === "mockgw/org/model-a") &&
+      configNoKey.json?.defaultModel === "mockllm/mock-1" &&
+      providerRestored.status === 200 &&
+      providerRestored.json?.apiKeySet === true &&
+      catalogRestored.json?.models?.find((m) => m.ref === "mockgw/org/model-a")?.available === true,
+    JSON.stringify({
+      cleared: providerCleared.json,
+      gw: gwNoKey,
+      gwProvider: gwProviderNoKey,
+      restored: catalogRestored.json?.models?.find((m) => m.ref === "mockgw/org/model-a")?.available,
+    }),
+  );
+
+  const builtinOverride = await http(baseUrl, "/api/models/openai/gpt-4o", {
+    method: "PUT",
+    body: { name: "My 4o", contextWindow: 64000 },
+  });
+  const modelsFileOverride = await readModelsFile();
+  const overrideEntry = modelsFileOverride.providers?.openai?.models?.find((m) => m.id === "gpt-4o");
+  const catalogOverride = await http(baseUrl, "/api/models");
+  const overrideDetail = catalogOverride.json?.models?.find((m) => m.ref === "openai/gpt-4o");
+  const overrideDelete = await http(baseUrl, "/api/models/openai/gpt-4o", { method: "DELETE" });
+  const catalogAfterOverrideDelete = await http(baseUrl, "/api/models");
+  const revertedDetail = catalogAfterOverrideDelete.json?.models?.find((m) => m.ref === "openai/gpt-4o");
+  const modelsFileAfterOverrideDelete = await readModelsFile();
+  const deleteBuiltinOnly = await http(baseUrl, "/api/models/openai/gpt-4o", { method: "DELETE" });
+  check(
+    "editing a builtin model writes a full override entry to models.json and deleting it reverts to the builtin catalog",
+    builtinOverride.status === 200 &&
+      builtinOverride.json?.configured === true &&
+      builtinOverride.json?.builtin === true &&
+      builtinOverride.json?.name === "My 4o" &&
+      builtinOverride.json?.api === "openai-responses" &&
+      builtinOverride.json?.baseUrl === "https://api.openai.com/v1" &&
+      builtinOverride.json?.contextWindow === 64000 &&
+      overrideEntry?.api === "openai-responses" &&
+      overrideEntry?.baseUrl === "https://api.openai.com/v1" &&
+      overrideEntry?.contextWindow === 64000 &&
+      overrideDetail?.configured === true &&
+      overrideDetail?.builtin === true &&
+      overrideDelete.status === 200 &&
+      // The unauthenticated builtin model is hidden again once the override is removed.
+      !catalogAfterOverrideDelete.json?.models?.some((m) => m.ref === "openai/gpt-4o") &&
+      catalogAfterOverrideDelete.json?.providers?.find((p) => p.id === "openai")?.modelCount === 0 &&
+      modelsFileAfterOverrideDelete.providers?.openai === undefined &&
+      deleteBuiltinOnly.status === 400 &&
+      deleteBuiltinOnly.json?.code === "INVALID_COMMAND",
+    JSON.stringify({ override: builtinOverride.json, entry: overrideEntry, reverted: revertedDetail, del: deleteBuiltinOnly.status }),
+  );
+
+  const scenarioRefModel = await http(baseUrl, "/api/scenarios", {
+    method: "POST",
+    body: { id: "model-ref", name: "Model Ref", model: "mockgw/org/model-a" },
+  });
+  const deleteReferencedModel = await http(baseUrl, modelRefPath("mockgw", "org/model-a"), { method: "DELETE" });
+  const setGwDefault = await http(baseUrl, "/api/settings", {
+    method: "PUT",
+    body: { defaultModel: "mockgw/org/model-a" },
+  });
+  const deleteScenarioRef = await http(baseUrl, "/api/scenarios/model-ref", { method: "DELETE" });
+  const deleteGwModel = await http(baseUrl, modelRefPath("mockgw", "org/model-a"), { method: "DELETE" });
+  const catalogAfterGwDelete = await http(baseUrl, "/api/models");
+  const configAfterGwDelete = await http(baseUrl, "/api/config");
+  const configFileAfterGwDelete = JSON.parse(await readFile(path.join(agentHome, "config.json"), "utf8"));
+  check(
+    "deleting a model referenced by a scenario is rejected; otherwise deletion updates models.json and falls back the default model",
+    scenarioRefModel.status === 200 &&
+      deleteReferencedModel.status === 400 &&
+      deleteReferencedModel.json?.code === "INVALID_COMMAND" &&
+      deleteReferencedModel.json?.message?.includes("model-ref") &&
+      setGwDefault.status === 200 &&
+      setGwDefault.json?.defaultModel === "mockgw/org/model-a" &&
+      deleteScenarioRef.status === 200 &&
+      deleteGwModel.status === 200 &&
+      deleteGwModel.json?.ok === true &&
+      !catalogAfterGwDelete.json?.models?.some((m) => m.ref === "mockgw/org/model-a") &&
+      catalogAfterGwDelete.json?.providers?.find((p) => p.id === "mockgw")?.modelCount === 0 &&
+      catalogAfterGwDelete.json?.defaultModel === "mockllm/mock-1" &&
+      configAfterGwDelete.json?.defaultModel === "mockllm/mock-1" &&
+      !configAfterGwDelete.json?.models?.some((m) => m.provider === "mockgw") &&
+      configFileAfterGwDelete.defaultModel === "mockllm/mock-1" &&
+      !(await readModelsFile()).providers?.mockgw?.models,
+    JSON.stringify({
+      refModel: deleteReferencedModel.json,
+      del: deleteGwModel.status,
+      default: catalogAfterGwDelete.json?.defaultModel,
+      cfgDefault: configAfterGwDelete.json?.defaultModel,
+    }),
+  );
+
+  const providerDeleted = await http(baseUrl, "/api/model-providers/mockgw", { method: "DELETE" });
+  const providerMissingDelete = await http(baseUrl, "/api/model-providers/mockgw", { method: "DELETE" });
+  const catalogAfterProviderDelete = await http(baseUrl, "/api/models");
+  check(
+    "DELETE /api/model-providers/:id removes the provider block from models.json and 404s afterwards",
+    providerDeleted.status === 200 &&
+      providerDeleted.json?.ok === true &&
+      providerMissingDelete.status === 404 &&
+      providerMissingDelete.json?.code === "NOT_FOUND" &&
+      !catalogAfterProviderDelete.json?.providers?.some((p) => p.id === "mockgw") &&
+      (await readModelsFile()).providers?.mockgw === undefined,
+    JSON.stringify({ del: providerDeleted.status, missing: providerMissingDelete.status }),
+  );
+
+  const mock3 = await http(baseUrl, "/api/models", {
+    method: "POST",
+    body: { provider: "mockllm", id: "mock-3", name: "Mock 3", contextWindow: 16000, maxTokens: 1024 },
+  });
+  const v1WithMock3 = await http(baseUrl, "/v1/models");
+  const mock3Run = await http(baseUrl, "/v1/runs", {
+    method: "POST",
+    body: { model: "mockllm/mock-3", input: "hello mock-3 run" },
+  });
+  const mock3RunDone = mock3Run.status === 202 ? await waitRunTerminal(baseUrl, mock3Run.json?.id) : null;
+  const mock3RunReq = llm.requests.at(-1);
+  const mock3Deleted = await http(baseUrl, "/api/models/mockllm/mock-3", { method: "DELETE" });
+  const v1AfterMock3Delete = await http(baseUrl, "/v1/models");
+  const configAfterMock3Delete = await http(baseUrl, "/api/config");
+  check(
+    "models added under an existing provider inherit its settings, work through /v1/runs, and can be deleted",
+    mock3.status === 200 &&
+      mock3.json?.baseUrl === llm.baseUrl &&
+      mock3.json?.api === "openai-completions" &&
+      mock3.json?.available === true &&
+      mock3.json?.contextWindow === 16000 &&
+      mock3.json?.maxTokens === 1024 &&
+      v1WithMock3.json?.data?.some((m) => m.id === "mockllm/mock-3") &&
+      mock3Run.status === 202 &&
+      mock3Run.json?.model === "mockllm/mock-3" &&
+      mock3RunDone?.json?.status === "completed" &&
+      mock3RunReq?.model === "mock-3" &&
+      mock3Deleted.status === 200 &&
+      !v1AfterMock3Delete.json?.data?.some((m) => m.id === "mockllm/mock-3") &&
+      !configAfterMock3Delete.json?.models?.some((m) => m.id === "mock-3") &&
+      !(await readModelsFile()).providers?.mockllm?.models?.some((m) => m.id === "mock-3"),
+    JSON.stringify({ created: mock3.json, run: mock3Run.status, done: mock3RunDone?.json?.status, deleted: mock3Deleted.status }),
+  );
+
+  // ======================================================================
+  // API Server access key (ADR-012)
+  // ======================================================================
+  const apiServerInitial = await http(baseUrl, "/api/api-server");
+  check(
+    "GET /api/api-server reports auth disabled when neither a config key nor AGENT_TOKEN is set",
+    apiServerInitial.status === 200 &&
+      apiServerInitial.json?.authEnabled === false &&
+      apiServerInitial.json?.keySource === null &&
+      apiServerInitial.json?.envOverride === false &&
+      apiServerInitial.json?.keyPreview === null &&
+      apiServerInitial.json?.key === undefined,
+    apiServerInitial.text,
+  );
+
+  const apiKeyInvalidShort = await http(baseUrl, "/api/api-server", { method: "PUT", body: { action: "set", key: "short" } });
+  const apiKeyInvalidSpace = await http(baseUrl, "/api/api-server", { method: "PUT", body: { action: "set", key: "has space key" } });
+  const apiKeyInvalidAction = await http(baseUrl, "/api/api-server", { method: "PUT", body: { action: "rotate" } });
+  check(
+    "PUT /api/api-server validates the key format and action",
+    apiKeyInvalidShort.status === 400 &&
+      apiKeyInvalidShort.json?.code === "INVALID_COMMAND" &&
+      apiKeyInvalidSpace.status === 400 &&
+      apiKeyInvalidSpace.json?.code === "INVALID_COMMAND" &&
+      apiKeyInvalidAction.status === 400 &&
+      apiKeyInvalidAction.json?.code === "INVALID_COMMAND" &&
+      !(await readFile(path.join(agentHome, "config.json"), "utf8").catch(() => "")).includes("apiServerKey"),
+    JSON.stringify({ short: apiKeyInvalidShort.status, space: apiKeyInvalidSpace.status, action: apiKeyInvalidAction.status }),
+  );
+
+  const apiKeySet = await http(baseUrl, "/api/api-server", {
+    method: "PUT",
+    body: { action: "set", key: "  e2e-api-key-12345  " },
+  });
+  const configWithKey = JSON.parse(await readFile(path.join(agentHome, "config.json"), "utf8"));
+  const cfgNoToken = await http(baseUrl, "/api/config");
+  const cfgWrongToken = await http(baseUrl, "/api/config", { token: "wrong-key-12345" });
+  const cfgWithToken = await http(baseUrl, "/api/config", { token: "e2e-api-key-12345" });
+  const v1NoToken = await http(baseUrl, "/v1/models");
+  const v1WrongToken = await http(baseUrl, "/v1/models", { token: "wrong-key-12345" });
+  const v1WithToken = await http(baseUrl, "/v1/models", { token: "e2e-api-key-12345" });
+  const healthNoToken = await http(baseUrl, "/api/health");
+  check(
+    "setting an API Server key persists apiServerKey, enables REST + /v1 auth immediately and keeps /api/health open",
+    apiKeySet.status === 200 &&
+      apiKeySet.json?.key === "e2e-api-key-12345" &&
+      apiKeySet.json?.authEnabled === true &&
+      apiKeySet.json?.keySource === "config" &&
+      apiKeySet.json?.envOverride === false &&
+      apiKeySet.json?.keyPreview === "e2e-••••2345" &&
+      configWithKey.apiServerKey === "e2e-api-key-12345" &&
+      cfgNoToken.status === 401 &&
+      cfgNoToken.json?.code === "UNAUTHORIZED" &&
+      cfgWrongToken.status === 401 &&
+      cfgWrongToken.json?.code === "UNAUTHORIZED" &&
+      cfgWithToken.status === 200 &&
+      v1NoToken.status === 401 &&
+      v1NoToken.json?.error?.code === "invalid_api_key" &&
+      v1WrongToken.status === 401 &&
+      v1WrongToken.json?.error?.code === "invalid_api_key" &&
+      v1WithToken.status === 200 &&
+      v1WithToken.json?.object === "list" &&
+      healthNoToken.status === 200,
+    JSON.stringify({
+      set: apiKeySet.json,
+      cfg: [cfgNoToken.status, cfgWrongToken.status, cfgWithToken.status],
+      v1: [v1NoToken.status, v1WrongToken.status, v1WithToken.status],
+      health: healthNoToken.status,
+    }),
+  );
+
+  const apiServerMasked = await http(baseUrl, "/api/api-server", { token: "e2e-api-key-12345" });
+  const wsRejectedByKey = await expectWsRejected(wsUrl);
+  const wsWithKey = await openWs(`${wsUrl}?token=e2e-api-key-12345`);
+  const wsKeySub = await wsWithKey.request("session.subscribe", { sessionId, afterSeq: 0 });
+  wsWithKey.close();
+  check(
+    "with a config key set, /api/api-server returns only a masked preview and WS requires the key",
+    apiServerMasked.status === 200 &&
+      apiServerMasked.json?.authEnabled === true &&
+      apiServerMasked.json?.keySource === "config" &&
+      apiServerMasked.json?.keyPreview === "e2e-••••2345" &&
+      apiServerMasked.json?.key === undefined &&
+      !apiServerMasked.text.includes("e2e-api-key-12345") &&
+      wsRejectedByKey &&
+      wsKeySub.ok === true &&
+      !JSON.stringify(wsKeySub).includes("e2e-api-key-12345"),
+    JSON.stringify({ masked: apiServerMasked.json, wsRejected: wsRejectedByKey, wsSub: wsKeySub.ok }),
+  );
+
+  const apiKeyRotated = await http(baseUrl, "/api/api-server", {
+    method: "PUT",
+    token: "e2e-api-key-12345",
+    body: { action: "generate" },
+  });
+  const rotatedKey = apiKeyRotated.json?.key;
+  const oldKeyAfterRotate = await http(baseUrl, "/api/config", { token: "e2e-api-key-12345" });
+  const newKeyCfg = await http(baseUrl, "/api/config", { token: rotatedKey });
+  check(
+    "PUT /api/api-server generate rotates the key: the old key is rejected immediately and the new key is persisted",
+    apiKeyRotated.status === 200 &&
+      /^pi_[A-Za-z0-9_-]{32}$/.test(rotatedKey ?? "") &&
+      apiKeyRotated.json?.authEnabled === true &&
+      apiKeyRotated.json?.keySource === "config" &&
+      apiKeyRotated.json?.keyPreview === `${rotatedKey.slice(0, 4)}••••${rotatedKey.slice(-4)}` &&
+      JSON.parse(await readFile(path.join(agentHome, "config.json"), "utf8")).apiServerKey === rotatedKey &&
+      oldKeyAfterRotate.status === 401 &&
+      newKeyCfg.status === 200,
+    JSON.stringify({ status: apiKeyRotated.status, preview: apiKeyRotated.json?.keyPreview, old: oldKeyAfterRotate.status, newCfg: newKeyCfg.status }),
+  );
+
+  const apiKeyDisabled = await http(baseUrl, "/api/api-server", {
+    method: "PUT",
+    token: rotatedKey,
+    body: { action: "disable" },
+  });
+  const cfgAfterDisable = await http(baseUrl, "/api/config");
+  const serverAfterDisable = await http(baseUrl, "/api/api-server");
+  const configFileAfterDisable = JSON.parse(await readFile(path.join(agentHome, "config.json"), "utf8"));
+  check(
+    "PUT /api/api-server disable removes apiServerKey from config.json and turns auth off immediately",
+    apiKeyDisabled.status === 200 &&
+      apiKeyDisabled.json?.key === null &&
+      apiKeyDisabled.json?.authEnabled === false &&
+      apiKeyDisabled.json?.keySource === null &&
+      apiKeyDisabled.json?.keyPreview === null &&
+      cfgAfterDisable.status === 200 &&
+      !("apiServerKey" in configFileAfterDisable) &&
+      serverAfterDisable.json?.authEnabled === false,
+    JSON.stringify({ disabled: apiKeyDisabled.json, cfg: cfgAfterDisable.status, hasKey: "apiServerKey" in configFileAfterDisable }),
+  );
+
+  // ======================================================================
+  // Scenario RSI + offline MCP replay (ADR-013)
+  // ======================================================================
+  const rsiScenarioDoc = {
+    id: "rsi-demo",
+    name: "业务系统 A 场景",
+    description: "场景 RSI 与离线回放",
+    model: "mockllm/mock-2",
+    mcpServers: ["mock"],
+    skills: ["e2e-skill", "rsi-base"],
+    permissions: { allow: ["mcp__mock__*"] },
+    systemPrompt: "SCENARIO_RSI_RULE",
+  };
+  const rsiScenario = await http(baseUrl, "/api/scenarios", { method: "POST", body: rsiScenarioDoc });
+  await mkdir(path.join(agentHome, "scenarios", "rsi-demo", "skills", "rsi-base"), { recursive: true });
+  await writeFile(
+    path.join(agentHome, "scenarios", "rsi-demo", "skills", "rsi-base", "SKILL.md"),
+    "---\nname: rsi-base\ndescription: Skill that lives inside the RSI scenario directory.\n---\n\n# RSI base skill\n\nRSI_BASE_BODY\n",
+  );
+  await mkdir(path.join(agentHome, "scenarios", "rsi-demo", "prompts"), { recursive: true });
+  await writeFile(path.join(agentHome, "scenarios", "rsi-demo", "prompts", "rsi-style.md"), "RSI_PROMPT_OLD 场景提示词旧版本");
+  check(
+    "scenario creates a prompts dir; scenario prompts and scenario skills live under $AGENT_HOME/scenarios/<id>/",
+    rsiScenario.status === 200 &&
+      rsiScenario.json?.id === "rsi-demo" &&
+      (await exists(path.join(agentHome, "scenarios", "rsi-demo", "prompts"))) &&
+      (await exists(path.join(agentHome, "scenarios", "rsi-demo", "skills", "rsi-base", "SKILL.md"))),
+    rsiScenario.text.slice(0, 200),
+  );
+
+  // A scenario-bound conversation with a live MCP call whose result is recorded into the session JSONL.
+  const rsiSessionRes = await http(baseUrl, "/api/sessions", { method: "POST", body: { scenarioId: "rsi-demo" } });
+  const rsiSessionId = rsiSessionRes.json?.id;
+  const wsRsi = await openWs(wsUrl);
+  const rsiSnap0 = await http(baseUrl, `/api/sessions/${rsiSessionId}`);
+  await wsRsi.request("session.subscribe", { sessionId: rsiSessionId, afterSeq: rsiSnap0.json?.lastSeq });
+  const rsiStart = wsRsi.nextSeq();
+  await wsRsi.request("session.command", { sessionId: rsiSessionId, command: { type: "prompt", text: "CALL_MCP 查询业务系统A的客户" } });
+  await wsRsi.waitEvent((e) => e.type === "run.completed", { from: rsiStart });
+  const rsiLiveSlice = wsRsi.events.slice(rsiStart);
+  const rsiLiveTool = rsiLiveSlice.find((e) => e.type === "tool.completed" && e.payload.tool === "mcp__mock__echo_tool");
+  const rsiLiveReq = llm.requests.at(-1);
+  check(
+    "scenario RSI source session: scenario rule + scenario prompt apply and the live MCP result is recorded",
+    rsiSessionRes.status === 200 &&
+      rsiSessionRes.json?.scenarioId === "rsi-demo" &&
+      rsiLiveTool?.payload.isError === false &&
+      rsiLiveTool.payload.content.includes("echo:hi-mcp") &&
+      requestSystemText(rsiLiveReq).includes("SCENARIO_RSI_RULE") &&
+      requestSystemText(rsiLiveReq).includes("RSI_PROMPT_OLD"),
+    JSON.stringify({ session: rsiSessionId, tool: rsiLiveTool?.payload, hasRule: requestSystemText(rsiLiveReq).includes("SCENARIO_RSI_RULE"), hasPrompt: requestSystemText(rsiLiveReq).includes("RSI_PROMPT_OLD") }),
+  );
+  wsRsi.close();
+
+  // Rewrite the recorded tool result on disk so only offline replay can produce this marker.
+  const rsiSessionsDir = path.join(agentHome, "sessions");
+  let rsiSessionPath = null;
+  for (const file of (await readdir(rsiSessionsDir)).filter((f) => f.endsWith(".jsonl"))) {
+    const full = path.join(rsiSessionsDir, file);
+    const firstLine = (await readFile(full, "utf8")).split("\n")[0] ?? "";
+    try {
+      if (JSON.parse(firstLine)?.id === rsiSessionId) {
+        rsiSessionPath = full;
+        break;
+      }
+    } catch {
+      // ignore malformed lines
+    }
+  }
+  const rsiRaw = rsiSessionPath ? await readFile(rsiSessionPath, "utf8") : "";
+  const rsiPatched = rsiRaw.replaceAll("echo:hi-mcp", "OFFLINE-RECORDED-777");
+  if (rsiSessionPath) await writeFile(rsiSessionPath, rsiPatched);
+
+  const rsiImportUnknown = await http(baseUrl, "/api/evals/suites/from-session", {
+    method: "POST",
+    body: { sessionId: "s_missing", suiteId: "rsi-bad", name: "x" },
+  });
+  const rsiImportUnbound = await http(baseUrl, "/api/evals/suites/from-session", {
+    method: "POST",
+    body: { sessionId, suiteId: "rsi-bad", name: "x" },
+  });
+  const rsiImportBadId = await http(baseUrl, "/api/evals/suites/from-session", {
+    method: "POST",
+    body: { sessionId: rsiSessionId, suiteId: "../escape", name: "x" },
+  });
+  const rsiBadReplaySuite = await http(baseUrl, "/api/evals/suites", {
+    method: "POST",
+    body: {
+      id: "rsi-bad-replay",
+      name: "bad",
+      scenarioId: "rsi-demo",
+      tasks: [{ id: "t1", prompt: "x", checks: [{ type: "regex", pattern: "." }], mcpReplay: [{ tool: "bad tool", result: "x" }] }],
+    },
+  });
+  const rsiUnknownScenarioSuite = await http(baseUrl, "/api/evals/suites", {
+    method: "POST",
+    body: {
+      id: "rsi-unknown-scenario",
+      name: "bad",
+      scenarioId: "nope",
+      tasks: [{ id: "t1", prompt: "x", checks: [{ type: "regex", pattern: "." }] }],
+    },
+  });
+  check(
+    "from-session import validates session/scenario/suite-id; suites validate scenario binding and replay fixtures",
+    rsiSessionPath !== null &&
+      rsiPatched.includes("OFFLINE-RECORDED-777") &&
+      rsiImportUnknown.status === 404 &&
+      rsiImportUnknown.json?.code === "NOT_FOUND" &&
+      rsiImportUnbound.status === 400 &&
+      rsiImportUnbound.json?.code === "INVALID_COMMAND" &&
+      rsiImportUnbound.json?.message?.includes("场景") &&
+      rsiImportBadId.status === 400 &&
+      rsiBadReplaySuite.status === 400 &&
+      rsiBadReplaySuite.json?.code === "INVALID_COMMAND" &&
+      rsiUnknownScenarioSuite.status === 404 &&
+      rsiUnknownScenarioSuite.json?.code === "NOT_FOUND",
+    JSON.stringify({ patched: rsiSessionPath !== null, unknown: rsiImportUnknown.status, unbound: rsiImportUnbound.json, badId: rsiImportBadId.status, replay: rsiBadReplaySuite.json?.message, scenario: rsiUnknownScenarioSuite.json?.code }),
+  );
+
+  const rsiImport = await http(baseUrl, "/api/evals/suites/from-session", {
+    method: "POST",
+    body: {
+      sessionId: rsiSessionId,
+      suiteId: "rsi-recorded",
+      name: "业务系统 A 录制",
+      checks: [{ type: "contains", value: "OFFLINE-RECORDED-777" }],
+    },
+  });
+  const rsiImported = rsiImport.json;
+  const rsiImportedTask = rsiImported?.tasks?.[0];
+  check(
+    "POST /api/evals/suites/from-session turns a scenario session into a scenario suite with offline MCP replay fixtures",
+    rsiImport.status === 200 &&
+      rsiImported?.id === "rsi-recorded" &&
+      rsiImported?.scenarioId === "rsi-demo" &&
+      rsiImported?.tasks?.length === 1 &&
+      rsiImportedTask?.id === "turn-1" &&
+      String(rsiImportedTask?.prompt ?? "").includes("CALL_MCP") &&
+      rsiImportedTask?.mcpReplay?.length === 1 &&
+      rsiImportedTask.mcpReplay[0]?.tool === "mcp__mock__echo_tool" &&
+      rsiImportedTask.mcpReplay[0]?.args?.text === "hi-mcp" &&
+      String(rsiImportedTask.mcpReplay[0]?.result ?? "").includes("OFFLINE-RECORDED-777") &&
+      !String(rsiImportedTask.mcpReplay[0]?.result ?? "").includes("echo:hi-mcp") &&
+      rsiImportedTask?.checks?.some((c) => c.type === "contains" && c.value === "OFFLINE-RECORDED-777") &&
+      rsiImportedTask?.checks?.some((c) => c.type === "tool_called" && c.name === "mcp__mock__echo_tool") &&
+      String(rsiImported?.description ?? "").includes("业务系统 A 场景") &&
+      String(rsiImported?.description ?? "").includes("1 次 MCP 调用"),
+    rsiImport.text.slice(0, 500),
+  );
+
+  const rsiBaselineRes = await http(baseUrl, "/api/evals/runs", { method: "POST", body: { suiteId: "rsi-recorded" } });
+  const rsiBaseline = rsiBaselineRes.json;
+  const rsiBaselineReq = llm.requests.at(-1);
+  const rsiBaselineSys = requestSystemText(rsiBaselineReq);
+  const rsiBaselineTools = requestToolNames(rsiBaselineReq);
+  check(
+    "scenario suite run replays recorded MCP results offline with the scenario model, rules, prompts and skill whitelist",
+    rsiBaselineRes.status === 200 &&
+      rsiBaseline?.status === "completed" &&
+      rsiBaseline?.scenarioId === "rsi-demo" &&
+      rsiBaseline?.score === 1 &&
+      rsiBaseline?.passed === true &&
+      rsiBaseline?.results?.[0]?.finalText?.includes("OFFLINE-RECORDED-777") &&
+      !rsiBaseline?.results?.[0]?.finalText?.includes("echo:hi-mcp") &&
+      rsiBaseline?.results?.[0]?.toolCalls?.includes("mcp__mock__echo_tool") &&
+      rsiBaselineReq?.model === "mock-2" &&
+      rsiBaselineSys.includes("SCENARIO_RSI_RULE") &&
+      rsiBaselineSys.includes("RSI_PROMPT_OLD") &&
+      rsiBaselineSys.includes("<name>rsi-base</name>") &&
+      rsiBaselineSys.includes("<name>e2e-skill</name>") &&
+      !rsiBaselineSys.includes("<name>eval-skill</name>") &&
+      rsiBaselineTools.includes("mcp__mock__echo_tool") &&
+      JSON.stringify(rsiBaselineReq?.messages ?? []).includes("OFFLINE-RECORDED-777") &&
+      !JSON.stringify(llm.requests.at(-2)?.messages ?? []).includes("OFFLINE-RECORDED-777"),
+    JSON.stringify({
+      run: rsiBaseline?.status,
+      score: rsiBaseline?.score,
+      scenario: rsiBaseline?.scenarioId,
+      model: rsiBaselineReq?.model,
+      hasRule: rsiBaselineSys.includes("SCENARIO_RSI_RULE"),
+      hasPrompt: rsiBaselineSys.includes("RSI_PROMPT_OLD"),
+      skills: { rsiBase: rsiBaselineSys.includes("<name>rsi-base</name>"), e2e: rsiBaselineSys.includes("<name>e2e-skill</name>"), eval: rsiBaselineSys.includes("<name>eval-skill</name>") },
+      final: rsiBaseline?.results?.[0]?.finalText,
+    }),
+  );
+
+  // Scenario skill proposal: candidate is admitted to the scenario whitelist during evaluation,
+  // then promoted into $AGENT_HOME/scenarios/<id>/skills/ (not the global workspace).
+  const rsiSkillCandidate = "---\nname: rsi-skill\ndescription: 场景 RSI 技能候选\n---\n\n# RSI skill\n\nRSI_SKILL_BODY\n";
+  const rsiSkillSuite = await http(baseUrl, "/api/evals/suites", {
+    method: "POST",
+    body: {
+      id: "rsi-skill-suite",
+      name: "场景 RSI 技能集",
+      scenarioId: "rsi-demo",
+      tasks: [{ id: "skill-q", prompt: "RSI_SKILL_QUESTION 回答", checks: [{ type: "contains", value: "RSI-SKILL-GOOD" }] }],
+    },
+  });
+  const rsiSkillProp = await http(baseUrl, "/api/evals/proposals", {
+    method: "POST",
+    body: { kind: "skill", name: "rsi-skill", suiteId: "rsi-skill-suite", content: rsiSkillCandidate, rationale: "场景技能候选" },
+  });
+  const rsiSkillEval = await http(baseUrl, `/api/evals/proposals/${rsiSkillProp.json?.id}/evaluate`, { method: "POST" });
+  const rsiSkillCandSys = requestSystemText(llm.requests.at(-1));
+  const rsiSkillApprove = await http(baseUrl, `/api/evals/proposals/${rsiSkillProp.json?.id}/approve`, { method: "POST" });
+  const rsiSkillPath = path.join(agentHome, "scenarios", "rsi-demo", "skills", "rsi-skill", "SKILL.md");
+  const rsiSkillFile = await readFile(rsiSkillPath, "utf8").catch(() => "");
+  const rsiScenarioAfterSkill = await http(baseUrl, "/api/scenarios/rsi-demo");
+  check(
+    "scenario skill proposal is evaluated with the candidate in the scenario whitelist and promoted into the scenario skills dir",
+    rsiSkillSuite.status === 200 &&
+      rsiSkillProp.status === 200 &&
+      rsiSkillProp.json?.scenarioId === "rsi-demo" &&
+      rsiSkillEval.status === 200 &&
+      rsiSkillEval.json?.status === "passed" &&
+      rsiSkillEval.json?.baselineScore === 0 &&
+      rsiSkillEval.json?.evalScore === 1 &&
+      rsiSkillEval.json?.gatePassed === true &&
+      rsiSkillCandSys.includes("<name>rsi-skill</name>") &&
+      rsiSkillCandSys.includes("<name>rsi-base</name>") &&
+      rsiSkillApprove.status === 200 &&
+      rsiSkillApprove.json?.status === "promoted" &&
+      rsiSkillApprove.json?.promotedPath === rsiSkillPath &&
+      rsiSkillApprove.json?.previousContent === null &&
+      rsiSkillApprove.json?.gitCommit === undefined &&
+      rsiSkillFile === rsiSkillCandidate &&
+      rsiScenarioAfterSkill.json?.skills?.includes("rsi-skill") &&
+      !(await exists(path.join(workspace, ".pi", "skills", "rsi-skill"))),
+    JSON.stringify({
+      eval: { status: rsiSkillEval.json?.status, base: rsiSkillEval.json?.baselineScore, candidate: rsiSkillEval.json?.evalScore, gate: rsiSkillEval.json?.gatePassed },
+      candSkills: { rsi: rsiSkillCandSys.includes("<name>rsi-skill</name>"), base: rsiSkillCandSys.includes("<name>rsi-base</name>") },
+      approve: { status: rsiSkillApprove.json?.status, path: rsiSkillApprove.json?.promotedPath, git: rsiSkillApprove.json?.gitCommit },
+      whitelist: rsiScenarioAfterSkill.json?.skills,
+    }),
+  );
+  const rsiSkillBaselineAfter = await http(baseUrl, "/api/evals/runs", { method: "POST", body: { suiteId: "rsi-skill-suite" } });
+  check(
+    "promoted scenario skill becomes part of the scenario baseline for later runs",
+    rsiSkillBaselineAfter.status === 200 && rsiSkillBaselineAfter.json?.score === 1 && rsiSkillBaselineAfter.json?.passed === true,
+    JSON.stringify({ score: rsiSkillBaselineAfter.json?.score, passed: rsiSkillBaselineAfter.json?.passed }),
+  );
+
+  // Scenario prompt proposal: snapshots live in $AGENT_HOME/scenarios/<id>/prompts/ and apply to scenario sessions.
+  const rsiPromptSuite = await http(baseUrl, "/api/evals/suites", {
+    method: "POST",
+    body: {
+      id: "rsi-prompt-suite",
+      name: "场景 RSI 提示词集",
+      scenarioId: "rsi-demo",
+      tasks: [{ id: "prompt-q", prompt: "RSI_PROMPT_QUESTION 回答", checks: [{ type: "contains", value: "RSI-PROMPT-GOOD" }] }],
+    },
+  });
+  const rsiPromptProp = await http(baseUrl, "/api/evals/proposals", {
+    method: "POST",
+    body: { kind: "prompt", name: "rsi-style", suiteId: "rsi-prompt-suite", content: "RSI_PROMPT_GOOD 场景提示词新版本" },
+  });
+  const rsiPromptEval = await http(baseUrl, `/api/evals/proposals/${rsiPromptProp.json?.id}/evaluate`, { method: "POST" });
+  const rsiPromptCandSys = requestSystemText(llm.requests.at(-1));
+  const rsiPromptBaseRun = await http(baseUrl, `/api/evals/runs/${rsiPromptEval.json?.baselineRunId}`);
+  const rsiPromptEvalRun = await http(baseUrl, `/api/evals/runs/${rsiPromptEval.json?.evalRunId}`);
+  const rsiPromptApprove = await http(baseUrl, `/api/evals/proposals/${rsiPromptProp.json?.id}/approve`, { method: "POST" });
+  const rsiPromptPath = path.join(agentHome, "scenarios", "rsi-demo", "prompts", "rsi-style.md");
+  const rsiPromptFile = await readFile(rsiPromptPath, "utf8").catch(() => "");
+  check(
+    "scenario prompt proposal is evaluated against scenario prompts and promoted under $AGENT_HOME/scenarios/<id>/prompts",
+    rsiPromptSuite.status === 200 &&
+      rsiPromptProp.status === 200 &&
+      rsiPromptProp.json?.scenarioId === "rsi-demo" &&
+      rsiPromptEval.status === 200 &&
+      rsiPromptEval.json?.status === "passed" &&
+      rsiPromptEval.json?.baselineScore === 0 &&
+      rsiPromptEval.json?.evalScore === 1 &&
+      rsiPromptEval.json?.gatePassed === true &&
+      rsiPromptBaseRun.json?.scenarioId === "rsi-demo" &&
+      rsiPromptEvalRun.json?.scenarioId === "rsi-demo" &&
+      !rsiPromptCandSys.includes("RSI_PROMPT_OLD") &&
+      rsiPromptCandSys.includes("RSI_PROMPT_GOOD") &&
+      rsiPromptApprove.status === 200 &&
+      rsiPromptApprove.json?.status === "promoted" &&
+      rsiPromptApprove.json?.promotedPath === rsiPromptPath &&
+      String(rsiPromptApprove.json?.previousContent ?? "").includes("RSI_PROMPT_OLD") &&
+      rsiPromptApprove.json?.gitCommit === undefined &&
+      rsiPromptFile.includes("RSI_PROMPT_GOOD") &&
+      !(await exists(path.join(agentHome, "agent", "prompts", "rsi-style.md"))),
+    JSON.stringify({
+      eval: { status: rsiPromptEval.json?.status, base: rsiPromptEval.json?.baselineScore, candidate: rsiPromptEval.json?.evalScore, gate: rsiPromptEval.json?.gatePassed, baseScenario: rsiPromptBaseRun.json?.scenarioId, candScenario: rsiPromptEvalRun.json?.scenarioId },
+      candSys: { old: rsiPromptCandSys.includes("RSI_PROMPT_OLD"), good: rsiPromptCandSys.includes("RSI_PROMPT_GOOD") },
+      approve: { status: rsiPromptApprove.json?.status, path: rsiPromptApprove.json?.promotedPath, prev: rsiPromptApprove.json?.previousContent },
+    }),
+  );
+
+  const rsiSession2Res = await http(baseUrl, "/api/sessions", { method: "POST", body: { scenarioId: "rsi-demo" } });
+  const rsiSession2Id = rsiSession2Res.json?.id;
+  const wsRsi2 = await openWs(wsUrl);
+  const rsi2Snap0 = await http(baseUrl, `/api/sessions/${rsiSession2Id}`);
+  await wsRsi2.request("session.subscribe", { sessionId: rsiSession2Id, afterSeq: rsi2Snap0.json?.lastSeq });
+  const rsi2Start = wsRsi2.nextSeq();
+  await wsRsi2.request("session.command", { sessionId: rsiSession2Id, command: { type: "prompt", text: "RSI_PROMPT_QUESTION live scenario" } });
+  await wsRsi2.waitEvent((e) => e.type === "run.completed", { from: rsi2Start });
+  const rsi2Reply = wsRsi2.events
+    .slice(rsi2Start)
+    .filter((e) => e.type === "message.completed")
+    .map((e) => e.payload.blocks.filter((b) => b.type === "text").map((b) => b.text).join(""))
+    .join("\n");
+  const rsi2Sys = requestSystemText(llm.requests.at(-1));
+  check(
+    "promoted scenario prompt and skill apply to new scenario sessions through the scenario prompts dir and whitelist",
+    rsiSession2Res.status === 200 &&
+      rsiSession2Res.json?.scenarioId === "rsi-demo" &&
+      rsi2Reply.includes("RSI-PROMPT-GOOD: scenario prompt applied") &&
+      rsi2Sys.includes("RSI_PROMPT_GOOD") &&
+      !rsi2Sys.includes("RSI_PROMPT_OLD") &&
+      rsi2Sys.includes("SCENARIO_RSI_RULE") &&
+      rsi2Sys.includes("<name>rsi-skill</name>") &&
+      rsi2Sys.includes("<name>rsi-base</name>"),
+    JSON.stringify({ reply: rsi2Reply.slice(-120), sys: { good: rsi2Sys.includes("RSI_PROMPT_GOOD"), old: rsi2Sys.includes("RSI_PROMPT_OLD"), rule: rsi2Sys.includes("SCENARIO_RSI_RULE"), rsiSkill: rsi2Sys.includes("<name>rsi-skill</name>"), rsiBase: rsi2Sys.includes("<name>rsi-base</name>") } }),
+  );
+  wsRsi2.close();
+
+  const rsiProposalsList = await http(baseUrl, "/api/evals/proposals");
+  const rsiSuitesList = await http(baseUrl, "/api/evals/suites");
+  const rsiRunsList = await http(baseUrl, "/api/evals/runs");
+  check(
+    "evals lists expose scenarioId on scenario suites, runs and proposals while global ones stay unbound",
+    rsiSuitesList.status === 200 &&
+      rsiSuitesList.json?.find((s) => s.id === "rsi-recorded")?.scenarioId === "rsi-demo" &&
+      rsiSuitesList.json?.find((s) => s.id === "golden")?.scenarioId === undefined &&
+      rsiProposalsList.json?.some((p) => p.name === "rsi-skill" && p.scenarioId === "rsi-demo" && p.status === "promoted") &&
+      rsiProposalsList.json?.some((p) => p.name === "rsi-style" && p.scenarioId === "rsi-demo" && p.status === "promoted") &&
+      rsiRunsList.json?.some((r) => r.scenarioId === "rsi-demo" && r.status === "completed") &&
+      rsiRunsList.json?.some((r) => r.scenarioId === undefined && r.status === "completed"),
+    JSON.stringify({ suite: rsiSuitesList.json?.find((s) => s.id === "rsi-recorded")?.scenarioId, proposals: rsiProposalsList.json?.filter((p) => p.scenarioId).map((p) => `${p.name}:${p.scenarioId}:${p.status}`), runs: rsiRunsList.json?.filter((r) => r.scenarioId).length }),
+  );
+
+  const rsiScenarioDel = await http(baseUrl, "/api/scenarios/rsi-demo", { method: "DELETE" });
+  const rsiRunAfterDel = await http(baseUrl, "/api/evals/runs", { method: "POST", body: { suiteId: "rsi-recorded" } });
+  check(
+    "deleting a scenario removes its prompts/skills dir and makes bound suites fail with 404 NOT_FOUND",
+    rsiScenarioDel.status === 200 &&
+      !(await exists(path.join(agentHome, "scenarios", "rsi-demo"))) &&
+      rsiRunAfterDel.status === 404 &&
+      rsiRunAfterDel.json?.code === "NOT_FOUND" &&
+      rsiRunAfterDel.json?.message?.includes("场景不存在"),
+    JSON.stringify({ deleted: rsiScenarioDel.status, run: rsiRunAfterDel.status, code: rsiRunAfterDel.json?.code, msg: rsiRunAfterDel.json?.message }),
+  );
+
+  // ---------- static web ----------
+  const index = await http(baseUrl, "/");
+  check("built Web UI is served by the same process", index.status === 200 && index.text.includes('<div id="root">'), `status=${index.status}`);
+  const spa = await http(baseUrl, `/sessions/${sessionId}`);
+  check("SPA fallback serves index.html for client routes", spa.status === 200 && spa.text.includes('<div id="root">'));
+  const replaySpa = await http(baseUrl, `/replay/${sessionId}`);
+  check("SPA fallback serves index.html for replay routes", replaySpa.status === 200 && replaySpa.text.includes('<div id="root">'));
+  const memorySpa = await http(baseUrl, "/memory");
+  check("SPA fallback serves index.html for /memory", memorySpa.status === 200 && memorySpa.text.includes('<div id="root">'));
+  const evalsSpa = await http(baseUrl, "/evals");
+  check("SPA fallback serves index.html for /evals", evalsSpa.status === 200 && evalsSpa.text.includes('<div id="root">'));
+  const scenariosSpa = await http(baseUrl, "/settings/scenarios");
+  check("SPA fallback serves index.html for /settings/scenarios", scenariosSpa.status === 200 && scenariosSpa.text.includes('<div id="root">'));
+  const modelsSpa = await http(baseUrl, "/settings/models");
+  check("SPA fallback serves index.html for /settings/models", modelsSpa.status === 200 && modelsSpa.text.includes('<div id="root">'));
+  const apiServerSpa = await http(baseUrl, "/settings/api-server");
+  check("SPA fallback serves index.html for /settings/api-server", apiServerSpa.status === 200 && apiServerSpa.text.includes('<div id="root">'));
+  const notFound = await http(baseUrl, "/api/does-not-exist");
+  check("unknown API returns JSON 404", notFound.status === 404 && notFound.json?.code === "NOT_FOUND", notFound.text);
+
+  // ---------- AGENT_TOKEN auth ----------
+  const staleRunPath = path.join(agentHome, "api", "runs", "run_stale000001.json");
+  await mkdir(path.dirname(staleRunPath), { recursive: true });
+  await writeFile(
+    staleRunPath,
+    JSON.stringify({
+      id: "run_stale000001",
+      object: "run",
+      status: "in_progress",
+      created_at: 1700000000,
+      started_at: 1700000000,
+      completed_at: null,
+      failed_at: null,
+      cancelled_at: null,
+      conversation_id: "s_stale_conversation",
+      model: "mockllm/mock-1",
+      input: "stale run",
+      output: null,
+      usage: null,
+      error: null,
+      permission_mode: "deny_ask",
+      tool_calls: [],
+    }),
+  );
+  const authPort = await freePort();
+  const authBase = `http://127.0.0.1:${authPort}`;
+  const authProc = await spawnServer(authPort, { AGENT_TOKEN: "s3cret-token" });
+  await waitForHealth(authBase);
+  const noAuth = await http(authBase, "/api/config");
+  check("with AGENT_TOKEN set, /api/config without token is 401", noAuth.status === 401 && noAuth.json?.code === "UNAUTHORIZED", noAuth.text);
+  const withAuth = await http(authBase, "/api/config", { token: "s3cret-token" });
+  check("with AGENT_TOKEN set, bearer token is accepted", withAuth.status === 200);
+  const authApiServer = await http(authBase, "/api/api-server", { token: "s3cret-token" });
+  const authApiServerNoToken = await http(authBase, "/api/api-server");
+  const authApiServerPut = await http(authBase, "/api/api-server", {
+    method: "PUT",
+    token: "s3cret-token",
+    body: { action: "generate" },
+  });
+  check(
+    "with AGENT_TOKEN set, /api/api-server reports the env override, requires auth and rejects page-side key changes",
+    authApiServer.status === 200 &&
+      authApiServer.json?.authEnabled === true &&
+      authApiServer.json?.keySource === "env" &&
+      authApiServer.json?.envOverride === true &&
+      authApiServer.json?.keyPreview === "••••" &&
+      authApiServer.json?.key === undefined &&
+      !authApiServer.text.includes("s3cret-token") &&
+      authApiServerNoToken.status === 401 &&
+      authApiServerPut.status === 400 &&
+      authApiServerPut.json?.code === "INVALID_COMMAND" &&
+      authApiServerPut.json?.message?.includes("AGENT_TOKEN"),
+    JSON.stringify({ settings: authApiServer.json, noAuth: authApiServerNoToken.status, put: authApiServerPut.status }),
+  );
+  const v1NoAuth = await http(authBase, "/v1/models");
+  const v1ChatNoAuth = await http(authBase, "/v1/chat/completions", {
+    method: "POST",
+    body: { messages: [{ role: "user", content: "hi" }] },
+  });
+  check(
+    "with AGENT_TOKEN set, /v1 without token is 401 with OpenAI error shape",
+    v1NoAuth.status === 401 &&
+      v1NoAuth.json?.error?.type === "authentication_error" &&
+      v1NoAuth.json?.error?.code === "invalid_api_key" &&
+      v1ChatNoAuth.status === 401,
+    `${v1NoAuth.status}/${v1ChatNoAuth.status}`,
+  );
+  const v1WithAuth = await http(authBase, "/v1/models", { token: "s3cret-token" });
+  check("with AGENT_TOKEN set, /v1 accepts bearer token", v1WithAuth.status === 200 && v1WithAuth.json?.object === "list", v1WithAuth.text.slice(0, 120));
+  const authFwdStart = mcpHttp.requests.length;
+  const authFwd = await http(authBase, "/v1/chat/completions", {
+    method: "POST",
+    token: "s3cret-token",
+    headers: { "x-tenant-id": "tenant-auth", "x-corp-token": "Bearer corp-auth" },
+    body: { messages: [{ role: "user", content: "CALL_MCP_HTTP via auth" }], permission_mode: "auto_allow" },
+  });
+  const authFwdCall = [...mcpHttp.requests.slice(authFwdStart)].reverse().find((r) => r.rpc === "tools/call");
+  check(
+    "with AGENT_TOKEN set, forwarded request headers reach MCP while the API bearer token is never forwarded",
+    authFwd.status === 200 &&
+      authFwd.json?.choices?.[0]?.message?.content?.includes("echo:http-hi") &&
+      authFwdCall?.headers["x-tenant-id"] === "tenant-auth" &&
+      authFwdCall?.headers["x-crm-auth"] === "Bearer corp-auth" &&
+      authFwdCall?.headers.authorization === "Bearer static-secret" &&
+      !JSON.stringify(authFwdCall?.headers ?? {}).includes("s3cret-token"),
+    JSON.stringify({ status: authFwd.status, headers: authFwdCall?.headers }),
+  );
+  const v1RunsNoAuth = await http(authBase, "/v1/runs");
+  const v1RunCreateNoAuth = await http(authBase, "/v1/runs", { method: "POST", body: { input: "hi" } });
+  const v1RunsWithAuth = await http(authBase, "/v1/runs", { token: "s3cret-token" });
+  const v1StaleRun = await http(authBase, "/v1/runs/run_stale000001", { token: "s3cret-token" });
+  check(
+    "with AGENT_TOKEN set, /v1/runs requires auth and stale in-progress runs are marked failed on restart",
+    v1RunsNoAuth.status === 401 &&
+      v1RunsNoAuth.json?.error?.type === "authentication_error" &&
+      v1RunCreateNoAuth.status === 401 &&
+      v1RunsWithAuth.status === 200 &&
+      v1RunsWithAuth.json?.object === "list" &&
+      v1RunsWithAuth.json?.data?.some((r) => r.id === "run_stale000001" && r.status === "failed") &&
+      v1StaleRun.status === 200 &&
+      v1StaleRun.json?.status === "failed" &&
+      v1StaleRun.json?.error?.code === "server_restarted" &&
+      typeof v1StaleRun.json?.failed_at === "number",
+    JSON.stringify({ noAuth: v1RunsNoAuth.status, create: v1RunCreateNoAuth.status, stale: v1StaleRun.json?.status, err: v1StaleRun.json?.error }),
+  );
+  const wsRejected = await expectWsRejected(`ws://127.0.0.1:${authPort}/ws`);
+  check("WS without token is rejected", wsRejected);
+  const wsAuthed = await openWs(`ws://127.0.0.1:${authPort}/ws?token=s3cret-token`);
+  const subAuth = await wsAuthed.request("session.subscribe", { sessionId, afterSeq: 0 });
+  check("WS with query token can subscribe", subAuth.ok === true);
+  wsAuthed.close();
+  await stopServer(authProc.proc);
+
+  // ---------- shutdown ----------
+  await stopServer(proc);
+  check("server exits cleanly on SIGTERM", proc.exitCode === 0 || proc.exitCode === null, `exit=${proc.exitCode} stderr=${stderr().slice(0, 200)}`);
+
+  const failed = results.filter((r) => !r.ok);
+  await writeFile(path.join(here, "results.json"), JSON.stringify({ at: new Date().toISOString(), results }, null, 2)).catch(() => {});
+  console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
+  if (failed.length) {
+    console.log("FAILED:", failed.map((f) => f.name).join(" ; "));
+    process.exitCode = 1;
+  }
+} catch (err) {
+  console.error("E2E ERROR:", err);
+  process.exitCode = 2;
+} finally {
+  for (const p of procs) await stopServer(p);
+  if (llm) await llm.close().catch(() => {});
+  if (mcpHttp) await mcpHttp.close().catch(() => {});
+  if (mcpHttpAuth) await mcpHttpAuth.close().catch(() => {});
+  if (!process.env.KEEP_TMP) await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  else console.log("tmp kept at", tmpRoot);
+}
+process.exit(process.exitCode ?? 0);

@@ -1,0 +1,217 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #f6f6f4;
+  --panel: #ffffff;
+  --panel-2: #efefec;
+  --text: #1f2328;
+  --muted: #6b7280;
+  --border: #e2e2de;
+  --accent: #2563eb;
+  --accent-soft: #e8efff;
+  --danger: #dc2626;
+  --danger-soft: #fee2e2;
+  --success: #16a34a;
+  --warning: #b45309;
+  --warning-soft: #fef3c7;
+  --thinking-bg: #f3f4f6;
+  --user-bubble: #2563eb;
+  --user-bubble-text: #ffffff;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1115;
+    --panel: #161a20;
+    --panel-2: #1d222b;
+    --text: #e6e8eb;
+    --muted: #9aa3ad;
+    --border: #2a3038;
+    --accent: #60a5fa;
+    --accent-soft: #1e2a3d;
+    --danger: #f87171;
+    --danger-soft: #3a1d1d;
+    --success: #4ade80;
+    --warning: #fbbf24;
+    --warning-soft: #3a2f15;
+    --thinking-bg: #1b2027;
+    --user-bubble: #3b82f6;
+    --user-bubble-text: #ffffff;
+  }
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family:
+    ui-sans-serif,
+    system-ui,
+    -apple-system,
+    "PingFang SC",
+    "Hiragino Sans GB",
+    "Microsoft YaHei",
+    "Noto Sans CJK SC",
+    sans-serif;
+  font-size: 14px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+
+button {
+  cursor: pointer;
+}
+
+textarea,
+input,
+button {
+  font: inherit;
+}
+
+/* Markdown rendering inside assistant bubbles */
+.md-content {
+  word-break: break-word;
+}
+.md-content > *:first-child {
+  margin-top: 0;
+}
+.md-content > *:last-child {
+  margin-bottom: 0;
+}
+.md-content p {
+  margin: 0.45em 0;
+  white-space: pre-wrap;
+}
+.md-content h1,
+.md-content h2,
+.md-content h3,
+.md-content h4 {
+  font-weight: 600;
+  margin: 0.9em 0 0.4em;
+  line-height: 1.35;
+}
+.md-content h1 {
+  font-size: 1.25em;
+}
+.md-content h2 {
+  font-size: 1.15em;
+}
+.md-content h3 {
+  font-size: 1.05em;
+}
+.md-content ul,
+.md-content ol {
+  margin: 0.45em 0;
+  padding-left: 1.4em;
+}
+.md-content ul {
+  list-style: disc;
+}
+.md-content ol {
+  list-style: decimal;
+}
+.md-content li {
+  margin: 0.2em 0;
+}
+.md-content a {
+  color: var(--accent);
+  text-decoration: underline;
+}
+.md-content blockquote {
+  margin: 0.5em 0;
+  padding-left: 0.8em;
+  border-left: 3px solid var(--border);
+  color: var(--muted);
+}
+.md-content table {
+  border-collapse: collapse;
+  margin: 0.6em 0;
+  font-size: 13px;
+  display: block;
+  overflow-x: auto;
+}
+.md-content th,
+.md-content td {
+  border: 1px solid var(--border);
+  padding: 4px 8px;
+  text-align: left;
+}
+.md-content th {
+  background: var(--panel-2);
+  font-weight: 600;
+}
+.md-content hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 0.8em 0;
+}
+.md-content .inline-code {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0.05em 0.35em;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.9em;
+}
+.md-content .code-block {
+  margin: 0.6em 0;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #0d1117;
+  border: 1px solid var(--border);
+}
+.md-content .code-block pre {
+  margin: 0;
+  padding: 12px 14px;
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: #e6edf3;
+  background: #0d1117;
+}
+.md-content .code-block .shiki {
+  margin: 0;
+  padding: 12px 14px;
+  overflow-x: auto;
+  font-size: 12.5px;
+  line-height: 1.55;
+  background: #0d1117 !important;
+}
+
+.scrollbar-thin::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.scrollbar-thin::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 4px;
+}
+.scrollbar-thin::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+@keyframes pulse-dot {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+.caret-blink {
+  display: inline-block;
+  width: 7px;
+  height: 1em;
+  vertical-align: -0.15em;
+  margin-left: 2px;
+  background: var(--muted);
+  animation: pulse-dot 1s ease-in-out infinite;
+}

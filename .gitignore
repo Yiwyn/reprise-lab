@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.tmp-*/
+e2e/.tmp-*/
+*.tsbuildinfo
+.DS_Store
+*.log
+!spikes/m0/spike.log
+.env
+.env.*
+
+e2e/results.json

@@ -1,0 +1,241 @@
+import type {
+  ApiServerKeyUpdate,
+  ApiServerKeyUpdateResult,
+  ApiServerSettings,
+  CreateEvalProposalInput,
+  CreateEvalRunInput,
+  CreateEvalSuiteFromSessionInput,
+  CreateMemoryInput,
+  CreateSessionInput,
+  EvalCandidateKind,
+  EvalProposal,
+  EvalRun,
+  EvalSuite,
+  EvalSuiteInput,
+  ExportFormat,
+  McpStatus,
+  MemoryRecord,
+  ModelCatalog,
+  ModelDetail,
+  ModelInput,
+  ModelProviderInfo,
+  ModelProviderInput,
+  ModelUpdateInput,
+  RuntimeConfig,
+  Scenario,
+  ScenarioInput,
+  SessionCommand,
+  SessionInfo,
+  SessionSnapshot,
+  SessionSummary,
+  SkillDetail,
+  SkillInfo,
+  SlashCommandInfo,
+  UpdateEvalProposalInput,
+  UpdateMemoryInput,
+  UpdateSettingsInput,
+} from "@reprise-lab/protocol";
+
+const TOKEN_KEY = "pi-agent-web.token"; // legacy localStorage key kept so signed-in browsers stay signed in after the rename
+
+export function getToken(): string {
+  try {
+    return localStorage.getItem(TOKEN_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function setToken(token: string): void {
+  try {
+    if (token) localStorage.setItem(TOKEN_KEY, token);
+    else localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    // storage unavailable — ignore
+  }
+}
+
+export class ApiError extends Error {
+  constructor(
+    public readonly code: string,
+    message: string,
+    public readonly status: number,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+async function throwApiError(res: Response): Promise<never> {
+  let code = "INTERNAL";
+  let message = `HTTP ${res.status}`;
+  try {
+    const data = (await res.json()) as { code?: unknown; message?: unknown };
+    if (typeof data.code === "string") code = data.code;
+    if (typeof data.message === "string") message = data.message;
+  } catch {
+    // keep defaults
+  }
+  throw new ApiError(code, message, res.status);
+}
+
+async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (init?.body !== undefined) headers.set("Content-Type", "application/json");
+  const token = getToken();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  let res: Response;
+  try {
+    res = await fetch(path, { ...init, headers });
+  } catch (err) {
+    throw new ApiError("NETWORK", err instanceof Error ? err.message : "网络错误", 0);
+  }
+  if (!res.ok) await throwApiError(res);
+  return (await res.json()) as T;
+}
+
+export interface TextDownload {
+  content: string;
+  filename: string | null;
+  contentType: string;
+}
+
+async function apiFetchText(path: string): Promise<TextDownload> {
+  const headers = new Headers();
+  const token = getToken();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  let res: Response;
+  try {
+    res = await fetch(path, { headers });
+  } catch (err) {
+    throw new ApiError("NETWORK", err instanceof Error ? err.message : "网络错误", 0);
+  }
+  if (!res.ok) await throwApiError(res);
+  const disposition = res.headers.get("content-disposition") ?? "";
+  const match = /filename="([^"]+)"/.exec(disposition);
+  return {
+    content: await res.text(),
+    filename: match?.[1] ?? null,
+    contentType: res.headers.get("content-type") ?? "text/plain; charset=utf-8",
+  };
+}
+
+export const api = {
+  getConfig: () => apiFetch<RuntimeConfig>("/api/config"),
+  getSettings: () => apiFetch<RuntimeConfig>("/api/settings"),
+  updateSettings: (input: UpdateSettingsInput) =>
+    apiFetch<RuntimeConfig>("/api/settings", { method: "PUT", body: JSON.stringify(input) }),
+  listCommands: () => apiFetch<SlashCommandInfo[]>("/api/commands"),
+  listSessions: () => apiFetch<SessionSummary[]>("/api/sessions"),
+  createSession: (input: CreateSessionInput = {}) =>
+    apiFetch<SessionInfo>("/api/sessions", { method: "POST", body: JSON.stringify(input) }),
+  getSession: (id: string) => apiFetch<SessionSnapshot>(`/api/sessions/${encodeURIComponent(id)}`),
+  renameSession: (id: string, title: string) =>
+    apiFetch<SessionInfo>(`/api/sessions/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title }),
+    }),
+  archiveSession: (id: string) =>
+    apiFetch<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  forkSession: (id: string, entryId: string) =>
+    apiFetch<SessionInfo>(`/api/sessions/${encodeURIComponent(id)}/fork`, {
+      method: "POST",
+      body: JSON.stringify({ entryId }),
+    }),
+  exportSession: (id: string, format: ExportFormat) =>
+    apiFetchText(`/api/sessions/${encodeURIComponent(id)}/export?format=${encodeURIComponent(format)}`),
+  getSkills: () => apiFetch<SkillInfo[]>("/api/skills"),
+  getSkill: (name: string) => apiFetch<SkillDetail>(`/api/skills/${encodeURIComponent(name)}`),
+  updateSkillEnabled: (name: string, enabled: boolean) =>
+    apiFetch<SkillInfo>(`/api/skills/${encodeURIComponent(name)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled }),
+    }),
+  getMcpStatus: () => apiFetch<McpStatus>("/api/mcp/status"),
+  setMcpEnabled: (name: string, enabled: boolean) =>
+    apiFetch<McpStatus>(`/api/mcp/servers/${encodeURIComponent(name)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled }),
+    }),
+  reconnectMcp: (name: string) =>
+    apiFetch<McpStatus>(`/api/mcp/servers/${encodeURIComponent(name)}/reconnect`, { method: "POST" }),
+  reloadMcp: () => apiFetch<McpStatus>("/api/mcp/reload", { method: "POST" }),
+  listScenarios: () => apiFetch<Scenario[]>("/api/scenarios"),
+  getScenario: (id: string) => apiFetch<Scenario>(`/api/scenarios/${encodeURIComponent(id)}`),
+  createScenario: (input: ScenarioInput) =>
+    apiFetch<Scenario>("/api/scenarios", { method: "POST", body: JSON.stringify(input) }),
+  updateScenario: (id: string, input: ScenarioInput) =>
+    apiFetch<Scenario>(`/api/scenarios/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(input) }),
+  deleteScenario: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/scenarios/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  getModelCatalog: () => apiFetch<ModelCatalog>("/api/models"),
+  getModel: (provider: string, id: string) =>
+    apiFetch<ModelDetail>(`/api/models/${encodeURIComponent(provider)}/${encodeURIComponent(id)}`),
+  createModel: (input: ModelInput) =>
+    apiFetch<ModelDetail>("/api/models", { method: "POST", body: JSON.stringify(input) }),
+  updateModel: (provider: string, id: string, input: ModelUpdateInput) =>
+    apiFetch<ModelDetail>(`/api/models/${encodeURIComponent(provider)}/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+  deleteModel: (provider: string, id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/models/${encodeURIComponent(provider)}/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  updateModelProvider: (providerId: string, input: ModelProviderInput) =>
+    apiFetch<ModelProviderInfo>(`/api/model-providers/${encodeURIComponent(providerId)}`, {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+  deleteModelProvider: (providerId: string) =>
+    apiFetch<{ ok: boolean }>(`/api/model-providers/${encodeURIComponent(providerId)}`, { method: "DELETE" }),
+  getApiServerSettings: () => apiFetch<ApiServerSettings>("/api/api-server"),
+  updateApiServerKey: (input: ApiServerKeyUpdate) =>
+    apiFetch<ApiServerKeyUpdateResult>("/api/api-server", { method: "PUT", body: JSON.stringify(input) }),
+  listMemories: (query: { q?: string; tag?: string } = {}) => {
+    const params = new URLSearchParams();
+    if (query.q) params.set("q", query.q);
+    if (query.tag) params.set("tag", query.tag);
+    const qs = params.toString();
+    return apiFetch<MemoryRecord[]>(`/api/memory${qs ? `?${qs}` : ""}`);
+  },
+  createMemory: (input: CreateMemoryInput) =>
+    apiFetch<MemoryRecord>("/api/memory", { method: "POST", body: JSON.stringify(input) }),
+  updateMemory: (id: string, input: UpdateMemoryInput) =>
+    apiFetch<MemoryRecord>(`/api/memory/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(input) }),
+  deleteMemory: (id: string) =>
+    apiFetch<{ ok: true }>(`/api/memory/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  listEvalSuites: () => apiFetch<EvalSuite[]>("/api/evals/suites"),
+  createEvalSuite: (input: EvalSuiteInput) =>
+    apiFetch<EvalSuite>("/api/evals/suites", { method: "POST", body: JSON.stringify(input) }),
+  createEvalSuiteFromSession: (input: CreateEvalSuiteFromSessionInput) =>
+    apiFetch<EvalSuite>("/api/evals/suites/from-session", { method: "POST", body: JSON.stringify(input) }),
+  updateEvalSuite: (id: string, input: EvalSuiteInput) =>
+    apiFetch<EvalSuite>(`/api/evals/suites/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(input) }),
+  deleteEvalSuite: (id: string) =>
+    apiFetch<{ ok: true }>(`/api/evals/suites/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  listEvalRuns: () => apiFetch<EvalRun[]>("/api/evals/runs"),
+  runEval: (input: CreateEvalRunInput) =>
+    apiFetch<EvalRun>("/api/evals/runs", { method: "POST", body: JSON.stringify(input) }),
+  getEvalRun: (id: string) => apiFetch<EvalRun>(`/api/evals/runs/${encodeURIComponent(id)}`),
+  listEvalProposals: () => apiFetch<EvalProposal[]>("/api/evals/proposals"),
+  createEvalProposal: (input: CreateEvalProposalInput) =>
+    apiFetch<EvalProposal>("/api/evals/proposals", { method: "POST", body: JSON.stringify(input) }),
+  updateEvalProposal: (id: string, input: UpdateEvalProposalInput) =>
+    apiFetch<EvalProposal>(`/api/evals/proposals/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    }),
+  evaluateEvalProposal: (id: string, suiteId?: string) =>
+    apiFetch<EvalProposal>(`/api/evals/proposals/${encodeURIComponent(id)}/evaluate`, {
+      method: "POST",
+      body: JSON.stringify(suiteId ? { suiteId } : {}),
+    }),
+  approveEvalProposal: (id: string) =>
+    apiFetch<EvalProposal>(`/api/evals/proposals/${encodeURIComponent(id)}/approve`, { method: "POST" }),
+  rejectEvalProposal: (id: string, reason?: string) =>
+    apiFetch<EvalProposal>(`/api/evals/proposals/${encodeURIComponent(id)}/reject`, {
+      method: "POST",
+      body: JSON.stringify(reason ? { reason } : {}),
+    }),
+};
+
+export type { EvalCandidateKind, SessionCommand };

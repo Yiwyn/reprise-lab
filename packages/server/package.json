@@ -1,0 +1,20 @@
+{
+  "name": "@reprise-lab/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsup src/index.ts --format esm --clean --external @reprise-lab/runtime --external @reprise-lab/protocol",
+    "dev": "AGENT_WORKSPACE=${AGENT_WORKSPACE:-$INIT_CWD} tsx watch src/index.ts",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@reprise-lab/protocol": "workspace:*",
+    "@reprise-lab/runtime": "workspace:*",
+    "@fastify/static": "^11.0.0",
+    "@fastify/websocket": "^11.3.8",
+    "fastify": "^5.12.10"
+  }
+}

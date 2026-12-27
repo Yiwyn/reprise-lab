@@ -1,0 +1,156 @@
+import { useCallback, useEffect, useState } from "react";
+import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
+import type { RuntimeConfig } from "@reprise-lab/protocol";
+import { ApiError, api, setToken } from "./api";
+import { Sidebar } from "./components/Sidebar";
+import { TokenGate } from "./components/TokenGate";
+import { zh } from "./i18n/zh";
+import { ApiServerPage } from "./pages/ApiServerPage";
+import { ChatPage } from "./pages/ChatPage";
+import { EvalsPage } from "./pages/EvalsPage";
+import { HomePage } from "./pages/HomePage";
+import { McpPage } from "./pages/McpPage";
+import { MemoryPage } from "./pages/MemoryPage";
+import { ModelsPage } from "./pages/ModelsPage";
+import { ReplayPage } from "./pages/ReplayPage";
+import { ScenariosPage } from "./pages/ScenariosPage";
+import { SettingsPage } from "./pages/SettingsPage";
+import { SkillsPage } from "./pages/SkillsPage";
+import { useSessionStore } from "./state/sessionStore";
+import { wsClient } from "./ws";
+
+function ErrorScreen({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
+      <div className="text-base font-medium">{zh.loadErrorTitle}</div>
+      <div className="max-w-md break-words text-sm text-[var(--muted)]">{message}</div>
+      <button
+        type="button"
+        onClick={onRetry}
+        className="rounded-lg bg-[var(--accent)] px-4 py-1.5 text-sm font-medium text-white"
+      >
+        {zh.retry}
+      </button>
+    </div>
+  );
+}
+
+export function App() {
+  const [config, setConfig] = useState<RuntimeConfig | null>(null);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const cfg = await api.getConfig();
+      setConfig(cfg);
+      setAuthRequired(false);
+      wsClient.connect();
+    } catch (err) {
+      if (err instanceof ApiError && (err.code === "UNAUTHORIZED" || err.status === 401)) {
+        setAuthRequired(true);
+        setConfig(null);
+      } else {
+        setLoadError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  useEffect(() => {
+    wsClient.setUnauthorizedHandler(() => {
+      setAuthRequired(true);
+      setConfig(null);
+    });
+    const off = wsClient.onConnection((status) => {
+      useSessionStore.getState().setConnection(status);
+    });
+    return () => {
+      off();
+      wsClient.setUnauthorizedHandler(undefined);
+    };
+  }, []);
+
+  if (loading) {
+    return <div className="flex h-full items-center justify-center text-sm text-[var(--muted)]">{zh.loading}</div>;
+  }
+  if (authRequired) {
+    return (
+      <TokenGate
+        onSubmit={(token) => {
+          setToken(token);
+          void load();
+        }}
+      />
+    );
+  }
+  if (loadError || !config) {
+    return <ErrorScreen message={loadError ?? zh.loadErrorTitle} onRetry={() => void load()} />;
+  }
+
+  return (
+    <BrowserRouter>
+      <div className="flex h-full">
+        {sidebarOpen && <Sidebar />}
+        <main className="flex min-w-0 flex-1 flex-col">
+          <Routes>
+            <Route path="/" element={<HomePage />} />
+            <Route
+              path="/sessions/:id"
+              element={
+                <ChatPage
+                  config={config}
+                  onToggleSidebar={() => setSidebarOpen((v) => !v)}
+                />
+              }
+            />
+            <Route
+              path="/replay/:id"
+              element={<ReplayPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />}
+            />
+            <Route
+              path="/settings"
+              element={
+                <SettingsPage
+                  config={config}
+                  onConfigChange={setConfig}
+                  onToggleSidebar={() => setSidebarOpen((v) => !v)}
+                />
+              }
+            />
+            <Route
+              path="/settings/models"
+              element={<ModelsPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />}
+            />
+            <Route
+              path="/settings/permissions"
+              element={
+                <SettingsPage
+                  config={config}
+                  onConfigChange={setConfig}
+                  onToggleSidebar={() => setSidebarOpen((v) => !v)}
+                />
+              }
+            />
+            <Route path="/settings/skills" element={<SkillsPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />} />
+            <Route path="/settings/mcp" element={<McpPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />} />
+            <Route path="/settings/scenarios" element={<ScenariosPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />} />
+            <Route path="/settings/api-server" element={<ApiServerPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />} />
+            <Route path="/memory" element={<MemoryPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />} />
+            <Route path="/evals" element={<EvalsPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />} />
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </main>
+      </div>
+    </BrowserRouter>
+  );
+}

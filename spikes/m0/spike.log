@@ -1,0 +1,52 @@
+$ PI_OFFLINE=1 node spike.mjs
+PASS [S2] project skill discovered from workspace/.pi/skills (after project trust) — skills=spike-skill diagnostics=0
+PASS [S2] system prompt advertises skill name+description
+PASS [S2] system prompt does NOT include full skill body (progressive disclosure)
+PASS [S2] model resolved from isolated agentDir/models.json (custom provider) — mockllm/mock-1
+PASS [S1] headless createAgentSession + prompt resolves with assistant text — MOCK-REPLY: hello seam one
+PASS [S1] session.subscribe receives run lifecycle + streaming events — agent_start,turn_start,message_start,message_end,message_update,turn_end,agent_end,entry_appended,agent_settled
+PASS [S1] stream includes thinking + text deltas — thinking_start,thinking_delta,text_start,text_delta,thinking_end,text_end
+PASS [S1] entry_appended events carry entry ids (for sidecar linkage) — 1 entries
+PASS [S2] systemPrompt getter does not include per-run before_agent_start rewrite (it only applies to the request) — getter is the base prompt; request payload carries the rewrite
+PASS [S3] before_provider_request fired and can replace payload — temperature=0.42
+PASS [S3] system prompt marker reaches provider request
+PASS [S3] context hook injects message into provider request
+PASS [S2] request declares built-in + custom tools — read,bash,edit,write,remember,mcp__mock__echo_tool
+PASS [S3] bash tool executed inside workspace cwd after gate allowed
+PASS [S3] tool_call hook sees built-in tool name + mutable input before execution — toolCallId=call_mock_1798302478301
+PASS [S3] tool_result hook rewrites tool output seen by the model — [rewritten-by-tool_result] mock-bash-ok/Users/yiwyn/ai-workspace/pi-agent-web/spikes/m0/.tmp-4W0Wwe/workspaceA
+
+PASS [S3] tool_call hook block prevents execution (no side effect)
+PASS [S3] blocked tool call is fed back to the model as a tool error/result — Permission denied by host gate (deny)
+PASS [S3] gate decision recorded with toolCallId
+PASS [S3] custom tool (registerTool) is gated by tool_call and executes — stored:user prefers vim keybindings
+PASS [S2] MCP extension exposes namespaced tool from project .pi/mcp.json — read,bash,edit,write,remember,mcp__mock__echo_tool
+PASS [S3] tool_call hook applies to MCP tools
+PASS [S2/S3] MCP tool executed and result reaches model — echo:ping from mock
+PASS [S2] write tool respects per-session cwd
+PASS [S4] session JSONL persisted with header v3 + cwd — {"version":3,"cwd":"/Users/yiwyn/ai-workspace/pi-agent-web/spikes/m0/.tmp-4W0Wwe/workspaceA"}
+PASS [S4] entries have id + parentId tree fields
+PASS [S4] message entries persisted for system/user/assistant/toolResult — system,user,assistant,user,assistant,toolResult,assistant,user,assistant,toolResult,assistant,user,assistant,toolResult,assistant,user,assistant,toolResult,assistant,user,assistant,toolResult,assistant
+PASS [S4] system message stores prompt sections + tool declarations — preamble,tools,rules,docs,skills,model,cwd
+PASS [S4] assistant message records provider/model/usage/stopReason — {"input":123,"output":45,"cacheRead":0,"cacheWrite":0,"reasoning":0,"totalTokens":168,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0,"total
+PASS [S4] assistant content records thinking blocks — blockTypes=thinking,text,toolCall
+PASS [S4] assistant content records toolCall blocks (id/name/arguments) — blockTypes=thinking,text,toolCall
+PASS [S4] toolResult entries record toolCallId/toolName/content/isError — 5 tool results
+PASS [S4] tool_result hook rewrite is what gets persisted
+PASS [S4] assistant messages name the physical model — mock-1
+PASS [S5] pi.appendEntry writes custom entries into the session JSONL — {"tag":"A","note":"always answer in haiku","at":1798302478298}
+PASS [S5] ctx.sessionManager.appendCustomEntry returns the entry id (pi.appendEntry returns void) — directId=be482c32
+PASS [S5] entry_appended session events expose persisted custom entry ids (only extension-appended entries) — custom:sidecar-m0,custom:sidecar-m0,custom:sidecar-m0,custom:sidecar-m0,custom:sidecar-m0,custom:sidecar-m0
+PASS [S5] turn_end boundary exposes messageEntryId + toolResultEntryIds that exist in JSONL — 11 turn_end hooks, 16 ids checked
+PASS [S5] hook/toolCallId values can be joined to JSONL toolResult entries — 5 tool_call hooks vs 5 toolResult entries
+PASS [S2] SessionManager.open restores session state — id=01a2b32e-2f8d-70c3-bc82-67273526f6c3 messages=23/23
+PASS [S4] resumed session replays prior transcript to provider — messages=25
+PASS [S2] resumed session applies its own extension state (marker A2, not A) to provider requests
+PASS [S2] second session has isolated skills (own workspace + agentDir only)
+PASS [S2] second session does not get MCP extension when not registered
+PASS [S2] provider requests carry isolated prompts per session
+PASS [S2] two sessions run concurrently in one process without cross-contamination — requests=2
+PASS [S2] SDK DefaultResourceLoader trusts project resources by default (host owns the trust decision) — skills=spike-skill
+PASS [S2] resolveProjectTrust=false keeps project .pi/skills from loading — skills=(none)
+
+48/48 checks passed

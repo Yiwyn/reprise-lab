@@ -1,0 +1,140 @@
+import type {
+  ApiServerKeyUpdate,
+  CreateEvalProposalInput,
+  CreateEvalRunInput,
+  CreateEvalSuiteFromSessionInput,
+  CreateMemoryInput,
+  CreateSessionInput,
+  EvalProposal,
+  EvalRun,
+  EvalSuite,
+  EvalSuiteInput,
+  EvaluateProposalInput,
+  ExportFormat,
+  ForkSessionInput,
+  McpStatus,
+  MemoryQuery,
+  MemoryRecord,
+  ModelCatalog,
+  ModelDetail,
+  ModelInput,
+  ModelProviderInfo,
+  ModelProviderInput,
+  ModelUpdateInput,
+  RejectProposalInput,
+  RuntimeConfig,
+  Scenario,
+  ScenarioInput,
+  SessionCommand,
+  SessionEvent,
+  SessionInfo,
+  SessionSnapshot,
+  SessionSummary,
+  SkillDetail,
+  SkillInfo,
+  SlashCommandInfo,
+  UpdateEvalProposalInput,
+  UpdateMemoryInput,
+  UpdateSessionInput,
+  UpdateSettingsInput,
+} from "@reprise-lab/protocol";
+
+export interface Subscription {
+  unsubscribe(): void;
+  needSnapshot: boolean;
+  replayed: number;
+}
+
+export interface SendResult {
+  accepted: true;
+  [key: string]: unknown;
+}
+
+export interface SessionExport {
+  filename: string;
+  contentType: string;
+  content: string;
+}
+
+export interface AgentService {
+  createSession(input: CreateSessionInput): Promise<SessionInfo>;
+  listSessions(): Promise<SessionSummary[]>;
+  getSession(sessionId: string): Promise<SessionSnapshot>;
+  updateSession(sessionId: string, input: UpdateSessionInput): Promise<SessionInfo>;
+  archiveSession(sessionId: string): Promise<void>;
+  forkSession(sessionId: string, input: ForkSessionInput): Promise<SessionInfo>;
+  exportSession(sessionId: string, format: ExportFormat): Promise<SessionExport>;
+  subscribe(sessionId: string, afterSeq: number, listener: (event: SessionEvent) => void): Promise<Subscription>;
+  send(sessionId: string, command: SessionCommand): Promise<SendResult>;
+  getConfig(): Promise<RuntimeConfig>;
+  updateSettings(input: UpdateSettingsInput): Promise<RuntimeConfig>;
+  listCommands(): Promise<SlashCommandInfo[]>;
+  getSkills(): Promise<SkillInfo[]>;
+  getSkill(name: string): Promise<SkillDetail>;
+  setSkillEnabled(name: string, enabled: boolean): Promise<SkillInfo>;
+  getMcpStatus(): Promise<McpStatus>;
+  setMcpEnabled(name: string, enabled: boolean): Promise<McpStatus>;
+  reconnectMcp(name: string): Promise<McpStatus>;
+  reloadMcp(): Promise<McpStatus>;
+  // API Server 访问密钥（ADR-012；持久化在 config.json 的 apiServerKey）
+  getApiServerKey(): Promise<string | null>;
+  updateApiServerKey(input: ApiServerKeyUpdate): Promise<{ key: string | null }>;
+  // 模型配置（ADR-011）
+  getModelCatalog(): Promise<ModelCatalog>;
+  getModel(provider: string, id: string): Promise<ModelDetail>;
+  createModel(input: ModelInput): Promise<ModelDetail>;
+  updateModel(provider: string, id: string, input: ModelUpdateInput): Promise<ModelDetail>;
+  deleteModel(provider: string, id: string): Promise<void>;
+  upsertModelProvider(providerId: string, input: ModelProviderInput): Promise<ModelProviderInfo>;
+  deleteModelProvider(providerId: string): Promise<void>;
+  // 场景配置（ADR-010）
+  listScenarios(): Promise<Scenario[]>;
+  getScenario(id: string): Promise<Scenario>;
+  createScenario(input: ScenarioInput): Promise<Scenario>;
+  updateScenario(id: string, input: ScenarioInput): Promise<Scenario>;
+  deleteScenario(id: string): Promise<void>;
+  /**
+   * Run `fn` with inbound request headers available to MCP forwarding rules for tool calls started
+   * inside it. Headers stay in memory for the duration of the request/run only.
+   */
+  withRequestHeaders<T>(headers: Record<string, string>, fn: () => Promise<T>): Promise<T>;
+  listMemories(query?: MemoryQuery): Promise<MemoryRecord[]>;
+  getMemory(id: string): Promise<MemoryRecord>;
+  createMemory(input: CreateMemoryInput): Promise<MemoryRecord>;
+  updateMemory(id: string, input: UpdateMemoryInput): Promise<MemoryRecord>;
+  deleteMemory(id: string): Promise<void>;
+  // 评测与自进化（M5）
+  listEvalSuites(): Promise<EvalSuite[]>;
+  getEvalSuite(id: string): Promise<EvalSuite>;
+  createEvalSuite(input: EvalSuiteInput): Promise<EvalSuite>;
+  /** Build a scenario-bound eval suite from a recorded scenario conversation (with offline MCP replay fixtures). */
+  createEvalSuiteFromSession(input: CreateEvalSuiteFromSessionInput): Promise<EvalSuite>;
+  updateEvalSuite(id: string, input: EvalSuiteInput): Promise<EvalSuite>;
+  deleteEvalSuite(id: string): Promise<void>;
+  listEvalRuns(): Promise<EvalRun[]>;
+  getEvalRun(id: string): Promise<EvalRun>;
+  runEval(input: CreateEvalRunInput): Promise<EvalRun>;
+  listEvalProposals(): Promise<EvalProposal[]>;
+  getEvalProposal(id: string): Promise<EvalProposal>;
+  createEvalProposal(input: CreateEvalProposalInput): Promise<EvalProposal>;
+  updateEvalProposal(id: string, input: UpdateEvalProposalInput): Promise<EvalProposal>;
+  evaluateEvalProposal(id: string, input?: EvaluateProposalInput): Promise<EvalProposal>;
+  approveEvalProposal(id: string): Promise<EvalProposal>;
+  rejectEvalProposal(id: string, input?: RejectProposalInput): Promise<EvalProposal>;
+  dispose(): Promise<void>;
+}
+
+export interface PermissionPolicyOptions {
+  allow?: string[];
+  deny?: string[];
+}
+
+export interface RuntimeOptions {
+  workspace: string;
+  agentHome: string;
+  defaultModel?: string | null;
+  permissionTimeoutMs?: number;
+  permissions?: PermissionPolicyOptions;
+  deltaFlushMs?: number;
+  ringSize?: number;
+}

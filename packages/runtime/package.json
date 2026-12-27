@@ -1,0 +1,23 @@
+{
+  "name": "@reprise-lab/runtime",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsup src/index.ts --format esm --dts --clean --external @reprise-lab/protocol --external @earendil-works/pi-coding-agent --external @earendil-works/pi-mcp",
+    "dev": "tsup src/index.ts --format esm --watch --external @reprise-lab/protocol --external @earendil-works/pi-coding-agent --external @earendil-works/pi-mcp",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@reprise-lab/protocol": "workspace:*",
+    "@earendil-works/pi-coding-agent": "1.12.0",
+    "@earendil-works/pi-mcp": "1.12.0"
+  }
+}

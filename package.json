@@ -1,0 +1,27 @@
+{
+  "name": "reprise-lab",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.4.0",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "build": "pnpm --filter @reprise-lab/protocol build && pnpm --filter @reprise-lab/runtime build && pnpm --filter @reprise-lab/server build && pnpm --filter @reprise-lab/web build",
+    "build:pkgs": "pnpm --filter @reprise-lab/protocol build && pnpm --filter @reprise-lab/runtime build && pnpm --filter @reprise-lab/server build",
+    "dev": "pnpm build:pkgs && concurrently -k -n server,web -c cyan,magenta \"pnpm --filter @reprise-lab/server dev\" \"pnpm --filter @reprise-lab/web dev\"",
+    "start": "node packages/server/dist/index.js",
+    "test": "pnpm -r --if-present test",
+    "typecheck": "pnpm -r --if-present typecheck",
+    "spike": "pnpm --dir spikes/m0 spike",
+    "e2e": "node e2e/smoke.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "concurrently": "^10.1.0",
+    "tsup": "^9.0.0",
+    "tsx": "^4.23.16",
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.2"
+  }
+}

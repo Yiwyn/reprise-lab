@@ -1,0 +1,2023 @@
+// ---------------------------------------------------------------------------
+// Kernel adapter — the ONLY module allowed to import the pi SDK (design D1 / 4.2).
+// All pi-specific wiring (createAgentSession, extensions, events, sessions, MCP, skills) lives here.
+// ---------------------------------------------------------------------------
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import crypto from "node:crypto";
+import {
+  createAgentSession,
+  CURRENT_SESSION_VERSION,
+  DefaultResourceLoader,
+  loadSkills,
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
+  type AgentSessionEvent,
+  type ContextEventResult,
+  type ExtensionAPI,
+  type ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+import {
+  createMcpToolName,
+  McpClient,
+  mcpNamespace,
+  normalizeMcpInputSchema,
+  StdioTransport,
+  StreamableHttpTransport,
+  toMcpModelContent,
+  validateMcpServerConfig,
+  type McpServerConfig as PiMcpServerConfig,
+  type McpTransport,
+  type Tool as PiMcpTool,
+} from "@earendil-works/pi-mcp";
+import type {
+  ContentBlock,
+  EvalMcpReplay,
+  McpServerStatus,
+  McpStatus,
+  MemoryRecord,
+  ModelInfo,
+  SessionEventInput,
+  SkillDetail,
+  SkillInfo,
+  Usage,
+  UsageInfo,
+} from "@reprise-lab/protocol";
+import { extractText, normalizeUsage } from "../sessions/entries.js";
+import { McpReplaySession } from "../evals/replay.js";
+import {
+  currentRequestHeaders,
+  headersFingerprint,
+  interpolateEnv,
+  mergeHeaders,
+  normalizeIncomingHeaders,
+  parseMcpForwardConfig,
+  resolveForwardedHeaders,
+  type McpForwardRule,
+} from "../mcp/forward.js";
+
+export class KernelInputError extends Error {
+  constructor(
+    message: string,
+    public readonly kind: "not_found" | "invalid" = "invalid",
+  ) {
+    super(message);
+    this.name = "KernelInputError";
+  }
+}
+
+export interface KernelGateRequest {
+  toolCallId: string;
+  toolName: string;
+  input: unknown;
+}
+
+export interface KernelGateDecision {
+  allow: boolean;
+  reason?: string;
+}
+
+export interface KernelMemoryWriteInput {
+  content: string;
+  title?: string;
+  tags?: string[];
+}
+
+/** Memory hooks injected by the runtime: the kernel adapts them into pi tools + context injection. */
+export interface KernelMemoryHooks {
+  write(sessionId: string, input: KernelMemoryWriteInput): Promise<MemoryRecord>;
+  search(query: string, limit?: number): Promise<MemoryRecord[]>;
+  read(id: string): Promise<MemoryRecord | null>;
+  recall(text: string, limit?: number): Promise<MemoryRecord[]>;
+}
+
+export interface KernelHooks {
+  gate(sessionId: string, req: KernelGateRequest): Promise<KernelGateDecision>;
+  emit(sessionId: string, draft: SessionEventInput): void;
+  memory?: KernelMemoryHooks;
+}
+
+export interface KernelIsolatedRunInput {
+  /** Sandbox workspace the eval session runs in (never the live workspace). */
+  workspace: string;
+  /** Isolated session storage for the eval run. */
+  sessionsDir: string;
+  prompt: string;
+  /** Appended to the base system prompt for every agent loop of this run. */
+  promptAppend?: string;
+  model?: string | null;
+  timeoutMs?: number;
+  /** Scenario skill whitelist for scenario-bound evals (ADR-013); null = all enabled skills. */
+  scenarioSkills?: string[] | null;
+  /** Scenario-specific skills directory scanned in addition to project/global skills. */
+  scenarioSkillDir?: string | null;
+  /** Recorded MCP tool results replayed offline through stub tools (no live MCP connections). */
+  mcpReplay?: EvalMcpReplay[];
+}
+
+export interface KernelIsolatedToolCall {
+  name: string;
+  args: unknown;
+  content: string;
+  isError: boolean;
+}
+
+export interface KernelIsolatedRunResult {
+  stopReason: "completed" | "aborted" | "error" | "timeout";
+  error?: string;
+  finalText: string;
+  toolCalls: KernelIsolatedToolCall[];
+}
+
+export interface KernelSession {
+  readonly id: string;
+  readonly file: string | undefined;
+  readonly modelLabel: string | null;
+  readonly sessionName: string | null;
+  prompt(text: string): Promise<void>;
+  steer(text: string): Promise<unknown>;
+  followUp(text: string): Promise<unknown>;
+  abort(): Promise<void>;
+  setModel(ref: string): Promise<void>;
+  setTitle(title: string): void;
+  compact(instructions?: string): Promise<{ summary: string; tokensBefore: number; tokensAfter?: number }>;
+  reload(): Promise<void>;
+  getUsage(): UsageInfo | null;
+  dispose(): void;
+}
+
+export interface KernelSessionMeta {
+  id: string;
+  file: string;
+  title: string | null;
+  createdAt: number;
+  updatedAt: number;
+  model: string | null;
+  messageCount: number;
+}
+
+export interface KernelScenarioConfig {
+  id: string;
+  /** Appended to the system prompt after global active prompt snippets on every agent loop. */
+  systemPrompt?: string;
+  /** Scenario-specific prompt snippets directory (`<name>.md`), appended after systemPrompt (ADR-013). */
+  promptsDir?: string;
+  /** Skill whitelist; null/undefined = all globally enabled skills. */
+  skills?: string[] | null;
+  /** MCP server filter; null/undefined = all configured servers. */
+  mcpServers?: string[] | null;
+  /** Optional scenario-specific skills directory (scanned in addition to project/global skills). */
+  skillDir?: string;
+}
+
+/** Custom session entry type used to persist the scenario binding in the session JSONL. */
+const SCENARIO_CUSTOM_TYPE = "pi-agent-web.scenario"; // legacy marker kept for compatibility with existing session files
+
+export interface KernelCreateSessionInput {
+  sessionFile?: string;
+  model?: string | null;
+  hooks: KernelHooks;
+  scenario?: KernelScenarioConfig | null;
+}
+
+/** Effective chat model data resolved from the SDK ModelRuntime (ADR-011). */
+export interface KernelModelRecord {
+  provider: string;
+  id: string;
+  name: string;
+  api: string;
+  baseUrl: string;
+  reasoning: boolean;
+  input: ("text" | "image")[];
+  contextWindow: number;
+  maxTokens: number;
+  cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
+}
+
+export interface KernelProviderAuth {
+  configured: boolean;
+  source?: string;
+}
+
+export interface Kernel {
+  workspace: string;
+  workspaceId: string;
+  agentHome: string;
+  agentDir: string;
+  sessionsDir: string;
+  readonly models: ModelInfo[];
+  readonly defaultModel: string | null;
+  hasModel(ref: string): boolean;
+  /** Re-read models.json into the SDK ModelRuntime and recompute models/defaultModel (ADR-011). */
+  refreshModels(): Promise<void>;
+  /** Validate candidate models.json content with the SDK schema/composer; returns an error message or null. */
+  validateModelsJson(content: string): Promise<string | null>;
+  isBuiltinProvider(id: string): boolean;
+  getBuiltinProviderIds(): string[];
+  isBuiltinModel(ref: string): boolean;
+  /** Resolve effective catalog models (built-in + models.json) for the given refs. */
+  getModelRecords(refs: Array<{ provider: string; id: string }>): KernelModelRecord[];
+  getProviderAuth(providerId: string): KernelProviderAuth;
+  getModelRuntimeError(): string | null;
+  createSession(input: KernelCreateSessionInput): Promise<KernelSession>;
+  listSessions(): Promise<KernelSessionMeta[]>;
+  findSessionFile(id: string): Promise<string | undefined>;
+  forkFromEntry(sourceFile: string, entryId: string): Promise<{ id: string; file: string }>;
+  listSkills(extraSkillPaths?: string[]): SkillInfo[];
+  readSkill(name: string, extraSkillPaths?: string[]): SkillDetail | null;
+  /** Scenario id persisted in a session JSONL (custom entry), or null for default sessions. */
+  readSessionScenarioId(file: string): Promise<string | null>;
+  setSkillEnabled(name: string, enabled: boolean): boolean;
+  getMcpStatus(): McpStatus;
+  setMcpEnabled(name: string, enabled: boolean): Promise<McpStatus>;
+  reconnectMcp(name: string): Promise<McpStatus>;
+  /** Re-read mcp.json files and reconcile servers (add/remove/reconnect) without restarting. */
+  reloadMcp(): Promise<void>;
+  /** Best-effort warm-up of request-header-authenticated MCP connections for one inbound request. */
+  prepareMcpForRequest(headers: Record<string, string>): Promise<void>;
+  /** Run one prompt in an isolated eval session (auto-allow tools, no MCP/memory) and collect its trajectory. */
+  runIsolated(input: KernelIsolatedRunInput): Promise<KernelIsolatedRunResult>;
+  dispose(): Promise<void>;
+}
+
+export interface SdkKernelOptions {
+  workspace: string;
+  agentHome: string;
+  defaultModel?: string | null;
+  disabledSkills?: Iterable<string>;
+}
+
+function splitModelRef(ref: string): { provider: string; id: string } | null {
+  const idx = ref.indexOf("/");
+  if (idx <= 0 || idx === ref.length - 1) return null;
+  return { provider: ref.slice(0, idx), id: ref.slice(idx + 1) };
+}
+
+function truncate(text: string, max: number): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  return clean.length > max ? `${clean.slice(0, max)}…` : clean;
+}
+
+function mapAssistantBlocks(content: unknown): ContentBlock[] {
+  if (!Array.isArray(content)) return [];
+  const blocks: ContentBlock[] = [];
+  for (const raw of content) {
+    if (!raw || typeof raw !== "object") continue;
+    const b = raw as Record<string, unknown>;
+    if (b.type === "thinking") {
+      const thinking = typeof b.thinking === "string" ? b.thinking : "";
+      if (thinking) blocks.push({ type: "thinking", thinking });
+    } else if (b.type === "text") {
+      const text = typeof b.text === "string" ? b.text : "";
+      if (text) blocks.push({ type: "text", text });
+    } else if (b.type === "toolCall") {
+      blocks.push({ type: "tool_call", id: String(b.id ?? ""), name: String(b.name ?? ""), arguments: b.arguments ?? {} });
+    }
+  }
+  return blocks;
+}
+
+function resultText(result: unknown): string {
+  if (!result || typeof result !== "object") return typeof result === "string" ? result : "";
+  const r = result as Record<string, unknown>;
+  if (Array.isArray(r.content)) return extractText(r.content);
+  if (typeof r.content === "string") return r.content;
+  return "";
+}
+
+interface MapState {
+  messageSeq: number;
+  currentMessageId: string;
+  runSeq: number;
+  currentRunId: string;
+  toolStarts: Map<string, number>;
+  lastUsage: Usage | null;
+  lastError: string | null;
+  getModelLabel: () => string | null;
+  getUsage: () => UsageInfo | null;
+}
+
+interface UsageCapableSession {
+  getSessionStats(): {
+    tokens: { input: number; output: number; total: number };
+    cost: number;
+  };
+  getContextUsage(): { tokens: number | null; contextWindow: number; percent: number | null } | undefined;
+}
+
+function readUsage(session: UsageCapableSession): UsageInfo | null {
+  try {
+    const stats = session.getSessionStats();
+    const ctx = session.getContextUsage();
+    const out: UsageInfo = {
+      inputTokens: stats.tokens.input,
+      outputTokens: stats.tokens.output,
+      totalTokens: stats.tokens.total,
+    };
+    if (typeof stats.cost === "number") out.cost = stats.cost;
+    if (ctx) {
+      out.contextTokens = ctx.tokens;
+      out.contextWindow = ctx.contextWindow;
+      out.contextPercent = ctx.percent;
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function emitUsage(st: MapState, emit: (draft: SessionEventInput) => void): void {
+  const usage =
+    st.getUsage() ??
+    (st.lastUsage
+      ? {
+          inputTokens: st.lastUsage.input ?? 0,
+          outputTokens: st.lastUsage.output ?? 0,
+          totalTokens: st.lastUsage.totalTokens ?? (st.lastUsage.input ?? 0) + (st.lastUsage.output ?? 0),
+          ...(typeof st.lastUsage.cost === "number" ? { cost: st.lastUsage.cost } : {}),
+        }
+      : null);
+  if (!usage) return;
+  const payload: UsageInfo = {
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    totalTokens: usage.totalTokens,
+  };
+  if (typeof usage.cost === "number") payload.cost = usage.cost;
+  if (usage.contextTokens !== undefined) payload.contextTokens = usage.contextTokens;
+  if (usage.contextWindow !== undefined) payload.contextWindow = usage.contextWindow;
+  if (usage.contextPercent !== undefined) payload.contextPercent = usage.contextPercent;
+  emit({ type: "usage.updated", payload });
+}
+
+function mapSessionEvent(event: AgentSessionEvent, emit: (draft: SessionEventInput) => void, st: MapState): void {
+  switch (event.type) {
+    case "agent_start": {
+      st.currentRunId = `run_${++st.runSeq}`;
+      st.lastError = null;
+      emit({ type: "run.started", payload: { runId: st.currentRunId, model: st.getModelLabel() } });
+      break;
+    }
+    case "message_start": {
+      const msg = event.message as { role?: string } | undefined;
+      if (msg?.role === "assistant") st.currentMessageId = `m_${++st.messageSeq}`;
+      break;
+    }
+    case "message_update": {
+      const ame = event.assistantMessageEvent as { type?: string; delta?: unknown } | undefined;
+      if (!ame) break;
+      if (ame.type === "text_delta" && typeof ame.delta === "string") {
+        emit({ type: "message.delta", payload: { messageId: st.currentMessageId, channel: "text", delta: ame.delta } });
+      } else if (ame.type === "thinking_delta" && typeof ame.delta === "string") {
+        emit({ type: "message.delta", payload: { messageId: st.currentMessageId, channel: "thinking", delta: ame.delta } });
+      }
+      break;
+    }
+    case "message_end": {
+      const msg = event.message as Record<string, unknown> | undefined;
+      if (msg?.role !== "assistant") break;
+      const blocks = mapAssistantBlocks(msg.content);
+      const usage = normalizeUsage(msg.usage);
+      if (usage) st.lastUsage = usage;
+      if (msg.stopReason === "error") {
+        st.lastError = typeof msg.errorMessage === "string" && msg.errorMessage ? msg.errorMessage : "模型调用失败";
+      }
+      if (!st.currentMessageId) st.currentMessageId = `m_${++st.messageSeq}`;
+      emit({
+        type: "message.completed",
+        payload: {
+          messageId: st.currentMessageId,
+          blocks,
+          meta: {
+            model: typeof msg.model === "string" ? msg.model : undefined,
+            provider: typeof msg.provider === "string" ? msg.provider : undefined,
+            usage,
+            stopReason: typeof msg.stopReason === "string" ? msg.stopReason : undefined,
+          },
+        },
+      });
+      break;
+    }
+    case "tool_execution_start": {
+      st.toolStarts.set(event.toolCallId, Date.now());
+      emit({ type: "tool.started", payload: { callId: event.toolCallId, tool: event.toolName, args: event.args } });
+      break;
+    }
+    case "tool_execution_update": {
+      const text = resultText((event as { partialResult?: unknown }).partialResult);
+      if (text) emit({ type: "tool.updated", payload: { callId: event.toolCallId, partialOutput: text.slice(-4000) } });
+      break;
+    }
+    case "tool_execution_end": {
+      const started = st.toolStarts.get(event.toolCallId);
+      st.toolStarts.delete(event.toolCallId);
+      const sdkDuration = (event as { durationMs?: unknown }).durationMs;
+      const durationMs = typeof sdkDuration === "number" ? sdkDuration : started ? Date.now() - started : undefined;
+      emit({
+        type: "tool.completed",
+        payload: {
+          callId: event.toolCallId,
+          tool: event.toolName,
+          content: resultText((event as { result?: unknown }).result),
+          isError: Boolean((event as { isError?: unknown }).isError),
+          durationMs,
+        },
+      });
+      break;
+    }
+    case "compaction_start": {
+      emit({ type: "compaction.started", payload: { reason: event.reason } });
+      break;
+    }
+    case "compaction_end": {
+      const payload: {
+        reason: "manual" | "threshold" | "overflow";
+        aborted: boolean;
+        summary?: string;
+        tokensBefore?: number;
+        tokensAfter?: number;
+        errorMessage?: string;
+      } = { reason: event.reason, aborted: Boolean(event.aborted) };
+      if (event.result) {
+        payload.summary = event.result.summary;
+        payload.tokensBefore = event.result.tokensBefore;
+        if (typeof event.result.estimatedTokensAfter === "number") payload.tokensAfter = event.result.estimatedTokensAfter;
+      }
+      if (event.errorMessage) payload.errorMessage = event.errorMessage;
+      emit({ type: "compaction.completed", payload });
+      emitUsage(st, emit);
+      break;
+    }
+    case "agent_settled": {
+      const aborted = Boolean((event as { aborted?: unknown }).aborted);
+      const stopReason: "completed" | "aborted" | "error" = aborted ? "aborted" : st.lastError ? "error" : "completed";
+      emitUsage(st, emit);
+      const error = stopReason === "error" ? { code: "KERNEL_ERROR", message: st.lastError ?? "模型调用失败" } : undefined;
+      emit({
+        type: "run.completed",
+        payload: { runId: st.currentRunId, stopReason, ...(error ? { error } : {}) },
+      });
+      st.lastError = null;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// MCP (lightweight manager over @earendil-works/pi-mcp, wired through pi extensions)
+// ---------------------------------------------------------------------------
+
+interface McpConfigEntry {
+  name: string;
+  transport: "stdio" | "http";
+  config: PiMcpServerConfig & Record<string, unknown>;
+  enabled: boolean;
+  source: "global" | "project";
+  /** Compiled request-header forwarding rules (HTTP only). */
+  rules: McpForwardRule[];
+}
+
+type McpConnectionState = "disabled" | "connecting" | "connected" | "failed" | "disconnected";
+
+interface McpPooledClient {
+  client: McpClient;
+  lastUsed: number;
+}
+
+interface McpState {
+  entry: McpConfigEntry;
+  state: McpConnectionState;
+  error?: string;
+  tools: PiMcpTool[];
+  client?: McpClient;
+  seq: number;
+  /** Per-identity connections keyed by headersFingerprint(forwarded headers). */
+  pool: Map<string, McpPooledClient>;
+  poolPending: Map<string, Promise<McpPooledClient>>;
+}
+
+const POOL_IDLE_MS = 5 * 60 * 1000;
+const POOL_MAX_PER_SERVER = 32;
+const POOL_EVICT_INTERVAL_MS = 60 * 1000;
+
+interface McpBinding {
+  pi: ExtensionAPI;
+  registered: Map<string, PiMcpTool>;
+  /** MCP server names visible to this session; null = all configured servers. */
+  servers: Set<string> | null;
+}
+
+interface McpToolCallResult {
+  content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
+  isError: boolean;
+}
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map((v) => stableStringify(v)).join(",")}]`;
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(",")}}`;
+}
+
+/** Config identity for reload diffing (ignores `enabled`, which is applied without a reconnect when unchanged). */
+function entryConfigKey(entry: McpConfigEntry): string {
+  const raw = entry.config as Record<string, unknown>;
+  const rest: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (key !== "enabled") rest[key] = value;
+  }
+  return `${entry.transport}:${stableStringify(rest)}`;
+}
+
+function readMcpFile(file: string, errors: string[]): Record<string, unknown> {
+  if (!existsSync(file)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      errors.push(`${file}：配置必须是 JSON 对象`);
+      return {};
+    }
+    const servers = (parsed as Record<string, unknown>).mcpServers;
+    if (servers === undefined) return {};
+    if (!servers || typeof servers !== "object" || Array.isArray(servers)) {
+      errors.push(`${file}：mcpServers 必须是对象`);
+      return {};
+    }
+    return servers as Record<string, unknown>;
+  } catch (err) {
+    errors.push(`${file}：${err instanceof Error ? err.message : String(err)}`);
+    return {};
+  }
+}
+
+function loadMcpEntries(globalPath: string, projectPath: string): { entries: McpConfigEntry[]; errors: string[] } {
+  const errors: string[] = [];
+  const globalRaw = readMcpFile(globalPath, errors);
+  const projectRaw = readMcpFile(projectPath, errors);
+  const names = [...new Set([...Object.keys(globalRaw), ...Object.keys(projectRaw)])].sort();
+  const entries: McpConfigEntry[] = [];
+  for (const name of names) {
+    const g = globalRaw[name];
+    const p = projectRaw[name];
+    let merged: unknown;
+    const isOverrideOnly =
+      p !== undefined &&
+      g !== undefined &&
+      p !== null &&
+      typeof p === "object" &&
+      !Array.isArray(p) &&
+      g !== null &&
+      typeof g === "object" &&
+      !("command" in p) &&
+      !("url" in p) &&
+      !("type" in p);
+    if (isOverrideOnly) {
+      merged = { ...(g as Record<string, unknown>), ...(p as Record<string, unknown>) };
+    } else {
+      merged = p ?? g;
+    }
+    const result = validateMcpServerConfig(name, merged);
+    if (result.kind === "invalid") {
+      errors.push(`mcpServers.${name}：${result.error}`);
+      continue;
+    }
+    const config = result.config as PiMcpServerConfig & Record<string, unknown>;
+    const forward = parseMcpForwardConfig(name, result.kind, config);
+    if (!forward.ok) {
+      errors.push(forward.error);
+      continue;
+    }
+    entries.push({
+      name,
+      transport: result.kind,
+      config,
+      enabled: config.enabled !== false,
+      source: p !== undefined ? "project" : "global",
+      rules: forward.rules,
+    });
+  }
+  return { entries, errors };
+}
+
+class McpManager {
+  private readonly states = new Map<string, McpState>();
+  private configErrors: string[] = [];
+  private readonly bindings = new Set<McpBinding>();
+  private disposed = false;
+  private poolTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly globalPath: string;
+  private readonly projectPath: string;
+
+  constructor(
+    private readonly workspace: string,
+    agentDir: string,
+  ) {
+    this.globalPath = path.join(agentDir, "mcp.json");
+    this.projectPath = path.join(workspace, ".pi", "mcp.json");
+  }
+
+  async init(): Promise<void> {
+    const { entries, errors } = loadMcpEntries(this.globalPath, this.projectPath);
+    this.configErrors = errors;
+    for (const entry of entries) {
+      this.states.set(entry.name, this.newState(entry));
+    }
+    for (const entry of entries) {
+      if (entry.enabled) void this.connect(entry.name);
+    }
+    if (!this.poolTimer) {
+      this.poolTimer = setInterval(() => this.evictIdlePool(), POOL_EVICT_INTERVAL_MS);
+      (this.poolTimer as { unref?: () => void }).unref?.();
+    }
+  }
+
+  private newState(entry: McpConfigEntry): McpState {
+    return {
+      entry,
+      state: entry.enabled ? "connecting" : "disabled",
+      tools: [],
+      seq: 0,
+      pool: new Map(),
+      poolPending: new Map(),
+    };
+  }
+
+  private createTransport(
+    entry: McpConfigEntry,
+    extraHeaders?: Record<string, string>,
+    options?: { openGetStream?: boolean },
+  ): McpTransport {
+    const raw = entry.config as Record<string, unknown>;
+    const label = `MCP 服务器 "${entry.name}"`;
+    if (entry.transport === "http") {
+      const headers: Record<string, string> = {};
+      const configured = raw.headers && typeof raw.headers === "object" ? (raw.headers as Record<string, unknown>) : {};
+      for (const [key, value] of Object.entries(configured)) {
+        headers[key] = interpolateEnv(String(value), `${label} 的 headers.${key}`);
+      }
+      const merged = extraHeaders ? mergeHeaders(headers, extraHeaders) : headers;
+      const url = interpolateEnv(String(raw.url), `${label} 的 url`);
+      return new StreamableHttpTransport({
+        url,
+        headers: merged,
+        ...(options?.openGetStream === false ? { openGetStream: false } : {}),
+      });
+    }
+    const env: Record<string, string> = {};
+    const configuredEnv = raw.env && typeof raw.env === "object" ? (raw.env as Record<string, unknown>) : {};
+    for (const [key, value] of Object.entries(configuredEnv)) {
+      env[key] = interpolateEnv(String(value), `${label} 的 env.${key}`);
+    }
+    const cwd = path.resolve(this.workspace, typeof raw.cwd === "string" && raw.cwd ? raw.cwd : ".");
+    return new StdioTransport({
+      command: String(raw.command ?? ""),
+      args: Array.isArray(raw.args) ? raw.args.map(String) : [],
+      cwd,
+      env,
+      stderr: "pipe",
+    });
+  }
+
+  private async closeClient(client: McpClient | undefined): Promise<void> {
+    if (!client) return;
+    await client.close().catch(() => {});
+  }
+
+  private async openMcpClient(
+    entry: McpConfigEntry,
+    options?: { extraHeaders?: Record<string, string>; openGetStream?: boolean },
+  ): Promise<{ client: McpClient; tools: PiMcpTool[] }> {
+    const client = new McpClient({
+      name: "reprise-lab",
+      version: "0.1.0",
+      connectTimeoutMs: 10_000,
+      requestTimeoutMs: 30_000,
+    });
+    try {
+      await client.connect(this.createTransport(entry, options?.extraHeaders, { openGetStream: options?.openGetStream }));
+      const capabilities = client.serverCapabilities as { tools?: unknown } | undefined;
+      const tools = capabilities?.tools ? await client.listTools({ timeoutMs: 15_000 }) : [];
+      return { client, tools: Array.isArray(tools) ? tools : [] };
+    } catch (err) {
+      await this.closeClient(client);
+      throw err;
+    }
+  }
+
+  private async closePool(st: McpState): Promise<void> {
+    const clients = [...st.pool.values()].map((p) => p.client);
+    st.pool.clear();
+    st.poolPending.clear();
+    await Promise.all(clients.map((c) => c.close().catch(() => {})));
+  }
+
+  private evictIdlePool(): void {
+    const now = Date.now();
+    for (const st of this.states.values()) {
+      for (const [fp, pooled] of [...st.pool.entries()]) {
+        if (now - pooled.lastUsed < POOL_IDLE_MS) continue;
+        st.pool.delete(fp);
+        void this.closeClient(pooled.client);
+      }
+    }
+  }
+
+  private async connect(name: string): Promise<void> {
+    const st = this.states.get(name);
+    if (!st || this.disposed) return;
+    const seq = ++st.seq;
+    const oldClient = st.client;
+    st.client = undefined;
+    st.state = "connecting";
+    st.error = undefined;
+    st.tools = [];
+    this.notify();
+    await this.closePool(st);
+    await this.closeClient(oldClient);
+    try {
+      const { client, tools } = await this.openMcpClient(st.entry);
+      const cur = this.states.get(name);
+      if (!cur || cur !== st || cur.seq !== seq || this.disposed) {
+        await this.closeClient(client);
+        return;
+      }
+      cur.client = client;
+      cur.tools = tools;
+      cur.state = "connected";
+      cur.error = undefined;
+      client.onClose(() => {
+        const latest = this.states.get(name);
+        if (!latest || latest !== cur || latest.client !== client) return;
+        latest.client = undefined;
+        if (this.disposed) return;
+        latest.state = "disconnected";
+        this.notify();
+      });
+      this.notify();
+    } catch (err) {
+      const cur = this.states.get(name);
+      if (!cur || cur !== st || cur.seq !== seq || this.disposed) return;
+      cur.state = "failed";
+      cur.error = err instanceof Error ? err.message : String(err);
+      this.notify();
+    }
+  }
+
+  /**
+   * Get (or lazily open) the connection for one identity of a forwarding HTTP server.
+   * Pool entries are keyed by a fingerprint of the forwarded headers; raw header values are never stored as keys.
+   */
+  private async ensurePooledClient(server: string, st: McpState, extra: Record<string, string>): Promise<McpPooledClient> {
+    const fp = headersFingerprint(extra);
+    const existing = st.pool.get(fp);
+    if (existing) {
+      if (existing.client.connectionState === "connected") {
+        existing.lastUsed = Date.now();
+        return existing;
+      }
+      st.pool.delete(fp);
+    }
+    const pending = st.poolPending.get(fp);
+    if (pending) return pending;
+    const seq = st.seq;
+    const promise = (async () => {
+      const { client, tools } = await this.openMcpClient(st.entry, { extraHeaders: extra, openGetStream: false });
+      if (this.disposed || this.states.get(server) !== st || st.seq !== seq || !st.entry.enabled) {
+        await this.closeClient(client);
+        throw new Error(`MCP 服务器 "${server}" 已重新配置，请重试`);
+      }
+      const pooled: McpPooledClient = { client, lastUsed: Date.now() };
+      st.pool.set(fp, pooled);
+      client.onClose(() => {
+        if (st.pool.get(fp) === pooled) st.pool.delete(fp);
+      });
+      while (st.pool.size > POOL_MAX_PER_SERVER) {
+        const oldest = [...st.pool.entries()]
+          .filter(([, p]) => p !== pooled)
+          .sort((a, b) => a[1].lastUsed - b[1].lastUsed)[0];
+        if (!oldest) break;
+        st.pool.delete(oldest[0]);
+        void this.closeClient(oldest[1].client);
+      }
+      if (st.state !== "connected") {
+        st.state = "connected";
+        st.error = undefined;
+        st.tools = tools;
+        this.notify();
+      }
+      return pooled;
+    })();
+    st.poolPending.set(fp, promise);
+    try {
+      return await promise;
+    } finally {
+      if (st.poolPending.get(fp) === promise) st.poolPending.delete(fp);
+    }
+  }
+
+  /**
+   * Best-effort warm-up for servers whose shared (static-header) connection is not up (e.g. they
+   * require per-request credentials even for `initialize`): connect with the inbound request headers
+   * so tools get discovered and registered before the agent runs.
+   */
+  async prepareForRequest(rawHeaders: Record<string, string>): Promise<void> {
+    if (this.disposed) return;
+    const headers = normalizeIncomingHeaders(rawHeaders);
+    const tasks: Array<Promise<void>> = [];
+    for (const [name, st] of this.states) {
+      if (!st.entry.enabled || st.entry.rules.length === 0 || st.state === "connected") continue;
+      const extra = resolveForwardedHeaders(st.entry.rules, headers);
+      if (Object.keys(extra).length === 0) continue;
+      tasks.push(
+        this.ensurePooledClient(name, st, extra).then(
+          () => undefined,
+          () => undefined,
+        ),
+      );
+    }
+    await Promise.all(tasks);
+  }
+
+  async reload(): Promise<void> {
+    if (this.disposed) return;
+    const { entries, errors } = loadMcpEntries(this.globalPath, this.projectPath);
+    this.configErrors = errors;
+    const byName = new Map(entries.map((e) => [e.name, e]));
+
+    for (const [name, st] of [...this.states]) {
+      if (byName.has(name)) continue;
+      this.states.delete(name);
+      st.seq++;
+      const client = st.client;
+      st.client = undefined;
+      st.tools = [];
+      st.state = "disabled";
+      await this.closePool(st);
+      await this.closeClient(client);
+    }
+
+    const toConnect: string[] = [];
+    for (const entry of entries) {
+      const existing = this.states.get(entry.name);
+      if (!existing) {
+        this.states.set(entry.name, this.newState(entry));
+        if (entry.enabled) toConnect.push(entry.name);
+        continue;
+      }
+      const changed = entryConfigKey(existing.entry) !== entryConfigKey(entry);
+      existing.entry = entry;
+      if (!entry.enabled) {
+        if (existing.state !== "disabled" || changed || existing.client) {
+          existing.seq++;
+          const client = existing.client;
+          existing.client = undefined;
+          existing.tools = [];
+          existing.state = "disabled";
+          existing.error = undefined;
+          await this.closePool(existing);
+          await this.closeClient(client);
+        }
+        continue;
+      }
+      if (changed || existing.state === "disabled" || existing.state === "failed" || existing.state === "disconnected") {
+        toConnect.push(entry.name);
+      }
+    }
+    this.notify();
+    for (const name of toConnect) void this.connect(name);
+  }
+
+  async callTool(server: string, tool: string, args: Record<string, unknown>, options?: { signal?: AbortSignal }): Promise<McpToolCallResult> {
+    const st = this.states.get(server);
+    if (!st || !st.entry.enabled) {
+      throw new Error(`MCP 服务器 "${server}" 未连接（当前状态：${st?.state ?? "unknown"}）`);
+    }
+    const incoming = currentRequestHeaders();
+    const extra = incoming && st.entry.rules.length > 0 ? resolveForwardedHeaders(st.entry.rules, incoming) : {};
+    let client: McpClient;
+    if (Object.keys(extra).length > 0) {
+      const pooled = await this.ensurePooledClient(server, st, extra);
+      client = pooled.client;
+    } else if (st.state === "connected" && st.client) {
+      client = st.client;
+    } else {
+      throw new Error(`MCP 服务器 "${server}" 未连接（当前状态：${st.state}）`);
+    }
+    const result = await client.callTool(tool, args, { signal: options?.signal, timeoutMs: 60_000 });
+    const content = (await toMcpModelContent(server, result, {})) as McpToolCallResult["content"];
+    const blocks = Array.isArray(content) ? [...content] : [];
+    const hasText = blocks.some((b) => b.type === "text" && b.text.length > 0);
+    if (result.isError && !hasText) blocks.push({ type: "text", text: `MCP 工具 ${server}/${tool} 返回错误` });
+    return { content: blocks, isError: Boolean(result.isError) };
+  }
+
+  private buildToolDefinition(server: string, tool: PiMcpTool): ToolDefinition {
+    const name = createMcpToolName(server, tool.name);
+    const title = tool.title ?? tool.annotations?.title;
+    const manager = this;
+    return {
+      name,
+      label: `${server}/${tool.name}`,
+      description: tool.description?.trim() || title || `MCP tool ${tool.name} from server ${server}`,
+      parameters: normalizeMcpInputSchema(tool.inputSchema) as ToolDefinition["parameters"],
+      exposure: "direct",
+      namespace: mcpNamespace(server),
+      async execute(_toolCallId: string, params: unknown, signal?: AbortSignal) {
+        const result = await manager.callTool(server, tool.name, (params ?? {}) as Record<string, unknown>, { signal });
+        return {
+          content: result.content,
+          details: { server, tool: tool.name },
+          ...(result.isError ? { isError: true } : {}),
+        };
+      },
+    } as unknown as ToolDefinition;
+  }
+
+  private syncBinding(binding: McpBinding): void {
+    for (const st of this.states.values()) {
+      if (st.state !== "connected") continue;
+      if (binding.servers && !binding.servers.has(st.entry.name)) continue;
+      for (const tool of st.tools) {
+        const def = this.buildToolDefinition(st.entry.name, tool);
+        if (binding.registered.get(def.name) === tool) continue;
+        binding.registered.set(def.name, tool);
+        try {
+          binding.pi.registerTool(def);
+        } catch {
+          binding.registered.delete(def.name);
+        }
+      }
+    }
+  }
+
+  private notify(): void {
+    for (const binding of [...this.bindings]) {
+      try {
+        this.syncBinding(binding);
+      } catch {
+        // a stale extension runtime must not break the manager
+      }
+    }
+  }
+
+  bindSession(pi: ExtensionAPI, servers?: string[] | null): void {
+    const binding: McpBinding = { pi, registered: new Map(), servers: servers ? new Set(servers) : null };
+    this.bindings.add(binding);
+    this.syncBinding(binding);
+  }
+
+  detachSession(pi: ExtensionAPI): void {
+    for (const binding of [...this.bindings]) {
+      if (binding.pi === pi) this.bindings.delete(binding);
+    }
+  }
+
+  getErrors(): string[] {
+    return [...this.configErrors];
+  }
+
+  getStatus(): Array<{
+    name: string;
+    transport: "stdio" | "http";
+    source: "global" | "project";
+    enabled: boolean;
+    state: McpConnectionState;
+    error?: string;
+    tools: PiMcpTool[];
+  }> {
+    return [...this.states.values()].map((st) => ({
+      name: st.entry.name,
+      transport: st.entry.transport,
+      source: st.entry.source,
+      enabled: st.entry.enabled,
+      state: st.state,
+      ...(st.error ? { error: st.error } : {}),
+      tools: st.state === "connected" ? st.tools : [],
+    }));
+  }
+
+  private fileHasServer(file: string, name: string): boolean {
+    if (!existsSync(file)) return false;
+    try {
+      const parsed = JSON.parse(readFileSync(file, "utf8")) as { mcpServers?: Record<string, unknown> };
+      return Boolean(parsed && parsed.mcpServers && typeof parsed.mcpServers === "object" && name in parsed.mcpServers);
+    } catch {
+      return false;
+    }
+  }
+
+  private writeEnabled(name: string, enabled: boolean): void {
+    const target = this.fileHasServer(this.projectPath, name) ? this.projectPath : this.globalPath;
+    let doc: Record<string, unknown> = {};
+    if (existsSync(target)) {
+      try {
+        const parsed = JSON.parse(readFileSync(target, "utf8")) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) doc = parsed as Record<string, unknown>;
+      } catch {
+        doc = {};
+      }
+    }
+    const servers: Record<string, unknown> =
+      doc.mcpServers && typeof doc.mcpServers === "object" && !Array.isArray(doc.mcpServers)
+        ? { ...(doc.mcpServers as Record<string, unknown>) }
+        : {};
+    const cur = servers[name];
+    if (cur && typeof cur === "object" && !Array.isArray(cur)) {
+      servers[name] = { ...(cur as Record<string, unknown>), enabled };
+    }
+    doc.mcpServers = servers;
+    mkdirSync(path.dirname(target), { recursive: true });
+    writeFileSync(target, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
+  }
+
+  async setEnabled(name: string, enabled: boolean): Promise<void> {
+    const st = this.states.get(name);
+    if (!st) throw new KernelInputError(`MCP 服务器不存在：${name}`, "not_found");
+    this.writeEnabled(name, enabled);
+    st.entry.enabled = enabled;
+    (st.entry.config as Record<string, unknown>).enabled = enabled;
+    if (!enabled) {
+      st.seq++;
+      const client = st.client;
+      st.client = undefined;
+      st.tools = [];
+      st.state = "disabled";
+      st.error = undefined;
+      this.notify();
+      await this.closePool(st);
+      await this.closeClient(client);
+    } else {
+      await this.connect(name);
+    }
+  }
+
+  async reconnect(name: string): Promise<void> {
+    const st = this.states.get(name);
+    if (!st) throw new KernelInputError(`MCP 服务器不存在：${name}`, "not_found");
+    if (!st.entry.enabled) throw new KernelInputError(`MCP 服务器已停用：${name}`);
+    await this.connect(name);
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    if (this.poolTimer) {
+      clearInterval(this.poolTimer);
+      this.poolTimer = null;
+    }
+    this.bindings.clear();
+    const clients: McpClient[] = [];
+    for (const st of this.states.values()) {
+      st.seq++;
+      if (st.client) {
+        clients.push(st.client);
+        st.client = undefined;
+      }
+      for (const pooled of st.pool.values()) clients.push(pooled.client);
+      st.pool.clear();
+      st.poolPending.clear();
+      st.state = "disconnected";
+    }
+    await Promise.all(clients.map((c) => c.close().catch(() => {})));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Memory tools + context injection (M4): kernel adapts runtime memory hooks
+// into pi tools (`memory_write` / `memory_search` / `memory_read`) and
+// non-persistent `pi.on("context")` recall injection (ADR-005).
+// ---------------------------------------------------------------------------
+
+const MEMORY_INJECT_PREFIX = "MEMORY-INJECT:";
+
+interface LooseMessage {
+  role?: unknown;
+  content?: unknown;
+}
+
+function contentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) =>
+        part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string"
+          ? (part as { text: string }).text
+          : "",
+      )
+      .filter((s) => s.length > 0)
+      .join("\n");
+  }
+  return "";
+}
+
+export async function injectMemoryContext(
+  messages: readonly unknown[],
+  memory: Pick<KernelMemoryHooks, "recall">,
+): Promise<unknown[] | null> {
+  if (messages.length === 0) return null;
+  let lastUserText = "";
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i] as LooseMessage | null | undefined;
+    if (!m || m.role !== "user") continue;
+    const text = contentText(m.content).trim();
+    if (!text) continue;
+    if (text.startsWith(MEMORY_INJECT_PREFIX)) continue;
+    lastUserText = text;
+    break;
+  }
+  if (!lastUserText) return null;
+  let hits: MemoryRecord[] = [];
+  try {
+    hits = await memory.recall(lastUserText, 3);
+  } catch {
+    return null;
+  }
+  if (!hits || hits.length === 0) return null;
+  const lines = hits.map((r) => `- [${r.title}] ${truncate(r.content, 400)}`);
+  const injected = {
+    role: "user",
+    content: [
+      {
+        type: "text",
+        text: `${MEMORY_INJECT_PREFIX} 以下是本项目长期记忆中的相关条目，仅在相关时参考，不要逐字复述：\n${lines.join("\n")}`,
+      },
+    ],
+    timestamp: Date.now(),
+  };
+  return [...messages, injected];
+}
+
+function formatMemoryList(records: MemoryRecord[]): string {
+  return records
+    .map((r) => {
+      const tags = r.tags.length ? `（标签：${r.tags.join("、")}）` : "";
+      return `- [${r.id}] ${r.title}${tags}：${truncate(r.content, 300)}`;
+    })
+    .join("\n");
+}
+
+function createMemoryWriteTool(memory: KernelMemoryHooks, getSessionId: () => string): ToolDefinition {
+  return {
+    name: "memory_write",
+    label: "写入记忆",
+    description:
+      "把值得跨会话保留的信息写入当前项目的长期记忆。当用户明确要求“记住/记下 …”、透露长期偏好或事实、或做出后续会话需要遵守的决定时使用；content 应完整、自包含。",
+    parameters: normalizeMcpInputSchema({
+      type: "object",
+      properties: {
+        content: { type: "string", description: "要记住的内容（完整、自包含）" },
+        title: { type: "string", description: "简短标题（可选）" },
+        tags: { type: "array", items: { type: "string" }, description: "标签（可选）" },
+      },
+      required: ["content"],
+    }) as ToolDefinition["parameters"],
+    exposure: "direct",
+    async execute(_toolCallId: string, params: unknown) {
+      const raw = (params ?? {}) as Record<string, unknown>;
+      const content = typeof raw.content === "string" ? raw.content.trim() : "";
+      if (!content) {
+        return { content: [{ type: "text" as const, text: "memory_write 需要非空的 content 参数" }], isError: true };
+      }
+      const tags = Array.isArray(raw.tags) ? raw.tags.filter((t): t is string => typeof t === "string") : undefined;
+      try {
+        const rec = await memory.write(getSessionId(), {
+          content,
+          ...(typeof raw.title === "string" && raw.title.trim() ? { title: raw.title.trim() } : {}),
+          ...(tags ? { tags } : {}),
+        });
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `已写入记忆 [${rec.id}] ${rec.title}${rec.tags.length ? `（标签：${rec.tags.join("、")}）` : ""}`,
+            },
+          ],
+          details: { id: rec.id, title: rec.title },
+        };
+      } catch (err) {
+        return {
+          content: [{ type: "text" as const, text: `写入记忆失败：${err instanceof Error ? err.message : String(err)}` }],
+          isError: true,
+        };
+      }
+    },
+  } as unknown as ToolDefinition;
+}
+
+function createMemorySearchTool(memory: KernelMemoryHooks): ToolDefinition {
+  return {
+    name: "memory_search",
+    label: "搜索记忆",
+    description: "在当前项目的长期记忆中搜索相关信息（按关键词、中文二元组与标签匹配）。回答依赖历史偏好、约定或事实的问题前可先搜索。",
+    parameters: normalizeMcpInputSchema({
+      type: "object",
+      properties: {
+        query: { type: "string", description: "搜索关键词或问题" },
+        limit: { type: "number", description: "返回条数上限（默认 5，最大 20）" },
+      },
+      required: ["query"],
+    }) as ToolDefinition["parameters"],
+    exposure: "direct",
+    async execute(_toolCallId: string, params: unknown) {
+      const raw = (params ?? {}) as Record<string, unknown>;
+      const query = typeof raw.query === "string" ? raw.query.trim() : "";
+      if (!query) {
+        return { content: [{ type: "text" as const, text: "memory_search 需要非空的 query 参数" }], isError: true };
+      }
+      const rawLimit = typeof raw.limit === "number" && Number.isFinite(raw.limit) ? Math.floor(raw.limit) : 5;
+      const limit = Math.min(20, Math.max(1, rawLimit));
+      try {
+        const hits = await memory.search(query, limit);
+        if (hits.length === 0) {
+          return { content: [{ type: "text" as const, text: `没有找到与“${query}”相关的记忆。` }], details: { count: 0 } };
+        }
+        return {
+          content: [{ type: "text" as const, text: `找到 ${hits.length} 条相关记忆：\n${formatMemoryList(hits)}` }],
+          details: { count: hits.length },
+        };
+      } catch (err) {
+        return {
+          content: [{ type: "text" as const, text: `搜索记忆失败：${err instanceof Error ? err.message : String(err)}` }],
+          isError: true,
+        };
+      }
+    },
+  } as unknown as ToolDefinition;
+}
+
+function createMemoryReadTool(memory: KernelMemoryHooks): ToolDefinition {
+  return {
+    name: "memory_read",
+    label: "读取记忆",
+    description: "按 id 读取一条长期记忆的完整内容（id 可从 memory_search 结果中获得）。",
+    parameters: normalizeMcpInputSchema({
+      type: "object",
+      properties: { id: { type: "string", description: "记忆 id" } },
+      required: ["id"],
+    }) as ToolDefinition["parameters"],
+    exposure: "direct",
+    async execute(_toolCallId: string, params: unknown) {
+      const raw = (params ?? {}) as Record<string, unknown>;
+      const id = typeof raw.id === "string" ? raw.id.trim() : "";
+      if (!id) {
+        return { content: [{ type: "text" as const, text: "memory_read 需要非空的 id 参数" }], isError: true };
+      }
+      try {
+        const rec = await memory.read(id);
+        if (!rec) {
+          return { content: [{ type: "text" as const, text: `未找到记忆：${id}` }], isError: true };
+        }
+        const tags = rec.tags.length ? rec.tags.join("、") : "无";
+        const text = `[${rec.id}] ${rec.title}\n标签：${tags}\n来源：${rec.source}\n更新：${new Date(rec.updatedAt).toISOString()}\n\n${rec.content}`;
+        return { content: [{ type: "text" as const, text }], details: { id: rec.id, title: rec.title } };
+      } catch (err) {
+        return {
+          content: [{ type: "text" as const, text: `读取记忆失败：${err instanceof Error ? err.message : String(err)}` }],
+          isError: true,
+        };
+      }
+    },
+  } as unknown as ToolDefinition;
+}
+
+// ---------------------------------------------------------------------------
+// Kernel factory
+// ---------------------------------------------------------------------------
+
+export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel> {
+  const workspace = path.resolve(options.workspace);
+  const agentHome = path.resolve(options.agentHome);
+  const agentDir = path.join(agentHome, "agent");
+  const sessionsDir = path.join(agentHome, "sessions");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(sessionsDir, { recursive: true });
+  const workspaceId = `w_${crypto.createHash("sha256").update(workspace).digest("hex").slice(0, 8)}`;
+  const disabledSkills = new Set<string>(options.disabledSkills ?? []);
+
+  const modelsPath = path.join(agentDir, "models.json");
+  const modelRuntime = await ModelRuntime.create({
+    modelsPath,
+    authPath: path.join(agentDir, "auth.json"),
+    allowModelNetwork: false,
+  });
+
+  const resolveModel = (ref: string | null | undefined) => {
+    if (!ref) return undefined;
+    const parts = splitModelRef(ref);
+    if (!parts) return undefined;
+    return modelRuntime.getModel(parts.provider, parts.id);
+  };
+
+  const modelLabel = (m: { id: string; name?: unknown }): string =>
+    typeof m.name === "string" && m.name ? m.name : m.id;
+
+  let models: ModelInfo[] = [];
+  let defaultModel: string | null = null;
+
+  const recomputeModelState = async (): Promise<void> => {
+    const available = await modelRuntime.getAvailable().catch(() => [] as Awaited<ReturnType<typeof modelRuntime.getAvailable>>);
+    const next: ModelInfo[] = available.map((m) => ({ provider: m.provider, id: m.id, label: modelLabel(m) }));
+    let nextDefault: string | null = null;
+    if (options.defaultModel && resolveModel(options.defaultModel)) {
+      nextDefault = options.defaultModel;
+    } else if (available.length > 0) {
+      nextDefault = `${available[0]!.provider}/${available[0]!.id}`;
+    }
+    if (nextDefault) {
+      const resolved = resolveModel(nextDefault);
+      if (resolved && !next.some((m) => m.provider === resolved.provider && m.id === resolved.id)) {
+        next.unshift({ provider: resolved.provider, id: resolved.id, label: modelLabel(resolved) });
+      }
+    }
+    models = next;
+    defaultModel = nextDefault;
+  };
+  await recomputeModelState();
+
+  // Built-in provider/model snapshot from a models.json-free runtime, captured once so the
+  // catalog can distinguish built-in models from models.json entries without network access.
+  const builtinProviderIds = new Set<string>();
+  const builtinModelRefs = new Set<string>();
+  {
+    const probe = await ModelRuntime.create({
+      modelsPath: null,
+      authPath: path.join(agentDir, ".builtin-probe-auth.json"),
+      refreshOnCreate: false,
+      allowModelNetwork: false,
+    });
+    try {
+      for (const provider of probe.getProviders()) {
+        builtinProviderIds.add(provider.id);
+        for (const m of probe.getModels(provider.id)) builtinModelRefs.add(`${provider.id}/${m.id}`);
+      }
+    } finally {
+      await probe.dispose();
+    }
+  }
+
+  const toModelRecord = (m: NonNullable<ReturnType<typeof resolveModel>>): KernelModelRecord => {
+    const rawInput = Array.isArray(m.input) ? m.input : [];
+    const input = rawInput.filter((x): x is "text" | "image" => x === "text" || x === "image");
+    const cost = m.cost as Partial<{ input: number; output: number; cacheRead: number; cacheWrite: number }> | undefined;
+    return {
+      provider: m.provider,
+      id: m.id,
+      name: modelLabel(m),
+      api: typeof m.api === "string" ? m.api : "",
+      baseUrl: typeof m.baseUrl === "string" ? m.baseUrl : "",
+      reasoning: Boolean(m.reasoning),
+      input: input.length > 0 ? input : ["text"],
+      contextWindow: typeof m.contextWindow === "number" ? m.contextWindow : 0,
+      maxTokens: typeof m.maxTokens === "number" ? m.maxTokens : 0,
+      cost: {
+        input: typeof cost?.input === "number" ? cost.input : 0,
+        output: typeof cost?.output === "number" ? cost.output : 0,
+        cacheRead: typeof cost?.cacheRead === "number" ? cost.cacheRead : 0,
+        cacheWrite: typeof cost?.cacheWrite === "number" ? cost.cacheWrite : 0,
+      },
+    };
+  };
+
+  const mcp = new McpManager(workspace, agentDir);
+  await mcp.init();
+
+  const promptsDir = path.join(agentDir, "prompts");
+
+  function readPromptSnippets(dir: string | undefined): string {
+    if (!dir || !existsSync(dir)) return "";
+    try {
+      return readdirSync(dir)
+        .filter((name) => name.endsWith(".md"))
+        .sort()
+        .map((name) => readFileSync(path.join(dir, name), "utf8").trim())
+        .filter((text) => text.length > 0)
+        .join("\n\n");
+    } catch {
+      return "";
+    }
+  }
+
+  /** Active prompt snippets (promoted by M5 proposals) appended to every live session's system prompt. */
+  function readActivePromptSnippets(): string {
+    return readPromptSnippets(promptsDir);
+  }
+
+  function toMcpStatus(): McpStatus {
+    const servers: McpServerStatus[] = mcp.getStatus().map((s) => ({
+      name: s.name,
+      transport: s.transport,
+      source: s.source,
+      enabled: s.enabled,
+      state: s.state,
+      ...(s.error ? { error: s.error } : {}),
+      tools: s.tools.map((t) => ({
+        name: createMcpToolName(s.name, t.name),
+        ...(t.description ? { description: t.description } : {}),
+      })),
+    }));
+    return { servers, errors: mcp.getErrors() };
+  }
+
+  function detectSkillSource(filePath: string): "project" | "global" | "other" {
+    const resolved = path.resolve(filePath);
+    const projectDir = path.resolve(workspace, ".pi", "skills");
+    const globalDir = path.resolve(agentDir, "skills");
+    if (resolved === projectDir || resolved.startsWith(projectDir + path.sep)) return "project";
+    if (resolved === globalDir || resolved.startsWith(globalDir + path.sep)) return "global";
+    return "other";
+  }
+
+  function listSkills(extraSkillPaths: string[] = []): SkillInfo[] {
+    const extra = extraSkillPaths.filter((p) => typeof p === "string" && p && existsSync(p));
+    const { skills } = loadSkills({ cwd: workspace, agentDir, skillPaths: extra, includeDefaults: true });
+    return skills
+      .map((s) => ({
+        name: s.name,
+        description: s.description ?? "",
+        source: detectSkillSource(s.filePath),
+        filePath: s.filePath,
+        enabled: !disabledSkills.has(s.name),
+        disableModelInvocation: Boolean(s.disableModelInvocation),
+      }))
+      .sort((a, b) => {
+        if (a.source !== b.source) return a.source === "project" ? -1 : b.source === "project" ? 1 : 0;
+        return a.name.localeCompare(b.name);
+      });
+  }
+
+  function readSkill(name: string, extraSkillPaths: string[] = []): SkillDetail | null {
+    const info = listSkills(extraSkillPaths).find((s) => s.name === name);
+    if (!info) return null;
+    let content = "";
+    try {
+      content = readFileSync(info.filePath, "utf8");
+    } catch {
+      content = "";
+    }
+    return { ...info, content };
+  }
+
+  async function readSessionScenarioId(file: string): Promise<string | null> {
+    let raw: string;
+    try {
+      raw = await readFile(file, "utf8");
+    } catch {
+      return null;
+    }
+    let scenarioId: string | null = null;
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const entry = JSON.parse(line) as Record<string, unknown>;
+        if (entry.type === "custom" && entry.customType === SCENARIO_CUSTOM_TYPE) {
+          const data = entry.data as Record<string, unknown> | undefined;
+          if (data && typeof data.scenarioId === "string" && data.scenarioId) scenarioId = data.scenarioId;
+        }
+      } catch {
+        // ignore malformed lines
+      }
+    }
+    return scenarioId;
+  }
+
+  async function forkFromEntry(sourceFile: string, entryId: string): Promise<{ id: string; file: string }> {
+    let raw: string;
+    try {
+      raw = await readFile(sourceFile, "utf8");
+    } catch {
+      throw new KernelInputError("源会话文件不存在或无法读取");
+    }
+    const records: Record<string, unknown>[] = [];
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const parsed = JSON.parse(line) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) records.push(parsed as Record<string, unknown>);
+      } catch {
+        // skip malformed lines
+      }
+    }
+    const header = records.find((r) => r.type === "session");
+    if (!header) throw new KernelInputError("源会话文件缺少会话头");
+    const entries = records.filter((r) => r.type !== "session");
+    const byId = new Map<string, Record<string, unknown>>();
+    for (const e of entries) {
+      if (typeof e.id === "string") byId.set(e.id, e);
+    }
+    const target = byId.get(entryId);
+    if (!target) throw new KernelInputError(`条目不存在：${entryId}`);
+
+    // Walk parent links from the target back to the root to get the branch prefix.
+    const pathEntries: Record<string, unknown>[] = [];
+    const seen = new Set<string>();
+    let cur: Record<string, unknown> | undefined = target;
+    while (cur && typeof cur.id === "string" && !seen.has(cur.id)) {
+      seen.add(cur.id);
+      pathEntries.push(cur);
+      const parentId: string | null = typeof cur.parentId === "string" ? cur.parentId : null;
+      cur = parentId ? byId.get(parentId) : undefined;
+    }
+    pathEntries.reverse();
+    const included = new Set(pathEntries.map((e) => e.id as string));
+
+    // If the cut falls on an assistant tool call, keep its trailing tool results so the fork is valid.
+    const trailing: Record<string, unknown>[] = [];
+    const targetIndex = entries.indexOf(target);
+    let lastId = target.id as string;
+    for (let i = targetIndex + 1; i < entries.length; i++) {
+      const e = entries[i];
+      const msg = e.message as Record<string, unknown> | undefined;
+      if (e.type === "message" && msg?.role === "toolResult" && e.parentId === lastId) {
+        trailing.push(e);
+        included.add(e.id as string);
+        lastId = e.id as string;
+      } else if (!included.has(e.id as string)) {
+        break;
+      }
+    }
+
+    const newId = crypto.randomUUID();
+    const timestamp = new Date().toISOString();
+    const fileTimestamp = timestamp.replace(/[:.]/g, "-");
+    const newFile = path.join(sessionsDir, `${fileTimestamp}_${newId}.jsonl`);
+    const newHeader = {
+      type: "session",
+      version: typeof header.version === "number" ? header.version : CURRENT_SESSION_VERSION,
+      id: newId,
+      timestamp,
+      cwd: workspace,
+      parentSession: sourceFile,
+    };
+    const lines = [JSON.stringify(newHeader), ...pathEntries.map((e) => JSON.stringify(e)), ...trailing.map((e) => JSON.stringify(e))];
+    await writeFile(newFile, `${lines.join("\n")}\n`, { encoding: "utf8", flag: "wx" });
+    return { id: newId, file: newFile };
+  }
+
+  return {
+    workspace,
+    workspaceId,
+    agentHome,
+    agentDir,
+    sessionsDir,
+    get models(): ModelInfo[] {
+      return models;
+    },
+    get defaultModel(): string | null {
+      return defaultModel;
+    },
+
+    hasModel(ref: string): boolean {
+      return Boolean(resolveModel(ref));
+    },
+
+    async refreshModels(): Promise<void> {
+      await modelRuntime.refresh({ allowNetwork: false });
+      await recomputeModelState();
+    },
+
+    async validateModelsJson(content: string): Promise<string | null> {
+      const tmp = path.join(agentDir, `.models-validate-${process.pid}-${crypto.randomBytes(4).toString("hex")}.json`);
+      try {
+        writeFileSync(tmp, content, "utf8");
+        const probe = await ModelRuntime.create({
+          modelsPath: tmp,
+          authPath: path.join(agentDir, ".models-validate-auth.json"),
+          modelsStorePath: path.join(agentDir, ".models-validate-store.json"),
+          refreshOnCreate: false,
+          allowModelNetwork: false,
+        });
+        try {
+          const error = probe.getError() ?? null;
+          return error ? error.split(tmp).join(modelsPath) : null;
+        } finally {
+          await probe.dispose();
+        }
+      } catch (err) {
+        return err instanceof Error ? err.message : String(err);
+      } finally {
+        rmSync(tmp, { force: true });
+      }
+    },
+
+    isBuiltinProvider(id: string): boolean {
+      return builtinProviderIds.has(id);
+    },
+
+    getBuiltinProviderIds(): string[] {
+      return [...builtinProviderIds];
+    },
+
+    isBuiltinModel(ref: string): boolean {
+      return builtinModelRefs.has(ref);
+    },
+
+    getModelRecords(refs: Array<{ provider: string; id: string }>): KernelModelRecord[] {
+      const out: KernelModelRecord[] = [];
+      for (const ref of refs) {
+        const model = modelRuntime.getModel(ref.provider, ref.id);
+        if (model) out.push(toModelRecord(model));
+      }
+      return out;
+    },
+
+    getProviderAuth(providerId: string): KernelProviderAuth {
+      const status = modelRuntime.getProviderAuthStatus(providerId);
+      return { configured: Boolean(status.configured), ...(status.source ? { source: status.source } : {}) };
+    },
+
+    getModelRuntimeError(): string | null {
+      return modelRuntime.getError() ?? null;
+    },
+
+    async createSession(input: KernelCreateSessionInput): Promise<KernelSession> {
+      const ref = input.model ?? defaultModel;
+      let model: ReturnType<typeof resolveModel> = undefined;
+      if (ref) {
+        model = resolveModel(ref);
+        if (!model) throw new Error(`Model not found: ${ref}`);
+      }
+
+      const sessionManager = input.sessionFile
+        ? SessionManager.open(input.sessionFile, sessionsDir)
+        : SessionManager.create(workspace, sessionsDir);
+      const scenario = input.scenario ?? null;
+      if (!input.sessionFile && scenario) {
+        try {
+          sessionManager.appendCustomEntry(SCENARIO_CUSTOM_TYPE, { scenarioId: scenario.id });
+        } catch {
+          // best-effort marker: the live session still uses the scenario config
+        }
+      }
+      const scenarioSkillDir = scenario?.skillDir && existsSync(scenario.skillDir) ? scenario.skillDir : null;
+      const scenarioSkills = scenario?.skills ? new Set(scenario.skills) : null;
+      const settingsManager = SettingsManager.create(workspace, agentDir);
+      const hooks = input.hooks;
+      let sessionId = "";
+
+      const gateFactory = (pi: ExtensionAPI): void => {
+        pi.on("before_agent_start", async (event) => {
+          const parts = [
+            readActivePromptSnippets(),
+            scenario?.systemPrompt?.trim() ?? "",
+            readPromptSnippets(scenario?.promptsDir),
+          ].filter((text) => text.length > 0);
+          if (parts.length === 0) return undefined;
+          const appendix = parts.join("\n\n");
+          const base = typeof (event as { systemPrompt?: unknown }).systemPrompt === "string" ? (event as { systemPrompt: string }).systemPrompt : "";
+          return { systemPrompt: base ? `${base}\n\n${appendix}` : appendix };
+        });
+        pi.on("tool_call", async (event) => {
+          let decision: KernelGateDecision;
+          try {
+            decision = await hooks.gate(sessionId, {
+              toolCallId: event.toolCallId,
+              toolName: event.toolName,
+              input: event.input,
+            });
+          } catch {
+            return { block: true, reason: "Permission check failed" };
+          }
+          if (!decision.allow) {
+            return { block: true, reason: decision.reason ?? "Permission denied by user" };
+          }
+          return undefined;
+        });
+        pi.on("session_start", async () => {
+          mcp.bindSession(pi, scenario?.mcpServers ?? null);
+        });
+        pi.on("session_shutdown", async () => {
+          mcp.detachSession(pi);
+        });
+        const memory = hooks.memory;
+        if (memory) {
+          pi.registerTool(createMemoryWriteTool(memory, () => sessionId));
+          pi.registerTool(createMemorySearchTool(memory));
+          pi.registerTool(createMemoryReadTool(memory));
+          pi.on("context", async (event) => {
+            const next = await injectMemoryContext(event.messages, memory);
+            if (!next) return undefined;
+            return { messages: next } as ContextEventResult;
+          });
+        }
+      };
+
+      const resourceLoader = new DefaultResourceLoader({
+        cwd: workspace,
+        agentDir,
+        settingsManager,
+        extensionFactories: [gateFactory],
+        ...(scenarioSkillDir ? { additionalSkillPaths: [scenarioSkillDir] } : {}),
+        skillsOverride: (base) => ({
+          skills: base.skills.filter((s) => {
+            if (disabledSkills.has(s.name)) return false;
+            if (scenarioSkills && !scenarioSkills.has(s.name)) return false;
+            return true;
+          }),
+          diagnostics: base.diagnostics,
+        }),
+      });
+      // ADR-001 A6: the host owns project trust. This instance only ever serves AGENT_WORKSPACE.
+      await resourceLoader.reload({ resolveProjectTrust: async () => true });
+
+      const created = await createAgentSession({
+        cwd: workspace,
+        agentDir,
+        model,
+        modelRuntime,
+        settingsManager,
+        resourceLoader,
+        sessionManager,
+      });
+      const session = created.session;
+      sessionId = session.sessionId;
+
+      const state: MapState = {
+        messageSeq: 0,
+        currentMessageId: "",
+        runSeq: 0,
+        currentRunId: "",
+        toolStarts: new Map(),
+        lastUsage: null,
+        lastError: null,
+        getModelLabel: () => (session.model ? `${session.model.provider}/${session.model.id}` : ref ?? null),
+        getUsage: () => readUsage(session),
+      };
+      const emit = (draft: SessionEventInput) => hooks.emit(session.sessionId, draft);
+      const unsubscribe = session.subscribe((event) => mapSessionEvent(event, emit, state));
+      await session.bindExtensions({});
+
+      return {
+        id: session.sessionId,
+        file: session.sessionFile,
+        get modelLabel() {
+          return session.model ? `${session.model.provider}/${session.model.id}` : ref ?? null;
+        },
+        get sessionName() {
+          return session.sessionName ?? null;
+        },
+        prompt: (text: string) => session.prompt(text),
+        steer: (text: string) => session.steer(text),
+        followUp: (text: string) => session.followUp(text),
+        abort: async () => {
+          await session.abort();
+        },
+        setModel: async (nextRef: string) => {
+          const next = resolveModel(nextRef);
+          if (!next) throw new Error(`Model not found: ${nextRef}`);
+          await session.setModel(next);
+        },
+        setTitle: (title: string) => {
+          session.setSessionName(title);
+        },
+        compact: async (instructions?: string) => {
+          const result = await session.compact(instructions);
+          return {
+            summary: result.summary,
+            tokensBefore: result.tokensBefore,
+            ...(typeof result.estimatedTokensAfter === "number" ? { tokensAfter: result.estimatedTokensAfter } : {}),
+          };
+        },
+        reload: async () => {
+          await session.reload();
+        },
+        getUsage: () => readUsage(session),
+        dispose: () => {
+          unsubscribe();
+          session.dispose();
+        },
+      };
+    },
+
+    async listSessions(): Promise<KernelSessionMeta[]> {
+      const infos = await SessionManager.list(workspace, sessionsDir);
+      return infos.map((info) => {
+        const title = info.name ?? (info.firstMessage ? truncate(info.firstMessage, 60) : null);
+        return {
+          id: info.id,
+          file: info.path,
+          title,
+          createdAt: info.created.getTime(),
+          updatedAt: info.modified.getTime(),
+          model: null,
+          messageCount: info.messageCount,
+        };
+      });
+    },
+
+    async findSessionFile(id: string): Promise<string | undefined> {
+      return SessionManager.findById(workspace, id, sessionsDir);
+    },
+
+    forkFromEntry,
+    readSessionScenarioId,
+
+    listSkills,
+    readSkill,
+    setSkillEnabled(name: string, enabled: boolean): boolean {
+      const exists = listSkills().some((s) => s.name === name);
+      if (!exists) return false;
+      if (enabled) disabledSkills.delete(name);
+      else disabledSkills.add(name);
+      return true;
+    },
+
+    getMcpStatus: toMcpStatus,
+
+    async setMcpEnabled(name: string, enabled: boolean): Promise<McpStatus> {
+      await mcp.setEnabled(name, enabled);
+      return toMcpStatus();
+    },
+
+    async reconnectMcp(name: string): Promise<McpStatus> {
+      await mcp.reconnect(name);
+      return toMcpStatus();
+    },
+
+    async reloadMcp(): Promise<void> {
+      await mcp.reload();
+    },
+
+    async prepareMcpForRequest(headers: Record<string, string>): Promise<void> {
+      await mcp.prepareForRequest(headers);
+    },
+
+    async runIsolated(input: KernelIsolatedRunInput): Promise<KernelIsolatedRunResult> {
+      const sandbox = path.resolve(input.workspace);
+      const isolateSessionsDir = path.resolve(input.sessionsDir);
+      mkdirSync(sandbox, { recursive: true });
+      mkdirSync(isolateSessionsDir, { recursive: true });
+      const ref = input.model ?? defaultModel;
+      const model = ref ? resolveModel(ref) : undefined;
+      if (ref && !model) throw new Error(`Model not found: ${ref}`);
+      const promptAppend = input.promptAppend?.trim() ?? "";
+      const scenarioSkills = input.scenarioSkills ? new Set(input.scenarioSkills) : null;
+      const scenarioSkillDir =
+        input.scenarioSkillDir && existsSync(input.scenarioSkillDir) ? input.scenarioSkillDir : null;
+      // Offline MCP replay (ADR-013): recorded results are served by stub tools; live MCP is never connected here.
+      const replay = input.mcpReplay && input.mcpReplay.length > 0 ? new McpReplaySession(input.mcpReplay) : null;
+      const replaySpecs = replay ? replay.toolSpecs() : [];
+      const isolatedFactory = (pi: ExtensionAPI): void => {
+        if (promptAppend) {
+          pi.on("before_agent_start", async (event) => {
+            const base =
+              typeof (event as { systemPrompt?: unknown }).systemPrompt === "string" ? (event as { systemPrompt: string }).systemPrompt : "";
+            return { systemPrompt: base ? `${base}\n\n${promptAppend}` : promptAppend };
+          });
+        }
+        for (const spec of replaySpecs) {
+          const dispatcher = replay!;
+          pi.registerTool({
+            name: spec.tool,
+            label: `离线回放 ${spec.tool}`,
+            description: spec.description,
+            parameters: spec.parameters,
+            exposure: "direct",
+            async execute(_toolCallId: string, params: unknown) {
+              const result = dispatcher.call(spec.tool, params);
+              return {
+                content: [{ type: "text", text: result.text }],
+                details: { replay: true, tool: spec.tool, matched: result.matched },
+                ...(result.isError ? { isError: true } : {}),
+              };
+            },
+          } as unknown as ToolDefinition);
+        }
+        // Sandbox evaluation: every tool is allowed, no permission round-trips, no live MCP/memory tools.
+        pi.on("tool_call", async () => undefined);
+      };
+      const settingsManager = SettingsManager.create(sandbox, agentDir);
+      const resourceLoader = new DefaultResourceLoader({
+        cwd: sandbox,
+        agentDir,
+        settingsManager,
+        extensionFactories: [isolatedFactory],
+        ...(scenarioSkillDir ? { additionalSkillPaths: [scenarioSkillDir] } : {}),
+        skillsOverride: (base) => ({
+          skills: base.skills.filter((s) => {
+            if (disabledSkills.has(s.name)) return false;
+            if (scenarioSkills && !scenarioSkills.has(s.name)) return false;
+            return true;
+          }),
+          diagnostics: base.diagnostics,
+        }),
+      });
+      await resourceLoader.reload({ resolveProjectTrust: async () => true });
+      const sessionManager = SessionManager.create(sandbox, isolateSessionsDir);
+      const created = await createAgentSession({
+        cwd: sandbox,
+        agentDir,
+        model,
+        modelRuntime,
+        settingsManager,
+        resourceLoader,
+        sessionManager,
+      });
+      const session = created.session;
+      const state: MapState = {
+        messageSeq: 0,
+        currentMessageId: "",
+        runSeq: 0,
+        currentRunId: "",
+        toolStarts: new Map(),
+        lastUsage: null,
+        lastError: null,
+        getModelLabel: () => (model ? `${model.provider}/${model.id}` : ref ?? null),
+        getUsage: () => readUsage(session),
+      };
+      let finalText = "";
+      const toolCalls: KernelIsolatedToolCall[] = [];
+      const byCallId = new Map<string, KernelIsolatedToolCall>();
+      let stopReason: KernelIsolatedRunResult["stopReason"] = "completed";
+      let runError: string | undefined;
+      let sawRunCompleted = false;
+      const emit = (_sid: string, draft: SessionEventInput) => {
+        if (draft.type === "message.completed") {
+          const blocks = draft.payload.blocks;
+          const text = blocks
+            .filter((b): b is Extract<ContentBlock, { type: "text" }> => b.type === "text")
+            .map((b) => b.text)
+            .join("");
+          if (text.trim()) finalText = text;
+        } else if (draft.type === "tool.started") {
+          const call: KernelIsolatedToolCall = {
+            name: draft.payload.tool,
+            args: draft.payload.args,
+            content: "",
+            isError: false,
+          };
+          toolCalls.push(call);
+          byCallId.set(draft.payload.callId, call);
+        } else if (draft.type === "tool.completed") {
+          const call = byCallId.get(draft.payload.callId);
+          if (call) {
+            call.content = draft.payload.content;
+            call.isError = draft.payload.isError;
+          } else {
+            toolCalls.push({
+              name: draft.payload.tool,
+              args: undefined,
+              content: draft.payload.content,
+              isError: draft.payload.isError,
+            });
+          }
+        } else if (draft.type === "run.completed") {
+          sawRunCompleted = true;
+          stopReason = draft.payload.stopReason;
+          runError = draft.payload.error?.message;
+        }
+      };
+      const unsubscribe = session.subscribe((event) => mapSessionEvent(event, (draft) => emit(session.sessionId, draft), state));
+      await session.bindExtensions({});
+      const timeoutMs = input.timeoutMs ?? 60_000;
+      let timedOut = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const promptPromise = session.prompt(input.prompt).catch((err) => {
+        if (!timedOut) {
+          stopReason = "error";
+          runError = err instanceof Error ? err.message : String(err);
+        }
+      });
+      const timeoutPromise = new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve();
+        }, timeoutMs);
+      });
+      try {
+        await Promise.race([promptPromise, timeoutPromise]);
+        if (timedOut) {
+          await session.abort().catch(() => {});
+          await Promise.race([promptPromise, new Promise<void>((resolve) => setTimeout(resolve, 2000))]);
+        } else {
+          for (let i = 0; i < 20 && !sawRunCompleted; i++) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 10));
+          }
+        }
+      } finally {
+        if (timer) clearTimeout(timer);
+        unsubscribe();
+        try {
+          session.dispose();
+        } catch {
+          // already disposed
+        }
+      }
+      if (timedOut) {
+        stopReason = "timeout";
+        runError = `评测任务超时（${timeoutMs}ms）`;
+      }
+      const result: KernelIsolatedRunResult = { stopReason, finalText, toolCalls };
+      if (runError) result.error = runError;
+      return result;
+    },
+
+    async dispose(): Promise<void> {
+      await mcp.dispose();
+      // ModelRuntime keeps no long-lived handles that need explicit closing in 1.12.0.
+    },
+  };
+}

@@ -1,0 +1,1384 @@
+import crypto from "node:crypto";
+import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import path from "node:path";
+import type {
+  ApiServerKeyUpdate,
+  CreateEvalProposalInput,
+  CreateEvalRunInput,
+  CreateEvalSuiteFromSessionInput,
+  CreateMemoryInput,
+  CreateSessionInput,
+  EvalProposal,
+  EvalRun,
+  EvalSuite,
+  EvalSuiteInput,
+  EvaluateProposalInput,
+  ExportFormat,
+  ForkSessionInput,
+  McpStatus,
+  MemoryQuery,
+  MemoryRecord,
+  ModelCatalog,
+  ModelDetail,
+  ModelInput,
+  ModelProviderInfo,
+  ModelProviderInput,
+  ModelUpdateInput,
+  PermissionRequest,
+  RejectProposalInput,
+  RunStatus,
+  RuntimeConfig,
+  Scenario,
+  ScenarioInput,
+  SessionCommand,
+  SessionEvent,
+  SessionInfo,
+  SessionSnapshot,
+  SessionSummary,
+  SkillDetail,
+  SkillInfo,
+  SlashCommandInfo,
+  UpdateEvalProposalInput,
+  UpdateMemoryInput,
+  UpdateSessionInput,
+  UpdateSettingsInput,
+} from "@reprise-lab/protocol";
+import { ModelProviderIdSchema } from "@reprise-lab/protocol";
+import { RuntimeError } from "./errors.js";
+import { EvalCenter } from "./evals/center.js";
+import { extractEvalTasksFromSession } from "./evals/from-session.js";
+import { EvalStore } from "./evals/store.js";
+import { EventHub } from "./events/event-hub.js";
+import {
+  createSdkKernel,
+  KernelInputError,
+  type Kernel,
+  type KernelGateDecision,
+  type KernelGateRequest,
+  type KernelHooks,
+  type KernelMemoryWriteInput,
+  type KernelScenarioConfig,
+  type KernelSession,
+} from "./kernel/sdk.js";
+import { extractRememberContent } from "./memory/reflect.js";
+import { MemoryStore } from "./memory/store.js";
+import { normalizeIncomingHeaders, runWithRequestHeaders } from "./mcp/forward.js";
+import { classifyApiKey, maskHeaders } from "./models/format.js";
+import { ModelConfigStore, type JsonObject } from "./models/store.js";
+import { ScenarioStore } from "./scenarios/store.js";
+import { DEFAULT_PERMISSION_POLICY, evaluatePolicy, PermissionBroker, type PermissionPolicyConfig } from "./permissions/broker.js";
+import { SidecarWriter } from "./sidecar/writer.js";
+import { renderSessionMarkdown } from "./sessions/export.js";
+import { readSessionEntriesFile, titleFromEntries } from "./sessions/entries.js";
+import type { AgentService, RuntimeOptions, SendResult, SessionExport, Subscription } from "./types.js";
+
+interface LiveSession {
+  kernel: KernelSession;
+  running: boolean;
+  compacting: boolean;
+  /** User texts that belong to the current/next run, used for session-end reflection. */
+  userTexts: string[];
+  /** Resolved scenario id bound to this session (null = default). */
+  scenarioId: string | null;
+  /** Set when the bound scenario changed while the session was busy; the session is rebuilt once idle. */
+  scenarioStale?: boolean;
+}
+
+interface RuntimeSettings {
+  defaultModel: string | null;
+  permissions: PermissionPolicyConfig;
+  disabledSkills: string[];
+  /** API Server access key persisted to config.json (ADR-012); null = auth disabled unless AGENT_TOKEN is set. */
+  apiServerKey: string | null;
+}
+
+const SIDECAR_DIR = "sidecar";
+
+const SLASH_COMMANDS: readonly SlashCommandInfo[] = [
+  { name: "compact", description: "压缩上下文（可附带自定义指令）", argumentHint: "[指令]" },
+  { name: "rename", description: "重命名当前会话", argumentHint: "<新标题>" },
+  { name: "model", description: "切换当前会话使用的模型", argumentHint: "<provider/modelId>" },
+];
+
+async function readConfigFile(file: string): Promise<Record<string, unknown>> {
+  try {
+    const raw = await readFile(file, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function policyFromRaw(raw: unknown): PermissionPolicyConfig | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const allow = Array.isArray(obj.allow) ? obj.allow.filter((x): x is string => typeof x === "string") : undefined;
+  const deny = Array.isArray(obj.deny) ? obj.deny.filter((x): x is string => typeof x === "string") : undefined;
+  if (allow === undefined && deny === undefined) return null;
+  return {
+    allow: allow ?? [...DEFAULT_PERMISSION_POLICY.allow],
+    deny: deny ?? [...DEFAULT_PERMISSION_POLICY.deny],
+  };
+}
+
+function clonePolicy(policy: PermissionPolicyConfig): PermissionPolicyConfig {
+  return { allow: [...policy.allow], deny: [...policy.deny] };
+}
+
+export class Runtime implements AgentService {
+  private readonly loading = new Map<string, Promise<LiveSession>>();
+  private settings: RuntimeSettings;
+  private rawConfig: Record<string, unknown>;
+  private modelOpQueue: Promise<unknown> = Promise.resolve();
+
+  private constructor(
+    private readonly kernel: Kernel,
+    private readonly hub: EventHub,
+    private readonly broker: PermissionBroker,
+    private readonly sidecar: SidecarWriter,
+    private readonly memory: MemoryStore,
+    private readonly evals: EvalCenter,
+    private readonly scenarios: ScenarioStore,
+    private readonly modelStore: ModelConfigStore,
+    private readonly live: Map<string, LiveSession>,
+    private readonly configPath: string,
+    rawConfig: Record<string, unknown>,
+    settings: RuntimeSettings,
+  ) {
+    this.rawConfig = rawConfig;
+    this.settings = settings;
+  }
+
+  static async create(options: RuntimeOptions): Promise<Runtime> {
+    const agentHome = path.resolve(options.agentHome);
+    const configPath = path.join(agentHome, "config.json");
+    const rawConfig = await readConfigFile(configPath);
+    const fileDefaultModel = typeof rawConfig.defaultModel === "string" ? rawConfig.defaultModel : null;
+    const requestedDefault = options.defaultModel ?? fileDefaultModel;
+    const disabledSkills = Array.isArray(rawConfig.disabledSkills)
+      ? rawConfig.disabledSkills.filter((x): x is string => typeof x === "string")
+      : [];
+    const rawApiServerKey = typeof rawConfig.apiServerKey === "string" ? rawConfig.apiServerKey.trim() : "";
+
+    const kernel = await createSdkKernel({
+      workspace: options.workspace,
+      agentHome: options.agentHome,
+      defaultModel: requestedDefault,
+      disabledSkills,
+    });
+    const sidecar = new SidecarWriter(path.join(kernel.agentHome, SIDECAR_DIR));
+    await sidecar.init();
+    const memory = new MemoryStore({ agentHome: kernel.agentHome, workspaceId: kernel.workspaceId });
+    memory.init();
+    const evalStore = new EvalStore({ agentHome: kernel.agentHome, workspace: kernel.workspace });
+    evalStore.init();
+    const scenarios = new ScenarioStore({ agentHome: kernel.agentHome });
+    scenarios.init();
+    const modelStore = new ModelConfigStore({
+      agentDir: kernel.agentDir,
+      validate: (content) => kernel.validateModelsJson(content),
+    });
+    let runtime!: Runtime;
+    const evals = new EvalCenter({
+      kernel,
+      store: evalStore,
+      scenarios,
+      reloadLiveSessions: () => runtime.reloadLiveSessions(),
+      refreshScenarioSessions: (scenarioId) => runtime.refreshScenarioSessions(scenarioId),
+      resolveModel: (scenario) => scenario?.model ?? runtime.settings.defaultModel ?? kernel.defaultModel,
+    });
+    const hub = new EventHub({
+      ringSize: options.ringSize,
+      deltaFlushMs: options.deltaFlushMs,
+      onEvent: (event) => runtime?.recordSidecar(event),
+    });
+
+    const optionPolicy: PermissionPolicyConfig | null = options.permissions
+      ? {
+          allow: options.permissions.allow ?? [...DEFAULT_PERMISSION_POLICY.allow],
+          deny: options.permissions.deny ?? [...DEFAULT_PERMISSION_POLICY.deny],
+        }
+      : null;
+    const initialPolicy =
+      optionPolicy ??
+      policyFromRaw(rawConfig.permissions) ?? {
+        allow: [...DEFAULT_PERMISSION_POLICY.allow],
+        deny: [...DEFAULT_PERMISSION_POLICY.deny],
+      };
+    const settings: RuntimeSettings = {
+      defaultModel: kernel.defaultModel,
+      permissions: initialPolicy,
+      disabledSkills,
+      apiServerKey: rawApiServerKey || null,
+    };
+
+    const broker = new PermissionBroker({
+      hub,
+      policy: initialPolicy,
+      timeoutMs: options.permissionTimeoutMs,
+    });
+    runtime = new Runtime(kernel, hub, broker, sidecar, memory, evals, scenarios, modelStore, new Map(), configPath, rawConfig, settings);
+    return runtime;
+  }
+
+  private recordSidecar(event: SessionEvent): void {
+    if (!this.sidecar.shouldRecord(event)) return;
+    this.sidecar.record(event.sessionId, event);
+  }
+
+  private get kernelHooks(): KernelHooks {
+    return {
+      gate: (sessionId, req) => this.handleGate(sessionId, req),
+      emit: (sessionId, draft) => this.handleDraft(sessionId, draft),
+      memory: {
+        write: async (sessionId, input) => this.writeMemoryFromTool(sessionId, input),
+        search: async (query, limit) => this.memory.search(query, limit ?? 5),
+        read: async (id) => this.memory.get(id),
+        recall: async (text, limit) => this.memory.recall(text, limit ?? 3),
+      },
+    };
+  }
+
+  private async handleGate(sessionId: string, req: KernelGateRequest): Promise<KernelGateDecision> {
+    const allow = await this.broker.authorize(sessionId, req);
+    return allow ? { allow: true } : { allow: false, reason: "Permission denied by user" };
+  }
+
+  private handleDraft(sessionId: string, draft: Parameters<EventHub["emit"]>[1]): void {
+    let reflectionTexts: string[] = [];
+    let staleLive: LiveSession | null = null;
+    if (draft.type === "run.completed") {
+      const live = this.live.get(sessionId);
+      if (live) {
+        live.running = false;
+        const texts = live.userTexts;
+        live.userTexts = [];
+        if (draft.payload.stopReason === "completed") reflectionTexts = texts;
+        if (live.scenarioStale) {
+          live.scenarioStale = false;
+          staleLive = live;
+        }
+      }
+    }
+    this.hub.emit(sessionId, draft);
+    if (staleLive) {
+      const stale = staleLive;
+      setTimeout(() => {
+        void this.recreateLive(sessionId, stale);
+      }, 0);
+    }
+    if (reflectionTexts.length > 0) this.scheduleReflection(sessionId, reflectionTexts);
+  }
+
+  private scenarioKernelConfig(scenario: Scenario): KernelScenarioConfig {
+    return {
+      id: scenario.id,
+      systemPrompt: scenario.systemPrompt,
+      promptsDir: this.scenarios.promptsDir(scenario.id),
+      skills: scenario.skills,
+      mcpServers: scenario.mcpServers,
+      skillDir: this.scenarios.skillDir(scenario.id),
+    };
+  }
+
+  private applyScenarioOverlay(sessionId: string, scenario: Scenario | null): void {
+    this.broker.setSessionPolicyOverlay(sessionId, scenario?.permissions ?? null);
+  }
+
+  /** Drop an idle live session so the next access rebuilds it from disk with current scenario config. */
+  private async recreateLive(sessionId: string, live: LiveSession): Promise<void> {
+    if (this.live.get(sessionId) !== live) return;
+    this.live.delete(sessionId);
+    this.broker.setSessionPolicyOverlay(sessionId, null);
+    try {
+      live.kernel.dispose();
+    } catch {
+      // ignore dispose failures
+    }
+  }
+
+  private async refreshScenarioSessions(scenarioId: string): Promise<void> {
+    for (const [sessionId, live] of [...this.live]) {
+      if (live.scenarioId !== scenarioId) continue;
+      if (live.running || live.compacting) {
+        live.scenarioStale = true;
+        continue;
+      }
+      await this.recreateLive(sessionId, live);
+    }
+  }
+
+  private emitMemoryWritten(sessionId: string, record: MemoryRecord): void {
+    this.hub.emit(sessionId, {
+      type: "memory.written",
+      payload: { id: record.id, title: record.title, source: record.source, tags: record.tags },
+    });
+  }
+
+  private writeMemoryFromTool(sessionId: string, input: KernelMemoryWriteInput): MemoryRecord {
+    const content = input.content.trim();
+    const existing = this.memory.findByContent(content);
+    if (existing) return existing;
+    const record = this.memory.create({
+      content,
+      title: input.title,
+      tags: input.tags,
+      source: "tool",
+      sourceSessionId: sessionId,
+    });
+    this.emitMemoryWritten(sessionId, record);
+    return record;
+  }
+
+  /**
+   * Session-end reflection (M4 v1): after a completed run, extract explicit
+   * "记住 X" requests from the run's user texts and persist them as memories.
+   */
+  private scheduleReflection(sessionId: string, texts: string[]): void {
+    const items: string[] = [];
+    for (const text of texts) {
+      const content = extractRememberContent(text);
+      if (content && !items.includes(content)) items.push(content);
+    }
+    if (items.length === 0) return;
+    setTimeout(() => {
+      for (const content of items) {
+        try {
+          if (this.memory.findByContent(content)) continue;
+          const record = this.memory.create({
+            content,
+            source: "reflection",
+            sourceSessionId: sessionId,
+            tags: ["reflection"],
+          });
+          this.emitMemoryWritten(sessionId, record);
+        } catch {
+          // reflection must never break a session
+        }
+      }
+    }, 0);
+  }
+
+  private async fileTimes(file: string | undefined): Promise<{ createdAt: number; updatedAt: number }> {
+    if (!file) {
+      const now = Date.now();
+      return { createdAt: now, updatedAt: now };
+    }
+    try {
+      const s = await stat(file);
+      return { createdAt: s.birthtimeMs || s.mtimeMs || Date.now(), updatedAt: s.mtimeMs || Date.now() };
+    } catch {
+      const now = Date.now();
+      return { createdAt: now, updatedAt: now };
+    }
+  }
+
+  private async ensureLive(sessionId: string): Promise<LiveSession> {
+    const existing = this.live.get(sessionId);
+    if (existing) return existing;
+    const inflight = this.loading.get(sessionId);
+    if (inflight) return inflight;
+    const promise = (async (): Promise<LiveSession> => {
+      const file = await this.kernel.findSessionFile(sessionId);
+      if (!file) throw new RuntimeError("SESSION_NOT_FOUND", `会话不存在：${sessionId}`);
+      const markerScenarioId = await this.kernel.readSessionScenarioId(file);
+      const scenario = markerScenarioId ? this.scenarios.get(markerScenarioId) : null;
+      let ks: KernelSession;
+      try {
+        ks = await this.kernel.createSession({
+          sessionFile: file,
+          hooks: this.kernelHooks,
+          scenario: scenario ? this.scenarioKernelConfig(scenario) : null,
+        });
+      } catch (err) {
+        throw new RuntimeError("KERNEL_ERROR", err instanceof Error ? err.message : String(err));
+      }
+      if (ks.id !== sessionId) {
+        ks.dispose();
+        throw new RuntimeError("KERNEL_ERROR", `会话 id 不一致：${ks.id} != ${sessionId}`);
+      }
+      const live: LiveSession = {
+        kernel: ks,
+        running: false,
+        compacting: false,
+        userTexts: [],
+        scenarioId: scenario?.id ?? null,
+      };
+      this.applyScenarioOverlay(sessionId, scenario);
+      this.live.set(sessionId, live);
+      return live;
+    })();
+    this.loading.set(sessionId, promise);
+    try {
+      return await promise;
+    } finally {
+      this.loading.delete(sessionId);
+    }
+  }
+
+  async createSession(input: CreateSessionInput): Promise<SessionInfo> {
+    if (input.workspaceId && input.workspaceId !== this.kernel.workspaceId) {
+      throw new RuntimeError("INVALID_COMMAND", `workspaceId 不匹配（当前实例工作区：${this.kernel.workspaceId}）`);
+    }
+    let scenario: Scenario | null = null;
+    if (input.scenarioId) {
+      scenario = this.scenarios.get(input.scenarioId);
+      if (!scenario) throw new RuntimeError("NOT_FOUND", `场景不存在：${input.scenarioId}`);
+    }
+    const ref = input.model ?? scenario?.model ?? this.settings.defaultModel ?? undefined;
+    if (ref && !this.kernel.hasModel(ref)) {
+      throw new RuntimeError("MODEL_NOT_FOUND", `未找到模型：${ref}`);
+    }
+    let ks: KernelSession;
+    try {
+      ks = await this.kernel.createSession({
+        model: ref ?? null,
+        hooks: this.kernelHooks,
+        scenario: scenario ? this.scenarioKernelConfig(scenario) : null,
+      });
+    } catch (err) {
+      throw new RuntimeError("KERNEL_ERROR", err instanceof Error ? err.message : String(err));
+    }
+    this.live.set(ks.id, {
+      kernel: ks,
+      running: false,
+      compacting: false,
+      userTexts: [],
+      scenarioId: scenario?.id ?? null,
+    });
+    this.applyScenarioOverlay(ks.id, scenario);
+    const times = await this.fileTimes(ks.file);
+    return {
+      id: ks.id,
+      title: null,
+      createdAt: times.createdAt,
+      updatedAt: times.updatedAt,
+      model: ks.modelLabel,
+      scenarioId: scenario?.id ?? null,
+    };
+  }
+
+  async listSessions(): Promise<SessionSummary[]> {
+    const metas = await this.kernel.listSessions();
+    const out: SessionSummary[] = [];
+    for (const m of metas) {
+      const live = this.live.get(m.id);
+      let scenarioId: string | null = live ? live.scenarioId : null;
+      if (!live) {
+        const marker = await this.kernel.readSessionScenarioId(m.file);
+        scenarioId = marker && this.scenarios.get(marker) ? marker : null;
+      }
+      out.push({
+        id: m.id,
+        title: m.title,
+        createdAt: m.createdAt,
+        updatedAt: m.updatedAt,
+        model: m.model,
+        entryCount: m.messageCount,
+        scenarioId,
+      });
+    }
+    // Freshly created sessions are not flushed to disk until the first message, so the
+    // SDK's directory scan misses them. Surface live in-memory sessions too.
+    const seen = new Set(out.map((s) => s.id));
+    for (const [id, live] of this.live) {
+      if (seen.has(id)) continue;
+      const times = await this.fileTimes(live.kernel.file);
+      out.push({
+        id,
+        title: live.kernel.sessionName,
+        createdAt: times.createdAt,
+        updatedAt: times.updatedAt,
+        model: live.kernel.modelLabel,
+        entryCount: 0,
+        scenarioId: live.scenarioId,
+      });
+    }
+    return out.sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  async getSession(sessionId: string): Promise<SessionSnapshot> {
+    const live = await this.ensureLive(sessionId);
+    const file = live.kernel.file;
+    const entries = file ? await readSessionEntriesFile(file) : [];
+    const times = await this.fileTimes(file);
+    const pending: PermissionRequest[] = this.broker.listPending(sessionId);
+    const runStatus: RunStatus = live.running ? (pending.length > 0 ? "awaiting_permission" : "running") : "idle";
+    return {
+      info: {
+        id: sessionId,
+        title: live.kernel.sessionName ?? titleFromEntries(entries),
+        createdAt: times.createdAt,
+        updatedAt: times.updatedAt,
+        model: live.kernel.modelLabel,
+        scenarioId: live.scenarioId,
+      },
+      entries,
+      lastSeq: this.hub.lastSeq(sessionId),
+      runStatus,
+      pendingPermissions: pending,
+      usage: live.kernel.getUsage(),
+    };
+  }
+
+  async updateSession(sessionId: string, input: UpdateSessionInput): Promise<SessionInfo> {
+    const title = (input.title ?? "").trim();
+    if (!title) throw new RuntimeError("INVALID_COMMAND", "标题不能为空");
+    const live = await this.ensureLive(sessionId);
+    try {
+      live.kernel.setTitle(title);
+    } catch (err) {
+      throw new RuntimeError("KERNEL_ERROR", err instanceof Error ? err.message : String(err));
+    }
+    this.hub.emit(sessionId, { type: "session.updated", payload: { title } });
+    const snap = await this.getSession(sessionId);
+    return snap.info;
+  }
+
+  async archiveSession(sessionId: string): Promise<void> {
+    const live = await this.ensureLive(sessionId);
+    const file = live.kernel.file ?? (await this.kernel.findSessionFile(sessionId));
+    this.broker.forgetSession(sessionId);
+    this.live.delete(sessionId);
+    try {
+      live.kernel.dispose();
+    } catch {
+      // keep archiving
+    }
+    this.hub.disposeSession(sessionId);
+    await this.sidecar.flush().catch(() => {});
+
+    if (file) {
+      const archiveDir = path.join(this.kernel.sessionsDir, "archive");
+      try {
+        await mkdir(archiveDir, { recursive: true });
+        await rename(file, path.join(archiveDir, path.basename(file)));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw new RuntimeError("INTERNAL", `归档会话文件失败：${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
+    const sidecarFile = path.join(this.kernel.agentHome, SIDECAR_DIR, `${sessionId}.jsonl`);
+    const sidecarArchiveDir = path.join(this.kernel.agentHome, SIDECAR_DIR, "archive");
+    try {
+      await mkdir(sidecarArchiveDir, { recursive: true });
+      await rename(sidecarFile, path.join(sidecarArchiveDir, `${sessionId}.jsonl`));
+    } catch {
+      // sidecar is optional
+    }
+  }
+
+  async forkSession(sessionId: string, input: ForkSessionInput): Promise<SessionInfo> {
+    const live = await this.ensureLive(sessionId);
+    const file = live.kernel.file ?? (await this.kernel.findSessionFile(sessionId));
+    if (!file) throw new RuntimeError("SESSION_NOT_FOUND", `会话不存在：${sessionId}`);
+    const entryId = (input.entryId ?? "").trim();
+    if (!entryId) throw new RuntimeError("INVALID_COMMAND", "entryId 不能为空");
+    let forked: { id: string; file: string };
+    try {
+      forked = await this.kernel.forkFromEntry(file, entryId);
+    } catch (err) {
+      if (err instanceof KernelInputError) throw new RuntimeError("INVALID_COMMAND", err.message);
+      throw new RuntimeError("KERNEL_ERROR", err instanceof Error ? err.message : String(err));
+    }
+    const snapshot = await this.getSession(forked.id);
+    return snapshot.info;
+  }
+
+  async exportSession(sessionId: string, format: ExportFormat): Promise<SessionExport> {
+    const live = await this.ensureLive(sessionId);
+    const file = live.kernel.file ?? (await this.kernel.findSessionFile(sessionId));
+    if (format === "jsonl") {
+      let content = "";
+      if (file) {
+        try {
+          content = await readFile(file, "utf8");
+        } catch {
+          content = "";
+        }
+      }
+      return { filename: `${sessionId}.jsonl`, contentType: "application/x-ndjson; charset=utf-8", content };
+    }
+    if (format === "md") {
+      const snapshot = await this.getSession(sessionId);
+      return { filename: `${sessionId}.md`, contentType: "text/markdown; charset=utf-8", content: renderSessionMarkdown(snapshot) };
+    }
+    throw new RuntimeError("INVALID_COMMAND", `不支持的导出格式：${String(format)}`);
+  }
+
+  async subscribe(sessionId: string, afterSeq: number, listener: (event: SessionEvent) => void): Promise<Subscription> {
+    await this.ensureLive(sessionId);
+    return this.hub.subscribe(sessionId, afterSeq, listener);
+  }
+
+  async send(sessionId: string, command: SessionCommand): Promise<SendResult> {
+    const live = await this.ensureLive(sessionId);
+    switch (command.type) {
+      case "prompt": {
+        if (live.running || live.compacting) {
+          throw new RuntimeError("BUSY", live.compacting ? "正在压缩上下文，请稍候" : "会话正在运行，请等待完成或先停止");
+        }
+        live.running = true;
+        live.userTexts = [command.text];
+        this.hub.emit(sessionId, { type: "user.message", payload: { text: command.text } });
+        void this.runPrompt(sessionId, live, command.text);
+        return { accepted: true };
+      }
+      case "steer":
+      case "followUp": {
+        if (!live.running) {
+          throw new RuntimeError("INVALID_STATE", "会话当前空闲，无法插话或排队");
+        }
+        live.userTexts.push(command.text);
+        this.hub.emit(sessionId, { type: "user.message", payload: { text: command.text } });
+        try {
+          if (command.type === "steer") await live.kernel.steer(command.text);
+          else await live.kernel.followUp(command.text);
+        } catch (err) {
+          throw new RuntimeError("KERNEL_ERROR", err instanceof Error ? err.message : String(err));
+        }
+        return { accepted: true };
+      }
+      case "abort": {
+        this.broker.cancelSession(sessionId);
+        try {
+          await live.kernel.abort();
+        } catch {
+          // aborting an idle session is a no-op
+        }
+        return { accepted: true };
+      }
+      case "permission.respond": {
+        const ok = this.broker.respond(sessionId, command.requestId, command.decision);
+        if (!ok) throw new RuntimeError("PERMISSION_NOT_FOUND", "权限请求不存在或已处理");
+        return { accepted: true };
+      }
+      case "setModel": {
+        if (live.running || live.compacting) {
+          throw new RuntimeError("INVALID_STATE", "会话正在运行，暂时无法切换模型");
+        }
+        const ref = `${command.provider}/${command.modelId}`;
+        if (!this.kernel.hasModel(ref)) {
+          throw new RuntimeError("MODEL_NOT_FOUND", `未找到模型：${ref}`);
+        }
+        try {
+          await live.kernel.setModel(ref);
+        } catch (err) {
+          throw new RuntimeError("KERNEL_ERROR", err instanceof Error ? err.message : String(err));
+        }
+        this.hub.emit(sessionId, { type: "session.updated", payload: { model: ref } });
+        return { accepted: true };
+      }
+      case "setTitle": {
+        const title = command.title.trim();
+        if (!title) throw new RuntimeError("INVALID_COMMAND", "标题不能为空");
+        try {
+          live.kernel.setTitle(title);
+        } catch (err) {
+          throw new RuntimeError("KERNEL_ERROR", err instanceof Error ? err.message : String(err));
+        }
+        this.hub.emit(sessionId, { type: "session.updated", payload: { title } });
+        return { accepted: true };
+      }
+      case "compact": {
+        if (live.running || live.compacting) {
+          throw new RuntimeError("INVALID_STATE", "会话正在运行，无法压缩上下文");
+        }
+        live.compacting = true;
+        try {
+          const result = await live.kernel.compact(command.instructions?.trim() || undefined);
+          return { accepted: true, summary: result.summary };
+        } catch (err) {
+          throw new RuntimeError("KERNEL_ERROR", err instanceof Error ? err.message : String(err));
+        } finally {
+          live.compacting = false;
+        }
+      }
+      case "slash": {
+        return await this.runSlash(sessionId, command.name, command.args);
+      }
+      default: {
+        throw new RuntimeError("INVALID_COMMAND", "不支持的命令");
+      }
+    }
+  }
+
+  private async runSlash(sessionId: string, name: string, args?: string): Promise<SendResult> {
+    const rawName = name.trim();
+    const cmd = rawName.toLowerCase();
+    const argText = (args ?? "").trim();
+    if (cmd.startsWith("skill:")) {
+      const skillName = rawName.slice("skill:".length);
+      const live = await this.ensureLive(sessionId);
+      const scenario = live.scenarioId ? this.scenarios.get(live.scenarioId) : null;
+      const extraPaths = scenario ? [this.scenarios.skillDir(scenario.id)] : [];
+      const skill = this.kernel.listSkills(extraPaths).find((s) => {
+        if (s.name !== skillName || !s.enabled) return false;
+        if (scenario?.skills && !scenario.skills.includes(s.name)) return false;
+        return true;
+      });
+      if (!skill) throw new RuntimeError("INVALID_COMMAND", `技能不存在或已禁用：${skillName}`);
+      const text = argText ? `/skill:${skillName} ${argText}` : `/skill:${skillName}`;
+      return this.send(sessionId, { type: "prompt", text });
+    }
+    switch (cmd) {
+      case "compact":
+        return this.send(sessionId, { type: "compact", instructions: argText || undefined });
+      case "rename":
+        if (!argText) throw new RuntimeError("INVALID_COMMAND", "用法：/rename <新标题>");
+        return this.send(sessionId, { type: "setTitle", title: argText.slice(0, 120) });
+      case "model": {
+        if (!argText) throw new RuntimeError("INVALID_COMMAND", "用法：/model <provider/modelId>");
+        const idx = argText.indexOf("/");
+        if (idx <= 0 || idx === argText.length - 1) {
+          throw new RuntimeError("INVALID_COMMAND", "模型格式应为 provider/modelId");
+        }
+        return this.send(sessionId, { type: "setModel", provider: argText.slice(0, idx), modelId: argText.slice(idx + 1) });
+      }
+      default:
+        throw new RuntimeError("INVALID_COMMAND", `未知命令：/${name}`);
+    }
+  }
+
+  private async runPrompt(sessionId: string, live: LiveSession, text: string): Promise<void> {
+    try {
+      await live.kernel.prompt(text);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.hub.emit(sessionId, { type: "error", payload: { code: "KERNEL_ERROR", message } });
+      if (live.running) {
+        live.running = false;
+        this.broker.cancelSession(sessionId);
+        this.hub.emit(sessionId, {
+          type: "run.completed",
+          payload: { runId: "", stopReason: "error", error: { code: "KERNEL_ERROR", message } },
+        });
+      }
+    }
+  }
+
+  async getConfig(): Promise<RuntimeConfig> {
+    return {
+      workspaceId: this.kernel.workspaceId,
+      workspace: this.kernel.workspace,
+      agentHome: this.kernel.agentHome,
+      models: this.kernel.models,
+      defaultModel: this.settings.defaultModel ?? this.kernel.defaultModel,
+      permissions: clonePolicy(this.settings.permissions),
+      features: { permissions: true, memory: true, replay: false, evals: true },
+    };
+  }
+
+  async updateSettings(input: UpdateSettingsInput): Promise<RuntimeConfig> {
+    let defaultModel = this.settings.defaultModel;
+    if (input.defaultModel !== undefined) {
+      if (input.defaultModel === null) {
+        defaultModel = this.kernel.defaultModel;
+      } else {
+        if (!this.kernel.hasModel(input.defaultModel)) {
+          throw new RuntimeError("MODEL_NOT_FOUND", `未找到模型：${input.defaultModel}`);
+        }
+        defaultModel = input.defaultModel;
+      }
+    }
+    const permissions = input.permissions ? clonePolicy(input.permissions) : clonePolicy(this.settings.permissions);
+    const prev = this.settings;
+    this.settings = { ...prev, defaultModel, permissions };
+    this.broker.setPolicy(permissions);
+    try {
+      await this.persistConfig();
+    } catch (err) {
+      this.settings = prev;
+      this.broker.setPolicy(prev.permissions);
+      throw err;
+    }
+    return this.getConfig();
+  }
+
+  private async persistConfig(): Promise<void> {
+    const next: Record<string, unknown> = {
+      ...this.rawConfig,
+      defaultModel: this.settings.defaultModel,
+      permissions: clonePolicy(this.settings.permissions),
+      disabledSkills: [...this.settings.disabledSkills],
+    };
+    if (this.settings.apiServerKey) next.apiServerKey = this.settings.apiServerKey;
+    else delete next.apiServerKey;
+    try {
+      await writeFile(this.configPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+    } catch (err) {
+      throw new RuntimeError("INTERNAL", `写入配置失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+    this.rawConfig = next;
+  }
+
+  async listCommands(): Promise<SlashCommandInfo[]> {
+    const skillCommands: SlashCommandInfo[] = this.kernel
+      .listSkills()
+      .filter((s) => s.enabled)
+      .map((s) => ({
+        name: `skill:${s.name}`,
+        description: s.description || `技能 ${s.name}`,
+        argumentHint: "[任务]",
+      }));
+    return [...SLASH_COMMANDS.map((c) => ({ ...c })), ...skillCommands];
+  }
+
+  async getSkills(): Promise<SkillInfo[]> {
+    return this.kernel.listSkills();
+  }
+
+  async getSkill(name: string): Promise<SkillDetail> {
+    const skill = this.kernel.readSkill(name);
+    if (!skill) throw new RuntimeError("NOT_FOUND", `技能不存在：${name}`);
+    return skill;
+  }
+
+  private async reloadLiveSessions(): Promise<void> {
+    await Promise.all(
+      [...this.live.values()].map(async (live) => {
+        if (live.running || live.compacting) return;
+        try {
+          await live.kernel.reload();
+        } catch {
+          // busy or transient reload failure: the next toggle or a fresh session picks it up
+        }
+      }),
+    );
+  }
+
+  async setSkillEnabled(name: string, enabled: boolean): Promise<SkillInfo> {
+    const prev = this.settings.disabledSkills;
+    if (!this.kernel.setSkillEnabled(name, enabled)) {
+      throw new RuntimeError("NOT_FOUND", `技能不存在：${name}`);
+    }
+    const next = enabled ? prev.filter((n) => n !== name) : [...new Set([...prev, name])];
+    this.settings = { ...this.settings, disabledSkills: next };
+    try {
+      await this.persistConfig();
+    } catch (err) {
+      this.kernel.setSkillEnabled(name, !enabled);
+      this.settings = { ...this.settings, disabledSkills: prev };
+      throw err;
+    }
+    await this.reloadLiveSessions();
+    const info = this.kernel.listSkills().find((s) => s.name === name);
+    if (!info) throw new RuntimeError("NOT_FOUND", `技能不存在：${name}`);
+    return info;
+  }
+
+  async getMcpStatus(): Promise<McpStatus> {
+    const status = this.kernel.getMcpStatus();
+    const policy = this.broker.getPolicy();
+    return {
+      ...status,
+      servers: status.servers.map((s) => ({
+        ...s,
+        tools: s.tools.map((t) => ({ ...t, permission: evaluatePolicy(t.name, policy) })),
+      })),
+    };
+  }
+
+  async setMcpEnabled(name: string, enabled: boolean): Promise<McpStatus> {
+    try {
+      await this.kernel.setMcpEnabled(name, enabled);
+    } catch (err) {
+      if (err instanceof KernelInputError) {
+        throw new RuntimeError(err.kind === "not_found" ? "NOT_FOUND" : "INVALID_COMMAND", err.message);
+      }
+      throw new RuntimeError("KERNEL_ERROR", err instanceof Error ? err.message : String(err));
+    }
+    return this.getMcpStatus();
+  }
+
+  async reconnectMcp(name: string): Promise<McpStatus> {
+    try {
+      await this.kernel.reconnectMcp(name);
+    } catch (err) {
+      if (err instanceof KernelInputError) {
+        throw new RuntimeError(err.kind === "not_found" ? "NOT_FOUND" : "INVALID_COMMAND", err.message);
+      }
+      throw new RuntimeError("KERNEL_ERROR", err instanceof Error ? err.message : String(err));
+    }
+    return this.getMcpStatus();
+  }
+
+  async reloadMcp(): Promise<McpStatus> {
+    try {
+      await this.kernel.reloadMcp();
+    } catch (err) {
+      if (err instanceof KernelInputError) {
+        throw new RuntimeError(err.kind === "not_found" ? "NOT_FOUND" : "INVALID_COMMAND", err.message);
+      }
+      throw new RuntimeError("KERNEL_ERROR", err instanceof Error ? err.message : String(err));
+    }
+    await this.reloadLiveSessions();
+    return this.getMcpStatus();
+  }
+
+  // ---- API Server access key (ADR-012) -----------------------------------
+
+  async getApiServerKey(): Promise<string | null> {
+    return this.settings.apiServerKey;
+  }
+
+  async updateApiServerKey(input: ApiServerKeyUpdate): Promise<{ key: string | null }> {
+    let nextKey: string | null = null;
+    if (input.action === "generate") {
+      nextKey = `pi_${crypto.randomBytes(24).toString("base64url")}`;
+    } else if (input.action === "set") {
+      const key = input.key.trim();
+      if (key.length < 8 || key.length > 256 || /\s/.test(key)) {
+        throw new RuntimeError("INVALID_COMMAND", "API Server 访问密钥需为 8–256 个字符且不能包含空白字符");
+      }
+      nextKey = key;
+    }
+    const prev = this.settings;
+    this.settings = { ...prev, apiServerKey: nextKey };
+    try {
+      await this.persistConfig();
+    } catch (err) {
+      this.settings = prev;
+      throw err;
+    }
+    return { key: nextKey };
+  }
+
+  // ---- Model configuration (ADR-011) -------------------------------------
+
+  private enqueueModelOp<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.modelOpQueue.then(fn, fn);
+    this.modelOpQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  /** Serializes a models.json mutation and restores the previous file + runtime state if it fails midway. */
+  private withModelRollback<T>(fn: () => Promise<T>): Promise<T> {
+    return this.enqueueModelOp(async () => {
+      const beforeRaw = await this.modelStore.readRawText();
+      try {
+        return await fn();
+      } catch (err) {
+        try {
+          const afterRaw = await this.modelStore.readRawText();
+          if (afterRaw !== beforeRaw) {
+            await this.modelStore.restoreRawText(beforeRaw);
+            await this.kernel.refreshModels();
+          }
+        } catch {
+          // best-effort rollback; surface the original error
+        }
+        throw err;
+      }
+    });
+  }
+
+  private isModelAvailable(ref: string): boolean {
+    return this.kernel.models.some((m) => `${m.provider}/${m.id}` === ref);
+  }
+
+  /** Drops an effective default model that disappeared (or lost auth) and falls back to the runtime default. */
+  private async reconcileDefaultModel(): Promise<void> {
+    const current = this.settings.defaultModel;
+    if (!current || this.isModelAvailable(current)) return;
+    const next = this.kernel.defaultModel;
+    if (!next || next === current) return;
+    this.settings = { ...this.settings, defaultModel: next };
+    try {
+      await this.persistConfig();
+    } catch {
+      // best-effort persistence; the in-memory default is already consistent
+    }
+  }
+
+  async getModelCatalog(): Promise<ModelCatalog> {
+    const snap = await this.modelStore.snapshot();
+    const availableRefs = new Set(this.kernel.models.map((m) => `${m.provider}/${m.id}`));
+    const wanted = new Map<string, { provider: string; id: string }>();
+    for (const m of this.kernel.models) wanted.set(`${m.provider}/${m.id}`, { provider: m.provider, id: m.id });
+    const configuredEntries = new Map<string, JsonObject>();
+    for (const m of snap.chatModels) {
+      const ref = `${m.provider}/${m.id}`;
+      if (!wanted.has(ref)) wanted.set(ref, { provider: m.provider, id: m.id });
+      configuredEntries.set(ref, m.entry);
+    }
+    const records = this.kernel.getModelRecords([...wanted.values()]);
+    const models: ModelDetail[] = records.map((r) => {
+      const ref = `${r.provider}/${r.id}`;
+      const entry = configuredEntries.get(ref);
+      return {
+        provider: r.provider,
+        id: r.id,
+        ref,
+        name: r.name,
+        api: r.api,
+        baseUrl: r.baseUrl,
+        reasoning: r.reasoning,
+        input: r.input,
+        contextWindow: r.contextWindow,
+        maxTokens: r.maxTokens,
+        cost: r.cost,
+        available: availableRefs.has(ref),
+        configured: Boolean(entry),
+        builtin: this.kernel.isBuiltinModel(ref),
+        headers: maskHeaders(entry?.headers),
+      };
+    });
+    models.sort((a, b) => a.provider.localeCompare(b.provider) || a.id.localeCompare(b.id));
+
+    const modelCounts = new Map<string, number>();
+    for (const m of models) modelCounts.set(m.provider, (modelCounts.get(m.provider) ?? 0) + 1);
+
+    const providerIds = new Set<string>();
+    if (snap.ok) for (const id of Object.keys(snap.providers)) providerIds.add(id);
+    for (const id of this.kernel.getBuiltinProviderIds()) providerIds.add(id);
+    for (const m of models) providerIds.add(m.provider);
+
+    const providers: ModelProviderInfo[] = [...providerIds].map((id) => {
+      const rawBlock = snap.ok && snap.providers[id] ? snap.providers[id] : undefined;
+      const configured = Boolean(rawBlock);
+      const builtin = this.kernel.isBuiltinProvider(id);
+      const auth = this.kernel.getProviderAuth(id);
+      const keyInfo = classifyApiKey(rawBlock?.apiKey);
+      return {
+        id,
+        name: typeof rawBlock?.name === "string" ? rawBlock.name : null,
+        baseUrl: typeof rawBlock?.baseUrl === "string" ? rawBlock.baseUrl : null,
+        api: typeof rawBlock?.api === "string" ? rawBlock.api : null,
+        builtin,
+        configured,
+        apiKeySet: keyInfo.apiKeySet,
+        apiKeySource: keyInfo.apiKeySource,
+        apiKeyRef: keyInfo.apiKeyRef,
+        headers: maskHeaders(rawBlock?.headers),
+        authConfigured: auth.configured,
+        authSource: auth.source ?? null,
+        modelCount: modelCounts.get(id) ?? 0,
+      };
+    });
+    providers.sort((a, b) => {
+      const rank = (p: ModelProviderInfo) => (p.configured ? 0 : p.authConfigured || p.modelCount > 0 ? 1 : 2);
+      return rank(a) - rank(b) || a.id.localeCompare(b.id);
+    });
+
+    return {
+      models,
+      providers,
+      defaultModel: this.settings.defaultModel ?? this.kernel.defaultModel,
+      error: snap.error ?? this.kernel.getModelRuntimeError(),
+    };
+  }
+
+  async getModel(provider: string, id: string): Promise<ModelDetail> {
+    const catalog = await this.getModelCatalog();
+    const found = catalog.models.find((m) => m.provider === provider && m.id === id);
+    if (!found) throw new RuntimeError("NOT_FOUND", `模型不存在：${provider}/${id}`);
+    return found;
+  }
+
+  async createModel(input: ModelInput): Promise<ModelDetail> {
+    return this.withModelRollback(async () => {
+      const ref = `${input.provider}/${input.id}`;
+      if (this.kernel.hasModel(ref)) {
+        throw new RuntimeError("INVALID_COMMAND", `模型已存在：${ref}`);
+      }
+      await this.modelStore.addModel(input, { builtinProvider: this.kernel.isBuiltinProvider(input.provider) });
+      await this.kernel.refreshModels();
+      const record = this.kernel.getModelRecords([{ provider: input.provider, id: input.id }])[0];
+      if (!record) throw new RuntimeError("INVALID_COMMAND", `模型配置无效：无法解析 ${ref}`);
+      await this.reconcileDefaultModel();
+      return this.getModel(input.provider, input.id);
+    });
+  }
+
+  async updateModel(provider: string, id: string, input: ModelUpdateInput): Promise<ModelDetail> {
+    return this.withModelRollback(async () => {
+      const ref = `${provider}/${id}`;
+      const snap = await this.modelStore.snapshot();
+      if (!snap.ok) throw new RuntimeError("INVALID_COMMAND", snap.error ?? "models.json 无法解析");
+      const configured = snap.chatModels.some((m) => m.provider === provider && m.id === id);
+      const base = this.kernel.getModelRecords([{ provider, id }])[0] ?? null;
+      if (!configured && !base) throw new RuntimeError("NOT_FOUND", `模型不存在：${ref}`);
+      await this.modelStore.updateModel(provider, id, input, base);
+      await this.kernel.refreshModels();
+      const after = this.kernel.getModelRecords([{ provider, id }])[0];
+      if (!after) throw new RuntimeError("INVALID_COMMAND", `模型配置无效：无法解析 ${ref}`);
+      await this.reconcileDefaultModel();
+      return this.getModel(provider, id);
+    });
+  }
+
+  async deleteModel(provider: string, id: string): Promise<void> {
+    await this.withModelRollback(async () => {
+      const ref = `${provider}/${id}`;
+      const snap = await this.modelStore.snapshot();
+      if (!snap.ok) throw new RuntimeError("INVALID_COMMAND", snap.error ?? "models.json 无法解析");
+      const configured = snap.chatModels.some((m) => m.provider === provider && m.id === id);
+      if (!configured) {
+        if (this.kernel.isBuiltinModel(ref) || this.kernel.hasModel(ref)) {
+          throw new RuntimeError("INVALID_COMMAND", `模型未在 models.json 中配置，无需删除（内置模型）：${ref}`);
+        }
+        throw new RuntimeError("NOT_FOUND", `模型不存在：${ref}`);
+      }
+      const remainsAsBuiltin = this.kernel.isBuiltinModel(ref);
+      if (!remainsAsBuiltin) {
+        const usedBy = this.scenarios.list().filter((s) => s.model === ref).map((s) => s.id);
+        if (usedBy.length > 0) {
+          throw new RuntimeError("INVALID_COMMAND", `模型被场景引用，无法删除：${ref}（${usedBy.join("、")}）`);
+        }
+      }
+      await this.modelStore.deleteModel(provider, id, { builtinProvider: this.kernel.isBuiltinProvider(provider) });
+      await this.kernel.refreshModels();
+      await this.reconcileDefaultModel();
+    });
+  }
+
+  async upsertModelProvider(providerId: string, input: ModelProviderInput): Promise<ModelProviderInfo> {
+    const parsedId = ModelProviderIdSchema.safeParse(providerId);
+    if (!parsedId.success) {
+      throw new RuntimeError("INVALID_COMMAND", parsedId.error.issues[0]?.message ?? "无效的 Provider ID");
+    }
+    return this.withModelRollback(async () => {
+      const builtin = this.kernel.isBuiltinProvider(providerId);
+      await this.modelStore.upsertProvider(providerId, input, { builtin });
+      await this.kernel.refreshModels();
+      await this.reconcileDefaultModel();
+      const catalog = await this.getModelCatalog();
+      const info = catalog.providers.find((p) => p.id === providerId);
+      if (!info) throw new RuntimeError("INVALID_COMMAND", `Provider 配置无效：${providerId}`);
+      return info;
+    });
+  }
+
+  async deleteModelProvider(providerId: string): Promise<void> {
+    await this.withModelRollback(async () => {
+      const snap = await this.modelStore.snapshot();
+      if (!snap.ok) throw new RuntimeError("INVALID_COMMAND", snap.error ?? "models.json 无法解析");
+      if (!snap.providers[providerId]) {
+        throw new RuntimeError("NOT_FOUND", `Provider 未在 models.json 中配置：${providerId}`);
+      }
+      const disappearing = new Set<string>();
+      for (const m of snap.chatModels) {
+        if (m.provider !== providerId) continue;
+        const ref = `${m.provider}/${m.id}`;
+        if (!this.kernel.isBuiltinModel(ref)) disappearing.add(ref);
+      }
+      if (disappearing.size > 0) {
+        const usedBy = this.scenarios.list().filter((s) => s.model && disappearing.has(s.model)).map((s) => s.id);
+        if (usedBy.length > 0) {
+          throw new RuntimeError(
+            "INVALID_COMMAND",
+            `Provider 下的模型被场景引用，无法删除：${providerId}（${usedBy.join("、")}）`,
+          );
+        }
+      }
+      await this.modelStore.deleteProvider(providerId);
+      await this.kernel.refreshModels();
+      await this.reconcileDefaultModel();
+    });
+  }
+
+  async withRequestHeaders<T>(headers: Record<string, string>, fn: () => Promise<T>): Promise<T> {
+    const normalized = normalizeIncomingHeaders(headers);
+    try {
+      await this.kernel.prepareMcpForRequest(normalized);
+    } catch {
+      // best-effort warm-up: a failed preparation must not block the request itself
+    }
+    return runWithRequestHeaders(normalized, fn);
+  }
+
+  async listScenarios(): Promise<Scenario[]> {
+    return this.scenarios.list();
+  }
+
+  async getScenario(id: string): Promise<Scenario> {
+    const scenario = this.scenarios.get(id);
+    if (!scenario) throw new RuntimeError("NOT_FOUND", `场景不存在：${id}`);
+    return scenario;
+  }
+
+  private validateScenarioModel(input: ScenarioInput): void {
+    if (input.model && !this.kernel.hasModel(input.model)) {
+      throw new RuntimeError("MODEL_NOT_FOUND", `未找到模型：${input.model}`);
+    }
+  }
+
+  async createScenario(input: ScenarioInput): Promise<Scenario> {
+    this.validateScenarioModel(input);
+    return this.scenarios.create(input);
+  }
+
+  async updateScenario(id: string, input: ScenarioInput): Promise<Scenario> {
+    if (input.id !== id) throw new RuntimeError("INVALID_COMMAND", "请求体 id 与路径不一致");
+    this.validateScenarioModel(input);
+    const scenario = this.scenarios.update(id, input);
+    await this.refreshScenarioSessions(id);
+    return scenario;
+  }
+
+  async deleteScenario(id: string): Promise<void> {
+    const existed = this.scenarios.delete(id);
+    if (!existed) throw new RuntimeError("NOT_FOUND", `场景不存在：${id}`);
+    await this.refreshScenarioSessions(id);
+  }
+
+  async listMemories(query: MemoryQuery = {}): Promise<MemoryRecord[]> {
+    return this.memory.list(query);
+  }
+
+  async getMemory(id: string): Promise<MemoryRecord> {
+    const record = this.memory.get(id);
+    if (!record) throw new RuntimeError("NOT_FOUND", `记忆不存在：${id}`);
+    return record;
+  }
+
+  async createMemory(input: CreateMemoryInput): Promise<MemoryRecord> {
+    const content = input.content.trim();
+    if (!content) throw new RuntimeError("INVALID_COMMAND", "记忆内容不能为空");
+    try {
+      return this.memory.create({
+        content,
+        ...(input.title?.trim() ? { title: input.title.trim() } : {}),
+        ...(input.tags ? { tags: input.tags } : {}),
+        source: "user",
+      });
+    } catch (err) {
+      throw new RuntimeError("INTERNAL", `写入记忆失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async updateMemory(id: string, input: UpdateMemoryInput): Promise<MemoryRecord> {
+    let record: MemoryRecord | null;
+    try {
+      record = this.memory.update(id, {
+        ...(input.title !== undefined ? { title: input.title } : {}),
+        ...(input.content !== undefined ? { content: input.content } : {}),
+        ...(input.tags !== undefined ? { tags: input.tags } : {}),
+      });
+    } catch (err) {
+      throw new RuntimeError("INTERNAL", `更新记忆失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (!record) throw new RuntimeError("NOT_FOUND", `记忆不存在：${id}`);
+    return record;
+  }
+
+  async deleteMemory(id: string): Promise<void> {
+    if (!this.memory.delete(id)) throw new RuntimeError("NOT_FOUND", `记忆不存在：${id}`);
+  }
+
+  async listEvalSuites(): Promise<EvalSuite[]> {
+    return this.evals.listSuites();
+  }
+
+  async getEvalSuite(id: string): Promise<EvalSuite> {
+    return this.evals.getSuite(id);
+  }
+
+  async createEvalSuite(input: EvalSuiteInput): Promise<EvalSuite> {
+    return this.evals.createSuite(input);
+  }
+
+  /** Build a scenario-bound eval suite from a recorded scenario session (ADR-013). */
+  async createEvalSuiteFromSession(input: CreateEvalSuiteFromSessionInput): Promise<EvalSuite> {
+    const file = await this.kernel.findSessionFile(input.sessionId);
+    if (!file) throw new RuntimeError("NOT_FOUND", `会话不存在：${input.sessionId}`);
+    const scenarioId = await this.kernel.readSessionScenarioId(file);
+    if (!scenarioId) throw new RuntimeError("INVALID_COMMAND", `会话未绑定场景，无法用于场景 RSI：${input.sessionId}`);
+    const scenario = this.scenarios.get(scenarioId);
+    if (!scenario) throw new RuntimeError("NOT_FOUND", `场景不存在：${scenarioId}`);
+    const entries = await readSessionEntriesFile(file);
+    const tasks = extractEvalTasksFromSession(entries, {
+      ...(input.checks && input.checks.length > 0 ? { checks: input.checks } : {}),
+      ...(input.includeAllTurns ? { includeAllTurns: true } : {}),
+    });
+    if (tasks.length === 0) {
+      throw new RuntimeError("INVALID_COMMAND", "会话中没有可用的用户消息，无法生成评测任务");
+    }
+    const replayCount = tasks.reduce((n, t) => n + (t.mcpReplay?.length ?? 0), 0);
+    const description = input.description?.trim()
+      ? input.description.trim()
+      : `从场景「${scenario.name}」会话 ${input.sessionId} 导入：${tasks.length} 个任务，离线回放 ${replayCount} 次 MCP 调用`;
+    return this.evals.createSuite({
+      id: input.suiteId,
+      name: input.name,
+      description,
+      ...(input.passThreshold !== undefined ? { passThreshold: input.passThreshold } : {}),
+      scenarioId: scenario.id,
+      tasks,
+    });
+  }
+
+  async updateEvalSuite(id: string, input: EvalSuiteInput): Promise<EvalSuite> {
+    return this.evals.updateSuite(id, input);
+  }
+
+  async deleteEvalSuite(id: string): Promise<void> {
+    this.evals.deleteSuite(id);
+  }
+
+  async listEvalRuns(): Promise<EvalRun[]> {
+    return this.evals.listRuns();
+  }
+
+  async getEvalRun(id: string): Promise<EvalRun> {
+    return this.evals.getRun(id);
+  }
+
+  async runEval(input: CreateEvalRunInput): Promise<EvalRun> {
+    return this.evals.runEval(input);
+  }
+
+  async listEvalProposals(): Promise<EvalProposal[]> {
+    return this.evals.listProposals();
+  }
+
+  async getEvalProposal(id: string): Promise<EvalProposal> {
+    return this.evals.getProposal(id);
+  }
+
+  async createEvalProposal(input: CreateEvalProposalInput): Promise<EvalProposal> {
+    return this.evals.createProposal(input);
+  }
+
+  async updateEvalProposal(id: string, input: UpdateEvalProposalInput): Promise<EvalProposal> {
+    return this.evals.updateProposal(id, input);
+  }
+
+  async evaluateEvalProposal(id: string, input: EvaluateProposalInput = {}): Promise<EvalProposal> {
+    return this.evals.evaluateProposal(id, input);
+  }
+
+  async approveEvalProposal(id: string): Promise<EvalProposal> {
+    return this.evals.approveProposal(id);
+  }
+
+  async rejectEvalProposal(id: string, input: RejectProposalInput = {}): Promise<EvalProposal> {
+    return this.evals.rejectProposal(id, input);
+  }
+
+  async dispose(): Promise<void> {
+    for (const [sessionId, live] of this.live) {
+      this.broker.forgetSession(sessionId);
+      try {
+        live.kernel.dispose();
+      } catch {
+        // keep disposing the rest
+      }
+    }
+    this.live.clear();
+    this.hub.disposeAll();
+    await this.sidecar.flush().catch(() => {});
+    await this.kernel.dispose().catch(() => {});
+    this.memory.dispose();
+  }
+}
+
+export async function createRuntime(options: RuntimeOptions): Promise<AgentService> {
+  return Runtime.create(options);
+}

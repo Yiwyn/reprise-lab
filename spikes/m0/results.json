@@ -1,0 +1,279 @@
+{
+  "sdk": "1.12.0",
+  "at": "2026-12-26T16:27:58.368Z",
+  "results": [
+    {
+      "seam": "S2",
+      "name": "project skill discovered from workspace/.pi/skills (after project trust)",
+      "ok": true,
+      "detail": "skills=spike-skill diagnostics=0"
+    },
+    {
+      "seam": "S2",
+      "name": "system prompt advertises skill name+description",
+      "ok": true
+    },
+    {
+      "seam": "S2",
+      "name": "system prompt does NOT include full skill body (progressive disclosure)",
+      "ok": true
+    },
+    {
+      "seam": "S2",
+      "name": "model resolved from isolated agentDir/models.json (custom provider)",
+      "ok": true,
+      "detail": "mockllm/mock-1"
+    },
+    {
+      "seam": "S1",
+      "name": "headless createAgentSession + prompt resolves with assistant text",
+      "ok": true,
+      "detail": "MOCK-REPLY: hello seam one"
+    },
+    {
+      "seam": "S1",
+      "name": "session.subscribe receives run lifecycle + streaming events",
+      "ok": true,
+      "detail": "agent_start,turn_start,message_start,message_end,message_update,turn_end,agent_end,entry_appended,agent_settled"
+    },
+    {
+      "seam": "S1",
+      "name": "stream includes thinking + text deltas",
+      "ok": true,
+      "detail": "thinking_start,thinking_delta,text_start,text_delta,thinking_end,text_end"
+    },
+    {
+      "seam": "S1",
+      "name": "entry_appended events carry entry ids (for sidecar linkage)",
+      "ok": true,
+      "detail": "1 entries"
+    },
+    {
+      "seam": "S2",
+      "name": "systemPrompt getter does not include per-run before_agent_start rewrite (it only applies to the request)",
+      "ok": true,
+      "detail": "getter is the base prompt; request payload carries the rewrite"
+    },
+    {
+      "seam": "S3",
+      "name": "before_provider_request fired and can replace payload",
+      "ok": true,
+      "detail": "temperature=0.42"
+    },
+    {
+      "seam": "S3",
+      "name": "system prompt marker reaches provider request",
+      "ok": true
+    },
+    {
+      "seam": "S3",
+      "name": "context hook injects message into provider request",
+      "ok": true
+    },
+    {
+      "seam": "S2",
+      "name": "request declares built-in + custom tools",
+      "ok": true,
+      "detail": "read,bash,edit,write,remember,mcp__mock__echo_tool"
+    },
+    {
+      "seam": "S3",
+      "name": "bash tool executed inside workspace cwd after gate allowed",
+      "ok": true
+    },
+    {
+      "seam": "S3",
+      "name": "tool_call hook sees built-in tool name + mutable input before execution",
+      "ok": true,
+      "detail": "toolCallId=call_mock_1798302478301"
+    },
+    {
+      "seam": "S3",
+      "name": "tool_result hook rewrites tool output seen by the model",
+      "ok": true,
+      "detail": "[rewritten-by-tool_result] mock-bash-ok/Users/yiwyn/ai-workspace/pi-agent-web/spikes/m0/.tmp-4W0Wwe/workspaceA\n"
+    },
+    {
+      "seam": "S3",
+      "name": "tool_call hook block prevents execution (no side effect)",
+      "ok": true
+    },
+    {
+      "seam": "S3",
+      "name": "blocked tool call is fed back to the model as a tool error/result",
+      "ok": true,
+      "detail": "Permission denied by host gate (deny)"
+    },
+    {
+      "seam": "S3",
+      "name": "gate decision recorded with toolCallId",
+      "ok": true
+    },
+    {
+      "seam": "S3",
+      "name": "custom tool (registerTool) is gated by tool_call and executes",
+      "ok": true,
+      "detail": "stored:user prefers vim keybindings"
+    },
+    {
+      "seam": "S2",
+      "name": "MCP extension exposes namespaced tool from project .pi/mcp.json",
+      "ok": true,
+      "detail": "read,bash,edit,write,remember,mcp__mock__echo_tool"
+    },
+    {
+      "seam": "S3",
+      "name": "tool_call hook applies to MCP tools",
+      "ok": true
+    },
+    {
+      "seam": "S2/S3",
+      "name": "MCP tool executed and result reaches model",
+      "ok": true,
+      "detail": "echo:ping from mock"
+    },
+    {
+      "seam": "S2",
+      "name": "write tool respects per-session cwd",
+      "ok": true
+    },
+    {
+      "seam": "S4",
+      "name": "session JSONL persisted with header v3 + cwd",
+      "ok": true,
+      "detail": "{\"version\":3,\"cwd\":\"/Users/yiwyn/ai-workspace/pi-agent-web/spikes/m0/.tmp-4W0Wwe/workspaceA\"}"
+    },
+    {
+      "seam": "S4",
+      "name": "entries have id + parentId tree fields",
+      "ok": true
+    },
+    {
+      "seam": "S4",
+      "name": "message entries persisted for system/user/assistant/toolResult",
+      "ok": true,
+      "detail": "system,user,assistant,user,assistant,toolResult,assistant,user,assistant,toolResult,assistant,user,assistant,toolResult,assistant,user,assistant,toolResult,assistant,user,assistant,toolResult,assistant"
+    },
+    {
+      "seam": "S4",
+      "name": "system message stores prompt sections + tool declarations",
+      "ok": true,
+      "detail": "preamble,tools,rules,docs,skills,model,cwd"
+    },
+    {
+      "seam": "S4",
+      "name": "assistant message records provider/model/usage/stopReason",
+      "ok": true,
+      "detail": "{\"input\":123,\"output\":45,\"cacheRead\":0,\"cacheWrite\":0,\"reasoning\":0,\"totalTokens\":168,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0,\"total"
+    },
+    {
+      "seam": "S4",
+      "name": "assistant content records thinking blocks",
+      "ok": true,
+      "detail": "blockTypes=thinking,text,toolCall"
+    },
+    {
+      "seam": "S4",
+      "name": "assistant content records toolCall blocks (id/name/arguments)",
+      "ok": true,
+      "detail": "blockTypes=thinking,text,toolCall"
+    },
+    {
+      "seam": "S4",
+      "name": "toolResult entries record toolCallId/toolName/content/isError",
+      "ok": true,
+      "detail": "5 tool results"
+    },
+    {
+      "seam": "S4",
+      "name": "tool_result hook rewrite is what gets persisted",
+      "ok": true
+    },
+    {
+      "seam": "S4",
+      "name": "assistant messages name the physical model",
+      "ok": true,
+      "detail": "mock-1"
+    },
+    {
+      "seam": "S5",
+      "name": "pi.appendEntry writes custom entries into the session JSONL",
+      "ok": true,
+      "detail": "{\"tag\":\"A\",\"note\":\"always answer in haiku\",\"at\":1798302478298}"
+    },
+    {
+      "seam": "S5",
+      "name": "ctx.sessionManager.appendCustomEntry returns the entry id (pi.appendEntry returns void)",
+      "ok": true,
+      "detail": "directId=be482c32"
+    },
+    {
+      "seam": "S5",
+      "name": "entry_appended session events expose persisted custom entry ids (only extension-appended entries)",
+      "ok": true,
+      "detail": "custom:sidecar-m0,custom:sidecar-m0,custom:sidecar-m0,custom:sidecar-m0,custom:sidecar-m0,custom:sidecar-m0"
+    },
+    {
+      "seam": "S5",
+      "name": "turn_end boundary exposes messageEntryId + toolResultEntryIds that exist in JSONL",
+      "ok": true,
+      "detail": "11 turn_end hooks, 16 ids checked"
+    },
+    {
+      "seam": "S5",
+      "name": "hook/toolCallId values can be joined to JSONL toolResult entries",
+      "ok": true,
+      "detail": "5 tool_call hooks vs 5 toolResult entries"
+    },
+    {
+      "seam": "S2",
+      "name": "SessionManager.open restores session state",
+      "ok": true,
+      "detail": "id=01a2b32e-2f8d-70c3-bc82-67273526f6c3 messages=23/23"
+    },
+    {
+      "seam": "S4",
+      "name": "resumed session replays prior transcript to provider",
+      "ok": true,
+      "detail": "messages=25"
+    },
+    {
+      "seam": "S2",
+      "name": "resumed session applies its own extension state (marker A2, not A) to provider requests",
+      "ok": true
+    },
+    {
+      "seam": "S2",
+      "name": "second session has isolated skills (own workspace + agentDir only)",
+      "ok": true
+    },
+    {
+      "seam": "S2",
+      "name": "second session does not get MCP extension when not registered",
+      "ok": true
+    },
+    {
+      "seam": "S2",
+      "name": "provider requests carry isolated prompts per session",
+      "ok": true
+    },
+    {
+      "seam": "S2",
+      "name": "two sessions run concurrently in one process without cross-contamination",
+      "ok": true,
+      "detail": "requests=2"
+    },
+    {
+      "seam": "S2",
+      "name": "SDK DefaultResourceLoader trusts project resources by default (host owns the trust decision)",
+      "ok": true,
+      "detail": "skills=spike-skill"
+    },
+    {
+      "seam": "S2",
+      "name": "resolveProjectTrust=false keeps project .pi/skills from loading",
+      "ok": true,
+      "detail": "skills=(none)"
+    }
+  ]
+}

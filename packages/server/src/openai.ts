@@ -1,0 +1,574 @@
+// ---------------------------------------------------------------------------
+// OpenAI-compatible API server (Hermes-style, ADR-007):
+//   GET  /v1/models
+//   POST /v1/chat/completions   (JSON or SSE stream)
+// Maps requests onto ordinary runtime sessions (visible in the Web UI), so
+// conversations are server-side stateful via `conversation_id` / headers.
+// ---------------------------------------------------------------------------
+import crypto from "node:crypto";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { OpenAiChatCompletionRequestSchema, parseJsonSafe } from "@reprise-lab/protocol";
+import { toErrorPayload } from "@reprise-lab/runtime";
+import type {
+  AgentService,
+  OpenAiPermissionMode,
+  Scenario,
+  SessionEvent,
+  SessionSnapshot,
+  Subscription,
+  UsageInfo,
+} from "@reprise-lab/runtime";
+
+export interface ResolvedModel {
+  provider: string;
+  id: string;
+  ref: string;
+  responseModel: string;
+}
+
+interface RunTerminal {
+  stopReason: "completed" | "aborted" | "error";
+  error?: string;
+}
+
+export function openAiErrorBody(message: string, type: string, code?: string, param?: string) {
+  return {
+    error: {
+      message,
+      type,
+      ...(param ? { param } : {}),
+      ...(code ? { code } : {}),
+    },
+  };
+}
+
+export function sendOpenAiError(reply: FastifyReply, status: number, message: string, type: string, code?: string, param?: string) {
+  return reply.code(status).send(openAiErrorBody(message, type, code, param));
+}
+
+export function mapRuntimeError(err: unknown): { status: number; message: string; type: string; code: string } {
+  const payload = toErrorPayload(err);
+  switch (payload.code) {
+    case "SESSION_NOT_FOUND":
+      return { status: 404, message: payload.message, type: "invalid_request_error", code: "conversation_not_found" };
+    case "MODEL_NOT_FOUND":
+      return { status: 404, message: payload.message, type: "invalid_request_error", code: "model_not_found" };
+    case "NOT_FOUND":
+      return { status: 404, message: payload.message, type: "invalid_request_error", code: "not_found" };
+    case "INVALID_COMMAND":
+      return { status: 400, message: payload.message, type: "invalid_request_error", code: "invalid_request" };
+    case "BUSY":
+      return { status: 409, message: payload.message, type: "invalid_request_error", code: "conversation_busy" };
+    case "INVALID_STATE":
+      return { status: 409, message: payload.message, type: "invalid_request_error", code: "invalid_state" };
+    default:
+      return { status: 502, message: payload.message, type: "server_error", code: payload.code.toLowerCase() };
+  }
+}
+
+export function contentToText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === "string") return part;
+        if (part && typeof part === "object") {
+          const p = part as { text?: unknown; type?: unknown };
+          if (typeof p.text === "string") return p.text;
+        }
+        return "";
+      })
+      .filter((s) => s.length > 0)
+      .join("\n");
+  }
+  return "";
+}
+
+export function firstHeader(value: string | string[] | undefined): string | undefined {
+  const raw = Array.isArray(value) ? value[0] : value;
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  return trimmed ? trimmed : undefined;
+}
+
+/**
+ * Copy the inbound Fastify request headers into a plain map for MCP forwarding rules (ADR-009).
+ * Runtime normalization drops sensitive/transport headers; the values are kept in memory only.
+ */
+export function captureRequestHeaders(request: FastifyRequest): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(request.headers)) {
+    if (value === undefined) continue;
+    out[key] = Array.isArray(value) ? value.join(", ") : value;
+  }
+  return out;
+}
+
+export interface PromptMessage {
+  role?: string;
+  content?: unknown;
+}
+
+export function buildPromptFromMessages(
+  messages: PromptMessage[],
+  instructions?: string,
+): { ok: true; prompt: string } | { ok: false; message: string } {
+  const systemParts: string[] = [];
+  let userText = "";
+  for (const msg of messages) {
+    const text = contentToText(msg.content);
+    const role = msg.role ?? "user";
+    if (role === "system" || role === "developer") {
+      if (text.trim()) systemParts.push(text.trim());
+    } else if (role === "user") {
+      userText = text;
+    }
+  }
+  if (instructions?.trim()) systemParts.unshift(instructions.trim());
+  if (!userText.trim()) return { ok: false, message: "缺少带文本的 user 消息" };
+  const prompt =
+    systemParts.length > 0 ? `${systemParts.join("\n\n")}\n\n---\n\n${userText.trim()}` : userText.trim();
+  return { ok: true, prompt };
+}
+
+export type ScenarioLookupResult =
+  | { ok: true; scenario: Scenario | null }
+  | { ok: false; status: number; message: string; type: string; code: string; param?: string };
+
+/** Resolve the optional `scenario_id` / `X-Scenario-Id` of an API request into OpenAI-shaped errors. */
+export async function resolveRequestedScenario(runtime: AgentService, scenarioId: string | undefined): Promise<ScenarioLookupResult> {
+  const id = typeof scenarioId === "string" ? scenarioId.trim() : "";
+  if (!id) return { ok: true, scenario: null };
+  try {
+    const scenario = await runtime.getScenario(id);
+    return { ok: true, scenario };
+  } catch (err) {
+    const mapped = mapRuntimeError(err);
+    if (mapped.status === 404) {
+      return {
+        ok: false,
+        status: 404,
+        message: `场景不存在：${id}`,
+        type: "invalid_request_error",
+        code: "scenario_not_found",
+        param: "scenario_id",
+      };
+    }
+    return { ok: false, status: mapped.status, message: mapped.message, type: mapped.type, code: mapped.code };
+  }
+}
+
+export async function resolveModel(
+  runtime: AgentService,
+  requested?: string,
+): Promise<{ kind: "ok"; model: ResolvedModel } | { kind: "not_found" } | { kind: "none" }> {
+  const config = await runtime.getConfig();
+  const match = (value: string) =>
+    config.models.find((m) => `${m.provider}/${m.id}` === value || `${m.provider}:${m.id}` === value || m.id === value);
+  const requestedTrim = requested?.trim();
+  if (requestedTrim) {
+    const hit = match(requestedTrim);
+    if (!hit) return { kind: "not_found" };
+    return {
+      kind: "ok",
+      model: {
+        provider: hit.provider,
+        id: hit.id,
+        ref: `${hit.provider}/${hit.id}`,
+        responseModel: requestedTrim,
+      },
+    };
+  }
+  if (config.defaultModel) {
+    const hit = match(config.defaultModel);
+    if (hit) {
+      return {
+        kind: "ok",
+        model: { provider: hit.provider, id: hit.id, ref: `${hit.provider}/${hit.id}`, responseModel: config.defaultModel },
+      };
+    }
+  }
+  const first = config.models[0];
+  if (first) {
+    return {
+      kind: "ok",
+      model: {
+        provider: first.provider,
+        id: first.id,
+        ref: `${first.provider}/${first.id}`,
+        responseModel: `${first.provider}/${first.id}`,
+      },
+    };
+  }
+  return { kind: "none" };
+}
+
+export function deltaUsage(
+  before: UsageInfo | null,
+  after: UsageInfo | null,
+): { prompt_tokens: number; completion_tokens: number; total_tokens: number } {
+  const b = before ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+  const a = after ?? b;
+  return {
+    prompt_tokens: Math.max(0, a.inputTokens - b.inputTokens),
+    completion_tokens: Math.max(0, a.outputTokens - b.outputTokens),
+    total_tokens: Math.max(0, a.totalTokens - b.totalTokens),
+  };
+}
+
+function modelObject(provider: string, id: string, label: string, created: number) {
+  return {
+    id: `${provider}/${id}`,
+    object: "model",
+    created,
+    owned_by: provider,
+    ...(label ? { name: label } : {}),
+  };
+}
+
+export function registerOpenAiRoutes(app: FastifyInstance, runtime: AgentService): void {
+  app.get("/v1/models", async (_request, reply) => {
+    try {
+      const config = await runtime.getConfig();
+      const created = Math.floor(Date.now() / 1000);
+      return {
+        object: "list",
+        data: config.models.map((m) => modelObject(m.provider, m.id, m.label, created)),
+      };
+    } catch (err) {
+      const mapped = mapRuntimeError(err);
+      return sendOpenAiError(reply, mapped.status, mapped.message, mapped.type, mapped.code);
+    }
+  });
+
+  app.get("/v1/models/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      const config = await runtime.getConfig();
+      const found = config.models.find((m) => `${m.provider}/${m.id}` === id || `${m.provider}:${m.id}` === id || m.id === id);
+      if (!found) return sendOpenAiError(reply, 404, `模型不存在：${id}`, "invalid_request_error", "model_not_found", "model");
+      const created = Math.floor(Date.now() / 1000);
+      return modelObject(found.provider, found.id, found.label, created);
+    } catch (err) {
+      const mapped = mapRuntimeError(err);
+      return sendOpenAiError(reply, mapped.status, mapped.message, mapped.type, mapped.code);
+    }
+  });
+
+  app.post("/v1/chat/completions", async (request: FastifyRequest, reply: FastifyReply) => {
+    const parsed = parseJsonSafe(OpenAiChatCompletionRequestSchema, request.body ?? {});
+    if (!parsed.ok) return sendOpenAiError(reply, 400, parsed.error, "invalid_request_error", "invalid_request");
+    const body = parsed.data;
+
+    const systemParts: string[] = [];
+    let userText = "";
+    for (const msg of body.messages) {
+      const text = contentToText(msg.content);
+      if (msg.role === "system" || msg.role === "developer") {
+        if (text.trim()) systemParts.push(text.trim());
+      } else if (msg.role === "user") {
+        userText = text;
+      }
+    }
+    if (!userText.trim()) {
+      return sendOpenAiError(reply, 400, "messages 中缺少带文本的 user 消息", "invalid_request_error", "invalid_messages", "messages");
+    }
+    const prompt = systemParts.length > 0 ? `${systemParts.join("\n\n")}\n\n---\n\n${userText.trim()}` : userText.trim();
+
+    const headerConv = firstHeader(request.headers["x-conversation-id"]) ?? firstHeader(request.headers["x-session-id"]);
+    const headerScenario = firstHeader(request.headers["x-scenario-id"]);
+    const scenarioLookup = await resolveRequestedScenario(runtime, body.scenario_id ?? headerScenario);
+    if (!scenarioLookup.ok) {
+      return sendOpenAiError(reply, scenarioLookup.status, scenarioLookup.message, scenarioLookup.type, scenarioLookup.code, scenarioLookup.param);
+    }
+    const scenario = scenarioLookup.scenario;
+    const requestedConv = body.conversation_id ?? body.session_id ?? body.thread_id ?? headerConv;
+
+    let conversationId: string;
+    let snapshot: SessionSnapshot;
+    let model: ResolvedModel;
+    try {
+      if (requestedConv) {
+        conversationId = requestedConv;
+        snapshot = await runtime.getSession(conversationId);
+        if (snapshot.runStatus !== "idle") {
+          return sendOpenAiError(reply, 409, "会话正在运行，请稍后重试", "invalid_request_error", "conversation_busy");
+        }
+        if (scenario && scenario.id !== (snapshot.info.scenarioId ?? null)) {
+          return sendOpenAiError(
+            reply,
+            409,
+            `会话所属场景（${snapshot.info.scenarioId ?? "无"}）与请求场景（${scenario.id}）不一致`,
+            "invalid_request_error",
+            "scenario_mismatch",
+            "scenario_id",
+          );
+        }
+        const resolved = await resolveModel(runtime, body.model ?? snapshot.info.model ?? undefined);
+        if (resolved.kind === "not_found") {
+          return sendOpenAiError(reply, 404, `模型不存在：${body.model ?? snapshot.info.model}`, "invalid_request_error", "model_not_found", "model");
+        }
+        if (resolved.kind === "none") {
+          return sendOpenAiError(reply, 400, "没有可用模型，请先配置模型", "invalid_request_error", "no_model_available");
+        }
+        model = resolved.model;
+        if (snapshot.info.model && snapshot.info.model !== model.ref) {
+          await runtime.send(conversationId, { type: "setModel", provider: model.provider, modelId: model.id });
+          snapshot = await runtime.getSession(conversationId);
+        }
+      } else {
+        const resolved = await resolveModel(runtime, body.model ?? scenario?.model ?? undefined);
+        if (resolved.kind === "not_found") {
+          return sendOpenAiError(reply, 404, `模型不存在：${body.model ?? scenario?.model}`, "invalid_request_error", "model_not_found", "model");
+        }
+        if (resolved.kind === "none") {
+          return sendOpenAiError(reply, 400, "没有可用模型，请先配置模型", "invalid_request_error", "no_model_available");
+        }
+        model = resolved.model;
+        const info = await runtime.createSession({ model: model.ref, ...(scenario ? { scenarioId: scenario.id } : {}) });
+        conversationId = info.id;
+        snapshot = await runtime.getSession(conversationId);
+      }
+    } catch (err) {
+      const mapped = mapRuntimeError(err);
+      return sendOpenAiError(reply, mapped.status, mapped.message, mapped.type, mapped.code);
+    }
+    const scenarioId = snapshot.info.scenarioId ?? null;
+
+    const permissionMode: OpenAiPermissionMode = body.permission_mode ?? "deny_ask";
+    const useStream = body.stream === true;
+    const completionId = `chatcmpl-${crypto.randomUUID().replace(/-/g, "")}`;
+    const created = Math.floor(Date.now() / 1000);
+    const beforeUsage = snapshot.usage ?? null;
+
+    let started = false;
+    let runFinished = false;
+    let clientClosed = false;
+    let streamStarted = false;
+    let terminalResolver!: (t: RunTerminal) => void;
+    const terminal = new Promise<RunTerminal>((resolve) => {
+      terminalResolver = resolve;
+    });
+    const parts: string[] = [];
+    const completedIds = new Set<string>();
+    const emittedByMsg = new Map<string, string>();
+    const seenTextMessages = new Set<string>();
+
+    const streamChunk = (choices: unknown[], extra: Record<string, unknown> = {}) => {
+      if (!useStream || clientClosed || !streamStarted) return;
+      try {
+        reply.raw.write(
+          `data: ${JSON.stringify({
+            id: completionId,
+            object: "chat.completion.chunk",
+            created,
+            model: model.responseModel,
+            choices,
+            ...extra,
+          })}\n\n`,
+        );
+      } catch {
+        clientClosed = true;
+      }
+    };
+    const emitText = (text: string) => {
+      if (!text) return;
+      streamChunk([{ index: 0, delta: { content: text }, finish_reason: null }]);
+    };
+    const emitSegmentText = (messageId: string, text: string) => {
+      if (!text) return;
+      if (!seenTextMessages.has(messageId)) {
+        if (seenTextMessages.size > 0) emitText("\n\n");
+        seenTextMessages.add(messageId);
+      }
+      emitText(text);
+      emittedByMsg.set(messageId, (emittedByMsg.get(messageId) ?? "") + text);
+    };
+    const handleMessageCompleted = (messageId: string, blocks: unknown) => {
+      if (completedIds.has(messageId)) return;
+      completedIds.add(messageId);
+      const list = Array.isArray(blocks) ? blocks : [];
+      const text = list
+        .map((b) =>
+          b && typeof b === "object" && (b as { type?: unknown }).type === "text" && typeof (b as { text?: unknown }).text === "string"
+            ? (b as { text: string }).text
+            : "",
+        )
+        .join("");
+      if (!text.trim()) return;
+      parts.push(text);
+      if (!useStream) return;
+      const emitted = emittedByMsg.get(messageId) ?? "";
+      if (!emitted) {
+        emitSegmentText(messageId, text);
+      } else if (text.startsWith(emitted) && text.length > emitted.length) {
+        emitText(text.slice(emitted.length));
+        emittedByMsg.set(messageId, text);
+      }
+    };
+
+    const handleEvent = (event: SessionEvent) => {
+      if (!started || runFinished) return;
+      switch (event.type) {
+        case "permission.requested": {
+          if (permissionMode === "wait") return;
+          const decision = permissionMode === "auto_allow" ? "allow" : "deny";
+          void runtime
+            .send(conversationId, { type: "permission.respond", requestId: event.payload.requestId, decision })
+            .catch(() => {});
+          return;
+        }
+        case "message.delta": {
+          if (event.payload.channel === "text") emitSegmentText(event.payload.messageId, event.payload.delta);
+          return;
+        }
+        case "message.completed": {
+          handleMessageCompleted(event.payload.messageId, event.payload.blocks);
+          return;
+        }
+        case "run.completed": {
+          runFinished = true;
+          terminalResolver({
+            stopReason: event.payload.stopReason,
+            ...(event.payload.error ? { error: event.payload.error.message } : {}),
+          });
+          return;
+        }
+        default:
+          return;
+      }
+    };
+
+    let subscription: Subscription | null = null;
+    let heartbeat: ReturnType<typeof setInterval> | null = null;
+    try {
+      const sub = await runtime.subscribe(conversationId, snapshot.lastSeq, (event) => handleEvent(event));
+      if (sub.needSnapshot) {
+        sub.unsubscribe();
+        return sendOpenAiError(reply, 409, "会话事件缓冲区不可用，请重试", "server_error", "need_snapshot");
+      }
+      subscription = sub;
+
+      reply.raw.on("close", () => {
+        if (!runFinished) {
+          clientClosed = true;
+          void runtime.send(conversationId, { type: "abort" }).catch(() => {});
+        }
+      });
+
+      if (useStream) {
+        reply.hijack();
+        reply.raw.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache, no-transform",
+          connection: "keep-alive",
+          "x-accel-buffering": "no",
+          "x-conversation-id": conversationId,
+          ...(scenarioId ? { "x-scenario-id": scenarioId } : {}),
+        });
+        streamStarted = true;
+        streamChunk([{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }]);
+        heartbeat = setInterval(() => {
+          if (!clientClosed && !reply.raw.writableEnded) {
+            try {
+              reply.raw.write(": ping\n\n");
+            } catch {
+              clientClosed = true;
+            }
+          }
+        }, 15000);
+        (heartbeat as { unref?: () => void }).unref?.();
+      }
+
+      started = true;
+      try {
+        const requestHeaders = captureRequestHeaders(request);
+        await runtime.withRequestHeaders(requestHeaders, () => runtime.send(conversationId, { type: "prompt", text: prompt }));
+      } catch (err) {
+        runFinished = true;
+        const mapped = mapRuntimeError(err);
+        if (streamStarted) {
+          if (!clientClosed && !reply.raw.writableEnded) {
+            try {
+              reply.raw.write(`data: ${JSON.stringify(openAiErrorBody(mapped.message, mapped.type, mapped.code))}\n\n`);
+              reply.raw.write("data: [DONE]\n\n");
+              reply.raw.end();
+            } catch {
+              // closed
+            }
+          }
+          return reply;
+        }
+        return sendOpenAiError(reply, mapped.status, mapped.message, mapped.type, mapped.code);
+      }
+
+      const result = await terminal;
+      const afterSnap = await runtime.getSession(conversationId).catch(() => null);
+      const usage = deltaUsage(beforeUsage, afterSnap?.usage ?? null);
+
+      if (useStream) {
+        if (!clientClosed && !reply.raw.writableEnded) {
+          if (result.stopReason === "completed") {
+            streamChunk([{ index: 0, delta: {}, finish_reason: "stop" }]);
+            if (body.stream_options?.include_usage) streamChunk([], { usage });
+          } else {
+            const message = result.error ?? (result.stopReason === "aborted" ? "agent run aborted" : "agent run failed");
+            const code = result.stopReason === "aborted" ? "agent_aborted" : "agent_error";
+            try {
+              reply.raw.write(`data: ${JSON.stringify(openAiErrorBody(message, "server_error", code))}\n\n`);
+            } catch {
+              // closed
+            }
+          }
+          try {
+            reply.raw.write("data: [DONE]\n\n");
+            reply.raw.end();
+          } catch {
+            // closed
+          }
+        }
+        return reply;
+      }
+
+      if (clientClosed) return reply;
+      if (result.stopReason !== "completed") {
+        const message = result.error ?? (result.stopReason === "aborted" ? "agent run aborted" : "agent run failed");
+        const code = result.stopReason === "aborted" ? "agent_aborted" : "agent_error";
+        return sendOpenAiError(reply, 502, message, "server_error", code);
+      }
+      const content =
+        parts.length > 0 ? parts.join("\n\n") : [...emittedByMsg.values()].filter(Boolean).join("\n\n");
+      if (scenarioId) reply.header("x-scenario-id", scenarioId);
+      return reply
+        .header("x-conversation-id", conversationId)
+        .send({
+          id: completionId,
+          object: "chat.completion",
+          created,
+          model: model.responseModel,
+          choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
+          usage,
+          conversation_id: conversationId,
+          scenario_id: scenarioId,
+        });
+    } catch (err) {
+      if (streamStarted) {
+        if (!clientClosed && !reply.raw.writableEnded) {
+          try {
+            reply.raw.write(
+              `data: ${JSON.stringify(openAiErrorBody("服务端错误", "server_error", "internal_error"))}\n\ndata: [DONE]\n\n`,
+            );
+            reply.raw.end();
+          } catch {
+            // closed
+          }
+        }
+        return reply;
+      }
+      const mapped = mapRuntimeError(err);
+      return sendOpenAiError(reply, mapped.status, mapped.message, mapped.type, mapped.code);
+    } finally {
+      if (heartbeat) clearInterval(heartbeat);
+      subscription?.unsubscribe();
+    }
+  });
+}
