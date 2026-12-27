@@ -1,9 +1,9 @@
-# Reprise Lab · 设计文档（v0.16）
+# Reprise Lab · 设计文档（v0.17）
 
-- 状态：**M0、M1、M2、M3、M4、M5 已完成**（设计里程碑全部达成；R-12 的轨迹挖掘等 M5+ 演进项继续迭代），并新增 OpenAI 兼容 API 层（`/v1`，[ADR-007](adr-007-openai-compatible-api.md)）、轻量异步 Runs API（`/v1/runs`，[ADR-008](adr-008-async-runs-api.md)）、MCP 请求头透传 / 热加载（[ADR-009](adr-009-mcp-request-headers.md)）、场景配置（[ADR-010](adr-010-scenarios.md)）、模型配置管理（[ADR-011](adr-011-model-configuration.md)）、API Server 访问密钥管理（[ADR-012](adr-012-api-server-key.md)）与场景 RSI / MCP 离线回放（[ADR-013](adr-013-scenario-rsi.md)）；核心设计已定稿
+- 状态：**M0、M1、M2、M3、M4、M5 已完成**（设计里程碑全部达成；R-12 的轨迹挖掘等 M5+ 演进项继续迭代），并新增 OpenAI 兼容 API 层（`/v1`，[ADR-007](adr-007-openai-compatible-api.md)）、轻量异步 Runs API（`/v1/runs`，[ADR-008](adr-008-async-runs-api.md)）、MCP 请求头透传 / 热加载（[ADR-009](adr-009-mcp-request-headers.md)）、场景配置（[ADR-010](adr-010-scenarios.md)）、模型配置管理（[ADR-011](adr-011-model-configuration.md)）、API Server 访问密钥管理（[ADR-012](adr-012-api-server-key.md)）、场景 RSI / MCP 离线回放（[ADR-013](adr-013-scenario-rsi.md)）与设置中心 / 模型检测（[ADR-014](adr-014-settings-and-model-probe.md)）；核心设计已定稿
 - 日期：2026-12-27
 - 前置决策：内核采用 `@earendil-works/pi-coding-agent@1.12.0`（TypeScript / Node），Web 优先，不内置 TUI / CLI
-- 版本记录：v0.1 初稿 → v0.2 定稿（第 13 节默认决策）→ v0.3 同步 M0 接缝验证结论（[ADR-001](adr-001-seams.md)）→ v0.4 同步 M1 实现与验收（[ADR-002](adr-002-m1-implementation-notes.md)）→ v0.5 同步 M2 实现与验收（[ADR-003](adr-003-m2-implementation-notes.md)）→ v0.6 同步 M3 实现与验收（[ADR-004](adr-004-m3-implementation-notes.md)）→ v0.7 同步 M4 实现与验收（[ADR-005](adr-005-m4-implementation-notes.md)）→ v0.8 同步 M5 实现与验收（[ADR-006](adr-006-m5-implementation-notes.md)）→ v0.9 新增 OpenAI 兼容 API 层（`/v1`，[ADR-007](adr-007-openai-compatible-api.md)）→ v0.10 新增轻量异步 Runs API（`/v1/runs`，[ADR-008](adr-008-async-runs-api.md)）→ v0.11 新增 MCP 请求头透传、`${VAR}` 内联插值与配置热加载（[ADR-009](adr-009-mcp-request-headers.md)）→ v0.12 新增场景配置（Scenario，[ADR-010](adr-010-scenarios.md)）→ v0.13 新增模型配置管理（models.json CRUD、动态刷新与 `/settings/models` 页，[ADR-011](adr-011-model-configuration.md)）→ v0.14 新增 API Server 访问密钥管理（`config.json` 的 `apiServerKey`、热生效鉴权与 `/settings/api-server` 页，[ADR-012](adr-012-api-server-key.md)）→ v0.15 新增场景 RSI 与 MCP 离线回放（场景绑定评测集、从场景会话导入、离线回放桩工具与场景目录晋升，[ADR-013](adr-013-scenario-rsi.md)）→ v0.16 项目更名为 Reprise Lab，根包 `reprise-lab`、内部包改为 `@reprise-lab/*`（`~/.pi-web` 数据目录、`AGENT_*` 环境变量与 `pi-agent-web.scenario` 会话标记保持不变以兼容旧数据）
+- 版本记录：v0.1 初稿 → v0.2 定稿（第 13 节默认决策）→ v0.3 同步 M0 接缝验证结论（[ADR-001](adr-001-seams.md)）→ v0.4 同步 M1 实现与验收（[ADR-002](adr-002-m1-implementation-notes.md)）→ v0.5 同步 M2 实现与验收（[ADR-003](adr-003-m2-implementation-notes.md)）→ v0.6 同步 M3 实现与验收（[ADR-004](adr-004-m3-implementation-notes.md)）→ v0.7 同步 M4 实现与验收（[ADR-005](adr-005-m4-implementation-notes.md)）→ v0.8 同步 M5 实现与验收（[ADR-006](adr-006-m5-implementation-notes.md)）→ v0.9 新增 OpenAI 兼容 API 层（`/v1`，[ADR-007](adr-007-openai-compatible-api.md)）→ v0.10 新增轻量异步 Runs API（`/v1/runs`，[ADR-008](adr-008-async-runs-api.md)）→ v0.11 新增 MCP 请求头透传、`${VAR}` 内联插值与配置热加载（[ADR-009](adr-009-mcp-request-headers.md)）→ v0.12 新增场景配置（Scenario，[ADR-010](adr-010-scenarios.md)）→ v0.13 新增模型配置管理（models.json CRUD、动态刷新与 `/settings/models` 页，[ADR-011](adr-011-model-configuration.md)）→ v0.14 新增 API Server 访问密钥管理（`config.json` 的 `apiServerKey`、热生效鉴权与 `/settings/api-server` 页，[ADR-012](adr-012-api-server-key.md)）→ v0.15 新增场景 RSI 与 MCP 离线回放（场景绑定评测集、从场景会话导入、离线回放桩工具与场景目录晋升，[ADR-013](adr-013-scenario-rsi.md)）→ v0.16 项目更名为 Reprise Lab，根包 `reprise-lab`、内部包改为 `@reprise-lab/*`（`~/.pi-web` 数据目录、`AGENT_*` 环境变量与 `pi-agent-web.scenario` 会话标记保持不变以兼容旧数据）→ v0.17 新增 magpie 风格设置中心与外观偏好、模型检测 / 获取模型 / 上下文默认值（[ADR-014](adr-014-settings-and-model-probe.md)）
 
 ---
 
@@ -191,6 +191,9 @@ export interface AgentService {
   deleteModel(provider: string, id: string): Promise<void>; // 内置模型回退内置目录；被场景引用则拒绝
   upsertModelProvider(providerId: string, input: ModelProviderInput): Promise<ModelProviderInfo>; // apiKey 省略保持 / null 清除
   deleteModelProvider(providerId: string): Promise<void>; // 内置 Provider 回退默认；被场景引用则拒绝
+  // 模型检测 / 获取模型 / 上下文默认值（ADR-014；只读，不写入 models.json）
+  probeModelProvider(input: ModelProbeInput): Promise<ModelProbeResult>;
+  resolveModelDefaults(input: ModelDefaultsInput): Promise<ModelDefaults>;
   // 场景配置（ADR-010）
   listScenarios(): Promise<Scenario[]>;
   getScenario(id: string): Promise<Scenario>;
@@ -398,6 +401,8 @@ idle ──prompt──▶ running ──permission.requested──▶ awaiting_
 | GET / PUT / DELETE | `/api/models/:provider/:modelId` | 读取单个模型 / 部分更新（内置模型首改生成覆盖条目）/ 删除配置条目（被场景引用则拒绝）（ADR-011） |
 | GET | `/api/model-providers` | Provider 列表 |
 | PUT / DELETE | `/api/model-providers/:providerId` | 新建/更新 Provider 配置（`apiKey`、`headers` 脱敏语义见 §6.8）/ 删除配置块（ADR-011） |
+| POST | `/api/models/probe` | 检测 Provider 连通性并获取上游模型列表 `ModelProbeInput` → `ModelProbeResult`（OpenAI 兼容 / Anthropic / Google 的 `GET /models`；支持已保存 Provider 与表单覆盖值、掩码请求头；失败返回 `ok:false` 与状态/消息且不泄漏密钥；ADR-014，见 §6.11） |
+| POST | `/api/models/defaults` | 解析模型上下文默认值 `{ provider, id }` → `ModelDefaults`（SDK/已配置目录 → `catalog`，否则 `128000/16384` → `default`；不触网；ADR-014） |
 | GET / PUT | `/api/api-server` | 读取 API Server 访问密钥设置（脱敏预览、来源、`envOverride`）/ 设置、生成或关闭密钥（`action: set \| generate \| disable`；返回完整新密钥一次；`AGENT_TOKEN` 已设置时 400）（ADR-012，见 §6.9） |
 | GET | `/api/memory?q=&tag=` | 当前工作区记忆列表（`q` 按标题/内容/标签子串过滤，`tag` 精确过滤，按更新时间倒序）（M4） |
 | POST | `/api/memory` | 新建手动记忆 `{ title?, content, tags? }` → `MemoryRecord`（`source: "user"`）（M4） |
@@ -556,6 +561,7 @@ type ServerFrame =
 - **更新语义**：`PUT /api/models/:provider/:modelId` 为部分更新；对仅存在于内置目录的模型，首次更新以当前有效值（name/api/baseUrl/reasoning/input/contextWindow/maxTokens/cost）生成完整覆盖条目再应用补丁；删除覆盖条目后回退内置目录（无凭据的内置模型随之从目录隐藏）。删除/删 Provider 时若会让被场景 `model` 引用的模型消失则拒绝并列出场景 id。
 - **默认模型回退**：模型删除或凭据清除导致当前默认模型不再可用时，回退到 `kernel.defaultModel` 并写回 `config.json`。
 - **密钥脱敏**：`apiKey` 永不回传明文，仅 `apiKeySet` + `apiKeySource`（`literal | env | command`）+ `apiKeyRef`（`$ENV`/`${ENV}`/`!command` 引用原文，字面量为 `null`）；`headers` 中匹配 `authorization|api[-_]?key|token|secret|cookie|password|credential` 的敏感头字面量值显示为 `••••`（env/command 引用保留）。更新时回传 `••••` 视为保留已有密文；`apiKey` 省略保持、`null`/空串清除。
+- **检测 / 获取模型 / 上下文默认值（ADR-014）**：`POST /api/models/probe` 与 `POST /api/models/defaults` 为只读探测，不修改 `models.json`；依次合并表单覆盖、models.json raw、SDK auth/默认端点，解析 `$ENV`/`!command` 密钥与请求头（`••••` 保留密文），调用上游 `GET /models` 并把上下文/最大输出/推理/图片/费用与模型目录合并（来源 `provider | catalog | default`）。
 - **Web**：`/settings/models` → `ModelsPage`：模型列表（搜索、Provider 过滤、可用/配置/内置/默认徽标、费用与请求头摘要；设为默认/编辑/删除）+ 新建/编辑表单（可选已有 Provider 或新建 Provider 并填 baseUrl/api/apiKey）；Provider 区（活跃卡片含凭据状态与来源、API Key 来源、请求头；折叠的「其他内置 Provider」；新增/编辑/删除配置，API Key 留空保持或勾选清除）。
 - **限制**：不管理 image/classifier 模型与 `auth.json`/OAuth 登录流程；SDK 不在加载时校验未知 `api` 字符串；运行中的在线会话不热切换模型；`models.json` 含注释时 API 修改会报解析错误。
 
@@ -575,6 +581,13 @@ type ServerFrame =
 - **场景内晋升**：绑定场景的任务集提案批准后：技能写入 `$AGENT_HOME/scenarios/<id>/skills/<name>/SKILL.md`，有限白名单自动追加该技能并重建空闲场景会话；提示词写入 `$AGENT_HOME/scenarios/<id>/prompts/<name>.md`（下一轮 agent loop 生效）。不写工作区 `.pi/skills/`、不写 `$AGENT_HOME/agent/prompts/`、不做 git 提交；全局任务集晋升保持 M5 行为。
 - **Web**：`/evals` 增加场景筛选（全部 / 具体场景 / 全局）、从场景对话记录导入表单（场景 → 会话 → 任务集 ID/名称 → 额外关键词 / 全部轮次）、任务集/运行/提案场景徽标、任务「离线回放 MCP：…（N 次调用）」摘要、提案场景晋升目标提示。
 - **限制**：不采集非 MCP 工具与任务 `files`；多轮任务不携带前序上下文；回放匹配为参数精确/顺序轮转的启发式；尚未自动挖掘轨迹生成提案；场景任务集不能晋升到全局目录（反之亦然）；场景删除后需手动改绑任务集。
+
+### 6.11 模型检测 / 获取模型 / 上下文默认值（ADR-014）
+
+- **接口**：`POST /api/models/probe`（`ModelProbeInput → ModelProbeResult`）与 `POST /api/models/defaults`（`{ provider, id } → ModelDefaults`），均为只读操作，不写 `models.json`。
+- **协议支持**：`probeEndpointFor` 支持 OpenAI 兼容（`GET {baseUrl}/models` + Bearer）、`anthropic-messages`（`/v1/models` + `x-api-key` + `anthropic-version: 2023-06-01`）与 `google-generative-ai`（`/models` + `x-goog-api-key`）；Vertex / Bedrock / Azure / OpenAI Codex 返回 `ok:false`「暂不支持」。默认 10s 超时；非 2xx 返回 `HTTP <status>：<detail>`，网络错误返回 `连接失败` / `请求超时`，不包含密钥。
+- **配置解析**：`baseUrl`/`api` 优先级 表单覆盖 → models.json raw → SDK auth `baseUrl` → SDK Provider 默认端点（`kernel.getProviderEndpointDefaults`）；`apiKey` 为 表单覆盖 → models.json raw → SDK auth（`kernel.resolveProviderAuth`）；`headers` 合并 SDK auth、models.json raw 与表单值（`••••` 保留 raw 密文）；`$ENV`/`${ENV}` 与 `!command` 引用由 `resolveConfigValue` 解析（与 SDK 一致），解析失败直接返回 `ok:false` 与原因。
+- **元数据解析与默认值**：`parseModelsResponse` 归一化 `data[]` / Google `models[]`（id、名称、上下文窗口、最大输出、推理、图片输入、OpenRouter 风格定价/每百万 tokens 费用）；随后 `probeModelProvider` 用 `kernel.getModelRecords` 补全缺失字段并给出 `contextSource`：上游元数据 `provider` → 模型目录 `catalog` → 默认 `128000 / 16384` `default`。`resolveModelDefaults` 仅查本地目录（不触网），查不到返回 `default`。
 
 ---
 
@@ -602,8 +615,8 @@ type ServerFrame =
 | `/` | 重定向到最近会话或新会话 | M1 |
 | `/sessions/:id` | 聊天工作台（核心页面） | M1 |
 | `/replay/:id` | 回放视图（只读时间线、逐条「从此分叉」、导出 Markdown/JSONL） | M3 ✅ |
-| `/settings`（及 `/settings/permissions` 别名） | 设置页：默认模型、allow/deny 权限策略、运行信息（`/settings/permissions` 保留为别名） | M2 |
-| `/settings/models` | 模型配置：模型列表（可用/缺少凭据、内置/覆盖内置/默认徽标）、新增/编辑/删除模型、设为默认；Provider 列表与配置（baseUrl/api/apiKey/headers，密钥脱敏） | ADR-011 ✅ |
+| `/settings`（及 `/settings/permissions` 别名） | 设置中心·常规：外观（主题 跟随系统/浅色/深色、强调色、文字大小）、默认模型、allow/deny 权限策略、运行信息（`/settings/permissions` 保留为别名） | M2 / ADR-014 ✅ |
+| `/settings/models` | 模型配置：模型列表（可用/缺少凭据、内置/覆盖内置/默认徽标）、新增/编辑/删除模型、设为默认；Provider 列表与配置（baseUrl/api/apiKey/headers，密钥脱敏）；Provider 卡片「检测」「获取模型」、Provider 表单「检测」、模型表单「获取模型列表」与「自动获取上下文」 | ADR-011 ✅ / ADR-014 ✅ |
 | `/settings/skills` | Skills 列表、查看内容、启停、斜杠命令触发 | M3 ✅ |
 | `/settings/mcp` | MCP server 状态、工具清单（含权限）、启停、重连、重载配置（热加载 `mcp.json`） | M3 ✅ / ADR-009 |
 | `/settings/scenarios` | 场景列表、新建/编辑/删除（默认模型、MCP 子集、技能白名单、权限覆盖、规则） | ADR-010 |
@@ -674,6 +687,11 @@ state = {
 - 页面隐藏（`visibilitychange`）不主动断开；服务端超时清理由心跳决定。
 - 开发态：Vite `server.proxy` 把 `/api` 与 `/ws`（`ws: true`）代理到 `http://127.0.0.1:3000`。
 
+### 7.6 设置中心与外观偏好（ADR-014）
+
+- 所有设置页（常规、模型配置、场景、Skills、MCP、API Server）共用 `SettingsLayout`：顶栏面包屑 `设置 / <当前页>` + 「查找设置」下拉搜索 + 页面操作 + 返回；左侧分组导航（通用 / 模型 / 能力 / 数据）；右侧卡片列。`SettingsCard` / `SettingsRow` / `Segmented` 提供 magpie 风格的行式设置项与分段控件。
+- 外观偏好（`uiPrefs.ts`，仅 `localStorage` 键 `reprise-lab.uiPrefs`）：`theme`（`system | light | dark` → `html[data-theme]`）、`accent`（7 个预设，写内联 `--accent` / `--accent-soft` / `--user-bubble`）、`fontSize`（100/110/115/120/125/150% → `html` 字号百分比，body 改用 rem）。`main.tsx` 启动前应用，`App.tsx` 监听系统配色变化。
+
 ---
 
 ## 8. 存储与目录
@@ -718,6 +736,7 @@ $AGENT_WORKSPACE（默认进程 cwd）             # 项目级，随 git 管理
 - 区分两种 id：`sessionId`（与 pi 会话文件头 `id` 对应）与 `entryId`（pi 条目 id，8 位十六进制或 UUID）。sidecar 关联规则（ADR-001 A5）：工具相关用 `toolCallId`；消息条目用 `turn_end` 钩子的 `messageEntryId` / `toolResultEntryIds`；自研扩展写自有条目用 `ctx.sessionManager.appendCustomEntry()`（同步返回 id；`pi.appendEntry()` 写入但不返回 id）。
 - 大内容（超过 32KB 的工具输出、原始 provider payload）写 `artifacts/`，按 sha256 引用。
 - `agent/models.json` 由模型配置 API/页面（ADR-011）读写并热刷新；明文 `apiKey`/敏感请求头仅存服务端文件，API 响应只返回来源分类或 `••••` 占位。
+- 浏览器本地偏好：`localStorage` 的 `reprise-lab.uiPrefs`（主题 / 强调色 / 字号，ADR-014）与既有 `pi-agent-web.token`、`pi-agent-web.scenario` 仅存在浏览器，不写入服务端。
 - 场景目录（ADR-010/ADR-013）：`scenarios/<id>/` 下 `scenario.json`、`skills/`、`prompts/`；场景内提案晋升只写该目录（无 git 提交），删除场景会连同目录一起移除。
 - `config.json` 的 `apiServerKey` 由 API Server 设置页/接口（ADR-012）管理，用于 `/api`、`/ws`、`/v1` 的 Bearer 鉴权；`GET /api/api-server` 只返回脱敏预览，完整密钥仅在设置/生成的 PUT 响应中出现一次；`AGENT_TOKEN` 环境变量优先。
 - `sessions/` 下的 `*.jsonl` 就是回放与分叉的数据源；归档 = 移动到 `sessions/archive/`（对应 sidecar 移到 `sidecar/archive/`；归档会话不再出现在列表，也不可再通过 API 访问，M2 无恢复 UI）。
@@ -772,6 +791,13 @@ $AGENT_WORKSPACE（默认进程 cwd）             # 项目级，随 git 管理
 2. `POST /api/evals/suites/from-session`（或 `/evals` 导入表单）把会话最后一个用户轮次（或全部轮次）转为任务：`mcpReplay` 保存录制返回值，检查项为录制到的 MCP 工具 `tool_called` + 可选关键词。
 3. `POST /api/evals/runs` 在隔离沙箱中按场景模型、技能白名单/场景技能目录、场景规则与提示词片段运行；桩工具离线回放 `mcpReplay`，不访问真实业务系统。
 4. 提交技能/提示词提案 → `.../evaluate` 在同一场景任务集上对比基线/候选 → `.../approve` 写入 `$AGENT_HOME/scenarios/<id>/skills/` 或 `prompts/`（有限白名单自动追加技能并重建空闲场景会话），新场景会话下一轮即生效。
+
+### 9.8 模型检测 / 获取模型 / 上下文默认值（ADR-014）
+
+1. 在 `/settings/models` 的 Provider 卡片或 Provider 表单点「检测」/「获取模型」→ `POST /api/models/probe`：服务端解析有效端点、密钥与请求头（可复用已保存配置或表单覆盖值），请求上游 `GET /models`，返回连通结果、耗时、模型数量与归一化模型列表（含上下文/最大输出/推理/图片/费用与来源 `provider | catalog | default`）。
+2. 「获取模型」面板列出上游模型；点「添加」自动预填模型表单（上下文、最大输出、费用等）。
+3. 模型表单「获取模型列表」选择上游模型自动填充元数据；「自动获取上下文」优先使用已获取元数据，否则调用 `POST /api/models/defaults`（本地目录 → 默认 `128000/16384`）。
+4. 保存仍走 `POST /api/models` / `PUT /api/model-providers/:providerId`，经 SDK 校验后写入并热刷新；探测与默认值接口不修改 `models.json`。
 
 ---
 

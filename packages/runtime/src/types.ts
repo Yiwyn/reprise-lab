@@ -16,8 +16,12 @@ import type {
   MemoryQuery,
   MemoryRecord,
   ModelCatalog,
+  ModelDefaults,
+  ModelDefaultsInput,
   ModelDetail,
   ModelInput,
+  ModelProbeInput,
+  ModelProbeResult,
   ModelProviderInfo,
   ModelProviderInput,
   ModelUpdateInput,
@@ -87,6 +91,9 @@ export interface AgentService {
   deleteModel(provider: string, id: string): Promise<void>;
   upsertModelProvider(providerId: string, input: ModelProviderInput): Promise<ModelProviderInfo>;
   deleteModelProvider(providerId: string): Promise<void>;
+  // 模型检测 / 获取模型 / 上下文默认值（ADR-014；只读，不写入 models.json）
+  probeModelProvider(input: ModelProbeInput): Promise<ModelProbeResult>;
+  resolveModelDefaults(input: ModelDefaultsInput): Promise<ModelDefaults>;
   // 场景配置（ADR-010）
   listScenarios(): Promise<Scenario[]>;
   getScenario(id: string): Promise<Scenario>;

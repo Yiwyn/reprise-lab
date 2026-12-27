@@ -17,6 +17,8 @@ Web 优先的自研 Agent 控制台，内核采用 `@earendil-works/pi-coding-ag
 
 并新增 **场景 RSI 与 MCP 离线回放**：评测任务集可绑定场景（`scenarioId`），基线/候选/提案都在该场景的默认模型、技能白名单与场景技能目录、规则与场景提示词下评测；`POST /api/evals/suites/from-session`（或 `/evals` 页「从场景对话记录导入评测」）把绑定场景的对话会话转为评测任务，会话中录制的 `mcp__*` 工具调用及业务系统返回值写入任务 `mcpReplay`，评测时由桩工具离线回放（不连接真实 MCP）；场景任务集的提案晋升写入 `$AGENT_HOME/scenarios/<id>/skills/` 或 `prompts/`（有限白名单自动追加技能），不触碰全局目录。详见 [docs/adr-013-scenario-rsi.md](docs/adr-013-scenario-rsi.md)。
 
+并新增 **magpie 风格设置中心与模型检测能力**：所有设置页共用左侧分组导航（通用 / 模型 / 能力 / 数据）+ 面包屑 + 「查找设置」搜索 + 卡片行式布局；`/settings` 新增外观偏好（主题跟随系统/浅色/深色、7 种强调色、100%–150% 字号，保存在浏览器 `localStorage`）。模型配置新增「检测」（验证 Provider 连通性与鉴权）、「获取模型」（从上游 `GET /models` 拉取模型列表并可一键添加）、「自动获取上下文」（按 Provider 元数据 → 模型目录 → 默认 `128000/16384` 自动填充上下文窗口、最大输出、推理、图片输入与费用），并支持先对未保存的 Provider 表单做检测。详见 [docs/adr-014-settings-and-model-probe.md](docs/adr-014-settings-and-model-probe.md)。
+
 ## 快速开始
 
 ```bash
@@ -181,8 +183,8 @@ curl -s http://127.0.0.1:3000/api/evals/runs -H "Content-Type: application/json"
 | --- | --- |
 | `pnpm dev` | 构建 protocol/runtime/server 后并行启动服务端（:3000，`tsx watch`）与 Vite（:5173，代理 `/api`、`/ws`） |
 | `pnpm build && pnpm start` | 全量构建后单进程启动；同一进程托管 `packages/web/dist` |
-| `pnpm test` | 单元测试（protocol 16 / runtime 80 / web 9，共 105） |
-| `pnpm e2e` | 端到端冒烟（248 项，自带离线 mock LLM、mock MCP stdio 与 HTTP 服务器） |
+| `pnpm test` | 单元测试（protocol 17 / runtime 86 / web 9，共 112） |
+| `pnpm e2e` | 端到端冒烟（251 项，自带离线 mock LLM、mock MCP stdio 与 HTTP 服务器） |
 | `node e2e/demo.mjs` | 浏览器演示用服务（mock LLM + 临时 `AGENT_HOME`/`AGENT_WORKSPACE`，默认 :3000） |
 | `pnpm spike` | M0 接缝验证回归（升级 SDK 后重跑） |
 
@@ -196,7 +198,7 @@ packages/
                                  memory/（MemoryStore：Markdown + node:sqlite 索引，会话反思规则）、
                                  evals/（EvalStore + 评分器 + EvalCenter：任务集、隔离运行、提案门禁与晋升；场景绑定评测、离线 MCP 回放 McpReplaySession 与 from-session 导入）、
                                  mcp/（请求头透传/环境变量插值/头指纹等工具函数与请求上下文）、
-                                 models/（ModelConfigStore：models.json 读写/校验/回滚 + API Key/请求头脱敏与占位合并）、
+                                 models/（ModelConfigStore：models.json 读写/校验/回滚 + API Key/请求头脱敏与占位合并；probe.ts：Provider 检测/获取模型/元数据解析）、
                                  scenarios/（ScenarioStore：场景定义、场景专属技能目录与场景提示词目录）
   server/     @reprise-lab/server   — Fastify：REST + WS(/ws) + OpenAI 兼容 /v1（src/openai.ts）+ 异步 runs（src/openai-runs.ts）+ 静态托管 + 访问密钥鉴权（AGENT_TOKEN / config.json apiServerKey）
   web/        @reprise-lab/web      — Vite + React 19 + Zustand + Tailwind v4 + react-markdown/Shiki
@@ -209,7 +211,7 @@ docs/         设计文档与 ADR
 
 | 文档 | 内容 |
 | --- | --- |
-| [docs/design.md](docs/design.md) | 设计文档 v0.15：需求清单、关键决策、总体架构、协议与接口（含 §6.6 OpenAI 兼容 `/v1`、异步 `/v1/runs` 与 MCP 请求头透传；§6.7 场景配置；§6.8 模型配置管理；§6.9 API Server 访问密钥管理；§6.10 场景 RSI 与离线 MCP 回放）、前后端设计、存储、里程碑、已确认决策 |
+| [docs/design.md](docs/design.md) | 设计文档 v0.17：需求清单、关键决策、总体架构、协议与接口（含 §6.6 OpenAI 兼容 `/v1`、异步 `/v1/runs` 与 MCP 请求头透传；§6.7 场景配置；§6.8 模型配置管理；§6.9 API Server 访问密钥管理；§6.10 场景 RSI 与离线 MCP 回放；§6.11 模型检测/获取模型/上下文默认值；§7.6 设置中心与外观偏好）、前后端设计、存储、里程碑、已确认决策 |
 | [docs/adr-001-seams.md](docs/adr-001-seams.md) | ADR-001：M0 接缝验证结论（SDK 1.12.0 实测，48/48） |
 | [docs/adr-002-m1-implementation-notes.md](docs/adr-002-m1-implementation-notes.md) | ADR-002：M1 实现说明、与设计的差异、验收记录（单元 29 + e2e 41 + 浏览器实测） |
 | [docs/adr-003-m2-implementation-notes.md](docs/adr-003-m2-implementation-notes.md) | ADR-003：M2 实现说明、口径澄清（`allow_session`、上下文占用字段、设置路由）、验收记录（单元 37 + e2e 81 + 浏览器实测） |
@@ -223,6 +225,7 @@ docs/         设计文档与 ADR
 | [docs/adr-011-model-configuration.md](docs/adr-011-model-configuration.md) | ADR-011：模型配置管理（models.json 存储与校验/回滚、内核 `refreshModels` 热刷新与内置识别、目录/Provider 接口、密钥与请求头脱敏及占位合并、默认模型回退与场景引用保护、`/settings/models` 管理页）、限制与验收记录（单元 93 + e2e 229 + 实机与浏览器验证） |
 | [docs/adr-012-api-server-key.md](docs/adr-012-api-server-key.md) | ADR-012：API Server 访问密钥管理（`config.json` 的 `apiServerKey` 与 `AGENT_TOKEN` 优先级、`GET/PUT /api/api-server` 设置/生成/关闭、热生效常量时间鉴权与脱敏预览、`/settings/api-server` 管理页与浏览器令牌/WS 同步）、限制与验收记录（单元 95 + e2e 237 + 实机与浏览器验证） |
 | [docs/adr-013-scenario-rsi.md](docs/adr-013-scenario-rsi.md) | ADR-013：场景 RSI 与 MCP 离线回放（任务集绑定场景与场景上下文评测、`mcpReplay` 离线回放桩工具、`POST /api/evals/suites/from-session` 从场景会话导入、场景提示词目录与场景目录晋升、`/evals` 场景筛选/导入/徽标）、限制与验收记录（单元 105 + e2e 248 + 实机与浏览器验证） |
+| [docs/adr-014-settings-and-model-probe.md](docs/adr-014-settings-and-model-probe.md) | ADR-014：设置中心（magpie 风格）与模型检测 / 获取模型 / 上下文默认值（共享 `SettingsLayout` 分组导航与卡片行式布局、主题/强调色/字号外观偏好、`POST /api/models/probe` 与 `/api/models/defaults`、OpenAI/Anthropic/Google 模型列表探测与元数据归一化、`/settings/models` 检测/获取模型/自动填充）、限制与验收记录（单元 112 + e2e 251 + 实机与浏览器验证） |
 
 ## 当前状态
 
@@ -239,4 +242,5 @@ docs/         设计文档与 ADR
 - ✅ 模型配置管理（`/api/models` 目录与模型 CRUD、`/api/model-providers` Provider 配置、`models.json` 经 SDK 校验与原子写入、`ModelRuntime` 热刷新、API Key/敏感请求头脱敏、默认模型回退、场景引用保护、`/settings/models` 管理页）
 - ✅ API Server 访问密钥管理（`config.json` 的 `apiServerKey`、`AGENT_TOKEN` 优先、`GET/PUT /api/api-server` 设置/生成/关闭密钥、脱敏预览、`/api`/`/ws`/`/v1` 热生效常量时间鉴权、`/settings/api-server` 管理页与浏览器令牌/WS 同步）
 - ✅ 场景 RSI 与 MCP 离线回放（任务集绑定场景并在场景模型/技能白名单与场景技能目录/规则与场景提示词下评测；`POST /api/evals/suites/from-session` 从场景会话导入任务与 `mcpReplay` 夹具；隔离沙箱桩工具离线回放录制的 MCP 返回值；场景任务集提案晋升到 `scenarios/<id>/skills/` 或 `prompts/`；`/evals` 场景筛选、导入表单与场景徽标）
+- ✅ 设置中心与模型检测（magpie 风格设置布局：面包屑 + 查找设置 + 左侧分组导航 + 卡片行式设置项；主题/强调色/字号外观偏好；模型 Provider 检测、获取模型列表、自动获取模型上下文默认值（Provider 元数据 → 模型目录 → 默认 128000/16384），支持未保存 Provider 表单检测）
 - ⏭ M5+：轨迹挖掘自动生成提案、LLM 评审等演进项（R-12 后续）

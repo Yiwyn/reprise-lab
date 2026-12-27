@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type {
+  DiscoveredModel,
   ModelCatalog,
   ModelDetail,
   ModelInput,
+  ModelProbeResult,
   ModelProviderInfo,
   ModelProviderInput,
   ModelUpdateInput,
 } from "@reprise-lab/protocol";
 import { api } from "../api";
-import { SettingsNav } from "../components/SettingsNav";
+import { SettingsLayout } from "../components/SettingsLayout";
+import { SettingsCard } from "../components/SettingsUi";
 import { zh } from "../i18n/zh";
 
 const inputClass =
@@ -111,11 +114,132 @@ function authLabel(p: ModelProviderInfo): string {
   return p.authSource ? `${base}（${p.authSource}）` : base;
 }
 
+function contextSourceLabel(source: "provider" | "catalog" | "default"): string {
+  if (source === "provider") return zh.modelsContextSourceProvider;
+  if (source === "catalog") return zh.modelsContextSourceCatalog;
+  return zh.modelsContextSourceDefault;
+}
+
+function formatContextHint(contextWindow: number | string, maxTokens: number | string, source: "provider" | "catalog" | "default"): string {
+  return `${zh.modelsContextShort} ${contextWindow} · ${zh.modelsMaxTokensShort} ${maxTokens} · ${zh.modelsDefaultFromCatalog}：${contextSourceLabel(source)}`;
+}
+
+interface ProbeUiState {
+  target: string;
+  kind: "test" | "models";
+  loading: boolean;
+  result?: ModelProbeResult;
+  error?: string;
+}
+
+interface FormDiscoveredState {
+  provider: string;
+  loading: boolean;
+  result?: ModelProbeResult;
+  error?: string;
+}
+
 function badgeClass(tone: "ok" | "warn" | "muted" | "accent"): string {
   if (tone === "ok") return "rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] text-[var(--accent)]";
   if (tone === "warn") return "rounded-md bg-[var(--danger-soft)] px-1.5 py-0.5 text-[10px] text-[var(--danger)]";
   if (tone === "accent") return "rounded-md bg-[var(--accent)] px-1.5 py-0.5 text-[10px] text-white";
   return "rounded-md bg-[var(--panel-2)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]";
+}
+
+function DiscoveredModelsPanel({
+  providerId,
+  loading,
+  error,
+  result,
+  onAdd,
+  onClose,
+}: {
+  providerId: string;
+  loading?: boolean;
+  error?: string;
+  result?: ModelProbeResult;
+  onAdd: (model: DiscoveredModel) => void;
+  onClose: () => void;
+}) {
+  const [q, setQ] = useState("");
+  const models = (result?.models ?? []).filter((m) => {
+    const query = q.trim().toLowerCase();
+    if (!query) return true;
+    return `${m.id} ${m.name ?? ""}`.toLowerCase().includes(query);
+  });
+  return (
+    <SettingsCard
+      testId="discovered-models-panel"
+      title={`${zh.modelsDiscoveredTitle} · ${providerId}`}
+      hint={result ? `${result.message} · ${zh.modelsProbeLatency} ${result.latencyMs} ms` : zh.modelsProviderProbeHint}
+    >
+      <div className="flex flex-col gap-2 py-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            data-testid="discovered-models-search"
+            className="w-56 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-xs outline-none focus:border-[var(--accent)]"
+            placeholder={zh.modelsDiscoveredSearchPlaceholder}
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+          />
+          <span className="text-xs text-[var(--muted)]">{models.length}</span>
+          <span className="flex-1" />
+          <button type="button" data-testid="discovered-models-close" onClick={onClose} className="rounded-lg border border-[var(--border)] px-2 py-1 text-xs text-[var(--muted)] hover:bg-[var(--panel-2)]">
+            {zh.modelsDiscoveredClose}
+          </button>
+        </div>
+        {loading ? (
+          <div className="py-3 text-xs text-[var(--muted)]">{zh.modelsProbeFetching}</div>
+        ) : error ? (
+          <div data-testid="discovered-models-error" className="rounded-lg border border-[var(--danger)] bg-[var(--danger-soft)] px-2.5 py-1.5 text-xs text-[var(--danger)]">
+            {zh.modelsProbeFailed}：{error}
+          </div>
+        ) : result && !result.ok ? (
+          <div data-testid="discovered-models-error" className="rounded-lg border border-[var(--danger)] bg-[var(--danger-soft)] px-2.5 py-1.5 text-xs text-[var(--danger)]">
+            {zh.modelsProbeFailed}：{result.message}
+          </div>
+        ) : result && result.models.length === 0 ? (
+          <div className="py-3 text-xs text-[var(--muted)]">{zh.modelsDiscoveredEmpty}</div>
+        ) : (
+          <div className="scrollbar-thin max-h-80 divide-y divide-[var(--border)] overflow-y-auto rounded-xl border border-[var(--border)]">
+            {models.map((m) => (
+              <div key={m.id} data-testid="discovered-model-row" data-model-id={m.id} className="flex flex-wrap items-center gap-2 px-2.5 py-2 text-xs">
+                <div className="min-w-0">
+                  <div className="truncate font-mono text-[var(--text)]">{m.id}</div>
+                  {m.name && m.name !== m.id && <div className="truncate text-[11px] text-[var(--muted)]">{m.name}</div>}
+                </div>
+                <span className="rounded-md bg-[var(--panel-2)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
+                  {zh.modelsContextShort} {m.contextWindow}
+                </span>
+                <span className="rounded-md bg-[var(--panel-2)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
+                  {zh.modelsMaxTokensShort} {m.maxTokens}
+                </span>
+                <span
+                  className={`rounded-md px-1.5 py-0.5 text-[10px] ${
+                    m.contextSource === "provider"
+                      ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "bg-[var(--panel-2)] text-[var(--muted)]"
+                  }`}
+                  title={contextSourceLabel(m.contextSource)}
+                >
+                  {contextSourceLabel(m.contextSource)}
+                </span>
+                <span className="flex-1" />
+                <button
+                  type="button"
+                  data-testid="discovered-model-add"
+                  onClick={() => onAdd(m)}
+                  className="rounded-lg bg-[var(--accent)] px-2 py-1 text-[11px] font-medium text-white"
+                >
+                  {zh.modelsDiscoveredAdd}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </SettingsCard>
+  );
 }
 
 export function ModelsPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
@@ -127,6 +251,11 @@ export function ModelsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
   const [providerFilter, setProviderFilter] = useState("");
   const [modelForm, setModelForm] = useState<ModelFormState | null>(null);
   const [providerForm, setProviderForm] = useState<ProviderFormState | null>(null);
+  const [probeState, setProbeState] = useState<ProbeUiState | null>(null);
+  const [providerFormProbe, setProviderFormProbe] = useState<{ loading: boolean; result?: ModelProbeResult; error?: string } | null>(null);
+  const [formDiscovered, setFormDiscovered] = useState<FormDiscoveredState | null>(null);
+  const [contextSource, setContextSource] = useState<string | null>(null);
+  const [autoFillLoading, setAutoFillLoading] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -177,6 +306,8 @@ export function ModelsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
   const startCreateModel = () => {
     setProviderForm(null);
     setError(null);
+    setContextSource(null);
+    setFormDiscovered(null);
     const preferred = providerFilter || activeProviders[0]?.id || providers[0]?.id || "";
     setModelForm({
       mode: "create",
@@ -206,6 +337,8 @@ export function ModelsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
   const startEditModel = (m: ModelDetail) => {
     setProviderForm(null);
     setError(null);
+    setContextSource(null);
+    setFormDiscovered(null);
     setModelForm({
       mode: "edit",
       provider: m.provider,
@@ -292,11 +425,173 @@ export function ModelsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
         await api.updateModel(modelForm.provider, modelForm.id, input);
       }
       setModelForm(null);
+      setContextSource(null);
+      setFormDiscovered(null);
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const runProviderProbe = async (providerId: string, kind: "test" | "models") => {
+    const target = `provider:${providerId}`;
+    setProbeState({ target, kind, loading: true });
+    try {
+      const result = await api.probeModels({ provider: providerId });
+      setProbeState({ target, kind, loading: false, result });
+    } catch (err) {
+      setProbeState({ target, kind, loading: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
+  const openModelFormWithDiscovered = (providerId: string, model: DiscoveredModel) => {
+    setProviderForm(null);
+    setError(null);
+    setFormDiscovered(null);
+    setModelForm({
+      mode: "create",
+      provider: providerId,
+      newProvider: false,
+      id: model.id,
+      name: model.name ?? "",
+      api: "",
+      baseUrl: "",
+      reasoning: model.reasoning ?? false,
+      imageInput: model.input?.includes("image") ?? false,
+      contextWindow: String(model.contextWindow),
+      maxTokens: String(model.maxTokens),
+      costInput: String(model.cost?.input ?? 0),
+      costOutput: String(model.cost?.output ?? 0),
+      costCacheRead: String(model.cost?.cacheRead ?? 0),
+      costCacheWrite: String(model.cost?.cacheWrite ?? 0),
+      headersText: "",
+      providerName: "",
+      providerBaseUrl: "",
+      providerApi: "",
+      providerApiKey: "",
+      builtinOnly: false,
+    });
+    setContextSource(formatContextHint(model.contextWindow, model.maxTokens, model.contextSource));
+  };
+
+  const fetchModelsForForm = async () => {
+    if (!modelForm || modelForm.mode !== "create" || modelForm.newProvider) return;
+    const providerId = modelForm.provider.trim();
+    if (!providerId) return;
+    setFormDiscovered({ provider: providerId, loading: true });
+    try {
+      const result = await api.probeModels({ provider: providerId });
+      setFormDiscovered({ provider: providerId, loading: false, result });
+    } catch (err) {
+      setFormDiscovered({ provider: providerId, loading: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
+  const pickDiscoveredForForm = (id: string) => {
+    if (!modelForm || !formDiscovered?.result) return;
+    const model = formDiscovered.result.models.find((m) => m.id === id);
+    if (!model) return;
+    updateModelForm({
+      id: model.id,
+      name: model.name ?? "",
+      contextWindow: String(model.contextWindow),
+      maxTokens: String(model.maxTokens),
+      reasoning: model.reasoning ?? modelForm.reasoning,
+      imageInput: model.input ? model.input.includes("image") : modelForm.imageInput,
+      costInput: String(model.cost?.input ?? modelForm.costInput),
+      costOutput: String(model.cost?.output ?? modelForm.costOutput),
+      costCacheRead: String(model.cost?.cacheRead ?? modelForm.costCacheRead),
+      costCacheWrite: String(model.cost?.cacheWrite ?? modelForm.costCacheWrite),
+    });
+    setContextSource(formatContextHint(model.contextWindow, model.maxTokens, model.contextSource));
+  };
+
+  const autoFillContext = async () => {
+    if (!modelForm || autoFillLoading) return;
+    const provider = modelForm.provider.trim();
+    const id = modelForm.id.trim();
+    if (!provider) {
+      setError(zh.modelsProviderRequired);
+      return;
+    }
+    if (!id) {
+      setError(zh.modelsIdRequired);
+      return;
+    }
+    const fromProbe = (list: DiscoveredModel[] | undefined) => list?.find((m) => m.id === id);
+    const discovered =
+      fromProbe(formDiscovered?.result?.models) ?? fromProbe(probeState?.result?.models);
+    if (discovered) {
+      updateModelForm({
+        ...(modelForm.name.trim() ? {} : { name: discovered.name ?? "" }),
+        contextWindow: String(discovered.contextWindow),
+        maxTokens: String(discovered.maxTokens),
+        reasoning: discovered.reasoning ?? modelForm.reasoning,
+        imageInput: discovered.input ? discovered.input.includes("image") : modelForm.imageInput,
+        ...(discovered.cost
+          ? {
+              costInput: String(discovered.cost.input),
+              costOutput: String(discovered.cost.output),
+              costCacheRead: String(discovered.cost.cacheRead),
+              costCacheWrite: String(discovered.cost.cacheWrite),
+            }
+          : {}),
+      });
+      setContextSource(formatContextHint(discovered.contextWindow, discovered.maxTokens, discovered.contextSource));
+      return;
+    }
+    setAutoFillLoading(true);
+    setError(null);
+    try {
+      const defaults = await api.getModelDefaults({ provider, id });
+      updateModelForm({
+        ...(modelForm.name.trim() ? {} : { name: defaults.name ?? "" }),
+        contextWindow: String(defaults.contextWindow),
+        maxTokens: String(defaults.maxTokens),
+        ...(defaults.reasoning !== undefined ? { reasoning: defaults.reasoning } : {}),
+        ...(defaults.input ? { imageInput: defaults.input.includes("image") } : {}),
+        ...(defaults.cost
+          ? {
+              costInput: String(defaults.cost.input),
+              costOutput: String(defaults.cost.output),
+              costCacheRead: String(defaults.cost.cacheRead),
+              costCacheWrite: String(defaults.cost.cacheWrite),
+            }
+          : {}),
+      });
+      setContextSource(formatContextHint(defaults.contextWindow, defaults.maxTokens, defaults.source));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAutoFillLoading(false);
+    }
+  };
+
+  const probeProviderForm = async () => {
+    if (!providerForm || busy) return;
+    let headers: Record<string, string> | undefined;
+    try {
+      const parsed = parseHeaders(providerForm.headersText);
+      if (Object.keys(parsed).length > 0) headers = parsed;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      return;
+    }
+    setProviderFormProbe({ loading: true });
+    try {
+      const id = providerForm.id.trim();
+      const result = await api.probeModels({
+        ...(PROVIDER_ID_PATTERN.test(id) ? { provider: id } : {}),
+        ...(providerForm.baseUrl.trim() ? { baseUrl: providerForm.baseUrl.trim() } : {}),
+        ...(providerForm.api.trim() ? { api: providerForm.api.trim() } : {}),
+        ...(!providerForm.clearApiKey && providerForm.apiKey.trim() ? { apiKey: providerForm.apiKey.trim() } : {}),
+        ...(headers ? { headers } : {}),
+      });
+      setProviderFormProbe({ loading: false, result });
+    } catch (err) {
+      setProviderFormProbe({ loading: false, error: err instanceof Error ? err.message : String(err) });
     }
   };
 
@@ -333,6 +628,7 @@ export function ModelsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
   const startCreateProvider = () => {
     setModelForm(null);
     setError(null);
+    setProviderFormProbe(null);
     setProviderForm({
       mode: "create",
       id: "",
@@ -351,6 +647,7 @@ export function ModelsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
   const startEditProvider = (p: ModelProviderInfo) => {
     setModelForm(null);
     setError(null);
+    setProviderFormProbe(null);
     setProviderForm({
       mode: "edit",
       id: p.id,
@@ -390,6 +687,7 @@ export function ModelsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
       }
       await api.updateModelProvider(id, input);
       setProviderForm(null);
+      setProviderFormProbe(null);
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -437,6 +735,28 @@ export function ModelsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
           {zh.modelsProviderModels}: {p.modelCount}
         </span>
         <span className="flex-1" />
+        <button
+          type="button"
+          data-testid="provider-test"
+          disabled={busy || (probeState?.target === `provider:${p.id}` && probeState.loading)}
+          onClick={() => void runProviderProbe(p.id, "test")}
+          className={shareClass}
+        >
+          {probeState?.target === `provider:${p.id}` && probeState.loading && probeState.kind === "test"
+            ? zh.modelsProbeTesting
+            : zh.modelsProbeTest}
+        </button>
+        <button
+          type="button"
+          data-testid="provider-fetch-models"
+          disabled={busy || (probeState?.target === `provider:${p.id}` && probeState.loading)}
+          onClick={() => void runProviderProbe(p.id, "models")}
+          className={shareClass}
+        >
+          {probeState?.target === `provider:${p.id}` && probeState.loading && probeState.kind === "models"
+            ? zh.modelsProbeFetching
+            : zh.modelsProbeFetch}
+        </button>
         <button type="button" data-testid="provider-edit" disabled={busy} onClick={() => startEditProvider(p)} className={shareClass}>
           {zh.modelsProviderEdit}
         </button>
@@ -452,6 +772,38 @@ export function ModelsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
           </button>
         )}
       </div>
+      {probeState?.target === `provider:${p.id}` && (
+        <div
+          data-testid="provider-probe-result"
+          className={`rounded-lg border px-2.5 py-1.5 text-xs ${
+            probeState.error || (probeState.result && !probeState.result.ok)
+              ? "border-[var(--danger)] bg-[var(--danger-soft)] text-[var(--danger)]"
+              : probeState.result?.ok
+                ? "border-[var(--border)] bg-[var(--panel-2)] text-[var(--text)]"
+                : "border-[var(--border)] bg-[var(--panel-2)] text-[var(--muted)]"
+          }`}
+        >
+          {probeState.loading ? (
+            probeState.kind === "test" ? zh.modelsProbeTesting : zh.modelsProbeFetching
+          ) : probeState.error ? (
+            `${zh.modelsProbeFailed}：${probeState.error}`
+          ) : probeState.result ? (
+            <>
+              <span className="font-medium">{probeState.result.ok ? zh.modelsProbeTest : zh.modelsProbeFailed}：{probeState.result.message}</span>
+              <span className="ml-2 text-[var(--muted)]">
+                {zh.modelsProbeLatency} {probeState.result.latencyMs} ms
+                {probeState.result.status !== null ? ` · ${zh.modelsProbeStatus} ${probeState.result.status}` : ""}
+                {probeState.result.ok ? ` · ${zh.modelsProbeModelsFound} ${probeState.result.models.length}` : ""}
+              </span>
+              {probeState.result.endpoint && (
+                <span className="ml-2 break-all font-mono text-[10px] text-[var(--muted)]">
+                  {probeState.result.endpoint}
+                </span>
+              )}
+            </>
+          ) : null}
+        </div>
+      )}
       <div className="grid gap-x-4 gap-y-0.5 text-xs text-[var(--muted)] sm:grid-cols-2">
         <div className="truncate">
           baseUrl: {p.baseUrl ?? (p.builtin ? zh.modelsProviderInherit : zh.modelsProviderNoBaseUrl)}
@@ -469,31 +821,26 @@ export function ModelsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
     </div>
   );
 
-  return (
-    <div data-testid="models-page" className="flex h-full min-h-0 flex-col">
-      <header className="flex items-center gap-3 border-b border-[var(--border)] bg-[var(--panel)] px-4 py-2.5">
-        <button
-          type="button"
-          data-testid="sidebar-toggle"
-          onClick={onToggleSidebar}
-          className="rounded-md px-1.5 py-0.5 text-[var(--muted)] hover:bg-[var(--panel-2)]"
-          aria-label={zh.openSidebar}
-        >
-          ☰
-        </button>
-        <div className="min-w-0 flex-1 truncate text-sm font-medium">{zh.modelsTitle}</div>
-        <button type="button" data-testid="models-refresh" disabled={busy} onClick={() => void load()} className={shareClass}>
-          {zh.modelsRefresh}
-        </button>
-        <button type="button" data-testid="model-add" disabled={busy} onClick={startCreateModel} className={primaryClass}>
-          ＋ {zh.modelsNew}
-        </button>
-      </header>
+  const probeProviderId = probeState?.target.startsWith("provider:") ? probeState.target.slice("provider:".length) : null;
 
-      <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-4 py-5">
-        <div className="mx-auto flex max-w-4xl flex-col gap-4">
-          <SettingsNav />
-          <p className="text-xs text-[var(--muted)]">{zh.modelsHint}</p>
+  return (
+    <SettingsLayout
+      testId="models-page"
+      title={zh.modelsTitle}
+      onToggleSidebar={onToggleSidebar}
+      maxWidth="max-w-5xl"
+      actions={
+        <>
+          <button type="button" data-testid="models-refresh" disabled={busy} onClick={() => void load()} className={shareClass}>
+            {zh.modelsRefresh}
+          </button>
+          <button type="button" data-testid="model-add" disabled={busy} onClick={startCreateModel} className={primaryClass}>
+            ＋ {zh.modelsNew}
+          </button>
+        </>
+      }
+    >
+          <p className="text-xs leading-relaxed text-[var(--muted)]">{zh.modelsHint}</p>
 
           {error && (
             <div
@@ -523,18 +870,29 @@ export function ModelsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
             <div className="text-sm text-[var(--muted)]">{zh.modelsLoading}</div>
           ) : (
             <>
-              <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--panel)] px-3 py-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-[var(--border)] bg-[var(--panel)] px-4 py-3 text-xs">
                 <span className="text-[var(--muted)]">{zh.modelsDefaultModel}:</span>
                 <span data-testid="models-default-model" className="font-mono text-[var(--text)]">
                   {catalog?.defaultModel ?? zh.modelsDefaultNone}
                 </span>
               </div>
 
+              {probeState && probeState.kind === "models" && probeProviderId && (
+                <DiscoveredModelsPanel
+                  providerId={probeProviderId}
+                  loading={probeState.loading}
+                  error={probeState.error}
+                  result={probeState.result}
+                  onAdd={(model) => openModelFormWithDiscovered(probeProviderId, model)}
+                  onClose={() => setProbeState(null)}
+                />
+              )}
+
               {/* ---------------- Model form ---------------- */}
               {modelForm && (
                 <div
                   data-testid="model-form"
-                  className="flex flex-col gap-3 rounded-xl border border-[var(--border)] bg-[var(--panel)] p-4"
+                  className="flex flex-col gap-3 rounded-2xl border border-[var(--border)] bg-[var(--panel)] p-4 shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
                 >
                   <div className="text-sm font-medium">{modelForm.mode === "edit" ? zh.modelsEditTitle : zh.modelsCreateTitle}</div>
                   {modelForm.builtinOnly && (
@@ -603,6 +961,56 @@ export function ModelsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
                       </label>
                     )}
                   </div>
+                  {modelForm.mode === "create" && !modelForm.newProvider && (
+                    <div
+                      data-testid="model-form-discover"
+                      className="flex flex-col gap-2 rounded-xl border border-[var(--border)] bg-[var(--panel-2)] p-3"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          data-testid="model-form-fetch-models"
+                          disabled={formDiscovered?.loading || !modelForm.provider}
+                          onClick={() => void fetchModelsForForm()}
+                          className={shareClass}
+                        >
+                          {formDiscovered?.loading ? zh.modelsFetchModelsLoading : zh.modelsFetchModelsButton}
+                        </button>
+                        <span className="text-[11px] text-[var(--muted)]">{zh.modelsFetchModelsHint}</span>
+                      </div>
+                      {formDiscovered?.error && (
+                        <div data-testid="model-form-discover-error" className="text-xs text-[var(--danger)]">
+                          {zh.modelsFetchModelsFailed}：{formDiscovered.error}
+                        </div>
+                      )}
+                      {formDiscovered?.result && !formDiscovered.result.ok && (
+                        <div data-testid="model-form-discover-error" className="text-xs text-[var(--danger)]">
+                          {zh.modelsFetchModelsFailed}：{formDiscovered.result.message}
+                        </div>
+                      )}
+                      {formDiscovered?.result?.ok && (
+                        <select
+                          data-testid="model-form-discovered-select"
+                          className={inputClass}
+                          value=""
+                          onChange={(e) => {
+                            if (e.target.value) pickDiscoveredForForm(e.target.value);
+                          }}
+                        >
+                          <option value="">
+                            {formDiscovered.result.models.length === 0
+                              ? zh.modelsDiscoveredEmpty
+                              : `${zh.modelsFetchModelsPlaceholder}（${formDiscovered.result.models.length}）`}
+                          </option>
+                          {formDiscovered.result.models.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.id} · {zh.modelsContextShort} {m.contextWindow} · {zh.modelsMaxTokensShort} {m.maxTokens}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+                  )}
                   {modelForm.mode === "create" && modelForm.newProvider && (
                     <div className="flex flex-col gap-3">
                       <label className="flex flex-col gap-1 text-xs text-[var(--muted)]">
@@ -691,29 +1099,56 @@ export function ModelsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
                       onChange={(e) => updateModelForm({ baseUrl: e.target.value })}
                     />
                   </label>
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <label className="flex flex-col gap-1 text-xs text-[var(--muted)]">
-                      {zh.modelsContextWindowLabel}
-                      <input
-                        data-testid="model-form-context-window"
-                        type="number"
-                        min={1}
-                        className={inputClass}
-                        value={modelForm.contextWindow}
-                        onChange={(e) => updateModelForm({ contextWindow: e.target.value })}
-                      />
-                    </label>
-                    <label className="flex flex-col gap-1 text-xs text-[var(--muted)]">
-                      {zh.modelsMaxTokensLabel}
-                      <input
-                        data-testid="model-form-max-tokens"
-                        type="number"
-                        min={1}
-                        className={inputClass}
-                        value={modelForm.maxTokens}
-                        onChange={(e) => updateModelForm({ maxTokens: e.target.value })}
-                      />
-                    </label>
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs text-[var(--muted)]">
+                        {zh.modelsContextWindowLabel} / {zh.modelsMaxTokensLabel}
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="model-form-autofill-context"
+                        disabled={autoFillLoading}
+                        onClick={() => void autoFillContext()}
+                        className={shareClass}
+                      >
+                        {autoFillLoading ? zh.modelsAutoFillLoading : zh.modelsAutoFillContext}
+                      </button>
+                    </div>
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <label className="flex flex-col gap-1 text-xs text-[var(--muted)]">
+                        {zh.modelsContextWindowLabel}
+                        <input
+                          data-testid="model-form-context-window"
+                          type="number"
+                          min={1}
+                          className={inputClass}
+                          value={modelForm.contextWindow}
+                          onChange={(e) => {
+                            updateModelForm({ contextWindow: e.target.value });
+                            setContextSource(null);
+                          }}
+                        />
+                      </label>
+                      <label className="flex flex-col gap-1 text-xs text-[var(--muted)]">
+                        {zh.modelsMaxTokensLabel}
+                        <input
+                          data-testid="model-form-max-tokens"
+                          type="number"
+                          min={1}
+                          className={inputClass}
+                          value={modelForm.maxTokens}
+                          onChange={(e) => {
+                            updateModelForm({ maxTokens: e.target.value });
+                            setContextSource(null);
+                          }}
+                        />
+                      </label>
+                    </div>
+                    {contextSource && (
+                      <div data-testid="model-form-context-source" className="text-[11px] text-[var(--muted)]">
+                        {contextSource}
+                      </div>
+                    )}
                   </div>
                   <div className="grid gap-3 sm:grid-cols-4">
                     <label className="flex flex-col gap-1 text-xs text-[var(--muted)]">
@@ -807,10 +1242,8 @@ export function ModelsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
               )}
 
               {/* ---------------- Models ---------------- */}
-              <section className="flex flex-col gap-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="text-sm font-medium">{zh.modelsTitle}</h2>
-                  <span className="text-xs text-[var(--muted)]">{filteredModels.length}</span>
+              <SettingsCard title={`${zh.modelsTitle}（${filteredModels.length}）`} testId="models-list-card">
+                <div className="flex flex-wrap items-center gap-2 py-3">
                   <span className="flex-1" />
                   <input
                     data-testid="model-search"
@@ -932,13 +1365,11 @@ export function ModelsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
                     })}
                   </div>
                 )}
-              </section>
+              </SettingsCard>
 
               {/* ---------------- Providers ---------------- */}
-              <section className="flex flex-col gap-2">
-                <div className="flex items-center gap-2">
-                  <h2 className="text-sm font-medium">Provider</h2>
-                  <span className="text-xs text-[var(--muted)]">{providers.length}</span>
+              <SettingsCard title={`Provider（${providers.length}）`} testId="providers-card">
+                <div className="flex flex-wrap items-center gap-2 py-3">
                   <span className="flex-1" />
                   <button type="button" data-testid="provider-add" disabled={busy} onClick={startCreateProvider} className={shareClass}>
                     ＋ {zh.modelsProviderNewButton}
@@ -1024,6 +1455,44 @@ export function ModelsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
                         </label>
                       )}
                     </div>
+                    <div className="flex flex-col gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          data-testid="provider-form-probe"
+                          disabled={busy || providerFormProbe?.loading}
+                          onClick={() => void probeProviderForm()}
+                          className={shareClass}
+                        >
+                          {providerFormProbe?.loading ? zh.modelsProbeTesting : zh.modelsProbeTest}
+                        </button>
+                        <span className="text-[11px] text-[var(--muted)]">{zh.modelsProviderFormProbeHint}</span>
+                      </div>
+                      {providerFormProbe && !providerFormProbe.loading && (
+                        <div
+                          data-testid="provider-form-probe-result"
+                          className={`rounded-lg border px-2.5 py-1.5 text-xs ${
+                            providerFormProbe.error || (providerFormProbe.result && !providerFormProbe.result.ok)
+                              ? "border-[var(--danger)] bg-[var(--danger-soft)] text-[var(--danger)]"
+                              : "border-[var(--border)] bg-[var(--panel-2)] text-[var(--text)]"
+                          }`}
+                        >
+                          {providerFormProbe.error ? (
+                            `${zh.modelsProbeFailed}：${providerFormProbe.error}`
+                          ) : providerFormProbe.result ? (
+                            <>
+                              <span className="font-medium">
+                                {providerFormProbe.result.ok ? zh.modelsProbeTest : zh.modelsProbeFailed}：{providerFormProbe.result.message}
+                              </span>
+                              <span className="ml-2 text-[var(--muted)]">
+                                {zh.modelsProbeLatency} {providerFormProbe.result.latencyMs} ms
+                                {providerFormProbe.result.status !== null ? ` · ${zh.modelsProbeStatus} ${providerFormProbe.result.status}` : ""}
+                              </span>
+                            </>
+                          ) : null}
+                        </div>
+                      )}
+                    </div>
                     <label className="flex flex-col gap-1 text-xs text-[var(--muted)]">
                       {zh.modelsHeadersLabel}
                       <textarea
@@ -1063,11 +1532,9 @@ export function ModelsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
                     <div className="mt-2 flex flex-col gap-2">{otherProviders.map(renderProviderCard)}</div>
                   </details>
                 )}
-              </section>
+              </SettingsCard>
             </>
           )}
-        </div>
-      </div>
-    </div>
+    </SettingsLayout>
   );
 }

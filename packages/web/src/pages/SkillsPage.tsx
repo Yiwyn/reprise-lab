@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import type { SkillDetail, SkillInfo } from "@reprise-lab/protocol";
 import { api } from "../api";
-import { SettingsNav } from "../components/SettingsNav";
+import { SettingsLayout } from "../components/SettingsLayout";
 import { zh } from "../i18n/zh";
 
 function sourceLabel(source: SkillInfo["source"]): string {
@@ -63,32 +63,15 @@ export function SkillsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
   };
 
   return (
-    <div data-testid="skills-page" className="flex h-full min-h-0 flex-col">
-      <header className="flex items-center gap-3 border-b border-[var(--border)] bg-[var(--panel)] px-4 py-2.5">
-        <button
-          type="button"
-          data-testid="sidebar-toggle"
-          onClick={onToggleSidebar}
-          className="rounded-md px-1.5 py-0.5 text-[var(--muted)] hover:bg-[var(--panel-2)]"
-          aria-label={zh.openSidebar}
-        >
-          ☰
-        </button>
-        <div className="min-w-0 flex-1 truncate text-sm font-medium">{zh.skillsTitle}</div>
-        <button
+    <SettingsLayout testId="skills-page" title={zh.skillsTitle} onToggleSidebar={onToggleSidebar} maxWidth="max-w-2xl" actions={<><button
           type="button"
           data-testid="skills-refresh"
           onClick={() => void load()}
           className="rounded-lg border border-[var(--border)] px-2 py-1 text-xs text-[var(--muted)] hover:bg-[var(--panel-2)]"
         >
           {zh.mcpRefresh}
-        </button>
-      </header>
-
-      <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-4 py-5">
-        <div className="mx-auto flex max-w-2xl flex-col gap-4">
-          <SettingsNav />
-          <p className="text-xs text-[var(--muted)]">{zh.skillsHint}</p>
+        </button></>}>
+      <p className="text-xs text-[var(--muted)]">{zh.skillsHint}</p>
           {error && (
             <div className="rounded-lg border border-[var(--danger)] bg-[var(--danger-soft)] px-3 py-2 text-sm text-[var(--danger)]">
               {error}
@@ -175,8 +158,6 @@ export function SkillsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
               </section>
             );
           })}
-        </div>
-      </div>
-    </div>
+    </SettingsLayout>
   );
 }

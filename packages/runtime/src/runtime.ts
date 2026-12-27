@@ -19,8 +19,12 @@ import type {
   MemoryQuery,
   MemoryRecord,
   ModelCatalog,
+  ModelDefaults,
+  ModelDefaultsInput,
   ModelDetail,
   ModelInput,
+  ModelProbeInput,
+  ModelProbeResult,
   ModelProviderInfo,
   ModelProviderInput,
   ModelUpdateInput,
@@ -63,7 +67,8 @@ import {
 import { extractRememberContent } from "./memory/reflect.js";
 import { MemoryStore } from "./memory/store.js";
 import { normalizeIncomingHeaders, runWithRequestHeaders } from "./mcp/forward.js";
-import { classifyApiKey, maskHeaders } from "./models/format.js";
+import { classifyApiKey, maskHeaders, MASKED_SECRET } from "./models/format.js";
+import { DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, probeModels, resolveConfigValue } from "./models/probe.js";
 import { ModelConfigStore, type JsonObject } from "./models/store.js";
 import { ScenarioStore } from "./scenarios/store.js";
 import { DEFAULT_PERMISSION_POLICY, evaluatePolicy, PermissionBroker, type PermissionPolicyConfig } from "./permissions/broker.js";
@@ -1181,6 +1186,126 @@ export class Runtime implements AgentService {
       await this.kernel.refreshModels();
       await this.reconcileDefaultModel();
     });
+  }
+
+  async probeModelProvider(input: ModelProbeInput): Promise<ModelProbeResult> {
+    const snap = await this.modelStore.snapshot();
+    const rawBlock =
+      input.provider && snap.ok && snap.providers[input.provider] && typeof snap.providers[input.provider] === "object"
+        ? (snap.providers[input.provider] as Record<string, unknown>)
+        : undefined;
+    const defaults = input.provider ? this.kernel.getProviderEndpointDefaults(input.provider) : { baseUrl: null, api: null };
+    const auth = input.provider ? await this.kernel.resolveProviderAuth(input.provider) : null;
+    const storedBaseUrl = typeof rawBlock?.baseUrl === "string" ? rawBlock.baseUrl : undefined;
+    const storedApi = typeof rawBlock?.api === "string" ? rawBlock.api : undefined;
+    const baseUrl = (input.baseUrl ?? storedBaseUrl ?? auth?.baseUrl ?? defaults.baseUrl ?? "").trim();
+    const api = (input.api ?? storedApi ?? defaults.api ?? "").trim();
+    if (!baseUrl || !api) throw new RuntimeError("INVALID_COMMAND", "缺少 baseUrl 或 api，无法检测");
+
+    let apiKey: string | undefined;
+    const rawKey = input.apiKey?.trim() ? input.apiKey.trim() : typeof rawBlock?.apiKey === "string" ? rawBlock.apiKey.trim() : "";
+    if (rawKey) {
+      const resolved = resolveConfigValue(rawKey);
+      if (resolved === undefined) {
+        const cls = classifyApiKey(rawKey);
+        const message =
+          cls.apiKeySource === "env"
+            ? `无法解析 API Key：环境变量未设置（${cls.apiKeyRef}）`
+            : cls.apiKeySource === "command"
+              ? `无法解析 API Key：命令执行失败（${cls.apiKeyRef}）`
+              : "无法解析 API Key";
+        return { ok: false, endpoint: "", status: null, latencyMs: 0, message, models: [] };
+      }
+      apiKey = resolved;
+    } else if (auth?.apiKey) {
+      apiKey = auth.apiKey;
+    }
+
+    // Headers: SDK auth headers first, then stored provider headers, then form overrides
+    // (the mask sentinel "••••" keeps the stored literal value for that header).
+    const headers: Record<string, string> = { ...(auth?.headers ?? {}) };
+    const merged: Record<string, unknown> = {};
+    const storedHeaders = rawBlock?.headers && typeof rawBlock.headers === "object" && !Array.isArray(rawBlock.headers)
+      ? (rawBlock.headers as Record<string, unknown>)
+      : {};
+    Object.assign(merged, storedHeaders);
+    if (input.headers) {
+      for (const [key, value] of Object.entries(input.headers)) {
+        if (value === MASKED_SECRET) continue;
+        merged[key] = value;
+      }
+    }
+    for (const [key, value] of Object.entries(merged)) {
+      if (typeof value !== "string") continue;
+      const resolved = resolveConfigValue(value);
+      if (resolved !== undefined && resolved !== "") headers[key] = resolved;
+    }
+
+    const probe = await probeModels({ baseUrl, api, apiKey, headers }, { timeoutMs: input.timeoutMs });
+    if (!probe.ok) {
+      return { ok: false, endpoint: probe.endpoint, status: probe.status, latencyMs: probe.latencyMs, message: probe.message, models: [] };
+    }
+    const providerId = input.provider;
+    const records = providerId
+      ? new Map(
+          this.kernel
+            .getModelRecords(probe.rawModels.map((m) => ({ provider: providerId, id: m.id })))
+            .map((r) => [`${r.provider}/${r.id}`, r]),
+        )
+      : new Map();
+    const models = probe.rawModels.map((raw) => {
+      const catalog = providerId ? records.get(`${providerId}/${raw.id}`) : undefined;
+      const contextWindow = raw.contextWindow ?? catalog?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
+      const maxTokens = raw.maxTokens ?? catalog?.maxTokens ?? DEFAULT_MAX_TOKENS;
+      const contextSource: ModelProbeResult["models"][number]["contextSource"] =
+        raw.contextWindow !== undefined || raw.maxTokens !== undefined ? "provider" : catalog ? "catalog" : "default";
+      const name = raw.name ?? catalog?.name;
+      const reasoning = raw.reasoning ?? catalog?.reasoning;
+      const inputModalities = raw.input ?? catalog?.input;
+      const cost = raw.cost ?? catalog?.cost;
+      return {
+        id: raw.id,
+        ...(name ? { name } : {}),
+        contextWindow,
+        maxTokens,
+        contextSource,
+        ...(reasoning !== undefined ? { reasoning } : {}),
+        ...(inputModalities !== undefined ? { input: inputModalities } : {}),
+        ...(cost !== undefined ? { cost } : {}),
+      };
+    });
+    return {
+      ok: true,
+      endpoint: probe.endpoint,
+      status: probe.status,
+      latencyMs: probe.latencyMs,
+      message: models.length > 0 ? `连接成功，发现 ${models.length} 个模型` : probe.message,
+      models,
+    };
+  }
+
+  async resolveModelDefaults(input: ModelDefaultsInput): Promise<ModelDefaults> {
+    const record = this.kernel.getModelRecords([{ provider: input.provider, id: input.id }])[0];
+    if (record) {
+      return {
+        provider: record.provider,
+        id: record.id,
+        ...(record.name ? { name: record.name } : {}),
+        contextWindow: record.contextWindow,
+        maxTokens: record.maxTokens,
+        source: "catalog",
+        reasoning: record.reasoning,
+        input: record.input,
+        cost: record.cost,
+      };
+    }
+    return {
+      provider: input.provider,
+      id: input.id,
+      contextWindow: DEFAULT_CONTEXT_WINDOW,
+      maxTokens: DEFAULT_MAX_TOKENS,
+      source: "default",
+    };
   }
 
   async withRequestHeaders<T>(headers: Record<string, string>, fn: () => Promise<T>): Promise<T> {

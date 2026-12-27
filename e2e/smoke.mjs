@@ -3233,6 +3233,141 @@ try {
   );
 
   // ======================================================================
+  // Model probe / discovery + context defaults (ADR-014)
+  // ======================================================================
+  const probeModelsFileBefore = await readFile(modelsPath, "utf8");
+  const probeSaved = await http(baseUrl, "/api/models/probe", { method: "POST", body: { provider: "mockllm" } });
+  const probeData = probeSaved.json;
+  const probeM1 = probeData?.models?.find((m) => m.id === "mock-1");
+  const probeM2 = probeData?.models?.find((m) => m.id === "mock-2");
+  const probeNew = probeData?.models?.find((m) => m.id === "mock-discovered");
+  const probeModelsFileAfter = await readFile(modelsPath, "utf8");
+  check(
+    "POST /api/models/probe tests a saved provider, lists upstream models and enriches context defaults (provider/catalog/default)",
+    probeSaved.status === 200 &&
+      probeData?.ok === true &&
+      probeData?.status === 200 &&
+      probeData?.endpoint === `${llm.baseUrl}/models` &&
+      typeof probeData?.latencyMs === "number" &&
+      probeData.latencyMs >= 0 &&
+      String(probeData?.message ?? "").includes("3 个模型") &&
+      probeData?.models?.length === 3 &&
+      probeM1?.contextSource === "catalog" &&
+      probeM1?.contextWindow === 128000 &&
+      probeM1?.maxTokens === 4096 &&
+      probeM2?.contextSource === "provider" &&
+      probeM2?.contextWindow === 64000 &&
+      probeM2?.maxTokens === 2048 &&
+      probeM2?.reasoning === true &&
+      JSON.stringify(probeM2?.input) === JSON.stringify(["text", "image"]) &&
+      probeM2?.cost?.input === 1 &&
+      probeM2?.cost?.output === 2 &&
+      probeNew?.contextSource === "default" &&
+      probeNew?.contextWindow === 128000 &&
+      probeNew?.maxTokens === 16384 &&
+      probeModelsFileAfter === probeModelsFileBefore,
+    probeSaved.text.slice(0, 500),
+  );
+
+  const probeWrongKey = await http(baseUrl, "/api/models/probe", {
+    method: "POST",
+    body: { provider: "mockllm", apiKey: "wrong-probe-key" },
+  });
+  const probeMissingEnv = await http(baseUrl, "/api/models/probe", {
+    method: "POST",
+    body: { provider: "mockllm", apiKey: "$PROBE_MISSING_ENV_KEY" },
+  });
+  const probeFormValues = await http(baseUrl, "/api/models/probe", {
+    method: "POST",
+    body: { baseUrl: llm.baseUrl, api: "openai-completions", apiKey: "mock-key" },
+  });
+  const probeFormNew = probeFormValues.json?.models?.find((m) => m.id === "mock-discovered");
+  const probeUnknownProvider = await http(baseUrl, "/api/models/probe", { method: "POST", body: { provider: "ghost-provider" } });
+  const probeBadInput = await http(baseUrl, "/api/models/probe", { method: "POST", body: { baseUrl: "ftp://bad" } });
+  const probeUnsupported = await http(baseUrl, "/api/models/probe", {
+    method: "POST",
+    body: { baseUrl: llm.baseUrl, api: "bedrock-converse-stream", apiKey: "k" },
+  });
+  check(
+    "probe reports upstream HTTP/auth/env/validation failures without leaking keys and supports unsaved form values",
+    probeWrongKey.status === 200 &&
+      probeWrongKey.json?.ok === false &&
+      probeWrongKey.json?.status === 401 &&
+      probeWrongKey.json?.message?.includes("HTTP 401") &&
+      probeWrongKey.json?.message?.includes("invalid api key") &&
+      probeWrongKey.json?.models?.length === 0 &&
+      !probeWrongKey.text.includes("wrong-probe-key") &&
+      probeMissingEnv.status === 200 &&
+      probeMissingEnv.json?.ok === false &&
+      probeMissingEnv.json?.message?.includes("环境变量未设置") &&
+      probeFormValues.status === 200 &&
+      probeFormValues.json?.ok === true &&
+      probeFormValues.json?.models?.length === 3 &&
+      probeFormNew?.contextSource === "default" &&
+      probeFormNew?.contextWindow === 128000 &&
+      probeFormNew?.maxTokens === 16384 &&
+      probeUnknownProvider.status === 400 &&
+      probeUnknownProvider.json?.code === "INVALID_COMMAND" &&
+      probeBadInput.status === 400 &&
+      probeBadInput.json?.code === "INVALID_COMMAND" &&
+      probeUnsupported.status === 200 &&
+      probeUnsupported.json?.ok === false &&
+      probeUnsupported.json?.status === null &&
+      probeUnsupported.json?.message?.includes("暂不支持"),
+    JSON.stringify({
+      wrong: { status: probeWrongKey.status, ok: probeWrongKey.json?.ok, code: probeWrongKey.json?.status, msg: probeWrongKey.json?.message },
+      env: probeMissingEnv.json?.message,
+      form: probeFormValues.json?.ok,
+      unknown: [probeUnknownProvider.status, probeUnknownProvider.json?.code],
+      bad: probeBadInput.status,
+      unsupported: probeUnsupported.json?.message,
+    }),
+  );
+
+  const defaultsKnown = await http(baseUrl, "/api/models/defaults", {
+    method: "POST",
+    body: { provider: "mockllm", id: "mock-2" },
+  });
+  const defaultsUnknown = await http(baseUrl, "/api/models/defaults", {
+    method: "POST",
+    body: { provider: "my-gateway", id: "acme/model-x" },
+  });
+  const defaultsBuiltin = await http(baseUrl, "/api/models/defaults", {
+    method: "POST",
+    body: { provider: "openai", id: "gpt-4o" },
+  });
+  const defaultsInvalid = await http(baseUrl, "/api/models/defaults", { method: "POST", body: { provider: "../bad", id: "x" } });
+  check(
+    "POST /api/models/defaults fills context metadata from the SDK catalog and falls back to 128000/16384 defaults",
+    defaultsKnown.status === 200 &&
+      defaultsKnown.json?.provider === "mockllm" &&
+      defaultsKnown.json?.id === "mock-2" &&
+      defaultsKnown.json?.name === "Mock 2" &&
+      defaultsKnown.json?.contextWindow === 64000 &&
+      defaultsKnown.json?.maxTokens === 4096 &&
+      defaultsKnown.json?.source === "catalog" &&
+      defaultsKnown.json?.reasoning === true &&
+      JSON.stringify(defaultsKnown.json?.input) === JSON.stringify(["text"]) &&
+      defaultsUnknown.status === 200 &&
+      defaultsUnknown.json?.contextWindow === 128000 &&
+      defaultsUnknown.json?.maxTokens === 16384 &&
+      defaultsUnknown.json?.source === "default" &&
+      defaultsUnknown.json?.name === undefined &&
+      defaultsBuiltin.status === 200 &&
+      defaultsBuiltin.json?.source === "catalog" &&
+      defaultsBuiltin.json?.contextWindow > 0 &&
+      defaultsBuiltin.json?.maxTokens > 0 &&
+      defaultsInvalid.status === 400 &&
+      defaultsInvalid.json?.code === "INVALID_COMMAND",
+    JSON.stringify({
+      known: defaultsKnown.json,
+      unknown: defaultsUnknown.json,
+      builtin: { source: defaultsBuiltin.json?.source, ctx: defaultsBuiltin.json?.contextWindow },
+      invalid: defaultsInvalid.status,
+    }),
+  );
+
+  // ======================================================================
   // API Server access key (ADR-012)
   // ======================================================================
   const apiServerInitial = await http(baseUrl, "/api/api-server");

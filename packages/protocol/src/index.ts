@@ -785,6 +785,65 @@ export const ModelCatalogSchema = z.object({
 });
 export type ModelCatalog = z.infer<typeof ModelCatalogSchema>;
 
+// Model provider probing / discovery (ADR-014): test connectivity, fetch upstream model lists
+// and resolve default context metadata for model forms. Nothing here writes models.json.
+export const ModelProbeInputSchema = z.object({
+  /** Existing provider id: saved baseUrl/api/apiKey/headers are used as fallbacks; masked header values keep stored secrets. */
+  provider: ModelProviderIdSchema.optional(),
+  baseUrl: ModelBaseUrlSchema.optional(),
+  api: ModelApiSchema.optional(),
+  /** Overrides the saved key for unsaved forms; supports literal, $ENV/${ENV} and !command like models.json. */
+  apiKey: z.string().trim().max(4000).optional(),
+  headers: ModelHeadersSchema.optional(),
+  timeoutMs: z.number().int().min(500).max(30_000).optional(),
+});
+export type ModelProbeInput = z.infer<typeof ModelProbeInputSchema>;
+
+export const ModelContextSourceSchema = z.enum(["provider", "catalog", "default"]);
+export type ModelContextSource = z.infer<typeof ModelContextSourceSchema>;
+
+export const DiscoveredModelSchema = z.object({
+  id: z.string(),
+  name: z.string().optional(),
+  contextWindow: z.number().int().positive(),
+  maxTokens: z.number().int().positive(),
+  /** Where contextWindow/maxTokens came from: upstream /models metadata, the SDK catalog, or built-in defaults. */
+  contextSource: ModelContextSourceSchema,
+  reasoning: z.boolean().optional(),
+  input: ModelInputListSchema.optional(),
+  cost: ModelCostSchema.optional(),
+});
+export type DiscoveredModel = z.infer<typeof DiscoveredModelSchema>;
+
+export const ModelProbeResultSchema = z.object({
+  ok: z.boolean(),
+  endpoint: z.string(),
+  status: z.number().int().nullable(),
+  latencyMs: z.number().int().nonnegative(),
+  message: z.string(),
+  models: z.array(DiscoveredModelSchema),
+});
+export type ModelProbeResult = z.infer<typeof ModelProbeResultSchema>;
+
+export const ModelDefaultsInputSchema = z.object({
+  provider: ModelProviderIdSchema,
+  id: ModelIdSchema,
+});
+export type ModelDefaultsInput = z.infer<typeof ModelDefaultsInputSchema>;
+
+export const ModelDefaultsSchema = z.object({
+  provider: z.string(),
+  id: z.string(),
+  name: z.string().optional(),
+  contextWindow: z.number().int().positive(),
+  maxTokens: z.number().int().positive(),
+  source: z.enum(["catalog", "default"]),
+  reasoning: z.boolean().optional(),
+  input: ModelInputListSchema.optional(),
+  cost: ModelCostSchema.optional(),
+});
+export type ModelDefaults = z.infer<typeof ModelDefaultsSchema>;
+
 export const SlashCommandInfoSchema = z.object({
   name: z.string(),
   description: z.string(),

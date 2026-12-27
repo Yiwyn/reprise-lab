@@ -220,6 +220,10 @@ export interface Kernel {
   /** Resolve effective catalog models (built-in + models.json) for the given refs. */
   getModelRecords(refs: Array<{ provider: string; id: string }>): KernelModelRecord[];
   getProviderAuth(providerId: string): KernelProviderAuth;
+  /** Default baseUrl/api for a provider from the SDK catalog (used when probing providers before models.json config). */
+  getProviderEndpointDefaults(providerId: string): { baseUrl: string | null; api: string | null };
+  /** Resolve effective request auth (apiKey/headers/baseUrl) for a provider from models.json, env or stored credentials. */
+  resolveProviderAuth(providerId: string): Promise<{ apiKey?: string; headers?: Record<string, string>; baseUrl?: string; source?: string } | null>;
   getModelRuntimeError(): string | null;
   createSession(input: KernelCreateSessionInput): Promise<KernelSession>;
   listSessions(): Promise<KernelSessionMeta[]>;
@@ -1627,6 +1631,33 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
     getProviderAuth(providerId: string): KernelProviderAuth {
       const status = modelRuntime.getProviderAuthStatus(providerId);
       return { configured: Boolean(status.configured), ...(status.source ? { source: status.source } : {}) };
+    },
+
+    getProviderEndpointDefaults(providerId: string): { baseUrl: string | null; api: string | null } {
+      const provider = modelRuntime.getProvider(providerId);
+      const first = modelRuntime.getModels(providerId)[0] as { api?: string } | undefined;
+      const apis = (provider as { chatApis?: readonly string[] } | undefined)?.chatApis;
+      return { baseUrl: provider?.baseUrl ?? null, api: first?.api ?? apis?.[0] ?? null };
+    },
+
+    async resolveProviderAuth(providerId: string): Promise<{ apiKey?: string; headers?: Record<string, string>; baseUrl?: string; source?: string } | null> {
+      try {
+        const result = await modelRuntime.getAuth(providerId);
+        if (!result) return null;
+        const headers: Record<string, string> = {};
+        for (const [key, value] of Object.entries(result.auth.headers ?? {})) {
+          if (typeof value === "string") headers[key] = value;
+          else if (value !== null && value !== undefined) headers[key] = String(value);
+        }
+        return {
+          ...(result.auth.apiKey ? { apiKey: result.auth.apiKey } : {}),
+          ...(Object.keys(headers).length > 0 ? { headers } : {}),
+          ...(result.auth.baseUrl ? { baseUrl: result.auth.baseUrl } : {}),
+          ...(result.source ? { source: result.source } : {}),
+        };
+      } catch {
+        return null;
+      }
     },
 
     getModelRuntimeError(): string | null {

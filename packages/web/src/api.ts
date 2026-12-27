@@ -16,8 +16,12 @@ import type {
   McpStatus,
   MemoryRecord,
   ModelCatalog,
+  ModelDefaults,
+  ModelDefaultsInput,
   ModelDetail,
   ModelInput,
+  ModelProbeInput,
+  ModelProbeResult,
   ModelProviderInfo,
   ModelProviderInput,
   ModelUpdateInput,
@@ -169,6 +173,10 @@ export const api = {
   deleteScenario: (id: string) =>
     apiFetch<{ ok: boolean }>(`/api/scenarios/${encodeURIComponent(id)}`, { method: "DELETE" }),
   getModelCatalog: () => apiFetch<ModelCatalog>("/api/models"),
+  probeModels: (input: ModelProbeInput) =>
+    apiFetch<ModelProbeResult>("/api/models/probe", { method: "POST", body: JSON.stringify(input) }),
+  getModelDefaults: (input: ModelDefaultsInput) =>
+    apiFetch<ModelDefaults>("/api/models/defaults", { method: "POST", body: JSON.stringify(input) }),
   getModel: (provider: string, id: string) =>
     apiFetch<ModelDetail>(`/api/models/${encodeURIComponent(provider)}/${encodeURIComponent(id)}`),
   createModel: (input: ModelInput) =>

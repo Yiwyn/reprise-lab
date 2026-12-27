@@ -18,7 +18,9 @@ import {
   ExportFormatSchema,
   ForkSessionInputSchema,
   MAX_WS_PAYLOAD_BYTES,
+  ModelDefaultsInputSchema,
   ModelInputSchema,
+  ModelProbeInputSchema,
   ModelProviderInputSchema,
   ModelUpdateInputSchema,
   RejectProposalInputSchema,
@@ -381,6 +383,26 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
     try {
       return await runtime.createModel(parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/models/probe", async (request, reply) => {
+    const parsed = parseJsonSafe(ModelProbeInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return await runtime.probeModelProvider(parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/models/defaults", async (request, reply) => {
+    const parsed = parseJsonSafe(ModelDefaultsInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return await runtime.resolveModelDefaults(parsed.data);
     } catch (err) {
       return sendError(reply, err);
     }

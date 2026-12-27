@@ -15,6 +15,15 @@ export type { ScenarioStoreOptions } from "./scenarios/store.js";
 export { ModelConfigStore, isChatModelEntry } from "./models/store.js";
 export type { ModelBaseEntry, ModelConfigStoreOptions, ModelsFileSnapshot } from "./models/store.js";
 export { MASKED_SECRET, classifyApiKey, isSensitiveHeader, maskHeaders, mergeMaskedHeaders } from "./models/format.js";
+export {
+  DEFAULT_CONTEXT_WINDOW,
+  DEFAULT_MAX_TOKENS,
+  parseModelsResponse,
+  probeEndpointFor,
+  probeModels,
+  resolveConfigValue,
+} from "./models/probe.js";
+export type { ProbeHttpResult, ProbeStyle, RawDiscoveredModel } from "./models/probe.js";
 export type { ApiKeyClassification, ApiKeySource } from "./models/format.js";
 export { KernelInputError, injectMemoryContext } from "./kernel/sdk.js";
 export { MemoryStore, deriveMemoryTitle, normalizeMemoryTags, tokenizeForRecall } from "./memory/store.js";

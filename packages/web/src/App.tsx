@@ -17,6 +17,7 @@ import { ScenariosPage } from "./pages/ScenariosPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { SkillsPage } from "./pages/SkillsPage";
 import { useSessionStore } from "./state/sessionStore";
+import { applyUiPrefs, loadUiPrefs } from "./uiPrefs";
 import { wsClient } from "./ws";
 
 function ErrorScreen({ message, onRetry }: { message: string; onRetry: () => void }) {
@@ -65,6 +66,16 @@ export function App() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    const mq = typeof window.matchMedia === "function" ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+    const onChange = () => {
+      const prefs = loadUiPrefs();
+      if (prefs.theme === "system") applyUiPrefs(prefs);
+    };
+    mq?.addEventListener?.("change", onChange);
+    return () => mq?.removeEventListener?.("change", onChange);
+  }, []);
 
   useEffect(() => {
     wsClient.setUnauthorizedHandler(() => {

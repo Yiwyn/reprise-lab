@@ -219,6 +219,34 @@ export async function startMockLLM() {
       streamChunks(res, payload, planResponse(payload));
       return;
     }
+    if (req.method === "GET" && req.url && req.url.startsWith("/v1/models")) {
+      if (req.headers.authorization !== "Bearer mock-key") {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "invalid api key", type: "authentication_error" } }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          object: "list",
+          data: [
+            { id: "mock-1", object: "model", owned_by: "mockllm" },
+            {
+              id: "mock-2",
+              object: "model",
+              owned_by: "mockllm",
+              context_length: 64000,
+              max_completion_tokens: 2048,
+              supported_parameters: ["reasoning"],
+              architecture: { input_modalities: ["text", "image"] },
+              pricing: { prompt: "0.000001", completion: "0.000002" },
+            },
+            { id: "mock-discovered", object: "model", owned_by: "mockllm" },
+          ],
+        }),
+      );
+      return;
+    }
     res.writeHead(404);
     res.end("not found");
   });

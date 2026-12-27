@@ -22,9 +22,13 @@ import {
   MemoryRecordSchema,
   MemorySourceSchema,
   ModelCatalogSchema,
+  ModelDefaultsInputSchema,
+  ModelDefaultsSchema,
   ModelDetailSchema,
   ModelInputSchema,
   ModelProviderInfoSchema,
+  ModelProbeInputSchema,
+  ModelProbeResultSchema,
   ModelProviderInputSchema,
   ModelUpdateInputSchema,
   CreateOpenAiRunInputSchema,
@@ -549,5 +553,65 @@ describe("protocol schemas", () => {
     };
     expect(parseJsonSafe(EvalProposalSchema, proposal).ok).toBe(true);
     expect(parseJsonSafe(EvalProposalSchema, { ...proposal, scenarioId: "bad id" }).ok).toBe(false);
+  });
+
+  it("validates model probe and context default schemas", () => {
+    expect(parseJsonSafe(ModelProbeInputSchema, { provider: "my-gw" }).ok).toBe(true);
+    expect(
+      parseJsonSafe(ModelProbeInputSchema, {
+        provider: "my-gw",
+        baseUrl: "https://api.example.com/v1",
+        api: "openai-completions",
+        apiKey: "$MY_KEY",
+        headers: { "X-Tenant": "acme" },
+        timeoutMs: 5000,
+      }).ok,
+    ).toBe(true);
+    expect(parseJsonSafe(ModelProbeInputSchema, { baseUrl: "ftp://bad" }).ok).toBe(false);
+    expect(parseJsonSafe(ModelProbeInputSchema, { provider: "../bad" }).ok).toBe(false);
+    expect(parseJsonSafe(ModelProbeInputSchema, { timeoutMs: 100 }).ok).toBe(false);
+
+    const probeResult = {
+      ok: true,
+      endpoint: "https://api.example.com/v1/models",
+      status: 200,
+      latencyMs: 42,
+      message: "连接成功，发现 1 个模型",
+      models: [
+        {
+          id: "acme/model-a",
+          name: "Acme A",
+          contextWindow: 200000,
+          maxTokens: 8192,
+          contextSource: "provider",
+          reasoning: true,
+          input: ["text", "image"],
+          cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+        },
+        { id: "fallback", contextWindow: 128000, maxTokens: 16384, contextSource: "default" },
+      ],
+    };
+    expect(parseJsonSafe(ModelProbeResultSchema, probeResult).ok).toBe(true);
+    expect(
+      parseJsonSafe(ModelProbeResultSchema, {
+        ...probeResult,
+        models: [{ ...probeResult.models[0], contextSource: "bogus" }],
+      }).ok,
+    ).toBe(false);
+    expect(parseJsonSafe(ModelProbeResultSchema, { ...probeResult, status: null, ok: false, models: [] }).ok).toBe(true);
+    expect(parseJsonSafe(ModelProbeResultSchema, { ...probeResult, latencyMs: -1 }).ok).toBe(false);
+
+    expect(parseJsonSafe(ModelDefaultsInputSchema, { provider: "openai", id: "gpt-4o" }).ok).toBe(true);
+    expect(parseJsonSafe(ModelDefaultsInputSchema, { provider: "bad id", id: "x" }).ok).toBe(false);
+    const defaults = {
+      provider: "openai",
+      id: "gpt-4o",
+      contextWindow: 128000,
+      maxTokens: 16384,
+      source: "catalog",
+    };
+    expect(parseJsonSafe(ModelDefaultsSchema, defaults).ok).toBe(true);
+    expect(parseJsonSafe(ModelDefaultsSchema, { ...defaults, source: "provider" }).ok).toBe(false);
+    expect(parseJsonSafe(ModelDefaultsSchema, { provider: "openai", id: "gpt-4o", contextWindow: 0, maxTokens: 1, source: "default" }).ok).toBe(false);
   });
 });

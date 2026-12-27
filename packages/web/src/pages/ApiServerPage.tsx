@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import type { ApiServerKeyUpdateResult, ApiServerSettings } from "@reprise-lab/protocol";
 import { api, setToken } from "../api";
-import { SettingsNav } from "../components/SettingsNav";
+import { SettingsLayout } from "../components/SettingsLayout";
 import { zh } from "../i18n/zh";
 import { wsClient } from "../ws";
 
@@ -125,27 +125,10 @@ curl ${baseUrl}/chat/completions \\
   -d '{"model":"mockllm/mock-1","messages":[{"role":"user","content":"你好"}]}'`;
 
   return (
-    <div data-testid="api-server-page" className="flex h-full min-h-0 flex-col">
-      <header className="flex items-center gap-3 border-b border-[var(--border)] bg-[var(--panel)] px-4 py-2.5">
-        <button
-          type="button"
-          data-testid="sidebar-toggle"
-          onClick={onToggleSidebar}
-          className="rounded-md px-1.5 py-0.5 text-[var(--muted)] hover:bg-[var(--panel-2)]"
-          aria-label={zh.openSidebar}
-        >
-          ☰
-        </button>
-        <div className="min-w-0 flex-1 truncate text-sm font-medium">{zh.apiServerTitle}</div>
-        <button type="button" data-testid="api-server-refresh" disabled={busy} onClick={() => void load()} className={secondaryClass}>
+    <SettingsLayout testId="api-server-page" title={zh.apiServerTitle} onToggleSidebar={onToggleSidebar} maxWidth="max-w-3xl" actions={<><button type="button" data-testid="api-server-refresh" disabled={busy} onClick={() => void load()} className={secondaryClass}>
           {zh.apiServerRefresh}
-        </button>
-      </header>
-
-      <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-4 py-5">
-        <div className="mx-auto flex max-w-3xl flex-col gap-4">
-          <SettingsNav />
-          <p className="text-xs text-[var(--muted)]">{zh.apiServerHint}</p>
+        </button></>}>
+      <p className="text-xs text-[var(--muted)]">{zh.apiServerHint}</p>
 
           {error && (
             <div
@@ -287,8 +270,6 @@ curl ${baseUrl}/chat/completions \\
               </>
             )
           )}
-        </div>
-      </div>
-    </div>
+    </SettingsLayout>
   );
 }
