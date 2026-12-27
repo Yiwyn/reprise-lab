@@ -1,6 +1,7 @@
+import { Button, Card } from "@heroui/react";
 import type { ReactNode } from "react";
 
-/** Card + row + segmented primitives shared by the magpie-style settings pages (ADR-014). */
+/** Card + row + segmented primitives shared by the settings pages (ADR-014 / ADR-017, built on HeroUI). */
 
 export function SettingsCard({
   title,
@@ -16,18 +17,17 @@ export function SettingsCard({
   className?: string;
 }) {
   return (
-    <section
-      data-testid={testId}
-      className={`overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--panel)] shadow-[0_1px_2px_rgba(0,0,0,0.03)] ${className ?? ""}`}
-    >
+    <Card data-testid={testId} className={`gap-0 overflow-hidden p-0 ${className ?? ""}`}>
       {(title !== undefined || hint !== undefined) && (
-        <div className="border-b border-[var(--border)] px-4 py-3">
-          {title !== undefined && <h2 className="text-sm font-semibold text-[var(--text)]">{title}</h2>}
-          {hint !== undefined && <p className="mt-1 text-xs leading-relaxed text-[var(--muted)]">{hint}</p>}
-        </div>
+        <Card.Header className="gap-1 border-b border-separator px-5 py-4">
+          {title !== undefined && <Card.Title className="text-sm font-semibold">{title}</Card.Title>}
+          {hint !== undefined && (
+            <Card.Description className="text-xs leading-relaxed text-muted">{hint}</Card.Description>
+          )}
+        </Card.Header>
       )}
-      <div className="px-4 py-1">{children}</div>
-    </section>
+      <Card.Content className="gap-0 px-5 py-1">{children}</Card.Content>
+    </Card>
   );
 }
 
@@ -47,13 +47,13 @@ export function SettingsRow({
   return (
     <div
       data-testid={testId}
-      className={`flex gap-3 border-b border-[var(--border)] py-3 last:border-b-0 ${
+      className={`flex gap-3 border-b border-separator py-3.5 last:border-b-0 ${
         stacked ? "flex-col items-stretch" : "flex-col sm:flex-row sm:items-center sm:justify-between"
       }`}
     >
       <div className="min-w-0">
-        <div className="text-sm text-[var(--text)]">{label}</div>
-        {hint !== undefined && <div className="mt-0.5 text-xs leading-relaxed text-[var(--muted)]">{hint}</div>}
+        <div className="text-sm font-medium text-foreground">{label}</div>
+        {hint !== undefined && <div className="mt-0.5 text-xs leading-relaxed text-muted">{hint}</div>}
       </div>
       {children !== undefined && (
         <div className={stacked ? "min-w-0" : "flex shrink-0 flex-wrap items-center gap-2 sm:justify-end"}>{children}</div>
@@ -83,25 +83,23 @@ export function Segmented<T extends string>({
     <div
       role="group"
       aria-label={ariaLabel}
-      className="inline-flex flex-wrap items-center gap-0.5 rounded-xl border border-[var(--border)] bg-[var(--panel-2)] p-0.5"
+      className="inline-flex flex-wrap items-center gap-1 rounded-xl bg-surface-secondary p-1"
     >
       {options.map((option) => {
         const active = option.value === value;
         return (
-          <button
+          <Button
             key={option.value}
             type="button"
+            size="sm"
+            variant={active ? "secondary" : "ghost"}
             data-testid={option.testId}
             aria-pressed={active}
-            onClick={() => onChange(option.value)}
-            className={`rounded-[10px] px-2.5 py-1 text-xs transition-colors ${
-              active
-                ? "bg-[var(--panel)] font-medium text-[var(--text)] shadow-sm ring-1 ring-[var(--border)]"
-                : "text-[var(--muted)] hover:text-[var(--text)]"
-            }`}
+            onPress={() => onChange(option.value)}
+            className={`h-7 min-w-0 px-2.5 text-xs ${active ? "bg-surface font-medium shadow-field" : "text-muted"}`}
           >
             {option.label}
-          </button>
+          </Button>
         );
       })}
     </div>

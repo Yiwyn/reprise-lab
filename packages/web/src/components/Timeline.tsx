@@ -1,4 +1,6 @@
 import { useMemo, useState, type ReactNode } from "react";
+import { Alert, Button } from "@heroui/react";
+import { ChevronDown, ChevronRight, GitFork } from "lucide-react";
 import type { ContentBlock, PermissionDecision, SessionEntryView } from "@reprise-lab/protocol";
 import { zh } from "../i18n/zh";
 import { useSessionStore } from "../state/sessionStore";
@@ -34,15 +36,17 @@ function resolveToolData(
 
 function ForkButton({ onFork }: { onFork: () => void }) {
   return (
-    <button
+    <Button
       type="button"
+      size="sm"
+      variant="ghost"
       data-testid="fork-entry"
-      onClick={onFork}
-      title={zh.forkFromHere}
-      className="shrink-0 rounded-md border border-[var(--border)] px-1.5 py-0.5 text-[11px] font-normal text-[var(--muted)] hover:bg-[var(--panel-2)] hover:text-[var(--text)]"
+      onPress={onFork}
+      className="h-6 shrink-0 gap-1 px-1.5 text-[11px] font-normal text-muted"
     >
-      ⑂ {zh.forkFromHere}
-    </button>
+      <GitFork size={12} />
+      {zh.forkFromHere}
+    </Button>
   );
 }
 
@@ -50,7 +54,7 @@ function UserBubble({ text, onFork }: { text: string; onFork?: () => void }) {
   return (
     <div data-testid="user-message" className="flex items-center justify-end gap-2">
       {onFork && <ForkButton onFork={onFork} />}
-      <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-2xl rounded-tr-md bg-[var(--user-bubble)] px-3.5 py-2 text-sm text-[var(--user-bubble-text)]">
+      <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-2xl rounded-tr-md bg-accent px-3.5 py-2.5 text-sm text-accent-foreground shadow-surface">
         {text}
       </div>
     </div>
@@ -71,19 +75,22 @@ function AssistantBubble({
   if (entry.blocks.length === 0) return null;
   return (
     <div data-testid="assistant-message" className="max-w-full">
-      <div className="mb-1 flex items-center gap-2 text-xs font-medium text-[var(--muted)]">
+      <div className="mb-1.5 flex items-center gap-2 text-xs font-medium text-muted">
         <span>
           {zh.assistantLabel}
           {entry.meta?.model ? ` · ${entry.meta.model}` : ""}
         </span>
         {onFork && <ForkButton onFork={onFork} />}
       </div>
-      <div className="space-y-1">
+      <div className="space-y-1.5">
         {entry.blocks.map((b, i) => {
           if (b.type === "thinking") return <ThinkingBlock key={i} text={b.thinking} />;
           if (b.type === "text") {
             return (
-              <div key={i} className="rounded-2xl rounded-tl-md border border-[var(--border)] bg-[var(--panel)] px-3.5 py-2 text-sm">
+              <div
+                key={i}
+                className="rounded-2xl rounded-tl-md border border-separator bg-surface px-4 py-3 text-sm text-foreground shadow-surface"
+              >
                 <Markdown text={b.text} />
               </div>
             );
@@ -101,11 +108,19 @@ function AssistantBubble({
 function SummaryDivider({ summary }: { summary: string }) {
   const [open, setOpen] = useState(false);
   return (
-    <div className="rounded-lg border border-dashed border-[var(--border)] px-3 py-1.5 text-xs text-[var(--muted)]">
-      <button type="button" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
-        {open ? "▾" : "▸"} {zh.compactionDivider}
-      </button>
-      {open && <pre className="mt-1 whitespace-pre-wrap break-words text-xs">{summary}</pre>}
+    <div className="rounded-xl border border-dashed border-border px-3 py-2 text-xs text-muted">
+      <Button
+        type="button"
+        size="sm"
+        variant="ghost"
+        onPress={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className="h-6 gap-1 px-1.5 text-xs text-muted"
+      >
+        {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+        {zh.compactionDivider}
+      </Button>
+      {open && <pre className="mt-1 whitespace-pre-wrap break-words text-xs text-foreground">{summary}</pre>}
     </div>
   );
 }
@@ -113,11 +128,11 @@ function SummaryDivider({ summary }: { summary: string }) {
 function StreamingBubble({ thinking, text }: { thinking: string; text: string }) {
   return (
     <div data-testid="streaming-message" className="max-w-full">
-      <div className="mb-1 text-xs font-medium text-[var(--muted)]">{zh.assistantLabel}</div>
-      <div className="space-y-1">
+      <div className="mb-1.5 text-xs font-medium text-muted">{zh.assistantLabel}</div>
+      <div className="space-y-1.5">
         {thinking && <ThinkingBlock text={thinking} streaming={!text} />}
         {text && (
-          <div className="whitespace-pre-wrap break-words rounded-2xl rounded-tl-md border border-[var(--border)] bg-[var(--panel)] px-3.5 py-2 text-sm">
+          <div className="whitespace-pre-wrap break-words rounded-2xl rounded-tl-md border border-separator bg-surface px-4 py-3 text-sm text-foreground shadow-surface">
             {text}
             <span className="caret-blink" />
           </div>
@@ -188,34 +203,35 @@ export function Timeline({
 
   return (
     <div className="flex flex-col gap-4">
-      {empty && <div className="py-12 text-center text-sm text-[var(--muted)]">{zh.emptyTimeline}</div>}
+      {empty && <div className="py-12 text-center text-sm text-muted">{zh.emptyTimeline}</div>}
       <EntriesView entries={state.entries} tools={state.tools} />
       {state.streaming && <StreamingBubble thinking={state.streaming.thinking} text={state.streaming.text} />}
       {state.pendingPermissions.map((p) => (
         <PermissionCard key={p.requestId} request={p} onRespond={onRespondPermission} />
       ))}
       {state.lastError && (
-        <div
-          role="alert"
-          className="flex items-start justify-between gap-3 rounded-xl border border-[var(--danger)] bg-[var(--danger-soft)] px-3 py-2 text-sm text-[var(--danger)]"
-        >
-          <span className="min-w-0 flex-1 break-words">{state.lastError}</span>
-          <div className="flex shrink-0 items-center gap-3">
+        <Alert status="danger" role="alert" className="items-center">
+          <Alert.Indicator />
+          <Alert.Content>
+            <Alert.Description className="break-words text-sm text-danger-soft-foreground">{state.lastError}</Alert.Description>
+          </Alert.Content>
+          <div className="flex shrink-0 items-center gap-1">
             {state.runStatus === "idle" && onRetry && (
-              <button
+              <Button
                 type="button"
+                size="sm"
+                variant="ghost"
                 data-testid="error-retry"
-                onClick={() => void onRetry().catch(() => {})}
-                className="text-xs underline"
+                onPress={() => void onRetry().catch(() => {})}
               >
                 {zh.retrySend}
-              </button>
+              </Button>
             )}
-            <button type="button" onClick={() => useSessionStore.getState().clearError()} className="text-xs underline">
+            <Button type="button" size="sm" variant="ghost" onPress={() => useSessionStore.getState().clearError()}>
               {zh.dismiss}
-            </button>
+            </Button>
           </div>
-        </div>
+        </Alert>
       )}
     </div>
   );

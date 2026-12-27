@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
+import { Button, Chip, Label, TextArea } from "@heroui/react";
 import type { RuntimeConfig } from "@reprise-lab/protocol";
 import { api } from "../api";
 import { SettingsLayout } from "../components/SettingsLayout";
 import { Segmented, SettingsCard, SettingsRow } from "../components/SettingsUi";
+import { AlertBox, SelectField } from "../components/ui";
 import { zh } from "../i18n/zh";
 import { ACCENT_PRESETS, applyUiPrefs, FONT_SCALES, loadUiPrefs, saveUiPrefs, type FontScale, type ThemePref, type UiPrefs } from "../uiPrefs";
 
@@ -75,9 +77,6 @@ export function SettingsPage({
     }
   };
 
-  const fieldClass =
-    "w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)] disabled:opacity-50";
-
   return (
     <SettingsLayout testId="settings-page" title={zh.settingsTabGeneral} onToggleSidebar={onToggleSidebar} maxWidth="max-w-2xl">
       <SettingsCard title={zh.settingsAppearanceSection} testId="settings-appearance">
@@ -106,8 +105,8 @@ export function SettingsPage({
                   aria-pressed={selected}
                   data-testid={`settings-accent-${preset.id}`}
                   onClick={() => updatePrefs({ accent: preset.id })}
-                  className={`h-5 w-5 rounded-full transition-transform hover:scale-110 ${
-                    selected ? "ring-2 ring-[var(--text)] ring-offset-2 ring-offset-[var(--panel)]" : ""
+                  className={`h-6 w-6 rounded-full transition-transform hover:scale-110 ${
+                    selected ? "ring-2 ring-foreground ring-offset-2 ring-offset-surface" : ""
                   }`}
                   style={{ background: preset.light }}
                 />
@@ -124,89 +123,90 @@ export function SettingsPage({
           />
         </SettingsRow>
         <SettingsRow label={zh.settingsLanguageLabel} hint={zh.settingsLanguageHint}>
-          <span className="rounded-xl border border-[var(--border)] bg-[var(--panel-2)] px-3 py-1.5 text-xs text-[var(--muted)]">
+          <Chip color="default" variant="soft" size="md">
             {zh.settingsLanguageValue}
-          </span>
+          </Chip>
         </SettingsRow>
       </SettingsCard>
 
       <SettingsCard title={zh.settingsModelSection} hint={zh.settingsModelHint} testId="settings-model-card">
         <SettingsRow label={zh.settingsModelSection}>
-          <select
+          <SelectField
             id="settings-default-model"
-            data-testid="settings-default-model"
+            testId="settings-default-model"
+            ariaLabel={zh.settingsModelSection}
             value={defaultModel}
-            disabled={config.models.length === 0}
-            onChange={(e) => {
-              setDefaultModel(e.target.value);
+            isDisabled={config.models.length === 0}
+            onChange={(value) => {
+              setDefaultModel(value);
               setSaved(false);
             }}
-            className={`${fieldClass} sm:w-72`}
-          >
-            {modelOptions.length === 0 && <option value="">{zh.settingsModelNone}</option>}
-            {modelOptions.map((m) => {
-              const ref = `${m.provider}/${m.id}`;
-              return (
-                <option key={ref} value={ref}>
-                  {m.label} · {ref}
-                </option>
-              );
-            })}
-          </select>
+            options={
+              modelOptions.length === 0
+                ? [{ value: "", label: zh.settingsModelNone }]
+                : modelOptions.map((m) => {
+                    const ref = `${m.provider}/${m.id}`;
+                    return { value: ref, label: `${m.label} · ${ref}` };
+                  })
+            }
+            className="sm:w-80"
+          />
         </SettingsRow>
       </SettingsCard>
 
       <SettingsCard title={zh.settingsPermissionsSection} hint={zh.settingsPermissionsHint} testId="settings-permissions-card">
         <SettingsRow label={zh.settingsAllowLabel} stacked>
-          <textarea
-            id="settings-allow"
-            data-testid="settings-allow"
-            value={allowText}
-            spellCheck={false}
-            rows={7}
-            placeholder={zh.settingsAllowPlaceholder}
-            onChange={(e) => {
-              setAllowText(e.target.value);
-              setSaved(false);
-            }}
-            className="w-full resize-y rounded-xl border border-[var(--border)] bg-[var(--bg)] p-2.5 font-mono text-xs text-[var(--text)] outline-none focus:border-[var(--accent)]"
-          />
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="settings-allow" className="text-xs text-muted">
+              {zh.settingsAllowPlaceholder}
+            </Label>
+            <TextArea
+              id="settings-allow"
+              data-testid="settings-allow"
+              fullWidth
+              value={allowText}
+              spellCheck={false}
+              rows={7}
+              placeholder={zh.settingsAllowPlaceholder}
+              onChange={(e) => {
+                setAllowText(e.target.value);
+                setSaved(false);
+              }}
+              className="resize-y font-mono text-xs"
+            />
+          </div>
         </SettingsRow>
         <SettingsRow label={zh.settingsDenyLabel} stacked>
-          <textarea
-            id="settings-deny"
-            data-testid="settings-deny"
-            value={denyText}
-            spellCheck={false}
-            rows={7}
-            placeholder={zh.settingsDenyPlaceholder}
-            onChange={(e) => {
-              setDenyText(e.target.value);
-              setSaved(false);
-            }}
-            className="w-full resize-y rounded-xl border border-[var(--border)] bg-[var(--bg)] p-2.5 font-mono text-xs text-[var(--text)] outline-none focus:border-[var(--accent)]"
-          />
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="settings-deny" className="text-xs text-muted">
+              {zh.settingsDenyPlaceholder}
+            </Label>
+            <TextArea
+              id="settings-deny"
+              data-testid="settings-deny"
+              fullWidth
+              value={denyText}
+              spellCheck={false}
+              rows={7}
+              placeholder={zh.settingsDenyPlaceholder}
+              onChange={(e) => {
+                setDenyText(e.target.value);
+                setSaved(false);
+              }}
+              className="resize-y font-mono text-xs"
+            />
+          </div>
         </SettingsRow>
-        <div className="flex flex-wrap items-center gap-3 border-t border-[var(--border)] py-3">
-          <button
-            type="button"
-            data-testid="settings-save"
-            disabled={saving}
-            onClick={() => void save()}
-            className="rounded-xl bg-[var(--accent)] px-4 py-1.5 text-sm font-medium text-white disabled:opacity-50"
-          >
+        <div className="flex flex-wrap items-center gap-3 py-3">
+          <Button type="button" variant="primary" data-testid="settings-save" isDisabled={saving} onPress={() => void save()}>
             {saving ? zh.settingsSaving : zh.settingsSave}
-          </button>
+          </Button>
           {saved && (
-            <span data-testid="settings-saved" className="text-xs text-[var(--success)]">
+            <Chip color="success" variant="soft" size="sm" data-testid="settings-saved">
               {zh.settingsSaved}
-            </span>
+            </Chip>
           )}
-          {error && (
-            <span data-testid="settings-error" className="break-words text-xs text-[var(--danger)]">
-              {error}
-            </span>
-          )}
+          {error && <AlertBox status="danger" testId="settings-error" className="w-auto">{error}</AlertBox>}
         </div>
       </SettingsCard>
 
@@ -217,9 +217,12 @@ export function SettingsPage({
           [zh.settingsAgentHome, config.agentHome],
           [zh.settingsConfigFile, `${config.agentHome}/config.json`],
         ].map(([label, value]) => (
-          <div key={label} className="flex flex-col gap-1 border-b border-[var(--border)] py-3 last:border-b-0 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
-            <span className="shrink-0 text-sm text-[var(--text)]">{label}</span>
-            <span className="break-all text-right font-mono text-xs text-[var(--muted)]">{value}</span>
+          <div
+            key={label}
+            className="flex flex-col gap-1 border-b border-separator py-3.5 last:border-b-0 sm:flex-row sm:items-start sm:justify-between sm:gap-4"
+          >
+            <span className="shrink-0 text-sm font-medium text-foreground">{label}</span>
+            <span className="break-all text-right font-mono text-xs text-muted">{value}</span>
           </div>
         ))}
       </SettingsCard>

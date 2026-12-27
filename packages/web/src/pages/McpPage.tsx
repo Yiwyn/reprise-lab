@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
+import { Button, Card, Chip } from "@heroui/react";
+import { RefreshCw, RotateCw } from "lucide-react";
 import type { McpServerStatus, McpStatus } from "@reprise-lab/protocol";
 import { api } from "../api";
 import { SettingsLayout } from "../components/SettingsLayout";
+import { AlertBox, LoadingState } from "../components/ui";
 import { zh } from "../i18n/zh";
 
 function stateLabel(state: McpServerStatus["state"]): string {
@@ -19,16 +22,16 @@ function stateLabel(state: McpServerStatus["state"]): string {
   }
 }
 
-function stateClass(state: McpServerStatus["state"]): string {
+function stateColor(state: McpServerStatus["state"]): "success" | "warning" | "danger" | "default" {
   switch (state) {
     case "connected":
-      return "bg-[var(--accent-soft)] text-[var(--accent)]";
+      return "success";
     case "connecting":
-      return "bg-[var(--warning-soft)] text-[var(--warning)]";
+      return "warning";
     case "failed":
-      return "bg-[var(--danger-soft)] text-[var(--danger)]";
+      return "danger";
     default:
-      return "bg-[var(--panel-2)] text-[var(--muted)]";
+      return "default";
   }
 }
 
@@ -36,10 +39,10 @@ function permissionLabel(permission: "allow" | "ask" | "deny" | undefined): stri
   return permission === "allow" ? zh.mcpPermissionAllow : permission === "deny" ? zh.mcpPermissionDeny : zh.mcpPermissionAsk;
 }
 
-function permissionClass(permission: "allow" | "ask" | "deny" | undefined): string {
-  if (permission === "allow") return "bg-[var(--accent-soft)] text-[var(--accent)]";
-  if (permission === "deny") return "bg-[var(--danger-soft)] text-[var(--danger)]";
-  return "bg-[var(--warning-soft)] text-[var(--warning)]";
+function permissionColor(permission: "allow" | "ask" | "deny" | undefined): "success" | "danger" | "warning" {
+  if (permission === "allow") return "success";
+  if (permission === "deny") return "danger";
+  return "warning";
 }
 
 export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
@@ -110,135 +113,135 @@ export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   };
 
   return (
-    <SettingsLayout testId="mcp-page" title={zh.mcpTitle} onToggleSidebar={onToggleSidebar} maxWidth="max-w-2xl" actions={<><button
-          type="button"
-          data-testid="mcp-reload-config"
-          disabled={reloading}
-          onClick={() => void reloadConfig()}
-          className="rounded-lg border border-[var(--border)] px-2 py-1 text-xs text-[var(--muted)] hover:bg-[var(--panel-2)] disabled:opacity-40"
+    <SettingsLayout
+      testId="mcp-page"
+      title={zh.mcpTitle}
+      onToggleSidebar={onToggleSidebar}
+      maxWidth="max-w-3xl"
+      actions={
+        <>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            data-testid="mcp-reload-config"
+            isDisabled={reloading}
+            onPress={() => void reloadConfig()}
+            className="gap-1.5"
+          >
+            <RefreshCw size={14} />
+            {reloading ? zh.mcpReloadingConfig : zh.mcpReloadConfig}
+          </Button>
+          <Button type="button" size="sm" variant="ghost" data-testid="mcp-refresh" onPress={() => void load()}>
+            {zh.mcpRefresh}
+          </Button>
+        </>
+      }
+    >
+      <p className="text-xs leading-relaxed text-muted">{zh.mcpHint}</p>
+      {error && <AlertBox status="danger">{error}</AlertBox>}
+      {status && status.errors.length > 0 && (
+        <AlertBox status="danger" testId="mcp-config-errors">
+          <div className="font-medium">{zh.mcpErrors}</div>
+          <ul className="mt-1 list-disc pl-4">
+            {status.errors.map((e, i) => (
+              <li key={i} className="break-all">
+                {e}
+              </li>
+            ))}
+          </ul>
+        </AlertBox>
+      )}
+      {!status && !error && <LoadingState label={zh.mcpLoading} className="py-10" />}
+      {status && status.servers.length === 0 && (
+        <div className="rounded-2xl border border-dashed border-border bg-surface px-4 py-10 text-center text-sm text-muted">
+          {zh.mcpEmpty}
+        </div>
+      )}
+      {status?.servers.map((server) => (
+        <Card
+          key={server.name}
+          data-testid="mcp-server-card"
+          data-server={server.name}
+          data-state={server.state}
+          className="gap-3 p-4"
         >
-          {reloading ? zh.mcpReloadingConfig : zh.mcpReloadConfig}
-        </button>
-        <button
-          type="button"
-          data-testid="mcp-refresh"
-          onClick={() => void load()}
-          className="rounded-lg border border-[var(--border)] px-2 py-1 text-xs text-[var(--muted)] hover:bg-[var(--panel-2)]"
-        >
-          {zh.mcpRefresh}
-        </button></>}>
-      <p className="text-xs text-[var(--muted)]">{zh.mcpHint}</p>
-          {error && (
-            <div className="rounded-lg border border-[var(--danger)] bg-[var(--danger-soft)] px-3 py-2 text-sm text-[var(--danger)]">
-              {error}
+          <div className="flex flex-wrap items-start gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="mr-1 font-mono text-sm font-semibold text-foreground">{server.name}</span>
+                <Chip color="default" variant="soft" size="sm">
+                  {server.transport === "http" ? zh.mcpTransportHttp : zh.mcpTransportStdio}
+                </Chip>
+                <Chip color="default" variant="soft" size="sm">
+                  {server.source === "project" ? zh.mcpSourceProject : zh.mcpSourceGlobal}
+                </Chip>
+                <span data-testid="mcp-state">
+                  <Chip color={stateColor(server.state)} variant="soft" size="sm">
+                    {stateLabel(server.state)}
+                  </Chip>
+                </span>
+              </div>
+              {server.error && (
+                <div data-testid="mcp-server-error" className="mt-1.5 break-words text-xs text-danger">
+                  {server.error}
+                </div>
+              )}
             </div>
-          )}
-          {status && status.errors.length > 0 && (
-            <div
-              data-testid="mcp-config-errors"
-              className="rounded-lg border border-[var(--danger)] bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]"
-            >
-              <div className="font-medium">{zh.mcpErrors}</div>
-              <ul className="mt-1 list-disc pl-4">
-                {status.errors.map((e, i) => (
-                  <li key={i} className="break-all">
-                    {e}
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                data-testid="mcp-reconnect"
+                isDisabled={busy === server.name || !server.enabled}
+                onPress={() => void reconnect(server)}
+                className="gap-1"
+              >
+                <RotateCw size={13} />
+                {busy === server.name ? zh.mcpStateConnecting : zh.mcpReconnect}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={server.enabled ? "outline" : "primary"}
+                data-testid="mcp-toggle"
+                isDisabled={busy === server.name}
+                onPress={() => void toggleEnabled(server)}
+              >
+                {server.enabled ? zh.mcpDisable : zh.mcpEnable}
+              </Button>
+            </div>
+          </div>
+
+          <div>
+            <div className="text-[11px] font-medium uppercase tracking-wide text-muted">{zh.mcpTools}</div>
+            {server.tools.length === 0 ? (
+              <div className="mt-1 text-xs text-muted">{zh.mcpNoTools}</div>
+            ) : (
+              <ul className="mt-1.5 flex flex-col gap-1.5">
+                {server.tools.map((tool) => (
+                  <li
+                    key={tool.name}
+                    data-testid="mcp-tool"
+                    className="rounded-xl border border-separator bg-surface-secondary px-3 py-2"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="break-all font-mono text-xs text-foreground">{tool.name}</span>
+                      <Chip color={permissionColor(tool.permission)} variant="soft" size="sm">
+                        {permissionLabel(tool.permission)}
+                      </Chip>
+                    </div>
+                    {tool.description && (
+                      <div className="mt-0.5 break-words text-xs text-muted">{tool.description}</div>
+                    )}
                   </li>
                 ))}
               </ul>
-            </div>
-          )}
-          {!status && !error && <div className="py-8 text-center text-sm text-[var(--muted)]">{zh.mcpLoading}</div>}
-          {status && status.servers.length === 0 && (
-            <div className="rounded-xl border border-dashed border-[var(--border)] px-4 py-8 text-center text-sm text-[var(--muted)]">
-              {zh.mcpEmpty}
-            </div>
-          )}
-          {status?.servers.map((server) => (
-            <section
-              key={server.name}
-              data-testid="mcp-server-card"
-              data-server={server.name}
-              data-state={server.state}
-              className="rounded-xl border border-[var(--border)] bg-[var(--panel)] p-4"
-            >
-              <div className="flex flex-wrap items-start gap-2">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono text-sm font-medium">{server.name}</span>
-                    <span className="rounded-full bg-[var(--panel-2)] px-2 py-0.5 text-[11px] text-[var(--muted)]">
-                      {server.transport === "http" ? zh.mcpTransportHttp : zh.mcpTransportStdio}
-                    </span>
-                    <span className="rounded-full bg-[var(--panel-2)] px-2 py-0.5 text-[11px] text-[var(--muted)]">
-                      {server.source === "project" ? zh.mcpSourceProject : zh.mcpSourceGlobal}
-                    </span>
-                    <span
-                      data-testid="mcp-state"
-                      className={`rounded-full px-2 py-0.5 text-[11px] ${stateClass(server.state)}`}
-                    >
-                      {stateLabel(server.state)}
-                    </span>
-                  </div>
-                  {server.error && (
-                    <div data-testid="mcp-server-error" className="mt-1 break-words text-xs text-[var(--danger)]">
-                      {server.error}
-                    </div>
-                  )}
-                </div>
-                <div className="flex shrink-0 items-center gap-2">
-                  <button
-                    type="button"
-                    data-testid="mcp-reconnect"
-                    disabled={busy === server.name || !server.enabled}
-                    onClick={() => void reconnect(server)}
-                    className="rounded-lg border border-[var(--border)] px-2 py-1 text-xs text-[var(--muted)] hover:bg-[var(--panel-2)] disabled:opacity-40"
-                  >
-                    {busy === server.name ? zh.mcpStateConnecting : zh.mcpReconnect}
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="mcp-toggle"
-                    disabled={busy === server.name}
-                    onClick={() => void toggleEnabled(server)}
-                    className={`rounded-lg px-2 py-1 text-xs disabled:opacity-40 ${
-                      server.enabled
-                        ? "border border-[var(--border)] text-[var(--text)] hover:bg-[var(--panel-2)]"
-                        : "bg-[var(--accent)] text-white"
-                    }`}
-                  >
-                    {server.enabled ? zh.mcpDisable : zh.mcpEnable}
-                  </button>
-                </div>
-              </div>
-
-              <div className="mt-3">
-                <div className="text-[11px] font-medium text-[var(--muted)]">{zh.mcpTools}</div>
-                {server.tools.length === 0 ? (
-                  <div className="mt-1 text-xs text-[var(--muted)]">{zh.mcpNoTools}</div>
-                ) : (
-                  <ul className="mt-1 flex flex-col gap-1.5">
-                    {server.tools.map((tool) => (
-                      <li
-                        key={tool.name}
-                        data-testid="mcp-tool"
-                        className="rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5"
-                      >
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="break-all font-mono text-xs">{tool.name}</span>
-                          <span className={`rounded-full px-2 py-0.5 text-[11px] ${permissionClass(tool.permission)}`}>
-                            {permissionLabel(tool.permission)}
-                          </span>
-                        </div>
-                        {tool.description && (
-                          <div className="mt-0.5 break-words text-xs text-[var(--muted)]">{tool.description}</div>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            </section>
-          ))}
+            )}
+          </div>
+        </Card>
+      ))}
     </SettingsLayout>
   );
 }

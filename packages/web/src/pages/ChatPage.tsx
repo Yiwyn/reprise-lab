@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { useNavigate, useParams } from "react-router-dom";
+import { Alert, Button, Chip } from "@heroui/react";
+import { History, Minimize2, PanelLeft } from "lucide-react";
 import type { ContentBlock, PermissionDecision, RuntimeConfig, SlashCommandInfo } from "@reprise-lab/protocol";
 import { api } from "../api";
 import { Composer } from "../components/Composer";
 import { ContextMeter } from "../components/ContextMeter";
 import { Timeline } from "../components/Timeline";
+import { AlertBox, LoadingState, SelectField } from "../components/ui";
 import { zh } from "../i18n/zh";
 import { useSessionStore } from "../state/sessionStore";
 import { deriveSessionTitle } from "../state/reducer";
@@ -12,6 +15,7 @@ import { wsClient } from "../ws";
 
 export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; onToggleSidebar: () => void }) {
   const { id: sessionId } = useParams<{ id: string }>();
+  const navigate = useNavigate();
   const info = useSessionStore((s) => s.info);
   const liveTitle = useSessionStore((s) => deriveSessionTitle(s));
   const runStatus = useSessionStore((s) => s.runStatus);
@@ -259,109 +263,103 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
   const controlsDisabled = connection !== "connected" || !ready || running || !!compacting;
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <header className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--panel)] px-4 py-2.5 sm:gap-3">
-        <button
+    <div className="flex h-full min-h-0 flex-col bg-background">
+      <header className="flex flex-wrap items-center gap-2 border-b border-separator bg-surface px-4 py-2.5 sm:gap-3">
+        <Button
           type="button"
+          isIconOnly
+          size="sm"
+          variant="ghost"
           data-testid="sidebar-toggle"
-          onClick={onToggleSidebar}
-          className="rounded-md px-1.5 py-0.5 text-[var(--muted)] hover:bg-[var(--panel-2)]"
+          onPress={onToggleSidebar}
           aria-label={zh.openSidebar}
         >
-          ☰
-        </button>
+          <PanelLeft size={16} />
+        </Button>
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
-            <div data-testid="session-title" className="truncate text-sm font-medium">
+            <div data-testid="session-title" className="truncate text-sm font-semibold text-foreground">
               {title}
             </div>
             {info?.scenarioId && (
-              <span
-                data-testid="session-scenario-badge"
-                title={zh.scenarioSelectLabel}
-                className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] text-[var(--accent)]"
-              >
+              <Chip color="accent" variant="soft" size="sm" data-testid="session-scenario-badge">
                 {info.scenarioId}
-              </span>
+              </Chip>
             )}
           </div>
         </div>
         {pendingCount > 0 && (
-          <span className="rounded-full bg-[var(--warning-soft)] px-2 py-0.5 text-xs text-[var(--warning)]">
+          <Chip color="warning" variant="soft" size="sm">
             {zh.permissionTitle}
-          </span>
+          </Chip>
         )}
         {compacting && (
-          <span
-            data-testid="compacting-indicator"
-            className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-xs text-[var(--accent)]"
-          >
+          <Chip color="accent" variant="soft" size="sm" data-testid="compacting-indicator">
             {zh.compacting}
-          </span>
+          </Chip>
         )}
         <ContextMeter usage={usage} />
         {usage?.totalTokens ? (
-          <span className="hidden text-[11px] text-[var(--muted)] md:inline">tokens {usage.totalTokens}</span>
+          <span className="hidden text-[11px] tabular-nums text-muted md:inline">tokens {usage.totalTokens}</span>
         ) : null}
-        <Link
-          to={sessionId ? `/replay/${sessionId}` : "/"}
-          data-testid="replay-link"
-          className="rounded-lg border border-[var(--border)] px-2 py-1 text-xs text-[var(--muted)] hover:bg-[var(--panel-2)]"
-        >
-          {zh.replay}
-        </Link>
-        <button
+        <Button
           type="button"
+          size="sm"
+          variant="ghost"
+          data-testid="replay-link"
+          onPress={() => navigate(sessionId ? `/replay/${sessionId}` : "/")}
+          className="gap-1.5"
+        >
+          <History size={14} />
+          {zh.replay}
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
           data-testid="compact-button"
-          disabled={controlsDisabled}
-          onClick={() => void compactNow()}
-          title="/compact"
-          className="rounded-lg border border-[var(--border)] px-2 py-1 text-xs text-[var(--muted)] hover:bg-[var(--panel-2)] disabled:cursor-not-allowed disabled:opacity-40"
+          isDisabled={controlsDisabled}
+          onPress={() => void compactNow()}
+          className="gap-1.5"
         >
+          <Minimize2 size={14} />
           {zh.compact}
-        </button>
-        <select
-          data-testid="model-select"
-          aria-label={zh.settingsModelSection}
-          title={currentModel || zh.settingsModelSection}
+        </Button>
+        <SelectField
+          testId="model-select"
+          ariaLabel={zh.settingsModelSection}
           value={currentModel}
-          disabled={controlsDisabled}
-          onChange={(e) => void switchModel(e.target.value)}
-          className="max-w-[180px] rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-xs text-[var(--text)] disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          {modelOptions.length === 0 && <option value="">{zh.settingsModelNone}</option>}
-          {modelOptions.map((m) => {
-            const ref = `${m.provider}/${m.id}`;
-            return (
-              <option key={ref} value={ref}>
-                {m.label}
-              </option>
-            );
-          })}
-        </select>
+          isDisabled={controlsDisabled}
+          onChange={(ref) => void switchModel(ref)}
+          options={
+            modelOptions.length === 0
+              ? [{ value: "", label: zh.settingsModelNone }]
+              : modelOptions.map((m) => ({ value: `${m.provider}/${m.id}`, label: m.label }))
+          }
+          className="w-40 [&_[data-slot=select-trigger]]:h-8 [&_[data-slot=select-trigger]]:px-2.5 [&_[data-slot=select-trigger]]:text-xs"
+        />
       </header>
       {actionError && (
-        <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--danger-soft)] px-4 py-1 text-xs text-[var(--danger)]">
-          <span className="break-words">{actionError}</span>
-          <button type="button" className="shrink-0 underline" onClick={() => setActionError(null)}>
+        <Alert status="danger" className="items-center rounded-none px-4 py-2 shadow-none">
+          <Alert.Indicator />
+          <Alert.Content>
+            <Alert.Description className="break-words text-xs">{actionError}</Alert.Description>
+          </Alert.Content>
+          <Button type="button" size="sm" variant="ghost" onPress={() => setActionError(null)}>
             {zh.dismiss}
-          </button>
-        </div>
+          </Button>
+        </Alert>
       )}
 
       <div
         ref={scrollRef}
         onScroll={onScroll}
         data-testid="timeline"
-        className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-4 py-4"
+        className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-4 py-5"
       >
         <div className="mx-auto flex max-w-3xl flex-col gap-4">
-          {syncError && (
-            <div className="rounded-lg border border-[var(--danger)] bg-[var(--danger-soft)] px-3 py-2 text-sm text-[var(--danger)]">
-              {zh.sessionLoadError}：{syncError}
-            </div>
-          )}
-          {!ready && !syncError && <div className="py-8 text-center text-sm text-[var(--muted)]">{zh.syncing}</div>}
+          {syncError && <AlertBox status="danger">{zh.sessionLoadError}：{syncError}</AlertBox>}
+          {!ready && !syncError && <LoadingState label={zh.syncing} className="py-8" />}
           {ready && <Timeline onRespondPermission={respondPermission} onRetry={retryLast} />}
         </div>
       </div>

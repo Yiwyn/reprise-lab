@@ -1,4 +1,6 @@
 import { useState } from "react";
+import { Button, Card, Chip } from "@heroui/react";
+import { ChevronDown, ChevronRight } from "lucide-react";
 import { zh } from "../i18n/zh";
 import type { ToolStatus } from "../state/reducer";
 
@@ -59,57 +61,58 @@ export function ToolCallCard({ data }: { data: ToolCardData }) {
           : status === "aborted"
             ? zh.toolAborted
             : zh.toolWaiting;
-  const badgeClass =
-    status === "error"
-      ? "bg-[var(--danger-soft)] text-[var(--danger)]"
-      : status === "done"
-        ? "bg-[var(--panel-2)] text-[var(--success)]"
-        : status === "running"
-          ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-          : "bg-[var(--panel-2)] text-[var(--muted)]";
+  const chipColor = status === "error" ? "danger" : status === "done" ? "success" : status === "running" ? "accent" : "default";
   const summary = summarize(tool, args);
   const preview = (content || partial || "").replace(/\s+/g, " ").trim().slice(0, 160);
 
   return (
-    <div
+    <Card
       data-testid="tool-card"
       data-tool={tool}
       data-status={status}
-      className="my-1.5 overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--panel)]"
+      className="my-1.5 gap-0 overflow-hidden p-0"
     >
-      <button
+      <Button
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        fullWidth
+        variant="ghost"
+        onPress={() => setOpen((v) => !v)}
         aria-expanded={open}
-        className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-[var(--panel-2)]"
+        className="h-auto justify-start gap-2 rounded-none px-3 py-2 font-normal"
       >
-        <span className="shrink-0 rounded bg-[var(--panel-2)] px-1.5 py-0.5 font-mono text-xs font-medium text-[var(--text)]">
+        <span className="shrink-0 rounded-md bg-surface-secondary px-1.5 py-0.5 font-mono text-xs font-medium text-foreground">
           {tool}
         </span>
-        <span className="min-w-0 flex-1 truncate font-mono text-xs text-[var(--muted)]">{summary}</span>
-        {formatDuration(durationMs) && <span className="shrink-0 text-[11px] text-[var(--muted)]">{formatDuration(durationMs)}</span>}
-        <span className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium ${badgeClass}`}>{label}</span>
-        <span className="shrink-0 text-xs text-[var(--muted)]" aria-hidden>
-          {open ? "▾" : "▸"}
+        <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted">{summary}</span>
+        {formatDuration(durationMs) && <span className="shrink-0 text-[11px] text-muted">{formatDuration(durationMs)}</span>}
+        <Chip color={chipColor} variant="soft" size="sm" className="shrink-0">
+          {label}
+        </Chip>
+        <span className="shrink-0 text-muted" aria-hidden>
+          {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
         </span>
-      </button>
+      </Button>
       {!open && preview && (
-        <div className="line-clamp-2 whitespace-pre-wrap break-words border-t border-[var(--border)] px-3 py-1.5 font-mono text-xs text-[var(--muted)]">
+        <div className="line-clamp-2 whitespace-pre-wrap break-words border-t border-separator px-3 py-1.5 font-mono text-xs text-muted">
           {preview}
         </div>
       )}
       {open && (
-        <div className="space-y-2 border-t border-[var(--border)] px-3 py-2">
+        <div className="space-y-2.5 border-t border-separator px-3 py-2.5">
           <div>
-            <div className="mb-1 text-[11px] font-medium text-[var(--muted)]">{zh.toolArgs}</div>
-            <pre className="max-h-56 overflow-auto rounded bg-[var(--panel-2)] p-2 font-mono text-xs">{formatArgs(args)}</pre>
+            <div className="mb-1 text-[11px] font-medium text-muted">{zh.toolArgs}</div>
+            <pre className="max-h-56 overflow-auto rounded-xl bg-surface-secondary p-2.5 font-mono text-xs text-foreground">
+              {formatArgs(args)}
+            </pre>
           </div>
           {(content || partial) && (
             <div>
-              <div className="mb-1 text-[11px] font-medium text-[var(--muted)]">{zh.toolOutput}</div>
+              <div className="mb-1 text-[11px] font-medium text-muted">{zh.toolOutput}</div>
               <pre
-                className={`max-h-64 overflow-auto whitespace-pre-wrap break-words rounded p-2 font-mono text-xs ${
-                  status === "error" ? "bg-[var(--danger-soft)] text-[var(--danger)]" : "bg-[var(--panel-2)]"
+                className={`max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-xl p-2.5 font-mono text-xs ${
+                  status === "error"
+                    ? "bg-danger-soft text-danger-soft-foreground"
+                    : "bg-surface-secondary text-foreground"
                 }`}
               >
                 {content || partial}
@@ -118,6 +121,6 @@ export function ToolCallCard({ data }: { data: ToolCardData }) {
           )}
         </div>
       )}
-    </div>
+    </Card>
   );
 }

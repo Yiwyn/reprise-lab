@@ -1,6 +1,9 @@
 import { useState } from "react";
+import { Button, Card } from "@heroui/react";
+import { ChevronDown, ChevronRight, ShieldAlert } from "lucide-react";
 import type { PermissionDecision, PermissionRequest } from "@reprise-lab/protocol";
 import { zh } from "../i18n/zh";
+import { AlertBox } from "./ui";
 
 export function PermissionCard({
   request,
@@ -32,54 +35,68 @@ export function PermissionCard({
   }
 
   return (
-    <div data-testid="permission-card" className="rounded-xl border-2 border-[var(--warning)] bg-[var(--warning-soft)] p-3 shadow-sm">
-      <div className="text-sm font-medium text-[var(--text)]">{zh.permissionTitle}</div>
-      <div className="mt-1 text-sm text-[var(--text)]">
-        <span className="font-medium">{request.summary ?? request.tool}</span>
-        {request.summary && <span className="ml-2 font-mono text-xs text-[var(--muted)]">{request.tool}</span>}
+    <Card
+      data-testid="permission-card"
+      className="gap-2.5 border border-warning/40 bg-warning-soft p-4 shadow-none"
+    >
+      <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+        <ShieldAlert size={16} className="text-warning-soft-foreground" />
+        {zh.permissionTitle}
       </div>
-      <button
+      <div className="text-sm text-foreground">
+        <span className="font-medium">{request.summary ?? request.tool}</span>
+        {request.summary && <span className="ml-2 font-mono text-xs text-muted">{request.tool}</span>}
+      </div>
+      <Button
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        size="sm"
+        variant="ghost"
         aria-expanded={open}
-        className="mt-1 text-xs text-[var(--muted)] underline-offset-2 hover:underline"
+        onPress={() => setOpen((v) => !v)}
+        className="h-7 w-fit justify-start gap-1 px-1.5 text-xs text-muted"
       >
-        {open ? "▾" : "▸"} {zh.toolArgs}
-      </button>
+        {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+        {zh.toolArgs}
+      </Button>
       {open && (
-        <pre className="mt-1 max-h-48 overflow-auto rounded bg-[var(--panel)] p-2 font-mono text-xs">{argsText}</pre>
+        <pre className="max-h-48 overflow-auto rounded-xl border border-separator bg-overlay p-2.5 font-mono text-xs text-foreground">
+          {argsText}
+        </pre>
       )}
-      <div className="mt-2 flex flex-wrap items-center gap-2">
-        <button
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
           type="button"
+          size="sm"
+          variant="primary"
           data-testid="permission-allow"
-          disabled={busy}
-          onClick={() => void respond("allow")}
-          className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50"
+          isDisabled={busy}
+          onPress={() => void respond("allow")}
         >
           {busy ? zh.permissionSubmitting : zh.permissionAllow}
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
+          size="sm"
+          variant="outline"
           data-testid="permission-allow-session"
-          disabled={busy}
-          onClick={() => void respond("allow_session")}
-          className="rounded-lg border border-[var(--accent)] px-3 py-1.5 text-sm font-medium text-[var(--accent)] disabled:opacity-50"
+          isDisabled={busy}
+          onPress={() => void respond("allow_session")}
         >
           {zh.permissionAllowSession}
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
+          size="sm"
+          variant="danger-soft"
           data-testid="permission-deny"
-          disabled={busy}
-          onClick={() => void respond("deny")}
-          className="rounded-lg border border-[var(--danger)] px-3 py-1.5 text-sm font-medium text-[var(--danger)] disabled:opacity-50"
+          isDisabled={busy}
+          onPress={() => void respond("deny")}
         >
           {zh.permissionDeny}
-        </button>
-        <span className="ml-1 text-xs text-[var(--muted)]">{zh.permissionHint}</span>
+        </Button>
+        <span className="ml-1 text-xs text-muted">{zh.permissionHint}</span>
       </div>
-      {error && <div className="mt-2 text-xs text-[var(--danger)]">{error}</div>}
-    </div>
+      {error && <AlertBox status="danger">{error}</AlertBox>}
+    </Card>
   );
 }

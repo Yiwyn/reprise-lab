@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { Button, Card, Chip, Input, Label, TextArea } from "@heroui/react";
+import { Pencil, Plus, Trash2 } from "lucide-react";
 import type { RuntimeConfig, Scenario, ScenarioInput, SkillInfo } from "@reprise-lab/protocol";
 import { api } from "../api";
 import { SettingsLayout } from "../components/SettingsLayout";
+import { AlertBox, CheckboxField, LoadingState, SelectField } from "../components/ui";
 import { zh } from "../i18n/zh";
 
 interface FormState {
@@ -55,9 +58,6 @@ function splitLines(text: string): string[] {
 function toggleItem(list: string[], value: string): string[] {
   return list.includes(value) ? list.filter((v) => v !== value) : [...list, value];
 }
-
-const inputClass =
-  "w-full rounded-lg border border-[var(--border)] bg-[var(--panel)] px-2.5 py-1.5 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)] disabled:opacity-60";
 
 export function ScenariosPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const [scenarios, setScenarios] = useState<Scenario[]>([]);
@@ -186,283 +186,304 @@ export function ScenariosPage({ onToggleSidebar }: { onToggleSidebar: () => void
   };
 
   return (
-    <SettingsLayout testId="scenarios-page" title={zh.scenariosTitle} onToggleSidebar={onToggleSidebar} maxWidth="max-w-3xl" actions={<><button
+    <SettingsLayout
+      testId="scenarios-page"
+      title={zh.scenariosTitle}
+      onToggleSidebar={onToggleSidebar}
+      maxWidth="max-w-3xl"
+      actions={
+        <Button
           type="button"
+          size="sm"
+          variant="primary"
           data-testid="scenario-new"
-          onClick={startNew}
-          className="rounded-lg bg-[var(--accent)] px-2.5 py-1 text-xs font-medium text-white"
+          onPress={startNew}
+          className="gap-1.5"
         >
-          ＋ {zh.scenariosNew}
-        </button></>}>
-      <p className="text-xs text-[var(--muted)]">{zh.scenariosHint}</p>
-          {error && (
-            <div
-              data-testid="scenario-error"
-              className="rounded-lg border border-[var(--danger)] bg-[var(--danger-soft)] px-3 py-2 text-sm text-[var(--danger)]"
-            >
-              {error}
+          <Plus size={14} />
+          {zh.scenariosNew}
+        </Button>
+      }
+    >
+      <p className="text-xs leading-relaxed text-muted">{zh.scenariosHint}</p>
+      {error && (
+        <AlertBox status="danger" testId="scenario-error">
+          {error}
+        </AlertBox>
+      )}
+
+      {form && (
+        <Card data-testid="scenario-form" className="gap-4 p-5">
+          <div className="text-sm font-semibold text-foreground">{editingId ? zh.scenariosEdit : zh.scenariosNew}</div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="scenario-id" className="text-xs text-muted">
+                {zh.scenarioIdLabel}
+              </Label>
+              <Input
+                id="scenario-id"
+                data-testid="scenario-id"
+                fullWidth
+                value={form.id}
+                disabled={Boolean(editingId)}
+                placeholder="crm-assistant"
+                onChange={(e) => update({ id: e.target.value })}
+              />
             </div>
-          )}
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="scenario-name" className="text-xs text-muted">
+                {zh.scenarioNameLabel}
+              </Label>
+              <Input
+                id="scenario-name"
+                data-testid="scenario-name"
+                fullWidth
+                value={form.name}
+                placeholder="CRM 助手"
+                onChange={(e) => update({ name: e.target.value })}
+              />
+            </div>
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="scenario-description" className="text-xs text-muted">
+              {zh.scenarioDescriptionLabel}
+            </Label>
+            <Input
+              id="scenario-description"
+              data-testid="scenario-description"
+              fullWidth
+              value={form.description}
+              onChange={(e) => update({ description: e.target.value })}
+            />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label className="text-xs text-muted">{zh.scenarioModelLabel}</Label>
+            <SelectField
+              testId="scenario-model"
+              ariaLabel={zh.scenarioModelLabel}
+              value={form.model}
+              onChange={(value) => update({ model: value })}
+              options={[{ value: "", label: zh.scenarioModelDefault }, ...modelOptions]}
+            />
+          </div>
 
-          {form && (
-            <div
-              data-testid="scenario-form"
-              className="flex flex-col gap-3 rounded-xl border border-[var(--border)] bg-[var(--panel)] p-4"
+          <div className="flex flex-col gap-2">
+            <CheckboxField
+              testId="scenario-mcp-all"
+              isSelected={form.mcpAll}
+              onChange={(selected) => update({ mcpAll: selected })}
             >
-              <div className="text-sm font-medium">{editingId ? zh.scenariosEdit : zh.scenariosNew}</div>
-              <div className="grid gap-3 sm:grid-cols-2">
-                <label className="flex flex-col gap-1 text-xs text-[var(--muted)]">
-                  {zh.scenarioIdLabel}
-                  <input
-                    data-testid="scenario-id"
-                    className={inputClass}
-                    value={form.id}
-                    disabled={Boolean(editingId)}
-                    placeholder="crm-assistant"
-                    onChange={(e) => update({ id: e.target.value })}
-                  />
-                </label>
-                <label className="flex flex-col gap-1 text-xs text-[var(--muted)]">
-                  {zh.scenarioNameLabel}
-                  <input
-                    data-testid="scenario-name"
-                    className={inputClass}
-                    value={form.name}
-                    placeholder="CRM 助手"
-                    onChange={(e) => update({ name: e.target.value })}
-                  />
-                </label>
-              </div>
-              <label className="flex flex-col gap-1 text-xs text-[var(--muted)]">
-                {zh.scenarioDescriptionLabel}
-                <input
-                  data-testid="scenario-description"
-                  className={inputClass}
-                  value={form.description}
-                  onChange={(e) => update({ description: e.target.value })}
-                />
-              </label>
-              <label className="flex flex-col gap-1 text-xs text-[var(--muted)]">
-                {zh.scenarioModelLabel}
-                <select
-                  data-testid="scenario-model"
-                  className={inputClass}
-                  value={form.model}
-                  onChange={(e) => update({ model: e.target.value })}
-                >
-                  <option value="">{zh.scenarioModelDefault}</option>
-                  {modelOptions.map((m) => (
-                    <option key={m.value} value={m.value}>
-                      {m.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <div>
-                <label className="flex items-center gap-2 text-xs text-[var(--text)]">
-                  <input
-                    type="checkbox"
-                    data-testid="scenario-mcp-all"
-                    checked={form.mcpAll}
-                    onChange={(e) => update({ mcpAll: e.target.checked })}
-                  />
-                  {zh.scenarioMcpAll}
-                </label>
-                {!form.mcpAll && (
-                  <div className="mt-1.5 flex flex-wrap gap-2">
-                    {serverNames.length === 0 ? (
-                      <span className="text-xs text-[var(--muted)]">{zh.scenarioMcpNone}</span>
-                    ) : (
-                      serverNames.map((name) => (
-                        <label
-                          key={name}
-                          className="flex items-center gap-1.5 rounded-lg border border-[var(--border)] px-2 py-1 text-xs"
-                        >
-                          <input
-                            type="checkbox"
-                            data-testid={`scenario-mcp-${name}`}
-                            checked={form.mcpServers.includes(name)}
-                            onChange={() => update({ mcpServers: toggleItem(form.mcpServers, name) })}
-                          />
-                          {name}
-                        </label>
-                      ))
-                    )}
-                  </div>
+              <span className="text-sm text-foreground">{zh.scenarioMcpAll}</span>
+            </CheckboxField>
+            {!form.mcpAll && (
+              <div className="flex flex-wrap gap-2 rounded-xl bg-surface-secondary p-3">
+                {serverNames.length === 0 ? (
+                  <span className="text-xs text-muted">{zh.scenarioMcpNone}</span>
+                ) : (
+                  serverNames.map((name) => (
+                    <div key={name} className="rounded-lg bg-surface px-2.5 py-1.5">
+                      <CheckboxField
+                        testId={`scenario-mcp-${name}`}
+                        isSelected={form.mcpServers.includes(name)}
+                        onChange={() => update({ mcpServers: toggleItem(form.mcpServers, name) })}
+                      >
+                        <span className="font-mono text-xs text-foreground">{name}</span>
+                      </CheckboxField>
+                    </div>
+                  ))
                 )}
               </div>
+            )}
+          </div>
 
-              <div>
-                <label className="flex items-center gap-2 text-xs text-[var(--text)]">
-                  <input
-                    type="checkbox"
-                    data-testid="scenario-skills-all"
-                    checked={form.skillsAll}
-                    onChange={(e) => update({ skillsAll: e.target.checked })}
-                  />
-                  {zh.scenarioSkillsAll}
-                </label>
-                {!form.skillsAll && (
-                  <div className="mt-1.5 flex flex-wrap gap-2">
-                    {skillNames.length === 0 ? (
-                      <span className="text-xs text-[var(--muted)]">{zh.scenarioSkillsNone}</span>
-                    ) : (
-                      skillNames.map((name) => (
-                        <label
-                          key={name}
-                          className="flex items-center gap-1.5 rounded-lg border border-[var(--border)] px-2 py-1 text-xs"
-                        >
-                          <input
-                            type="checkbox"
-                            data-testid={`scenario-skill-${name}`}
-                            checked={form.skills.includes(name)}
-                            onChange={() => update({ skills: toggleItem(form.skills, name) })}
-                          />
-                          {name}
-                        </label>
-                      ))
-                    )}
-                  </div>
+          <div className="flex flex-col gap-2">
+            <CheckboxField
+              testId="scenario-skills-all"
+              isSelected={form.skillsAll}
+              onChange={(selected) => update({ skillsAll: selected })}
+            >
+              <span className="text-sm text-foreground">{zh.scenarioSkillsAll}</span>
+            </CheckboxField>
+            {!form.skillsAll && (
+              <div className="flex flex-wrap gap-2 rounded-xl bg-surface-secondary p-3">
+                {skillNames.length === 0 ? (
+                  <span className="text-xs text-muted">{zh.scenarioSkillsNone}</span>
+                ) : (
+                  skillNames.map((name) => (
+                    <div key={name} className="rounded-lg bg-surface px-2.5 py-1.5">
+                      <CheckboxField
+                        testId={`scenario-skill-${name}`}
+                        isSelected={form.skills.includes(name)}
+                        onChange={() => update({ skills: toggleItem(form.skills, name) })}
+                      >
+                        <span className="font-mono text-xs text-foreground">{name}</span>
+                      </CheckboxField>
+                    </div>
+                  ))
                 )}
               </div>
+            )}
+          </div>
 
-              <div className="grid gap-3 sm:grid-cols-2">
-                <label className="flex flex-col gap-1 text-xs text-[var(--muted)]">
-                  {zh.scenarioPermAllow}
-                  <textarea
-                    data-testid="scenario-allow"
-                    className={`${inputClass} min-h-16 font-mono`}
-                    placeholder={zh.scenarioPermPlaceholder}
-                    value={form.allowText}
-                    onChange={(e) => update({ allowText: e.target.value })}
-                  />
-                </label>
-                <label className="flex flex-col gap-1 text-xs text-[var(--muted)]">
-                  {zh.scenarioPermDeny}
-                  <textarea
-                    data-testid="scenario-deny"
-                    className={`${inputClass} min-h-16 font-mono`}
-                    placeholder={zh.scenarioPermPlaceholder}
-                    value={form.denyText}
-                    onChange={(e) => update({ denyText: e.target.value })}
-                  />
-                </label>
-              </div>
-
-              <label className="flex flex-col gap-1 text-xs text-[var(--muted)]">
-                {zh.scenarioPrompt}
-                <textarea
-                  data-testid="scenario-prompt"
-                  className={`${inputClass} min-h-24`}
-                  value={form.systemPrompt}
-                  onChange={(e) => update({ systemPrompt: e.target.value })}
-                />
-              </label>
-
-              {form.id.trim() && (
-                <div className="text-[11px] text-[var(--muted)]">
-                  {`$AGENT_HOME/scenarios/${form.id.trim()}/skills/`}
-                </div>
-              )}
-
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  data-testid="scenario-save"
-                  disabled={saving}
-                  onClick={() => void save()}
-                  className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
-                >
-                  {saving ? zh.scenarioSaving : editingId ? zh.scenarioSave : zh.scenarioCreate}
-                </button>
-                <button
-                  type="button"
-                  data-testid="scenario-cancel"
-                  onClick={() => {
-                    setForm(null);
-                    setEditingId(null);
-                    setError(null);
-                  }}
-                  className="rounded-lg border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--muted)] hover:bg-[var(--panel-2)]"
-                >
-                  {zh.scenarioCancel}
-                </button>
-              </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="scenario-allow" className="text-xs text-muted">
+                {zh.scenarioPermAllow}
+              </Label>
+              <TextArea
+                id="scenario-allow"
+                data-testid="scenario-allow"
+                fullWidth
+                variant="secondary"
+                className="min-h-20 font-mono text-xs"
+                placeholder={zh.scenarioPermPlaceholder}
+                value={form.allowText}
+                onChange={(e) => update({ allowText: e.target.value })}
+              />
             </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="scenario-deny" className="text-xs text-muted">
+                {zh.scenarioPermDeny}
+              </Label>
+              <TextArea
+                id="scenario-deny"
+                data-testid="scenario-deny"
+                fullWidth
+                variant="secondary"
+                className="min-h-20 font-mono text-xs"
+                placeholder={zh.scenarioPermPlaceholder}
+                value={form.denyText}
+                onChange={(e) => update({ denyText: e.target.value })}
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="scenario-prompt" className="text-xs text-muted">
+              {zh.scenarioPrompt}
+            </Label>
+            <TextArea
+              id="scenario-prompt"
+              data-testid="scenario-prompt"
+              fullWidth
+              variant="secondary"
+              className="min-h-28"
+              value={form.systemPrompt}
+              onChange={(e) => update({ systemPrompt: e.target.value })}
+            />
+          </div>
+
+          {form.id.trim() && (
+            <div className="font-mono text-[11px] text-muted">{`$AGENT_HOME/scenarios/${form.id.trim()}/skills/`}</div>
           )}
 
-          {loading && !scenarios.length && (
-            <div className="py-8 text-center text-sm text-[var(--muted)]">{zh.scenariosLoading}</div>
-          )}
-          {!loading && scenarios.length === 0 && !form && (
-            <div className="py-8 text-center text-sm text-[var(--muted)]">{zh.scenariosEmpty}</div>
-          )}
-          {scenarios.map((s) => (
-            <div
-              key={s.id}
-              data-testid="scenario-card"
-              data-scenario-id={s.id}
-              className="rounded-xl border border-[var(--border)] bg-[var(--panel)] p-4"
+          <div className="flex gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="primary"
+              data-testid="scenario-save"
+              isDisabled={saving}
+              onPress={() => void save()}
             >
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span data-testid="scenario-card-name" className="text-sm font-medium">
-                      {s.name}
-                    </span>
-                    <span className="rounded bg-[var(--panel-2)] px-1.5 py-0.5 text-[11px] text-[var(--muted)]">{s.id}</span>
-                  </div>
-                  {s.description && <div className="mt-1 text-xs text-[var(--muted)]">{s.description}</div>}
-                </div>
-                <div className="flex shrink-0 items-center gap-2">
-                  <button
-                    type="button"
-                    data-testid="scenario-edit"
-                    onClick={() => startEdit(s)}
-                    className="rounded-lg border border-[var(--border)] px-2 py-1 text-xs text-[var(--muted)] hover:bg-[var(--panel-2)]"
-                  >
-                    {zh.scenariosEdit}
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="scenario-delete"
-                    disabled={busyId === s.id}
-                    onClick={() => void remove(s)}
-                    className="rounded-lg border border-[var(--border)] px-2 py-1 text-xs text-[var(--danger)] hover:bg-[var(--panel-2)] disabled:opacity-40"
-                  >
-                    {zh.scenariosDelete}
-                  </button>
-                </div>
+              {saving ? zh.scenarioSaving : editingId ? zh.scenarioSave : zh.scenarioCreate}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              data-testid="scenario-cancel"
+              onPress={() => {
+                setForm(null);
+                setEditingId(null);
+                setError(null);
+              }}
+            >
+              {zh.scenarioCancel}
+            </Button>
+          </div>
+        </Card>
+      )}
+
+      {loading && !scenarios.length && <LoadingState label={zh.scenariosLoading} className="py-10" />}
+      {!loading && scenarios.length === 0 && !form && (
+        <div className="rounded-2xl border border-dashed border-border bg-surface px-4 py-10 text-center text-sm text-muted">
+          {zh.scenariosEmpty}
+        </div>
+      )}
+      {scenarios.map((s) => (
+        <Card
+          key={s.id}
+          data-testid="scenario-card"
+          data-scenario-id={s.id}
+          className="gap-3 p-4"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span data-testid="scenario-card-name" className="text-sm font-semibold text-foreground">
+                  {s.name}
+                </span>
+                <Chip color="default" variant="soft" size="sm" className="font-mono">
+                  {s.id}
+                </Chip>
               </div>
-              <div className="mt-2 flex flex-wrap gap-1.5 text-[11px]">
-                <span className="rounded bg-[var(--panel-2)] px-1.5 py-0.5 text-[var(--muted)]">
-                  {`模型：${s.model ?? zh.scenarioModelDefault}`}
-                </span>
-                <span className="rounded bg-[var(--panel-2)] px-1.5 py-0.5 text-[var(--muted)]">
-                  {s.mcpServers === null ? "MCP：全部" : `MCP：${s.mcpServers.join(", ") || "无"}`}
-                </span>
-                <span className="rounded bg-[var(--panel-2)] px-1.5 py-0.5 text-[var(--muted)]">
-                  {s.skills === null ? "技能：全部" : `技能：${s.skills.join(", ") || "无"}`}
-                </span>
-                {s.permissions?.allow?.length ? (
-                  <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[var(--accent)]">
-                    {`+allow：${s.permissions.allow.join(", ")}`}
-                  </span>
-                ) : null}
-                {s.permissions?.deny?.length ? (
-                  <span className="rounded bg-[var(--danger-soft)] px-1.5 py-0.5 text-[var(--danger)]">
-                    {`+deny：${s.permissions.deny.join(", ")}`}
-                  </span>
-                ) : null}
-              </div>
-              {s.systemPrompt && (
-                <div className="mt-2 line-clamp-3 whitespace-pre-wrap rounded-lg bg-[var(--panel-2)] px-2 py-1.5 text-xs text-[var(--muted)]">
-                  {s.systemPrompt}
-                </div>
-              )}
+              {s.description && <div className="mt-1 text-xs text-muted">{s.description}</div>}
             </div>
-          ))}
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                data-testid="scenario-edit"
+                onPress={() => startEdit(s)}
+                className="gap-1"
+              >
+                <Pencil size={13} />
+                {zh.scenariosEdit}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                data-testid="scenario-delete"
+                isDisabled={busyId === s.id}
+                onPress={() => void remove(s)}
+                className="gap-1 text-danger hover:bg-danger-soft"
+              >
+                <Trash2 size={13} />
+                {zh.scenariosDelete}
+              </Button>
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            <Chip color="default" variant="soft" size="sm">
+              {`模型：${s.model ?? zh.scenarioModelDefault}`}
+            </Chip>
+            <Chip color="default" variant="soft" size="sm">
+              {s.mcpServers === null ? "MCP：全部" : `MCP：${s.mcpServers.join(", ") || "无"}`}
+            </Chip>
+            <Chip color="default" variant="soft" size="sm">
+              {s.skills === null ? "技能：全部" : `技能：${s.skills.join(", ") || "无"}`}
+            </Chip>
+            {s.permissions?.allow?.length ? (
+              <Chip color="accent" variant="soft" size="sm">
+                {`+allow：${s.permissions.allow.join(", ")}`}
+              </Chip>
+            ) : null}
+            {s.permissions?.deny?.length ? (
+              <Chip color="danger" variant="soft" size="sm">
+                {`+deny：${s.permissions.deny.join(", ")}`}
+              </Chip>
+            ) : null}
+          </div>
+          {s.systemPrompt && (
+            <div className="line-clamp-3 whitespace-pre-wrap rounded-xl bg-surface-secondary px-3 py-2 text-xs leading-relaxed text-muted">
+              {s.systemPrompt}
+            </div>
+          )}
+        </Card>
+      ))}
     </SettingsLayout>
   );
 }

@@ -27,7 +27,7 @@ export function ContextMeter({ usage }: { usage: UsageInfo | null }) {
       data-testid="context-meter"
       data-percent={hasPercent ? pct.toFixed(2) : ""}
       title={title}
-      className="flex items-center gap-1.5 text-[11px] text-[var(--muted)]"
+      className="flex items-center gap-1.5 text-[11px] text-muted"
     >
       <svg width="22" height="22" viewBox="0 0 22 22" className="shrink-0 -rotate-90" aria-hidden="true">
         <circle cx="11" cy="11" r={r} fill="none" stroke="var(--border)" strokeWidth="3" />

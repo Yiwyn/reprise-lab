@@ -1,8 +1,11 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { Button } from "@heroui/react";
+import { MessageSquarePlus, Sparkles } from "lucide-react";
 import { api } from "../api";
 import { zh } from "../i18n/zh";
 import { getSelectedScenarioId } from "../scenarioPref";
+import { AlertBox, LoadingState } from "../components/ui";
 
 export function HomePage() {
   const navigate = useNavigate();
@@ -46,23 +49,25 @@ export function HomePage() {
   };
 
   if (!checked) {
-    return <div className="flex flex-1 items-center justify-center text-sm text-[var(--muted)]">{zh.loading}</div>;
+    return <LoadingState label={zh.loading} className="flex-1" />;
   }
 
   return (
-    <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
-      <h1 className="text-xl font-medium">{zh.welcomeTitle}</h1>
-      <p className="mt-2 max-w-md text-sm text-[var(--muted)]">{zh.welcomeHint}</p>
-      <button
-        type="button"
-        data-testid="welcome-new-session"
-        onClick={() => void create()}
-        disabled={creating}
-        className="mt-6 rounded-lg bg-[var(--accent)] px-5 py-2 text-sm font-medium text-white disabled:opacity-50"
-      >
+    <div className="flex flex-1 flex-col items-center justify-center bg-background px-6 text-center">
+      <span className="mb-5 flex h-14 w-14 items-center justify-center rounded-3xl bg-accent-soft text-accent-soft-foreground">
+        <Sparkles size={26} />
+      </span>
+      <h1 className="text-2xl font-semibold tracking-tight text-foreground">{zh.welcomeTitle}</h1>
+      <p className="mt-2 max-w-md text-sm leading-relaxed text-muted">{zh.welcomeHint}</p>
+      <Button type="button" variant="primary" size="lg" data-testid="welcome-new-session" isDisabled={creating} onPress={() => void create()} className="mt-6 gap-2">
+        <MessageSquarePlus size={17} />
         {creating ? "…" : zh.startNewSession}
-      </button>
-      {error && <div className="mt-3 text-sm text-[var(--danger)]">{error}</div>}
+      </Button>
+      {error && (
+        <div className="mt-4 w-full max-w-md text-left">
+          <AlertBox status="danger">{error}</AlertBox>
+        </div>
+      )}
     </div>
   );
 }

@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { useNavigate, useParams } from "react-router-dom";
+import { Alert, Button, Chip } from "@heroui/react";
+import { ArrowLeft, Download, PanelLeft } from "lucide-react";
 import type { ExportFormat, SessionSnapshot } from "@reprise-lab/protocol";
 import { api } from "../api";
 import { EntriesView } from "../components/Timeline";
+import { AlertBox, LoadingState } from "../components/ui";
 import { zh } from "../i18n/zh";
 
 function downloadText(filename: string, content: string, contentType: string): void {
@@ -75,83 +78,97 @@ export function ReplayPage({ onToggleSidebar }: { onToggleSidebar: () => void })
   const title = snapshot?.info.title ?? zh.untitledSession;
 
   return (
-    <div data-testid="replay-page" className="flex h-full min-h-0 flex-col">
-      <header className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--panel)] px-4 py-2.5 sm:gap-3">
-        <button
+    <div data-testid="replay-page" className="flex h-full min-h-0 flex-col bg-background">
+      <header className="flex flex-wrap items-center gap-2 border-b border-separator bg-surface px-4 py-2.5 sm:gap-3">
+        <Button
           type="button"
+          isIconOnly
+          size="sm"
+          variant="ghost"
           data-testid="sidebar-toggle"
-          onClick={onToggleSidebar}
-          className="rounded-md px-1.5 py-0.5 text-[var(--muted)] hover:bg-[var(--panel-2)]"
+          onPress={onToggleSidebar}
           aria-label={zh.openSidebar}
         >
-          ☰
-        </button>
+          <PanelLeft size={16} />
+        </Button>
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
-            <div data-testid="replay-title" className="truncate text-sm font-medium">
+            <div data-testid="replay-title" className="truncate text-sm font-semibold text-foreground">
               {title}
             </div>
-            <span
-              data-testid="replay-badge"
-              className="shrink-0 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] text-[var(--accent)]"
-            >
+            <Chip color="accent" variant="soft" size="sm" data-testid="replay-badge">
               {zh.replayBadge}
-            </span>
+            </Chip>
           </div>
-          {snapshot?.info.model && <div className="text-[11px] text-[var(--muted)]">{snapshot.info.model}</div>}
+          {snapshot?.info.model && <div className="text-[11px] text-muted">{snapshot.info.model}</div>}
         </div>
-        {forkingId && <span className="text-xs text-[var(--muted)]">{zh.forking}</span>}
-        <Link
-          to={sessionId ? `/sessions/${sessionId}` : "/"}
+        {forkingId && <span className="text-xs text-muted">{zh.forking}</span>}
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
           data-testid="replay-back"
-          className="rounded-lg border border-[var(--border)] px-2 py-1 text-xs text-[var(--muted)] hover:bg-[var(--panel-2)]"
+          onPress={() => navigate(sessionId ? `/sessions/${sessionId}` : "/")}
+          className="gap-1.5"
         >
+          <ArrowLeft size={14} />
           {zh.replayBack}
-        </Link>
-        <button
+        </Button>
+        <Button
           type="button"
+          size="sm"
+          variant="outline"
           data-testid="export-md"
-          disabled={!snapshot || exporting !== null}
-          onClick={() => void doExport("md")}
-          className="rounded-lg border border-[var(--border)] px-2 py-1 text-xs text-[var(--muted)] hover:bg-[var(--panel-2)] disabled:opacity-40"
+          isDisabled={!snapshot || exporting !== null}
+          onPress={() => void doExport("md")}
+          className="gap-1.5"
         >
+          <Download size={14} />
           {exporting === "md" ? zh.exporting : zh.exportMd}
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
+          size="sm"
+          variant="outline"
           data-testid="export-jsonl"
-          disabled={!snapshot || exporting !== null}
-          onClick={() => void doExport("jsonl")}
-          className="rounded-lg border border-[var(--border)] px-2 py-1 text-xs text-[var(--muted)] hover:bg-[var(--panel-2)] disabled:opacity-40"
+          isDisabled={!snapshot || exporting !== null}
+          onPress={() => void doExport("jsonl")}
+          className="gap-1.5"
         >
+          <Download size={14} />
           {exporting === "jsonl" ? zh.exporting : zh.exportJsonl}
-        </button>
+        </Button>
       </header>
 
       {actionError && (
-        <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--danger-soft)] px-4 py-1 text-xs text-[var(--danger)]">
-          <span className="break-words">{actionError}</span>
-          <button type="button" className="shrink-0 underline" onClick={() => setActionError(null)}>
+        <Alert status="danger" className="items-center rounded-none px-4 py-2 shadow-none">
+          <Alert.Indicator />
+          <Alert.Content>
+            <Alert.Description className="break-words text-xs">{actionError}</Alert.Description>
+          </Alert.Content>
+          <Button type="button" size="sm" variant="ghost" onPress={() => setActionError(null)}>
             {zh.dismiss}
-          </button>
-        </div>
+          </Button>
+        </Alert>
       )}
 
-      <div data-testid="replay-timeline" className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-4 py-4">
+      <div data-testid="replay-timeline" className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-4 py-5">
         <div className="mx-auto flex max-w-3xl flex-col gap-4">
           {error && (
-            <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--danger)] bg-[var(--danger-soft)] px-3 py-2 text-sm text-[var(--danger)]">
-              <span className="break-words">
-                {zh.replayLoadError}：{error}
-              </span>
-              <button type="button" onClick={() => void load()} className="shrink-0 text-xs underline">
-                {zh.retry}
-              </button>
-            </div>
+            <AlertBox status="danger" className="items-center">
+              <div className="flex w-full items-center justify-between gap-3">
+                <span className="break-words">
+                  {zh.replayLoadError}：{error}
+                </span>
+                <Button type="button" size="sm" variant="ghost" onPress={() => void load()}>
+                  {zh.retry}
+                </Button>
+              </div>
+            </AlertBox>
           )}
-          {!snapshot && !error && <div className="py-8 text-center text-sm text-[var(--muted)]">{zh.loading}</div>}
+          {!snapshot && !error && <LoadingState label={zh.loading} className="py-8" />}
           {snapshot && snapshot.entries.length === 0 && (
-            <div className="py-12 text-center text-sm text-[var(--muted)]">{zh.replayEmpty}</div>
+            <div className="py-12 text-center text-sm text-muted">{zh.replayEmpty}</div>
           )}
           {snapshot && snapshot.entries.length > 0 && (
             <EntriesView entries={snapshot.entries} onFork={(entryId) => void fork(entryId)} />

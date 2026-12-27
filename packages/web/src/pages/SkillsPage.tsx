@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
+import { Button, Card, Chip } from "@heroui/react";
+import { Eye, EyeOff, RefreshCw } from "lucide-react";
 import type { SkillDetail, SkillInfo } from "@reprise-lab/protocol";
 import { api } from "../api";
 import { SettingsLayout } from "../components/SettingsLayout";
+import { AlertBox, LoadingState } from "../components/ui";
 import { zh } from "../i18n/zh";
 
 function sourceLabel(source: SkillInfo["source"]): string {
@@ -63,101 +66,101 @@ export function SkillsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
   };
 
   return (
-    <SettingsLayout testId="skills-page" title={zh.skillsTitle} onToggleSidebar={onToggleSidebar} maxWidth="max-w-2xl" actions={<><button
+    <SettingsLayout
+      testId="skills-page"
+      title={zh.skillsTitle}
+      onToggleSidebar={onToggleSidebar}
+      maxWidth="max-w-3xl"
+      actions={
+        <Button
           type="button"
+          size="sm"
+          variant="ghost"
           data-testid="skills-refresh"
-          onClick={() => void load()}
-          className="rounded-lg border border-[var(--border)] px-2 py-1 text-xs text-[var(--muted)] hover:bg-[var(--panel-2)]"
+          onPress={() => void load()}
+          className="gap-1.5"
         >
+          <RefreshCw size={14} />
           {zh.mcpRefresh}
-        </button></>}>
-      <p className="text-xs text-[var(--muted)]">{zh.skillsHint}</p>
-          {error && (
-            <div className="rounded-lg border border-[var(--danger)] bg-[var(--danger-soft)] px-3 py-2 text-sm text-[var(--danger)]">
-              {error}
-            </div>
-          )}
-          {!skills && !error && <div className="py-8 text-center text-sm text-[var(--muted)]">{zh.skillsLoading}</div>}
-          {skills && skills.length === 0 && (
-            <div className="rounded-xl border border-dashed border-[var(--border)] px-4 py-8 text-center text-sm text-[var(--muted)]">
-              {zh.skillsEmpty}
-            </div>
-          )}
-          {skills?.map((skill) => {
-            const open = openName === skill.name;
-            const detail = details[skill.name];
-            return (
-              <section
-                key={skill.name}
-                data-testid="skill-card"
-                data-skill={skill.name}
-                data-enabled={skill.enabled ? "true" : "false"}
-                className="rounded-xl border border-[var(--border)] bg-[var(--panel)] p-4"
-              >
-                <div className="flex flex-wrap items-start gap-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono text-sm font-medium">{skill.name}</span>
-                      <span className="rounded-full bg-[var(--panel-2)] px-2 py-0.5 text-[11px] text-[var(--muted)]">
-                        {sourceLabel(skill.source)}
-                      </span>
-                      <span
-                        data-testid="skill-status"
-                        className={`rounded-full px-2 py-0.5 text-[11px] ${
-                          skill.enabled
-                            ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                            : "bg-[var(--warning-soft)] text-[var(--warning)]"
-                        }`}
-                      >
-                        {skill.enabled ? zh.skillEnabled : zh.skillDisabled}
-                      </span>
-                    </div>
-                    <div className="mt-1 break-words text-sm text-[var(--text)]">
-                      {skill.description || "（无描述）"}
-                    </div>
-                    <div className="mt-1 break-all font-mono text-[11px] text-[var(--muted)]">{skill.filePath}</div>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <button
-                      type="button"
-                      data-testid="skill-view"
-                      onClick={() => void toggleOpen(skill)}
-                      className="rounded-lg border border-[var(--border)] px-2 py-1 text-xs text-[var(--muted)] hover:bg-[var(--panel-2)]"
-                    >
-                      {open ? zh.skillHide : zh.skillView}
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="skill-toggle"
-                      disabled={busy === skill.name}
-                      onClick={() => void toggleEnabled(skill)}
-                      className={`rounded-lg px-2 py-1 text-xs disabled:opacity-40 ${
-                        skill.enabled
-                          ? "border border-[var(--border)] text-[var(--text)] hover:bg-[var(--panel-2)]"
-                          : "bg-[var(--accent)] text-white"
-                      }`}
-                    >
-                      {skill.enabled ? zh.skillDisable : zh.skillEnable}
-                    </button>
-                  </div>
+        </Button>
+      }
+    >
+      <p className="text-xs leading-relaxed text-muted">{zh.skillsHint}</p>
+      {error && <AlertBox status="danger">{error}</AlertBox>}
+      {!skills && !error && <LoadingState label={zh.skillsLoading} className="py-10" />}
+      {skills && skills.length === 0 && (
+        <div className="rounded-2xl border border-dashed border-border bg-surface px-4 py-10 text-center text-sm text-muted">
+          {zh.skillsEmpty}
+        </div>
+      )}
+      {skills?.map((skill) => {
+        const open = openName === skill.name;
+        const detail = details[skill.name];
+        return (
+          <Card
+            key={skill.name}
+            data-testid="skill-card"
+            data-skill={skill.name}
+            data-enabled={skill.enabled ? "true" : "false"}
+            className="gap-3 p-4"
+          >
+            <div className="flex flex-wrap items-start gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-sm font-semibold text-foreground">{skill.name}</span>
+                  <Chip color="default" variant="soft" size="sm">
+                    {sourceLabel(skill.source)}
+                  </Chip>
+                  <span data-testid="skill-status">
+                    <Chip color={skill.enabled ? "accent" : "warning"} variant="soft" size="sm">
+                      {skill.enabled ? zh.skillEnabled : zh.skillDisabled}
+                    </Chip>
+                  </span>
                 </div>
-                {open && (
-                  <div className="mt-3">
-                    {detailLoading === skill.name && !detail ? (
-                      <div className="text-xs text-[var(--muted)]">{zh.skillLoadingContent}</div>
-                    ) : detail ? (
-                      <pre
-                        data-testid="skill-content"
-                        className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3 font-mono text-xs"
-                      >
-                        {detail.content}
-                      </pre>
-                    ) : null}
-                  </div>
-                )}
-              </section>
-            );
-          })}
+                <div className="mt-1.5 break-words text-sm text-foreground">{skill.description || "（无描述）"}</div>
+                <div className="mt-1 break-all font-mono text-[11px] text-muted">{skill.filePath}</div>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  data-testid="skill-view"
+                  onPress={() => void toggleOpen(skill)}
+                  className="gap-1"
+                >
+                  {open ? <EyeOff size={13} /> : <Eye size={13} />}
+                  {open ? zh.skillHide : zh.skillView}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={skill.enabled ? "outline" : "primary"}
+                  data-testid="skill-toggle"
+                  isDisabled={busy === skill.name}
+                  onPress={() => void toggleEnabled(skill)}
+                >
+                  {skill.enabled ? zh.skillDisable : zh.skillEnable}
+                </Button>
+              </div>
+            </div>
+            {open && (
+              <div>
+                {detailLoading === skill.name && !detail ? (
+                  <LoadingState label={zh.skillLoadingContent} className="py-4" />
+                ) : detail ? (
+                  <pre
+                    data-testid="skill-content"
+                    className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-separator bg-surface-secondary p-3 font-mono text-xs text-foreground"
+                  >
+                    {detail.content}
+                  </pre>
+                ) : null}
+              </div>
+            )}
+          </Card>
+        );
+      })}
     </SettingsLayout>
   );
 }

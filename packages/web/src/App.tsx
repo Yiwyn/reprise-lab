@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
+import { Button } from "@heroui/react";
 import type { RuntimeConfig } from "@reprise-lab/protocol";
 import { ApiError, api, setToken } from "./api";
 import { Sidebar } from "./components/Sidebar";
 import { TokenGate } from "./components/TokenGate";
+import { LoadingState } from "./components/ui";
 import { zh } from "./i18n/zh";
 import { ApiServerPage } from "./pages/ApiServerPage";
 import { ChatPage } from "./pages/ChatPage";
@@ -23,15 +25,11 @@ import { wsClient } from "./ws";
 function ErrorScreen({ message, onRetry }: { message: string; onRetry: () => void }) {
   return (
     <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
-      <div className="text-base font-medium">{zh.loadErrorTitle}</div>
-      <div className="max-w-md break-words text-sm text-[var(--muted)]">{message}</div>
-      <button
-        type="button"
-        onClick={onRetry}
-        className="rounded-lg bg-[var(--accent)] px-4 py-1.5 text-sm font-medium text-white"
-      >
+      <div className="text-base font-semibold text-foreground">{zh.loadErrorTitle}</div>
+      <div className="max-w-md break-words text-sm text-muted">{message}</div>
+      <Button type="button" variant="primary" onPress={onRetry}>
         {zh.retry}
-      </button>
+      </Button>
     </div>
   );
 }
@@ -92,7 +90,7 @@ export function App() {
   }, []);
 
   if (loading) {
-    return <div className="flex h-full items-center justify-center text-sm text-[var(--muted)]">{zh.loading}</div>;
+    return <LoadingState label={zh.loading} className="h-full" />;
   }
   if (authRequired) {
     return (
@@ -110,9 +108,9 @@ export function App() {
 
   return (
     <BrowserRouter>
-      <div className="flex h-full">
+      <div className="flex h-full bg-background text-foreground">
         {sidebarOpen && <Sidebar />}
-        <main className="flex min-w-0 flex-1 flex-col">
+        <main className="flex min-w-0 flex-1 flex-col bg-background">
           <Routes>
             <Route path="/" element={<HomePage />} />
             <Route

@@ -1,7 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
+import { Button } from "@heroui/react";
+import { Brain, FlaskConical, MessageSquarePlus, Pencil, Settings, Sparkles, X } from "lucide-react";
 import type { Scenario, SessionSummary } from "@reprise-lab/protocol";
 import { api } from "../api";
+import { SelectField } from "./ui";
 import { zh } from "../i18n/zh";
 import { getSelectedScenarioId, setSelectedScenarioId } from "../scenarioPref";
 import { useSessionStore } from "../state/sessionStore";
@@ -130,50 +133,53 @@ export function Sidebar() {
     connection === "connected" ? zh.connectionConnected : connection === "reconnecting" ? zh.connectionReconnecting : zh.connectionOffline;
   const connDot =
     connection === "connected"
-      ? "bg-[var(--success)]"
+      ? "bg-success"
       : connection === "reconnecting"
-        ? "bg-[var(--warning)]"
-        : "bg-[var(--muted)]";
+        ? "bg-warning"
+        : "bg-muted";
 
   return (
-    <aside data-testid="sidebar" className="flex h-full w-64 shrink-0 flex-col border-r border-[var(--border)] bg-[var(--panel)]">
-      <div className="flex items-center justify-between px-3 py-3">
-        <Link to="/" className="text-sm font-semibold tracking-tight">
-          {zh.appName}
+    <aside data-testid="sidebar" className="flex h-full w-64 shrink-0 flex-col border-r border-separator bg-surface">
+      <div className="flex items-center px-4 pb-3 pt-4">
+        <Link to="/" className="flex items-center gap-2 text-sm font-semibold tracking-tight text-foreground">
+          <span className="flex h-7 w-7 items-center justify-center rounded-xl bg-accent-soft text-accent-soft-foreground">
+            <Sparkles size={15} />
+          </span>
+          <span>{zh.appName}</span>
         </Link>
       </div>
-      <div className="px-3 pb-2">
-        <button
+      <div className="px-3 pb-3">
+        <Button
           type="button"
+          fullWidth
+          variant="primary"
+          size="sm"
           data-testid="new-session-button"
-          onClick={() => void newSession()}
-          disabled={creating}
-          className="w-full rounded-lg bg-[var(--accent)] px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50"
+          isDisabled={creating}
+          onPress={() => void newSession()}
+          className="h-9 gap-1.5"
         >
-          {creating ? "…" : `＋ ${zh.newSession}`}
-        </button>
-        <select
-          data-testid="scenario-select"
-          aria-label={zh.scenarioSelectLabel}
+          <MessageSquarePlus size={15} />
+          {creating ? "…" : zh.newSession}
+        </Button>
+        <SelectField
+          testId="scenario-select"
+          ariaLabel={zh.scenarioSelectLabel}
           value={selectedScenario}
-          onChange={(e) => {
-            const value = e.target.value;
+          onChange={(value) => {
             setSelectedScenario(value);
             setSelectedScenarioId(value);
           }}
-          className="mt-2 w-full rounded-lg border border-[var(--border)] bg-[var(--panel)] px-2 py-1 text-xs text-[var(--text)]"
-        >
-          <option value="">{zh.scenarioNone}</option>
-          {scenarios.map((s) => (
-            <option key={s.id} value={s.id}>
-              {s.name}
-            </option>
-          ))}
-        </select>
-        {error && <div className="mt-1 break-words text-xs text-[var(--danger)]">{error}</div>}
+          options={[
+            { value: "", label: zh.scenarioNone },
+            ...scenarios.map((s) => ({ value: s.id, label: s.name })),
+          ]}
+          className="mt-2 [&_[data-slot=select-trigger]]:h-8 [&_[data-slot=select-trigger]]:px-2.5 [&_[data-slot=select-trigger]]:text-xs"
+        />
+        {error && <div className="mt-2 break-words rounded-lg bg-danger-soft px-2 py-1 text-xs text-danger-soft-foreground">{error}</div>}
       </div>
       <nav className="scrollbar-thin flex-1 overflow-y-auto px-2 pb-2">
-        {sessions.length === 0 && <div className="px-2 py-4 text-xs text-[var(--muted)]">{zh.noSessions}</div>}
+        {sessions.length === 0 && <div className="px-2.5 py-4 text-xs text-muted">{zh.noSessions}</div>}
         {sessions.map((s) => {
           const active = s.id === activeId;
           return (
@@ -181,91 +187,79 @@ export function Sidebar() {
               key={s.id}
               data-testid="session-row"
               data-session-id={s.id}
-              className={`group mb-0.5 flex items-center rounded-lg ${
-                active ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--panel-2)]"
+              className={`group mb-0.5 flex items-center rounded-xl transition-colors ${
+                active ? "bg-accent-soft" : "hover:bg-surface-secondary"
               }`}
             >
               <NavLink
                 to={`/sessions/${s.id}`}
                 data-testid="session-item"
-                className="min-w-0 flex-1 px-2 py-1.5 text-sm text-[var(--text)]"
+                className="min-w-0 flex-1 px-2.5 py-2 text-sm text-foreground"
               >
-                <div className="truncate">{s.title ?? zh.untitledSession}</div>
-                <div className="text-[11px] text-[var(--muted)]">
+                <div className={`truncate ${active ? "font-medium" : ""}`}>{s.title ?? zh.untitledSession}</div>
+                <div className="text-[11px] text-muted">
                   {formatRelativeTime(s.updatedAt)}
                   {s.scenarioId ? ` · ${scenarioLabel(s.scenarioId)}` : ""}
                 </div>
               </NavLink>
-              <div className="flex shrink-0 items-center pr-1 opacity-70 group-hover:opacity-100">
-                <button
+              <div className="flex shrink-0 items-center gap-0.5 pr-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                <Button
                   type="button"
+                  isIconOnly
+                  size="sm"
+                  variant="ghost"
                   data-testid="session-rename"
-                  title={zh.rename}
                   aria-label={zh.rename}
-                  disabled={busyId === s.id}
-                  onClick={() => void rename(s)}
-                  className="rounded px-1.5 py-1 text-xs text-[var(--muted)] hover:bg-[var(--panel)] hover:text-[var(--text)] disabled:opacity-40"
+                  isDisabled={busyId === s.id}
+                  onPress={() => void rename(s)}
+                  className="h-6 w-6 min-w-0 text-muted"
                 >
-                  ✎
-                </button>
-                <button
+                  <Pencil size={12} />
+                </Button>
+                <Button
                   type="button"
+                  isIconOnly
+                  size="sm"
+                  variant="ghost"
                   data-testid="session-archive"
-                  title={zh.archive}
                   aria-label={zh.archive}
-                  disabled={busyId === s.id}
-                  onClick={() => void archive(s)}
-                  className="rounded px-1.5 py-1 text-xs text-[var(--muted)] hover:bg-[var(--panel)] hover:text-[var(--danger)] disabled:opacity-40"
+                  isDisabled={busyId === s.id}
+                  onPress={() => void archive(s)}
+                  className="h-6 w-6 min-w-0 text-muted hover:text-danger"
                 >
-                  ✕
-                </button>
+                  <X size={13} />
+                </Button>
               </div>
             </div>
           );
         })}
       </nav>
-      <div className="border-t border-[var(--border)] px-2 py-2">
-        <NavLink
-          to="/evals"
-          data-testid="evals-link"
-          className={({ isActive }) =>
-            `mb-1 flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm ${
-              isActive ? "bg-[var(--accent-soft)] text-[var(--text)]" : "text-[var(--text)] hover:bg-[var(--panel-2)]"
-            }`
-          }
-        >
-          <span aria-hidden="true">▣</span>
-          <span>{zh.evals}</span>
-        </NavLink>
-        <NavLink
-          to="/memory"
-          data-testid="memory-link"
-          className={({ isActive }) =>
-            `mb-1 flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm ${
-              isActive ? "bg-[var(--accent-soft)] text-[var(--text)]" : "text-[var(--text)] hover:bg-[var(--panel-2)]"
-            }`
-          }
-        >
-          <span aria-hidden="true">◇</span>
-          <span>{zh.memory}</span>
-        </NavLink>
-        <NavLink
-          to="/settings"
-          data-testid="settings-link"
-          className={({ isActive }) =>
-            `mb-1 flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm ${
-              isActive ? "bg-[var(--accent-soft)] text-[var(--text)]" : "text-[var(--text)] hover:bg-[var(--panel-2)]"
-            }`
-          }
-        >
-          <span aria-hidden="true">⚙</span>
-          <span>{zh.settings}</span>
-        </NavLink>
-        <div className="flex items-center gap-2 px-2 py-1 text-xs text-[var(--muted)]">
+      <div className="border-t border-separator px-2 py-2">
+        <SidebarLink to="/evals" testId="evals-link" icon={<FlaskConical size={15} />} label={zh.evals} />
+        <SidebarLink to="/memory" testId="memory-link" icon={<Brain size={15} />} label={zh.memory} />
+        <SidebarLink to="/settings" testId="settings-link" icon={<Settings size={15} />} label={zh.settings} />
+        <div className="flex items-center gap-2 px-2.5 py-1.5 text-xs text-muted">
           <span className={`inline-block h-2 w-2 rounded-full ${connDot}`} />
           <span>{connLabel}</span>
         </div>
       </div>
     </aside>
+  );
+}
+
+function SidebarLink({ to, testId, icon, label }: { to: string; testId: string; icon: ReactNode; label: string }) {
+  return (
+    <NavLink
+      to={to}
+      data-testid={testId}
+      className={({ isActive }) =>
+        `mb-0.5 flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-sm transition-colors ${
+          isActive ? "bg-accent-soft font-medium text-accent-soft-foreground" : "text-muted hover:bg-surface-secondary hover:text-foreground"
+        }`
+      }
+    >
+      {icon}
+      <span>{label}</span>
+    </NavLink>
   );
 }

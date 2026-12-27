@@ -1,9 +1,9 @@
-# Reprise Lab · 设计文档（v0.19）
+# Reprise Lab · 设计文档（v0.20）
 
-- 状态：**M0、M1、M2、M3、M4、M5 已完成**（设计里程碑全部达成；R-12 的轨迹挖掘等 M5+ 演进项继续迭代），并新增 OpenAI 兼容 API 层（`/v1`，[ADR-007](adr-007-openai-compatible-api.md)）、轻量异步 Runs API（`/v1/runs`，[ADR-008](adr-008-async-runs-api.md)）、MCP 请求头透传 / 热加载（[ADR-009](adr-009-mcp-request-headers.md)）、场景配置（[ADR-010](adr-010-scenarios.md)）、模型配置管理（[ADR-011](adr-011-model-configuration.md)）、API Server 访问密钥管理（[ADR-012](adr-012-api-server-key.md)）、场景 RSI / MCP 离线回放（[ADR-013](adr-013-scenario-rsi.md)）、设置中心 / 模型检测（[ADR-014](adr-014-settings-and-model-probe.md)）、记忆召回增强（[ADR-015](adr-015-memory-recall-profile.md)）与场景级记忆隔离（[ADR-016](adr-016-scenario-memory.md)）；核心设计已定稿
+- 状态：**M0、M1、M2、M3、M4、M5 已完成**（设计里程碑全部达成；R-12 的轨迹挖掘等 M5+ 演进项继续迭代），并新增 OpenAI 兼容 API 层（`/v1`，[ADR-007](adr-007-openai-compatible-api.md)）、轻量异步 Runs API（`/v1/runs`，[ADR-008](adr-008-async-runs-api.md)）、MCP 请求头透传 / 热加载（[ADR-009](adr-009-mcp-request-headers.md)）、场景配置（[ADR-010](adr-010-scenarios.md)）、模型配置管理（[ADR-011](adr-011-model-configuration.md)）、API Server 访问密钥管理（[ADR-012](adr-012-api-server-key.md)）、场景 RSI / MCP 离线回放（[ADR-013](adr-013-scenario-rsi.md)）、设置中心 / 模型检测（[ADR-014](adr-014-settings-and-model-probe.md)）、记忆召回增强（[ADR-015](adr-015-memory-recall-profile.md)）与场景级记忆隔离（[ADR-016](adr-016-scenario-memory.md)），并将前端迁移到 HeroUI v3 统一样式（[ADR-017](adr-017-hero-ui.md)）；核心设计已定稿
 - 日期：2026-12-27
 - 前置决策：内核采用 `@earendil-works/pi-coding-agent@1.12.0`（TypeScript / Node），Web 优先，不内置 TUI / CLI
-- 版本记录：v0.1 初稿 → v0.2 定稿（第 13 节默认决策）→ v0.3 同步 M0 接缝验证结论（[ADR-001](adr-001-seams.md)）→ v0.4 同步 M1 实现与验收（[ADR-002](adr-002-m1-implementation-notes.md)）→ v0.5 同步 M2 实现与验收（[ADR-003](adr-003-m2-implementation-notes.md)）→ v0.6 同步 M3 实现与验收（[ADR-004](adr-004-m3-implementation-notes.md)）→ v0.7 同步 M4 实现与验收（[ADR-005](adr-005-m4-implementation-notes.md)）→ v0.8 同步 M5 实现与验收（[ADR-006](adr-006-m5-implementation-notes.md)）→ v0.9 新增 OpenAI 兼容 API 层（`/v1`，[ADR-007](adr-007-openai-compatible-api.md)）→ v0.10 新增轻量异步 Runs API（`/v1/runs`，[ADR-008](adr-008-async-runs-api.md)）→ v0.11 新增 MCP 请求头透传、`${VAR}` 内联插值与配置热加载（[ADR-009](adr-009-mcp-request-headers.md)）→ v0.12 新增场景配置（Scenario，[ADR-010](adr-010-scenarios.md)）→ v0.13 新增模型配置管理（models.json CRUD、动态刷新与 `/settings/models` 页，[ADR-011](adr-011-model-configuration.md)）→ v0.14 新增 API Server 访问密钥管理（`config.json` 的 `apiServerKey`、热生效鉴权与 `/settings/api-server` 页，[ADR-012](adr-012-api-server-key.md)）→ v0.15 新增场景 RSI 与 MCP 离线回放（场景绑定评测集、从场景会话导入、离线回放桩工具与场景目录晋升，[ADR-013](adr-013-scenario-rsi.md)）→ v0.16 项目更名为 Reprise Lab，根包 `reprise-lab`、内部包改为 `@reprise-lab/*`（`~/.pi-web` 数据目录、`AGENT_*` 环境变量与 `pi-agent-web.scenario` 会话标记保持不变以兼容旧数据）→ v0.17 新增 magpie 风格设置中心与外观偏好、模型检测 / 获取模型 / 上下文默认值（[ADR-014](adr-014-settings-and-model-probe.md)）→ v0.18 记忆召回增强：身份 / 偏好问句查询扩展与核心画像记忆常驻注入（[ADR-015](adr-015-memory-recall-profile.md)）→ v0.19 记忆按场景区分：全局记忆 + 场景专属记忆，场景会话读写仅限自身场景与全局、场景间互不可见（[ADR-016](adr-016-scenario-memory.md)）
+- 版本记录：v0.1 初稿 → v0.2 定稿（第 13 节默认决策）→ v0.3 同步 M0 接缝验证结论（[ADR-001](adr-001-seams.md)）→ v0.4 同步 M1 实现与验收（[ADR-002](adr-002-m1-implementation-notes.md)）→ v0.5 同步 M2 实现与验收（[ADR-003](adr-003-m2-implementation-notes.md)）→ v0.6 同步 M3 实现与验收（[ADR-004](adr-004-m3-implementation-notes.md)）→ v0.7 同步 M4 实现与验收（[ADR-005](adr-005-m4-implementation-notes.md)）→ v0.8 同步 M5 实现与验收（[ADR-006](adr-006-m5-implementation-notes.md)）→ v0.9 新增 OpenAI 兼容 API 层（`/v1`，[ADR-007](adr-007-openai-compatible-api.md)）→ v0.10 新增轻量异步 Runs API（`/v1/runs`，[ADR-008](adr-008-async-runs-api.md)）→ v0.11 新增 MCP 请求头透传、`${VAR}` 内联插值与配置热加载（[ADR-009](adr-009-mcp-request-headers.md)）→ v0.12 新增场景配置（Scenario，[ADR-010](adr-010-scenarios.md)）→ v0.13 新增模型配置管理（models.json CRUD、动态刷新与 `/settings/models` 页，[ADR-011](adr-011-model-configuration.md)）→ v0.14 新增 API Server 访问密钥管理（`config.json` 的 `apiServerKey`、热生效鉴权与 `/settings/api-server` 页，[ADR-012](adr-012-api-server-key.md)）→ v0.15 新增场景 RSI 与 MCP 离线回放（场景绑定评测集、从场景会话导入、离线回放桩工具与场景目录晋升，[ADR-013](adr-013-scenario-rsi.md)）→ v0.16 项目更名为 Reprise Lab，根包 `reprise-lab`、内部包改为 `@reprise-lab/*`（`~/.pi-web` 数据目录、`AGENT_*` 环境变量与 `pi-agent-web.scenario` 会话标记保持不变以兼容旧数据）→ v0.17 新增 magpie 风格设置中心与外观偏好、模型检测 / 获取模型 / 上下文默认值（[ADR-014](adr-014-settings-and-model-probe.md)）→ v0.18 记忆召回增强：身份 / 偏好问句查询扩展与核心画像记忆常驻注入（[ADR-015](adr-015-memory-recall-profile.md)）→ v0.19 记忆按场景区分：全局记忆 + 场景专属记忆，场景会话读写仅限自身场景与全局、场景间互不可见（[ADR-016](adr-016-scenario-memory.md)）→ v0.20 前端迁移到 HeroUI v3 并统一各页面视觉与交互组件（语义化令牌、共享适配层、明暗主题桥接，[ADR-017](adr-017-hero-ui.md)）
 
 ---
 
@@ -591,7 +591,7 @@ type ServerFrame =
 
 ---
 
-## 7. 前端设计（Vite + React）
+## 7. 前端设计（Vite + React + HeroUI）
 
 ### 7.1 技术选型
 
@@ -603,8 +603,8 @@ type ServerFrame =
 | 客户端状态 | Zustand | 按会话切片的 store，WS 事件 reducer 驱动 |
 | 服务端数据 | 轻量 fetch 封装（可选 TanStack Query） | 只有快照与 CRUD，不重 |
 | Markdown | react-markdown + remark-gfm | 代码块用 Shiki 高亮 |
-| 样式 | Tailwind CSS + CSS 变量主题 | 支持明暗主题（`data-theme`） |
-| 基础组件 | 自建少量组件（Button / Dialog / Tooltip / Tabs / Toast）；复杂交互用 Radix 无样式原语 | 不引入整套 UI 库 |
+| 样式 | Tailwind CSS v4 + `@heroui/styles` 语义令牌 | 支持明暗主题（`html[data-theme]` + `.dark`/`.light`），旧 CSS 变量别名映射到 HeroUI 令牌（ADR-017） |
+| 基础组件 | HeroUI v3（`@heroui/react`，基于 React Aria Components）+ `lucide-react` 图标 | 统一 Button / Input / TextArea / Select / Checkbox / Chip / Card / Alert / Spinner；跨页适配层见 `components/ui.tsx`（ADR-017） |
 | 文案 | 中文优先，集中在 `src/i18n/zh.ts` 字典 | 不引 i18n 库；将来加英文只需新增字典 |
 | 测试 | Vitest + Testing Library；E2E 用 Playwright | reducer 与事件回放用 fixture 驱动 |
 
@@ -690,7 +690,15 @@ state = {
 ### 7.6 设置中心与外观偏好（ADR-014）
 
 - 所有设置页（常规、模型配置、场景、Skills、MCP、API Server）共用 `SettingsLayout`：顶栏面包屑 `设置 / <当前页>` + 「查找设置」下拉搜索 + 页面操作 + 返回；左侧分组导航（通用 / 模型 / 能力 / 数据）；右侧卡片列。`SettingsCard` / `SettingsRow` / `Segmented` 提供 magpie 风格的行式设置项与分段控件。
-- 外观偏好（`uiPrefs.ts`，仅 `localStorage` 键 `reprise-lab.uiPrefs`）：`theme`（`system | light | dark` → `html[data-theme]`）、`accent`（7 个预设，写内联 `--accent` / `--accent-soft` / `--user-bubble`）、`fontSize`（100/110/115/120/125/150% → `html` 字号百分比，body 改用 rem）。`main.tsx` 启动前应用，`App.tsx` 监听系统配色变化。
+- 外观偏好（`uiPrefs.ts`，仅 `localStorage` 键 `reprise-lab.uiPrefs`）：`theme`（`system | light | dark` → 解析后写 `html[data-theme="dark|light"]` 与 `.dark`/`.light` class，供 HeroUI 切换明暗令牌）、`accent`（7 个预设，写内联 `--accent` / `--focus`）、`fontSize`（100/110/115/120/125/150% → `html` 字号百分比，body 改用 rem）。`main.tsx` 启动前应用，`App.tsx` 监听系统配色变化。
+
+### 7.7 HeroUI 组件层与统一样式（ADR-017）
+
+- 所有页面与组件使用 HeroUI v3 组件（`Button` / `Input` / `TextArea` / `Select` / `Checkbox` / `Chip` / `Card` / `Alert` / `Label` / `Spinner`），图标统一 `lucide-react`；按钮用 `onPress`、下拉用 `onSelectionChange`，不再手写原生控件与每页独立的 class 常量。
+- 颜色一律走 HeroUI 语义工具类（`bg-background` / `bg-surface` / `bg-surface-secondary` / `text-foreground` / `text-muted` / `border-separator` / `bg-accent-soft` / `text-danger` / `bg-danger-soft` 等）；状态 Chip 使用 `success` / `warning` / `danger` / `accent` / `default` 语义色。
+- `components/ui.tsx` 提供 `SelectField`（复合 Select + Popover + ListBox 的字符串值适配）、`CheckboxField`、`AlertBox`、`LoadingState`；`SettingsUi.tsx` 的 `SettingsCard` / `SettingsRow` / `Segmented` 基于 HeroUI `Card` 与 `Button`。
+- `styles.css` 入口顺序为 `@import "tailwindcss";` → `@import "@heroui/styles";`；历史变量（`--bg` / `--panel` / `--panel-2` / `--text` 等）作为别名指向 HeroUI 令牌。
+- 所有既有 `data-testid` 保持不变（e2e 与自动化兼容）；仅设置页强调色色块保留原生 `<button>`。
 
 ---
 

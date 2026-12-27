@@ -68,13 +68,14 @@ export function prefersDark(): boolean {
 export function applyUiPrefs(prefs: UiPrefs): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
-  if (prefs.theme === "system") delete root.dataset.theme;
-  else root.dataset.theme = prefs.theme;
   const dark = prefs.theme === "dark" || (prefs.theme === "system" && prefersDark());
+  // HeroUI resolves its light/dark tokens from data-theme/class, so always write the resolved theme.
+  root.dataset.theme = dark ? "dark" : "light";
+  root.classList.toggle("dark", dark);
+  root.classList.toggle("light", !dark);
   const preset = ACCENT_PRESETS.find((p) => p.id === prefs.accent) ?? ACCENT_PRESETS[1]!;
   const accent = dark ? preset.dark : preset.light;
   root.style.setProperty("--accent", accent);
-  root.style.setProperty("--accent-soft", `color-mix(in srgb, ${accent} 18%, transparent)`);
-  root.style.setProperty("--user-bubble", preset.light);
+  root.style.setProperty("--focus", accent);
   root.style.fontSize = `${prefs.fontSize}%`;
 }

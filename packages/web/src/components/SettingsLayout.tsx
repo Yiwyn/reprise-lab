@@ -1,5 +1,7 @@
 import { useMemo, useState, type ReactNode } from "react";
-import { Link, useLocation } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
+import { Button, Input } from "@heroui/react";
+import { PanelLeft } from "lucide-react";
 import { zh } from "../i18n/zh";
 
 type IconName = "general" | "models" | "scenarios" | "skills" | "mcp" | "api" | "memory" | "evals";
@@ -152,6 +154,7 @@ export function SettingsLayout({
   children: ReactNode;
 }) {
   const location = useLocation();
+  const navigate = useNavigate();
   const [query, setQuery] = useState("");
   const activeItem = ALL_ITEMS.find((item) => isItemActive(item, location.pathname));
   const crumb = activeItem?.label ?? title ?? zh.settingsTitle;
@@ -162,28 +165,31 @@ export function SettingsLayout({
   }, [query]);
 
   return (
-    <div data-testid={testId} className="flex h-full min-h-0 flex-col bg-[var(--bg)]">
-      <header className="flex items-center gap-3 border-b border-[var(--border)] bg-[var(--panel)] px-4 py-2.5">
-        <button
+    <div data-testid={testId} className="flex h-full min-h-0 flex-col bg-background text-foreground">
+      <header className="flex items-center gap-3 border-b border-separator bg-surface px-4 py-2.5">
+        <Button
           type="button"
+          isIconOnly
+          size="sm"
+          variant="ghost"
           data-testid="sidebar-toggle"
-          onClick={onToggleSidebar}
-          className="rounded-md px-1.5 py-0.5 text-[var(--muted)] hover:bg-[var(--panel-2)]"
+          onPress={onToggleSidebar}
           aria-label={zh.openSidebar}
         >
-          ☰
-        </button>
+          <PanelLeft size={16} />
+        </Button>
         <div className="flex min-w-0 flex-1 items-center gap-2 text-sm">
-          <span className="text-[var(--muted)]">{zh.settingsTitle}</span>
-          <span className="text-[var(--muted)]">/</span>
-          <span className="truncate font-medium" data-testid="settings-breadcrumb">
+          <span className="text-muted">{zh.settingsTitle}</span>
+          <span className="text-muted">/</span>
+          <span className="truncate font-medium text-foreground" data-testid="settings-breadcrumb">
             {crumb}
           </span>
         </div>
 
         <div className="relative">
-          <input
+          <Input
             data-testid="settings-search"
+            variant="secondary"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
@@ -191,15 +197,15 @@ export function SettingsLayout({
             }}
             placeholder={zh.settingsSearchPlaceholder}
             aria-label={zh.settingsSearchPlaceholder}
-            className="w-44 rounded-xl border border-[var(--border)] bg-[var(--panel-2)] px-3 py-1.5 text-xs text-[var(--text)] outline-none placeholder:text-[var(--muted)] focus:border-[var(--accent)] sm:w-56"
+            className="w-44 text-xs sm:w-56"
           />
           {query.trim() !== "" && (
             <div
               data-testid="settings-search-results"
-              className="absolute right-0 top-full z-30 mt-1 w-64 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--panel)] p-1 shadow-xl"
+              className="absolute right-0 top-full z-30 mt-1.5 w-64 overflow-hidden rounded-2xl border border-border bg-overlay p-1.5 text-overlay-foreground shadow-overlay"
             >
               {matches.length === 0 ? (
-                <div className="px-2 py-1.5 text-xs text-[var(--muted)]">{zh.settingsSearchEmpty}</div>
+                <div className="px-2.5 py-2 text-xs text-muted">{zh.settingsSearchEmpty}</div>
               ) : (
                 matches.map((item) => (
                   <Link
@@ -207,11 +213,11 @@ export function SettingsLayout({
                     to={item.to}
                     data-testid={`settings-search-result-${item.testId}`}
                     onClick={() => setQuery("")}
-                    className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-xs text-[var(--text)] hover:bg-[var(--panel-2)]"
+                    className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-foreground transition-colors hover:bg-surface-secondary"
                   >
                     <SettingsIcon name={item.icon} />
                     <span className="truncate">{item.label}</span>
-                    <span className="ml-auto truncate font-mono text-[10px] text-[var(--muted)]">{item.to}</span>
+                    <span className="ml-auto truncate font-mono text-[10px] text-muted">{item.to}</span>
                   </Link>
                 ))
               )}
@@ -221,25 +227,26 @@ export function SettingsLayout({
 
         {actions !== undefined && <div className="flex items-center gap-2">{actions}</div>}
 
-        <Link
-          to="/"
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
           data-testid="settings-back"
-          title={zh.settingsBackToChat}
-          className="rounded-lg border border-[var(--border)] px-2 py-1 text-xs text-[var(--muted)] hover:bg-[var(--panel-2)]"
+          onPress={() => navigate("/")}
         >
           {zh.settingsBack}
-        </Link>
+        </Button>
       </header>
 
       <div className="flex min-h-0 flex-1">
         <aside
           data-testid="settings-nav"
-          className="scrollbar-thin w-52 shrink-0 overflow-y-auto border-r border-[var(--border)] bg-[var(--panel)] px-3 py-4"
+          className="scrollbar-thin w-52 shrink-0 overflow-y-auto border-r border-separator bg-surface px-3 py-4"
         >
           <div className="flex flex-col gap-4">
             {NAV_GROUPS.map((group) => (
               <div key={group.label}>
-                <div className="px-2 pb-1.5 text-[11px] font-medium tracking-wide text-[var(--muted)]">{group.label}</div>
+                <div className="px-2.5 pb-1.5 text-[11px] font-medium tracking-wide text-muted">{group.label}</div>
                 <div className="flex flex-col gap-0.5">
                   {group.items.map((item) => {
                     const active = isItemActive(item, location.pathname);
@@ -249,10 +256,10 @@ export function SettingsLayout({
                         to={item.to}
                         data-testid={item.testId}
                         aria-current={active ? "page" : undefined}
-                        className={`flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm transition-colors ${
+                        className={`flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-sm transition-colors ${
                           active
-                            ? "bg-[var(--accent-soft)] font-medium text-[var(--text)]"
-                            : "text-[var(--muted)] hover:bg-[var(--panel-2)] hover:text-[var(--text)]"
+                            ? "bg-accent-soft font-medium text-accent-soft-foreground"
+                            : "text-muted hover:bg-surface-secondary hover:text-foreground"
                         }`}
                       >
                         <SettingsIcon name={item.icon} />
@@ -266,7 +273,7 @@ export function SettingsLayout({
           </div>
         </aside>
 
-        <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-6 py-5">
+        <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto bg-background px-6 py-6">
           <div className={`mx-auto flex ${maxWidth} flex-col gap-5`}>{children}</div>
         </div>
       </div>

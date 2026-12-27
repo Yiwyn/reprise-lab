@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { Button, TextArea } from "@heroui/react";
+import { Send, Square } from "lucide-react";
 import type { SlashCommandInfo } from "@reprise-lab/protocol";
 import { zh } from "../i18n/zh";
+import { AlertBox } from "./ui";
 
 export function Composer({
   running,
@@ -112,36 +115,38 @@ export function Composer({
   };
 
   return (
-    <div className="border-t border-[var(--border)] bg-[var(--panel)] px-4 py-3">
-      <div className="relative mx-auto max-w-3xl">
+    <div className="border-t border-separator bg-surface px-4 py-3.5">
+      <div className="relative mx-auto flex max-w-3xl flex-col gap-2">
         {paletteOpen && (
           <div
             data-testid="slash-palette"
-            className="absolute bottom-full left-0 right-0 z-10 mb-2 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--panel)] shadow-lg"
+            className="absolute bottom-full left-0 right-0 z-10 mb-2 flex flex-col gap-0.5 overflow-hidden rounded-2xl border border-border bg-overlay p-1.5 shadow-overlay"
           >
-            <div className="px-3 py-1.5 text-[11px] text-[var(--muted)]">{zh.slashCommandsTitle}</div>
+            <div className="px-2.5 py-1 text-[11px] font-medium text-muted">{zh.slashCommandsTitle}</div>
             {filtered.map((c, i) => (
-              <button
+              <Button
                 key={c.name}
                 type="button"
+                fullWidth
+                size="sm"
+                variant={i === paletteIndex ? "secondary" : "ghost"}
                 data-testid={`slash-item-${c.name}`}
-                onMouseEnter={() => setPaletteIndex(i)}
-                onClick={() => chooseCommand(c)}
-                className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm ${
-                  i === paletteIndex ? "bg-[var(--accent-soft)]" : ""
-                }`}
+                onHoverStart={() => setPaletteIndex(i)}
+                onPress={() => chooseCommand(c)}
+                className="h-auto justify-start gap-2 px-2.5 py-1.5 text-left text-sm font-normal"
               >
-                <span className="font-mono text-xs text-[var(--accent)]">/{c.name}</span>
-                {c.argumentHint && <span className="font-mono text-[11px] text-[var(--muted)]">{c.argumentHint}</span>}
-                <span className="ml-auto truncate text-xs text-[var(--muted)]">{c.description}</span>
-              </button>
+                <span className="font-mono text-xs text-accent">/{c.name}</span>
+                {c.argumentHint && <span className="font-mono text-[11px] text-muted">{c.argumentHint}</span>}
+                <span className="ml-auto truncate text-xs text-muted">{c.description}</span>
+              </Button>
             ))}
           </div>
         )}
-        <div className="flex items-end gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg)] p-2 focus-within:border-[var(--accent)]">
-          <textarea
+        <div className="flex items-end gap-2">
+          <TextArea
             ref={ref}
             data-testid="composer-input"
+            variant="secondary"
             rows={1}
             value={value}
             disabled={disabled}
@@ -151,30 +156,34 @@ export function Composer({
             }}
             onKeyDown={onKeyDown}
             placeholder={disabled ? zh.connectionOffline : zh.inputPlaceholder}
-            className="max-h-[200px] min-h-[24px] flex-1 resize-none bg-transparent px-1 py-1 text-sm outline-none placeholder:text-[var(--muted)] disabled:opacity-60"
+            className="max-h-[200px] min-h-[42px] flex-1 resize-none py-2.5 text-sm"
           />
           {running ? (
-            <button
+            <Button
               type="button"
+              variant="danger"
               data-testid="stop-button"
-              onClick={() => void stop()}
-              className="shrink-0 rounded-lg bg-[var(--danger)] px-4 py-1.5 text-sm font-medium text-white"
+              onPress={() => void stop()}
+              className="h-10 shrink-0 gap-1.5"
             >
+              <Square size={13} fill="currentColor" />
               {zh.stop}
-            </button>
+            </Button>
           ) : (
-            <button
+            <Button
               type="button"
+              variant="primary"
               data-testid="send-button"
-              disabled={disabled || sending || !value.trim()}
-              onClick={() => void submitText(value)}
-              className="shrink-0 rounded-lg bg-[var(--accent)] px-4 py-1.5 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-40"
+              isDisabled={disabled || sending || !value.trim()}
+              onPress={() => void submitText(value)}
+              className="h-10 shrink-0 gap-1.5"
             >
+              <Send size={14} />
               {zh.send}
-            </button>
+            </Button>
           )}
         </div>
-        {error && <div className="mt-1 text-xs text-[var(--danger)]">{error}</div>}
+        {error && <AlertBox status="danger">{error}</AlertBox>}
       </div>
     </div>
   );
