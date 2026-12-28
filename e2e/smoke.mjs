@@ -1,6 +1,7 @@
 // M1 end-to-end smoke test against the built server (packages/server/dist/index.js).
 // Run: node e2e/smoke.mjs   (requires `pnpm build` first)
 import { execFileSync, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, access } from "node:fs/promises";
 import { constants as FS } from "node:fs";
 import path from "node:path";
@@ -175,6 +176,9 @@ async function expectWsRejected(url) {
 const tmpRoot = await mkdtemp(path.join(here, ".tmp-"));
 const agentHome = path.join(tmpRoot, "agent-home");
 const workspace = path.join(tmpRoot, "workspace");
+// Project-level skills live under $AGENT_HOME/workspaces/<workspaceId>/skills (not in the workspace).
+const workspaceIdForTest = `w_${crypto.createHash("sha256").update(path.resolve(workspace)).digest("hex").slice(0, 8)}`;
+const projectSkillsDir = path.join(agentHome, "workspaces", workspaceIdForTest, "skills");
 const procs = [];
 let llm;
 let mcpHttp;
@@ -228,8 +232,9 @@ try {
   mcpHttp = await startMockMcpHttp();
   mcpHttpAuth = await startMockMcpHttp({ requiredAuthorization: "Bearer user-ok" });
   await mkdir(path.join(agentHome, "agent"), { recursive: true });
-  await mkdir(path.join(workspace, ".pi/skills/e2e-skill"), { recursive: true });
-  await mkdir(path.join(workspace, ".pi/skills/eval-skill"), { recursive: true });
+  await mkdir(workspace, { recursive: true });
+  await mkdir(path.join(projectSkillsDir, "e2e-skill"), { recursive: true });
+  await mkdir(path.join(projectSkillsDir, "eval-skill"), { recursive: true });
   // ADR-019: .env files under $AGENT_HOME and $AGENT_WORKSPACE are loaded into process.env at startup
   // (workspace .env overrides $AGENT_HOME/.env; real environment variables such as E2E_MCP_TOKEN win).
   await writeFile(path.join(agentHome, ".env"), "E2E_DOTENV_HOME=home-only-value\nE2E_DOTENV_TOKEN=dotenv-home-secret\n", "utf8");
@@ -288,11 +293,11 @@ try {
     ),
   );
   await writeFile(
-    path.join(workspace, ".pi/skills/e2e-skill/SKILL.md"),
+    path.join(projectSkillsDir, "e2e-skill", "SKILL.md"),
     "---\nname: e2e-skill\ndescription: Skill used by the M1 e2e smoke test.\n---\n\n# E2E skill\n\nBody marker E2E_SKILL_BODY.\n",
   );
   await writeFile(
-    path.join(workspace, ".pi/skills/eval-skill/SKILL.md"),
+    path.join(projectSkillsDir, "eval-skill", "SKILL.md"),
     "---\nname: eval-skill\ndescription: Skill used by the M5 eval smoke tests.\n---\n\n# Eval skill baseline\n\nEVAL_SKILL_BAD\n",
   );
   // M5: make the workspace a git repo so skill promotion can be verified to create a commit.
@@ -1230,7 +1235,7 @@ try {
       { path: "upload-skill/scripts/helper.sh", content: "echo helper\n" },
     ]),
   });
-  const uploadDir = path.join(workspace, ".pi", "skills", "upload-skill");
+  const uploadDir = path.join(projectSkillsDir, "upload-skill");
   check(
     "POST /api/skills/upload stores folder uploads with supporting files",
     uploadedSkill.status === 200 &&
@@ -1990,7 +1995,7 @@ try {
   const m5RunGet = await http(baseUrl, `/api/evals/runs/${m5Baseline.id}`);
   const m5RunsList = await http(baseUrl, "/api/evals/runs");
   const m5SessionsAfter = (await http(baseUrl, "/api/sessions")).json;
-  const m5WorkspaceSkillAfterBaseline = await readFile(path.join(workspace, ".pi/skills/eval-skill/SKILL.md"), "utf8");
+  const m5WorkspaceSkillAfterBaseline = await readFile(path.join(projectSkillsDir, "eval-skill", "SKILL.md"), "utf8");
   const m5SandboxLeft = await exists(path.join(agentHome, "evals", "sandbox", m5Baseline.id));
   check(
     "GET /api/evals/runs persists runs; evaluation stays isolated from live sessions and active skills",
@@ -2078,20 +2083,19 @@ try {
     }),
   );
   const m5ApproveGood = await http(baseUrl, `/api/evals/proposals/${m5DraftId}/approve`, { method: "POST" });
-  const m5SkillPath = path.join(workspace, ".pi/skills/eval-skill/SKILL.md");
+  const m5SkillPath = path.join(projectSkillsDir, "eval-skill", "SKILL.md");
   const m5PromotedContent = await readFile(m5SkillPath, "utf8");
   const m5GitLog = execFileSync("git", ["log", "--oneline", "-1", "--name-only"], { cwd: workspace, encoding: "utf8" });
-  const m5GitSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: workspace, encoding: "utf8" }).trim();
   check(
-    "approving a passed proposal promotes it into the active skill directory and commits in git",
+    "approving a passed proposal promotes it into the project skills dir under $AGENT_HOME (no workspace git commit)",
     m5ApproveGood.status === 200 &&
       m5ApproveGood.json?.status === "promoted" &&
       m5ApproveGood.json.promotedPath === m5SkillPath &&
       String(m5ApproveGood.json.previousContent ?? "").includes("EVAL_SKILL_BAD") &&
-      m5ApproveGood.json.gitCommit === m5GitSha &&
+      m5ApproveGood.json.gitCommit === undefined &&
       m5PromotedContent.includes("EVAL_SKILL_GOOD") &&
-      m5GitLog.includes(".pi/skills/eval-skill/SKILL.md"),
-    JSON.stringify({ status: m5ApproveGood.json?.status, commit: m5ApproveGood.json?.gitCommit, gitError: m5ApproveGood.json?.gitError, gitLog: m5GitLog.trim() }),
+      !m5GitLog.includes(".pi/skills/eval-skill/SKILL.md"),
+    JSON.stringify({ status: m5ApproveGood.json?.status, path: m5ApproveGood.json?.promotedPath, git: m5ApproveGood.json?.gitCommit, gitError: m5ApproveGood.json?.gitError, gitLog: m5GitLog.trim() }),
   );
   const m5SkillsAfter = await http(baseUrl, "/api/skills/eval-skill");
   check(
@@ -4205,7 +4209,7 @@ try {
       rsiSkillApprove.json?.gitCommit === undefined &&
       rsiSkillFile === rsiSkillCandidate &&
       rsiScenarioAfterSkill.json?.skills?.includes("rsi-skill") &&
-      !(await exists(path.join(workspace, ".pi", "skills", "rsi-skill"))),
+      !(await exists(path.join(projectSkillsDir, "rsi-skill"))),
     JSON.stringify({
       eval: { status: rsiSkillEval.json?.status, base: rsiSkillEval.json?.baselineScore, candidate: rsiSkillEval.json?.evalScore, gate: rsiSkillEval.json?.gatePassed },
       candSkills: { rsi: rsiSkillCandSys.includes("<name>rsi-skill</name>"), base: rsiSkillCandSys.includes("<name>rsi-base</name>") },

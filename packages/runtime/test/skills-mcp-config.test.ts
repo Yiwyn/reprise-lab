@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createRuntime, type AgentService } from "../src/index.js";
+import { createRuntime, projectSkillsDirFor, workspaceIdFor, type AgentService } from "../src/index.js";
 import { parseSkillMarkdown, planSkillUploads, buildSkillMarkdown } from "../src/skills/manage.js";
 
 const b64 = (text: string) => Buffer.from(text, "utf8").toString("base64");
@@ -35,6 +35,7 @@ describe("skills and MCP page-side management (ADR-018)", () => {
     runtime = await createRuntime({ workspace, agentHome: home });
     return runtime;
   };
+  const projectSkillsDir = () => projectSkillsDirFor(home, workspaceIdFor(workspace));
 
   describe("skill helpers", () => {
     it("validates frontmatter and builds SKILL.md", () => {
@@ -89,7 +90,7 @@ describe("skills and MCP page-side management (ADR-018)", () => {
       expect(created.source).toBe("project");
       expect(created.enabled).toBe(true);
       expect(created.description).toBe("Demo skill");
-      const projectFile = path.join(workspace, ".pi", "skills", "my-skill", "SKILL.md");
+      const projectFile = path.join(projectSkillsDir(), "my-skill", "SKILL.md");
       expect(created.filePath).toBe(projectFile);
       const raw = readFileSync(projectFile, "utf8");
       expect(raw).toContain('name: "my-skill"');
@@ -117,10 +118,22 @@ describe("skills and MCP page-side management (ADR-018)", () => {
       await rt.setSkillEnabled("my-skill", false);
       expect(JSON.parse(readFileSync(path.join(home, "config.json"), "utf8")).disabledSkills).toContain("my-skill");
       await rt.deleteSkill("my-skill");
-      expect(existsSync(path.join(workspace, ".pi", "skills", "my-skill"))).toBe(false);
+      expect(existsSync(path.join(projectSkillsDir(), "my-skill"))).toBe(false);
       expect(JSON.parse(readFileSync(path.join(home, "config.json"), "utf8")).disabledSkills).not.toContain("my-skill");
       expect((await rt.getSkills()).map((s) => s.name)).toEqual(["global-skill"]);
       await expect(rt.deleteSkill("my-skill")).rejects.toMatchObject({ code: "NOT_FOUND" });
+    });
+
+    it("stores project skills under $AGENT_HOME/workspaces/<workspaceId>/skills and ignores workspace .pi/skills", async () => {
+      mkdirSync(path.join(workspace, ".pi", "skills", "legacy-skill"), { recursive: true });
+      writeFileSync(path.join(workspace, ".pi", "skills", "legacy-skill", "SKILL.md"), skillMd("legacy-skill", "Legacy"));
+      const rt = await open();
+      expect(await rt.getSkills()).toEqual([]);
+      const created = await rt.createSkill({ name: "project-skill", description: "Project", scope: "project" });
+      expect(created.source).toBe("project");
+      expect(created.filePath).toBe(path.join(projectSkillsDir(), "project-skill", "SKILL.md"));
+      expect(existsSync(created.filePath)).toBe(true);
+      expect(existsSync(path.join(workspace, ".pi", "skills", "legacy-skill", "SKILL.md"))).toBe(true);
     });
 
     it("uploads skill folders, supports overwrite, multi-skill drops and rejects unsafe input", async () => {
@@ -136,8 +149,8 @@ describe("skills and MCP page-side management (ADR-018)", () => {
       expect(upload.skills.map((s) => s.name)).toEqual(["uploaded"]);
       expect(upload.overwritten).toEqual([]);
       expect(upload.skills[0]!.source).toBe("project");
-      expect(readFileSync(path.join(workspace, ".pi", "skills", "uploaded", "scripts", "run.sh"), "utf8")).toContain("echo hi");
-      expect(existsSync(path.join(workspace, ".pi", "skills", "uploaded", "__MACOSX"))).toBe(false);
+      expect(readFileSync(path.join(projectSkillsDir(), "uploaded", "scripts", "run.sh"), "utf8")).toContain("echo hi");
+      expect(existsSync(path.join(projectSkillsDir(), "uploaded", "__MACOSX"))).toBe(false);
 
       // Existing skill requires overwrite: true; overwrite replaces stale files.
       await expect(
@@ -150,7 +163,7 @@ describe("skills and MCP page-side management (ADR-018)", () => {
       });
       expect(replaced.overwritten).toEqual(["uploaded"]);
       expect(replaced.skills[0]!.description).toBe("v2");
-      expect(existsSync(path.join(workspace, ".pi", "skills", "uploaded", "scripts"))).toBe(false);
+      expect(existsSync(path.join(projectSkillsDir(), "uploaded", "scripts"))).toBe(false);
 
       // A parent folder with several skill folders uploads each skill; loose SKILL.md uses frontmatter name.
       const multi = await rt.uploadSkills({

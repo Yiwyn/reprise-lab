@@ -2,6 +2,7 @@ export { createRuntime, Runtime } from "./runtime.js";
 export { RuntimeError, toErrorPayload } from "./errors.js";
 export { applyDotenvFiles, parseDotenv } from "./env.js";
 export type { DotenvLoadResult, DotenvParseResult } from "./env.js";
+export { projectSkillsDirFor, workspaceIdFor } from "./skills/dirs.js";
 export { EventHub } from "./events/event-hub.js";
 export { renderSessionMarkdown } from "./sessions/export.js";
 export {

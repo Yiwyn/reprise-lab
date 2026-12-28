@@ -1,6 +1,7 @@
 // Local demo server for browser verification: local mock LLM + built server, temp data dirs.
 // Usage: node e2e/demo.mjs   (DEMO_PORT=3000 by default)
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
@@ -14,13 +15,17 @@ const port = Number(process.env.DEMO_PORT ?? 3000);
 const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "reprise-lab-demo-"));
 const agentHome = path.join(tmpRoot, "agent-home");
 const workspace = path.join(tmpRoot, "workspace");
+// Project-level skills live under $AGENT_HOME/workspaces/<workspaceId>/skills (not in the workspace).
+const workspaceId = `w_${crypto.createHash("sha256").update(path.resolve(workspace)).digest("hex").slice(0, 8)}`;
+const projectSkillsDir = path.join(agentHome, "workspaces", workspaceId, "skills");
 
 const llm = await startMockLLM();
 const mcpHttp = await startMockMcpHttp();
 await mkdir(path.join(agentHome, "agent"), { recursive: true });
-await mkdir(path.join(workspace, ".pi/skills/demo-skill"), { recursive: true });
+await mkdir(workspace, { recursive: true });
+await mkdir(path.join(projectSkillsDir, "demo-skill"), { recursive: true });
 await writeFile(
-  path.join(workspace, ".pi/skills/demo-skill", "SKILL.md"),
+  path.join(projectSkillsDir, "demo-skill", "SKILL.md"),
   "---\nname: demo-skill\ndescription: Demo skill used for local browser verification.\n---\n\n# Demo skill\n",
 );
 await writeFile(

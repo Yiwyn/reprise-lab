@@ -94,7 +94,7 @@ export const zh = {
   settingsTabMcp: "MCP",
   skillsTitle: "Skills",
   skillsHint:
-    "技能来自工作区 .pi/skills 与用户级 $AGENT_HOME/agent/skills，可直接在页面新建、编辑、删除，或把技能文件夹拖到上传区。启用后可通过斜杠命令 /skill:<名称> 或由模型自动调用；停用状态保存在 config.json 的 disabledSkills。技能中的 bash 命令可读取工作区 .env / $AGENT_HOME/.env 里的密钥变量。",
+    "技能来自项目级 $AGENT_HOME/workspaces/<workspaceId>/skills 与用户级 $AGENT_HOME/agent/skills，可直接在页面新建、编辑、删除，或把技能文件夹拖到上传区。启用后可通过斜杠命令 /skill:<名称> 或由模型自动调用；停用状态保存在 config.json 的 disabledSkills。技能中的 bash 命令可读取工作区 .env / $AGENT_HOME/.env 里的密钥变量。",
   skillsEmpty: "未发现技能。把技能文件夹拖到上方上传区，或点击「新建技能」。",
   skillsLoading: "加载技能中…",
   skillSourceProject: "项目级",
@@ -113,7 +113,7 @@ export const zh = {
   skillDescription: "描述",
   skillDescriptionPlaceholder: "一句话说明何时使用这个技能",
   skillScope: "作用域",
-  skillScopeProject: "项目级（.pi/skills）",
+  skillScopeProject: "项目级（$AGENT_HOME/workspaces/<workspaceId>/skills）",
   skillScopeGlobal: "用户级（$AGENT_HOME/agent/skills）",
   skillContent: "指令正文（可选）",
   skillContentPlaceholder: "技能的 Markdown 指令内容（无需写 frontmatter）",
@@ -386,7 +386,7 @@ export const zh = {
   evals: "评测",
   evalsTitle: "评测与自进化",
   evalsHint:
-    "黄金任务集定义评测任务与确定性检查项；候选版本（技能 SKILL.md 或系统提示词片段）在隔离沙箱中运行，不会触碰当前工作区。任务集可绑定场景：评测时使用场景的默认模型、技能白名单与场景技能目录、场景规则/提示词，并可离线回放对话记录中录制的 MCP 返回值（不访问真实业务系统）；场景内提案晋升到 $AGENT_HOME/scenarios/<id>/（技能 → skills/，提示词 → prompts/），全局提案仍晋升到工作区 .pi/skills/ 与 $AGENT_HOME/agent/prompts/。提案必须先通过评测门禁（任务集通过且分数不低于基线）才能由人工批准晋升。",
+    "黄金任务集定义评测任务与确定性检查项；候选版本（技能 SKILL.md 或系统提示词片段）在隔离沙箱中运行，不会触碰当前工作区。任务集可绑定场景：评测时使用场景的默认模型、技能白名单与场景技能目录、场景规则/提示词，并可离线回放对话记录中录制的 MCP 返回值（不访问真实业务系统）；场景内提案晋升到 $AGENT_HOME/scenarios/<id>/（技能 → skills/，提示词 → prompts/），全局提案仍晋升到 $AGENT_HOME/workspaces/<workspaceId>/skills/ 与 $AGENT_HOME/agent/prompts/。提案必须先通过评测门禁（任务集通过且分数不低于基线）才能由人工批准晋升。",
   evalsRefresh: "刷新",
   evalsSuitesTitle: "黄金任务集",
   evalsSuitesEmpty: "还没有任务集。可通过 REST API POST /api/evals/suites 创建。",

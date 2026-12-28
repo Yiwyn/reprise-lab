@@ -81,7 +81,7 @@ Reprise Lab 把编码 Agent 的内核（`@earendil-works/pi-coding-agent`）包�
 - `/evals` 管理页与完整 REST API
 
 ### 🛠 Skills 与 MCP
-- Skills：`$AGENT_HOME/agent/skills/`（用户级）与 `$AGENT_WORKSPACE/.pi/skills/`（项目级），支持查看、启停与 `/skill:<name>` 触发
+- Skills：`$AGENT_HOME/agent/skills/`（用户级）与 `$AGENT_HOME/workspaces/<workspaceId>/skills/`（项目级，按工作区隔离，不写入工作区），支持查看、启停与 `/skill:<name>` 触发
 - **Skills 页面直接管理**：新建、行内编辑 SKILL.md、删除；把技能文件夹（含 SKILL.md 与脚本 / 参考资料）或 SKILL.md / `.md` 文件**拖拽到页面即可上传**，也支持选择文件 / 文件夹，可选项目级或用户级作用域与同名覆盖
 - MCP：stdio / Streamable HTTP，状态、工具清单、启停、重连
 - **MCP 页面直接配置**：添加、编辑、删除服务器（作用域、传输方式、命令 / 参数 / 环境变量或 URL / 请求头 / 请求头透传 / 启用开关），保存即写回对应 `mcp.json` 并热加载；敏感值脱敏显示（`••••`），表单保持占位符即保留原密文
@@ -142,6 +142,7 @@ $AGENT_HOME（默认 ~/.reprise-lab） # 运行时数据，跨项目共享
 │  ├─ auth.json                   # 凭据（或走环境变量）
 │  ├─ skills/                     # 用户级技能
 │  └─ mcp.json                    # 用户级 MCP 服务器
+├─ workspaces/<workspaceId>/skills/  # 项目级技能（按工作区隔离，不写入工作区）
 ├─ sessions/                      # 会话 JSONL（事实来源）
 ├─ sidecar/                       # 遥测事件（与 entryId / toolCallId 关联）
 ├─ memory/<workspaceId>/<id>.md   # 记忆 Markdown（事实来源）
@@ -318,6 +319,7 @@ pnpm e2e       # 276 项端到端检查（离线 mock LLM / MCP）
 | [ADR-017](docs/adr-017-hero-ui.md) | 前端迁移 HeroUI v3 与统一样式 |
 | [ADR-018](docs/adr-018-skills-mcp-page-config.md) | 页面内配置 Skills / MCP 与 Skills 拖拽上传 |
 | [ADR-019](docs/adr-019-dotenv-and-reprise-lab-home.md) | 默认数据目录改为 `~/.reprise-lab` 与 `.env` 密钥加载 |
+| [ADR-020](docs/adr-020-project-skills-in-agent-home.md) | 项目级技能迁移到 `$AGENT_HOME/workspaces/<workspaceId>/skills` |
 
 </details>
 

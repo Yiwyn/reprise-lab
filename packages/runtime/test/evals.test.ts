@@ -9,7 +9,9 @@ import {
   describeCheck,
   gradeTask,
   isSafeRelativePath,
+  projectSkillsDirFor,
   validateSuiteInput,
+  workspaceIdFor,
   type EvalCenterKernel,
 } from "../src/index.js";
 import type { KernelIsolatedRunInput, KernelIsolatedRunResult } from "../src/kernel/sdk.js";
@@ -23,8 +25,9 @@ beforeEach(() => {
   agentHome = path.join(tmp, "agent-home");
   workspace = path.join(tmp, "workspace");
   mkdirSync(path.join(agentHome, "agent"), { recursive: true });
-  mkdirSync(path.join(workspace, ".pi", "skills", "eval-skill"), { recursive: true });
-  writeFileSync(path.join(workspace, ".pi", "skills", "eval-skill", "SKILL.md"), "---\nname: eval-skill\ndescription: d\n---\n\nBASE_BAD\n");
+  const projectDir = projectSkillsDirFor(agentHome, workspaceIdFor(workspace));
+  mkdirSync(path.join(projectDir, "eval-skill"), { recursive: true });
+  writeFileSync(path.join(projectDir, "eval-skill", "SKILL.md"), "---\nname: eval-skill\ndescription: d\n---\n\nBASE_BAD\n");
 });
 
 afterEach(() => {
@@ -271,7 +274,7 @@ describe("EvalCenter", () => {
     const promoted = await center.approveProposal(good.id);
     expect(promoted.status).toBe("promoted");
     expect(promoted.promotedAt).toBeGreaterThan(0);
-    expect(promoted.promotedPath).toBe(path.join(workspace, ".pi", "skills", "eval-skill", "SKILL.md"));
+    expect(promoted.promotedPath).toBe(path.join(projectSkillsDirFor(agentHome, workspaceIdFor(workspace)), "eval-skill", "SKILL.md"));
     expect(promoted.previousContent).toContain("BASE_BAD");
     expect(promoted.gitCommit).toBeUndefined();
     expect(reloads()).toBe(1);

@@ -3,7 +3,7 @@
 - 状态：**M0、M1、M2、M3、M4、M5 已完成**（设计里程碑全部达成；R-12 的轨迹挖掘等 M5+ 演进项继续迭代），并新增 OpenAI 兼容 API 层（`/v1`，[ADR-007](adr-007-openai-compatible-api.md)）、轻量异步 Runs API（`/v1/runs`，[ADR-008](adr-008-async-runs-api.md)）、MCP 请求头透传 / 热加载（[ADR-009](adr-009-mcp-request-headers.md)）、场景配置（[ADR-010](adr-010-scenarios.md)）、模型配置管理（[ADR-011](adr-011-model-configuration.md)）、API Server 访问密钥管理（[ADR-012](adr-012-api-server-key.md)）、场景 RSI / MCP 离线回放（[ADR-013](adr-013-scenario-rsi.md)）、设置中心 / 模型检测（[ADR-014](adr-014-settings-and-model-probe.md)）、记忆召回增强（[ADR-015](adr-015-memory-recall-profile.md)）与场景级记忆隔离（[ADR-016](adr-016-scenario-memory.md)），将前端迁移到 HeroUI v3 统一样式（[ADR-017](adr-017-hero-ui.md)），支持在页面内直接配置 MCP 与 Skills（Skills 支持拖拽上传，[ADR-018](adr-018-skills-mcp-page-config.md)），并将默认数据目录改为 `~/.reprise-lab`、支持 `.env` 密钥加载（[ADR-019](adr-019-dotenv-and-reprise-lab-home.md)）；核心设计已定稿
 - 日期：2026-12-27
 - 前置决策：内核采用 `@earendil-works/pi-coding-agent@1.12.0`（TypeScript / Node），Web 优先，不内置 TUI / CLI
-- 版本记录：v0.1 初稿 → v0.2 定稿（第 13 节默认决策）→ v0.3 同步 M0 接缝验证结论（[ADR-001](adr-001-seams.md)）→ v0.4 同步 M1 实现与验收（[ADR-002](adr-002-m1-implementation-notes.md)）→ v0.5 同步 M2 实现与验收（[ADR-003](adr-003-m2-implementation-notes.md)）→ v0.6 同步 M3 实现与验收（[ADR-004](adr-004-m3-implementation-notes.md)）→ v0.7 同步 M4 实现与验收（[ADR-005](adr-005-m4-implementation-notes.md)）→ v0.8 同步 M5 实现与验收（[ADR-006](adr-006-m5-implementation-notes.md)）→ v0.9 新增 OpenAI 兼容 API 层（`/v1`，[ADR-007](adr-007-openai-compatible-api.md)）→ v0.10 新增轻量异步 Runs API（`/v1/runs`，[ADR-008](adr-008-async-runs-api.md)）→ v0.11 新增 MCP 请求头透传、`${VAR}` 内联插值与配置热加载（[ADR-009](adr-009-mcp-request-headers.md)）→ v0.12 新增场景配置（Scenario，[ADR-010](adr-010-scenarios.md)）→ v0.13 新增模型配置管理（models.json CRUD、动态刷新与 `/settings/models` 页，[ADR-011](adr-011-model-configuration.md)）→ v0.14 新增 API Server 访问密钥管理（`config.json` 的 `apiServerKey`、热生效鉴权与 `/settings/api-server` 页，[ADR-012](adr-012-api-server-key.md)）→ v0.15 新增场景 RSI 与 MCP 离线回放（场景绑定评测集、从场景会话导入、离线回放桩工具与场景目录晋升，[ADR-013](adr-013-scenario-rsi.md)）→ v0.16 项目更名为 Reprise Lab，根包 `reprise-lab`、内部包改为 `@reprise-lab/*`（`~/.pi-web` 数据目录、`AGENT_*` 环境变量与 `pi-agent-web.scenario` 会话标记保持不变以兼容旧数据）→ v0.17 新增 magpie 风格设置中心与外观偏好、模型检测 / 获取模型 / 上下文默认值（[ADR-014](adr-014-settings-and-model-probe.md)）→ v0.18 记忆召回增强：身份 / 偏好问句查询扩展与核心画像记忆常驻注入（[ADR-015](adr-015-memory-recall-profile.md)）→ v0.19 记忆按场景区分：全局记忆 + 场景专属记忆，场景会话读写仅限自身场景与全局、场景间互不可见（[ADR-016](adr-016-scenario-memory.md)）→ v0.20 前端迁移到 HeroUI v3 并统一各页面视觉与交互组件（语义化令牌、共享适配层、明暗主题桥接，[ADR-017](adr-017-hero-ui.md)）→ v0.21 页面内直接配置 MCP 与 Skills：MCP 服务器增删改（全局 / 项目作用域、密文脱敏保留）、Skills 新建 / 编辑 / 删除与拖拽上传（文件夹 / SKILL.md / .md，[ADR-018](adr-018-skills-mcp-page-config.md)）→ v0.22 默认数据目录由 `~/.pi-web` 改为 `~/.reprise-lab`；启动时加载 `$AGENT_HOME/.env` 与 `$AGENT_WORKSPACE/.env`（真实环境变量优先），供 MCP `${VAR}` 插值与技能 bash 命令读取密钥（[ADR-019](adr-019-dotenv-and-reprise-lab-home.md)）
+- 版本记录：v0.1 初稿 → v0.2 定稿（第 13 节默认决策）→ v0.3 同步 M0 接缝验证结论（[ADR-001](adr-001-seams.md)）→ v0.4 同步 M1 实现与验收（[ADR-002](adr-002-m1-implementation-notes.md)）→ v0.5 同步 M2 实现与验收（[ADR-003](adr-003-m2-implementation-notes.md)）→ v0.6 同步 M3 实现与验收（[ADR-004](adr-004-m3-implementation-notes.md)）→ v0.7 同步 M4 实现与验收（[ADR-005](adr-005-m4-implementation-notes.md)）→ v0.8 同步 M5 实现与验收（[ADR-006](adr-006-m5-implementation-notes.md)）→ v0.9 新增 OpenAI 兼容 API 层（`/v1`，[ADR-007](adr-007-openai-compatible-api.md)）→ v0.10 新增轻量异步 Runs API（`/v1/runs`，[ADR-008](adr-008-async-runs-api.md)）→ v0.11 新增 MCP 请求头透传、`${VAR}` 内联插值与配置热加载（[ADR-009](adr-009-mcp-request-headers.md)）→ v0.12 新增场景配置（Scenario，[ADR-010](adr-010-scenarios.md)）→ v0.13 新增模型配置管理（models.json CRUD、动态刷新与 `/settings/models` 页，[ADR-011](adr-011-model-configuration.md)）→ v0.14 新增 API Server 访问密钥管理（`config.json` 的 `apiServerKey`、热生效鉴权与 `/settings/api-server` 页，[ADR-012](adr-012-api-server-key.md)）→ v0.15 新增场景 RSI 与 MCP 离线回放（场景绑定评测集、从场景会话导入、离线回放桩工具与场景目录晋升，[ADR-013](adr-013-scenario-rsi.md)）→ v0.16 项目更名为 Reprise Lab，根包 `reprise-lab`、内部包改为 `@reprise-lab/*`（`~/.pi-web` 数据目录、`AGENT_*` 环境变量与 `pi-agent-web.scenario` 会话标记保持不变以兼容旧数据）→ v0.17 新增 magpie 风格设置中心与外观偏好、模型检测 / 获取模型 / 上下文默认值（[ADR-014](adr-014-settings-and-model-probe.md)）→ v0.18 记忆召回增强：身份 / 偏好问句查询扩展与核心画像记忆常驻注入（[ADR-015](adr-015-memory-recall-profile.md)）→ v0.19 记忆按场景区分：全局记忆 + 场景专属记忆，场景会话读写仅限自身场景与全局、场景间互不可见（[ADR-016](adr-016-scenario-memory.md)）→ v0.20 前端迁移到 HeroUI v3 并统一各页面视觉与交互组件（语义化令牌、共享适配层、明暗主题桥接，[ADR-017](adr-017-hero-ui.md)）→ v0.21 页面内直接配置 MCP 与 Skills：MCP 服务器增删改（全局 / 项目作用域、密文脱敏保留）、Skills 新建 / 编辑 / 删除与拖拽上传（文件夹 / SKILL.md / .md，[ADR-018](adr-018-skills-mcp-page-config.md)）→ v0.22 默认数据目录由 `~/.pi-web` 改为 `~/.reprise-lab`；启动时加载 `$AGENT_HOME/.env` 与 `$AGENT_WORKSPACE/.env`（真实环境变量优先），供 MCP `${VAR}` 插值与技能 bash 命令读取密钥（[ADR-019](adr-019-dotenv-and-reprise-lab-home.md)）→ v0.23 项目级技能迁移到 `$AGENT_HOME/workspaces/<workspaceId>/skills`，不再读取/写入工作区 `.pi/skills`（[ADR-020](adr-020-project-skills-in-agent-home.md)）
 
 ---
 
@@ -52,7 +52,7 @@
 | R-04 | 工具权限 | 危险工具内联确认：最小版（允许 / 拒绝）随 M1 上线；本会话允许、策略配置页、超时自动拒绝在 M2 | M1（最小）/ M2（完善） |
 | R-05 | 模型切换 | 会话级切换 provider / model，顶部展示当前模型 | M2 |
 | R-06 | 上下文管理界面 | 上下文占用指示、`/compact`、压缩分隔条（摘要可展开） | M2 |
-| R-07 | Skills | 复用 `.pi/skills`；列表、查看、启停、斜杠命令触发 | M3 |
+| R-07 | Skills | 用户级 `$AGENT_HOME/agent/skills` + 项目级 `$AGENT_HOME/workspaces/<workspaceId>/skills`（ADR-020）；列表、查看、启停、斜杠命令触发 | M3 |
 | R-08 | MCP | 复用 `.pi/mcp.json`；server 状态、工具清单、启停、重连 | M3 |
 | R-09 | 对话回放 | 只读回放时间线、导出；从任意节点分叉出新会话；对照复跑（远期） | M3（回放/分叉）/ M5（对照） |
 | R-10 | 记忆 | 记忆读写工具、Markdown 存储、SQLite 检索、会话结束反思、记忆管理页 | M4 |
@@ -104,8 +104,8 @@
 │  └─ pi-ai：多模型供应商                                        │
 └───────────────┬──────────────────────────────────────────────┘
                 │ 读写
-   AGENT_HOME/（sessions · sidecar · memory · artifacts · index.sqlite）
-   WORKSPACE/（.pi/skills · .pi/extensions · .pi/mcp.json）
+   AGENT_HOME/（sessions · sidecar · memory · workspaces/<id>/skills · artifacts · index.sqlite）
+   WORKSPACE/（.pi/extensions · .pi/mcp.json）
 ```
 
 ### 4.1 仓库与包结构
@@ -415,7 +415,7 @@ idle ──prompt──▶ running ──permission.requested──▶ awaiting_
 | GET / POST | `/api/evals/proposals` | 提案列表 / 创建草稿 `{ kind, name, content, suiteId, rationale? }`（M5） |
 | GET / PATCH | `/api/evals/proposals/:id` | 读取 / 编辑提案（任何编辑重置为 draft 并清空评测结果；已晋升/驳回不可改；M5） |
 | POST | `/api/evals/proposals/:id/evaluate` | 在同一任务集上跑基线 + 候选，比较分数并计算门禁（`gatePassed`）；状态变为 passed/failed（M5） |
-| POST | `/api/evals/proposals/:id/approve` | 仅已通过门禁的提案可晋升：全局任务集 → 技能写入 `.pi/skills/<name>/SKILL.md`（git 仓库内自动提交），提示词写入 `$AGENT_HOME/agent/prompts/<name>.md`；绑定场景的任务集 → 写入 `$AGENT_HOME/scenarios/<id>/skills/<name>/SKILL.md`（有限白名单自动追加并重建空闲场景会话）或 `$AGENT_HOME/scenarios/<id>/prompts/<name>.md`（无 git 提交）；未通过/草稿/已驳回 409 `INVALID_STATE`（M5 / ADR-013） |
+| POST | `/api/evals/proposals/:id/approve` | 仅已通过门禁的提案可晋升：全局任务集 → 技能写入 `$AGENT_HOME/workspaces/<workspaceId>/skills/<name>/SKILL.md`（文件在 `$AGENT_HOME` 下，不做 git 提交），提示词写入 `$AGENT_HOME/agent/prompts/<name>.md`；绑定场景的任务集 → 写入 `$AGENT_HOME/scenarios/<id>/skills/<name>/SKILL.md`（有限白名单自动追加并重建空闲场景会话）或 `$AGENT_HOME/scenarios/<id>/prompts/<name>.md`（无 git 提交）；未通过/草稿/已驳回 409 `INVALID_STATE`（M5 / ADR-013） |
 | POST | `/api/evals/proposals/:id/reject` | 驳回提案 `{ reason? }` 并锁定（M5） |
 
 **归一化后的会话条目视图**（前端渲染用，由内核适配层从 pi JSONL 生成，对 pi 格式变化容忍）：
@@ -483,7 +483,7 @@ type ServerFrame =
 | `PORT` | `3000` | 服务端口 |
 | `HOST` | `127.0.0.1` | 默认仅本机；改 `0.0.0.0` 必须同时设 `AGENT_TOKEN` |
 | `AGENT_HOME` | `~/.reprise-lab` | 运行时数据根目录（sessions、sidecar、artifacts、index.sqlite、全局配置）；SDK 的 `agentDir` 指向 `$AGENT_HOME/agent`（放 `models.json`、`auth.json`、`skills/`、`mcp.json`、`settings.json`），会话目录经 `SessionManager.create(cwd, $AGENT_HOME/sessions)` 指定 |
-| `AGENT_WORKSPACE` | 进程 cwd | Agent 的工作目录（工具的 cwd，项目级 `.pi/` 在这里） |
+| `AGENT_WORKSPACE` | 进程 cwd | Agent 的工作目录（工具的 cwd；项目级 `.pi/mcp.json` 在这里；项目级技能在 `$AGENT_HOME/workspaces/<workspaceId>/skills`） |
 | `AGENT_TOKEN` | 空 | 设置后 REST/WS/`/v1` 需带 Bearer token；优先于 `config.json` 的 `apiServerKey`；本地默认不设 |
 | `AGENT_DEFAULT_MODEL` | 配置文件 | 形如 `provider/modelId`；优先级高于 `config.json` |
 | `AGENT_RING_SIZE` | `1000` | EventHub 每会话环形缓冲大小（越小越容易触发 needSnapshot） |
@@ -503,7 +503,7 @@ type ServerFrame =
 - 记忆隔离（M4，ADR-005）：记忆目录 `$AGENT_HOME/memory/<workspaceId>/` 与索引表 `workspace_id` 均按 `AGENT_WORKSPACE` 派生 id 隔离；`index.sqlite` 的所有查询/更新/删除都带工作区条件，启动时只从本工作区 Markdown 重建索引行，因此共享同一 `AGENT_HOME` 的不同项目实例互不可见。上下文注入只作用于单次 provider 请求（不落 JSONL）。
 - `allow_session`（ADR-003 澄清）：按 `sessionId + 工具名` 缓存在 runtime 进程内（不在浏览器），**刷新页面/重连仍有效**；**归档会话、会话 dispose、服务端重启后失效**。每次调用仍先评估策略：deny 策略优先于会话授权；`abort` 只取消挂起请求，不清除会话授权。
 - 权限门实现（ADR-001 A1）：作为**内联扩展**（`extensionFactories`）注册 `pi.on("tool_call")`，`await` `PermissionBroker` 的决策（经 WS 往返），拒绝时返回 `{ block: true, reason }`。M0 实测对内置工具、自定义工具、MCP 工具均生效；被 block 的调用不执行、不触发 `tool_result`，拒绝原因作为工具错误回填给模型。fail closed：钩子异常或超时按 deny 处理。权限门是策略与体验门，不是沙箱（工具在服务端进程权限下运行）。
-- 项目信任（ADR-001 A6）：SDK 的 `DefaultResourceLoader.reload()` 不传 `resolveProjectTrust` 时**默认信任**项目资源；runtime 加载时显式传 `resolveProjectTrust: async () => true`（仅针对用户配置的 `AGENT_WORKSPACE`），即允许项目 `.pi/skills`、`.pi/mcp.json`、`.pi/extensions` 生效——需在设置页/文档明示后果；将来若开放"打开任意目录"再引入信任确认。
+- 项目信任（ADR-001 A6）：SDK 的 `DefaultResourceLoader.reload()` 不传 `resolveProjectTrust` 时**默认信任**项目资源；runtime 加载时显式传 `resolveProjectTrust: async () => true`（仅针对用户配置的 `AGENT_WORKSPACE`），即允许项目 `.pi/extensions` 等资源生效——需在设置页/文档明示后果；项目级技能已迁移到 `$AGENT_HOME`，工作区 `.pi/skills` 不再被加载（ADR-020）；将来若开放"打开任意目录"再引入信任确认。
 - 上下文注入（ADR-001 A3）：记忆召回等用 `pi.on("context")` 在每次 provider 请求前追加/裁剪消息（不落会话历史）；要持久写入用 `before_agent_start` 返回的 `message`，或 `ctx.sessionManager.appendCustomEntry` 自存状态；工具结果外置用 `pi.on("tool_result")` 改写 `content`（改写后的内容才落库与回给模型）。
 - 评测隔离与晋升门禁（M5，ADR-006）：评测会话运行在 `$AGENT_HOME/evals/sandbox/<runId>/task-<n>/` 的一次性沙箱中（复制工作区技能快照 + 候选覆盖 + 任务 fixture），自动允许工具但不加载 MCP/记忆工具，不触碰真实会话/工作区，结束后删除沙箱；任务文件路径必须为安全相对路径（拒绝绝对路径/`..`）。提案晋升要求 `status=passed` 且回查评测记录与提案内容严格一致，未通过门禁的改动静止于提案记录，无法写入生效目录；git 提交为尽力而为（仅工作区内文件、无仓库时跳过）。场景绑定评测（ADR-013）额外读取 `$AGENT_HOME/scenarios/<id>/` 下的场景技能目录与提示词目录，并通过桩工具离线回放录制的 MCP 返回值，仍不连接真实 MCP；场景内晋升只写场景目录，不触碰工作区与全局提示词。
 - 离线回放/测试内核（ADR-001 A4）：`$AGENT_HOME/agent/models.json` 注册一个指向本地 OpenAI 兼容 mock 服务的自定义 provider，可全离线跑通 SDK 闭环（`spikes/m0` 已验证）；真实供应商凭据走 `auth.json` 或环境变量。
@@ -580,7 +580,7 @@ type ServerFrame =
 - **场景绑定评测**：`EvalSuite.scenarioId` 可选；`EvalRun` / `EvalProposal` 记录 `scenarioId`。绑定的任务集在隔离沙箱中叠加场景上下文：模型 = 场景 `model` ?? 运行时默认模型；技能 = 场景白名单（有限时；候选技能评测时并入候选名）+ `$AGENT_HOME/scenarios/<id>/skills`；提示词追加顺序 = 全局活跃提示词 → 场景 `systemPrompt` → 场景提示词片段（`prompts/*.md`）→ 候选内容（同名片段被候选替换）。沙箱仍自动允许工具、不连接真实 MCP/记忆，权限策略不在评测中强制执行。场景被删除后绑定任务集运行返回 404 `NOT_FOUND`（「场景不存在：…」）。
 - **离线 MCP 回放**：任务可带 `mcpReplay: [{ tool, args?, result, isError?, description? }]`（`tool` 匹配 `^[A-Za-z_][A-Za-z0-9_]{0,79}$`，`result` ≤ 200000 字符，最多 50 条）。隔离内核为每个录制工具注册桩工具（参数 schema 从录制参数推断，`additionalProperties: true`），执行时由 `McpReplaySession` 返回录制文本：优先参数完全一致，其次无参数录制条目，否则同工具条目按使用次数最少 + 录制顺序轮转；未录制工具返回错误文本。桩工具走同一轨迹收集，`tool_called` 检查照常评分。
 - **从场景会话导入**：`POST /api/evals/suites/from-session`（`createEvalSuiteFromSession`）读取会话 JSONL（须含 `pi-agent-web.scenario` 绑定条目）：默认取最后一个用户轮次（`includeAllTurns: true` 每轮一个任务），段内配对 `mcp__*` 工具调用与录制结果（无结果的调用跳过，重复调用保留，超过 200000 字符截断），生成任务 `turn-N` / 「第 N 轮」、`mcpReplay` 夹具与检查项（调用方 `checks` + 去重后的录制工具 `tool_called`；为空时回退输出非空正则）。导入为导入时刻的快照，之后修改会话需重新导入。
-- **场景内晋升**：绑定场景的任务集提案批准后：技能写入 `$AGENT_HOME/scenarios/<id>/skills/<name>/SKILL.md`，有限白名单自动追加该技能并重建空闲场景会话；提示词写入 `$AGENT_HOME/scenarios/<id>/prompts/<name>.md`（下一轮 agent loop 生效）。不写工作区 `.pi/skills/`、不写 `$AGENT_HOME/agent/prompts/`、不做 git 提交；全局任务集晋升保持 M5 行为。
+- **场景内晋升**：绑定场景的任务集提案批准后：技能写入 `$AGENT_HOME/scenarios/<id>/skills/<name>/SKILL.md`，有限白名单自动追加该技能并重建空闲场景会话；提示词写入 `$AGENT_HOME/scenarios/<id>/prompts/<name>.md`（下一轮 agent loop 生效）。不写项目级技能目录与 `$AGENT_HOME/agent/prompts/`、不做 git 提交；全局任务集提案晋升到 `$AGENT_HOME/workspaces/<workspaceId>/skills/`（ADR-020，同样不做 git 提交）。
 - **Web**：`/evals` 增加场景筛选（全部 / 具体场景 / 全局）、从场景对话记录导入表单（场景 → 会话 → 任务集 ID/名称 → 额外关键词 / 全部轮次）、任务集/运行/提案场景徽标、任务「离线回放 MCP：…（N 次调用）」摘要、提案场景晋升目标提示。
 - **限制**：不采集非 MCP 工具与任务 `files`；多轮任务不携带前序上下文；回放匹配为参数精确/顺序轮转的启发式；尚未自动挖掘轨迹生成提案；场景任务集不能晋升到全局目录（反之亦然）；场景删除后需手动改绑任务集。
 
@@ -595,7 +595,7 @@ type ServerFrame =
 ### 6.12 页面内 Skills / MCP 配置与拖拽上传（ADR-018）
 
 - **Skills**：
-  - `POST /api/skills`（`CreateSkillInput { name, description, content?, scope: "project" | "global" }`）→ 201 `SkillDetail`：生成 frontmatter（`name` / `description`）写入 `<scope>/<name>/SKILL.md`（project = `$AGENT_WORKSPACE/.pi/skills`，global = `$AGENT_HOME/agent/skills`）；技能名遵循 Agent Skills 规范（小写字母、数字、连字符，≤ 64 字符），跨作用域名唯一。
+  - `POST /api/skills`（`CreateSkillInput { name, description, content?, scope: "project" | "global" }`）→ 201 `SkillDetail`：生成 frontmatter（`name` / `description`）写入 `<scope>/<name>/SKILL.md`（project = `$AGENT_HOME/workspaces/<workspaceId>/skills`，global = `$AGENT_HOME/agent/skills`）；技能名遵循 Agent Skills 规范（小写字母、数字、连字符，≤ 64 字符），跨作用域名唯一。
   - `PUT /api/skills/:name/content`（`{ content }`）→ `SkillDetail`：校验 frontmatter（`description` 必填、`name` 必须等于路径中的技能名）后覆盖 `SKILL.md`。
   - `DELETE /api/skills/:name` → `{ ok: true }`：仅允许删除 project / global 作用域内由页面管理的技能目录（根级 `.md` 技能则删除该文件），同时清理 `config.json` 的 `disabledSkills`。
   - `POST /api/skills/upload`（路由级 `bodyLimit` 4 MB；`{ scope, overwrite?, files: [{ path, contentBase64 }] }`，单文件 ≤ 256 KB、单次 ≤ 100 个文件 / 2 MB 解码后）→ `{ skills, overwritten }`。按落点目录分组：技能文件夹（`my-skill/SKILL.md` + 支撑文件）→ 一个技能；含多个技能子目录的父文件夹 → 每个技能一个；直接拖入 `SKILL.md` / `.md` → 以 frontmatter `name`（或文件名）命名。路径拒绝 `..` 并忽略 `__MACOSX`、隐藏文件 / 目录与 `node_modules`；同名技能需 `overwrite: true` 才覆盖（跨作用域同名直接冲突），写入采用临时目录 + 重命名，覆盖时清理旧目录。
@@ -747,12 +747,13 @@ $AGENT_HOME（默认 ~/.reprise-lab）          # 运行时数据，跨项目共
 
 $AGENT_HOME/agent/prompts/<name>.md         # 生效的提示词片段（M5，晋升后放在 agentDir 下，对所有会话追加到系统提示词）
 
-$AGENT_WORKSPACE（默认进程 cwd）             # 项目级，随 git 管理
+$AGENT_HOME/workspaces/<workspaceId>/skills/<name>/SKILL.md  # 项目级技能（ADR-020；按工作区隔离，不写入工作区）
+
+$AGENT_WORKSPACE（默认进程 cwd）             # 项目目录，随 git 管理
 └─ .pi/
-   ├─ skills/                               # 项目技能（SKILL.md）
    ├─ extensions/                           # 项目扩展（M1 不依赖它承载权限门）
    ├─ mcp.json                              # 项目 MCP server
-   └─ settings.json                         # 项目级 SDK 设置（受项目信任控制）
+   └─ settings.json                         # 项目级 SDK 设置（受项目信任控制；.pi/skills 不再被加载）
 ```
 
 **归属规则**
@@ -812,7 +813,7 @@ $AGENT_WORKSPACE（默认进程 cwd）             # 项目级，随 git 管理
 1. 定义黄金任务集（`POST /api/evals/suites` 或 `/evals` 查看）：任务 prompt（可指定 `skill` 自动加 `/skill:<name>`、`files` 沙箱 fixture）与确定性检查项。
 2. 运行基线或 ad-hoc 候选：`POST /api/evals/runs` → 每个任务在独立沙箱中跑一个隔离 SDK 会话（内部先 `session.prompt`，收集最终文本与工具调用，超时 abort）→ `gradeTask` 打分 → 任务得分平均为套件得分，`passThreshold`（默认 1）决定套件通过。
 3. 提案：`POST /api/evals/proposals` 创建草稿；`POST .../evaluate` 在同一套件跑「基线（当前生效技能/活跃提示词）」与「候选」，`gatePassed = 候选套件通过且 evalScore ≥ baselineScore`。
-4. 人工审批：`POST .../approve` 仅对 `passed` 且回查评测记录一致的提案生效 → 技能写入 `.pi/skills/<name>/SKILL.md`（git 仓库内自动提交并记录 sha）并 reload 空闲会话；提示词写入 `$AGENT_HOME/agent/prompts/<name>.md`（下一次 agent loop 自动生效）。`POST .../reject` 锁定提案。任何编辑都会把提案重置为草稿、要求重新评测。
+4. 人工审批：`POST .../approve` 仅对 `passed` 且回查评测记录一致的提案生效 → 技能写入 `$AGENT_HOME/workspaces/<workspaceId>/skills/<name>/SKILL.md`（文件在 `$AGENT_HOME` 下，不产生工作区 git 提交）并 reload 空闲会话；提示词写入 `$AGENT_HOME/agent/prompts/<name>.md`（下一次 agent loop 自动生效）。`POST .../reject` 锁定提案。任何编辑都会把提案重置为草稿、要求重新评测。
 
 ### 9.7 场景 RSI 与离线回放（ADR-013）
 

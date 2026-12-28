@@ -33,6 +33,7 @@ import {
   type McpTransport,
   type Tool as PiMcpTool,
 } from "@earendil-works/pi-mcp";
+import { projectSkillsDirFor, workspaceIdFor } from "../skills/dirs.js";
 import type {
   ContentBlock,
   CreateMcpServerInput,
@@ -1561,7 +1562,7 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
   const sessionsDir = path.join(agentHome, "sessions");
   mkdirSync(agentDir, { recursive: true });
   mkdirSync(sessionsDir, { recursive: true });
-  const workspaceId = `w_${crypto.createHash("sha256").update(workspace).digest("hex").slice(0, 8)}`;
+  const workspaceId = workspaceIdFor(workspace);
   const disabledSkills = new Set<string>(options.disabledSkills ?? []);
 
   const modelsPath = path.join(agentDir, "models.json");
@@ -1692,19 +1693,26 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
     return { servers, errors: mcp.getErrors() };
   }
 
-  const projectSkillsDir = path.resolve(workspace, ".pi", "skills");
+  const projectSkillsDir = projectSkillsDirFor(agentHome, workspaceId);
   const globalSkillsDir = path.resolve(agentDir, "skills");
 
-  function detectSkillSource(filePath: string): "project" | "global" | "other" {
+  function isWithinDir(root: string, filePath: string): boolean {
     const resolved = path.resolve(filePath);
-    if (resolved === projectSkillsDir || resolved.startsWith(projectSkillsDir + path.sep)) return "project";
-    if (resolved === globalSkillsDir || resolved.startsWith(globalSkillsDir + path.sep)) return "global";
+    const base = path.resolve(root);
+    return resolved === base || resolved.startsWith(base + path.sep);
+  }
+
+  function detectSkillSource(filePath: string): "project" | "global" | "other" {
+    if (isWithinDir(projectSkillsDir, filePath)) return "project";
+    if (isWithinDir(globalSkillsDir, filePath)) return "global";
     return "other";
   }
 
   function listSkills(extraSkillPaths: string[] = []): SkillInfo[] {
-    const extra = extraSkillPaths.filter((p) => typeof p === "string" && p && existsSync(p));
-    const { skills } = loadSkills({ cwd: workspace, agentDir, skillPaths: extra, includeDefaults: true });
+    const dirs = [globalSkillsDir, projectSkillsDir, ...extraSkillPaths].filter(
+      (p): p is string => typeof p === "string" && p.length > 0 && existsSync(p),
+    );
+    const { skills } = loadSkills({ cwd: workspace, agentDir, skillPaths: dirs, includeDefaults: false });
     return skills
       .map((s) => ({
         name: s.name,
@@ -1736,6 +1744,13 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
 
   function skillScopeDir(scope: SkillScope): string {
     return scope === "project" ? projectSkillsDir : globalSkillsDir;
+  }
+
+  /** Root directory owning a managed skill file. */
+  function managedSkillRoot(source: "project" | "global" | "other", filePath: string): string | null {
+    if (source === "other") return null;
+    const root = skillScopeDir(source);
+    return isWithinDir(root, filePath) ? root : null;
   }
 
   function skillScopeLabel(source: "project" | "global" | "other"): string {
@@ -1794,12 +1809,12 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
     const info = listSkills().find((s) => s.name === name);
     if (!info) throw new KernelInputError(`技能不存在：${name}`, "not_found");
     if (info.source === "other") throw new KernelInputError("只能删除项目级或用户级的技能");
-    const scopeDir = skillScopeDir(info.source);
     const file = path.resolve(info.filePath);
-    if (!file.startsWith(scopeDir + path.sep)) throw new KernelInputError("技能路径不在可管理目录内");
+    const root = managedSkillRoot(info.source, file);
+    if (!root) throw new KernelInputError("技能路径不在可管理目录内");
     const dir = path.dirname(file);
     try {
-      if (dir === scopeDir) rmSync(file, { force: true });
+      if (dir === root) rmSync(file, { force: true });
       else rmSync(dir, { recursive: true, force: true });
     } catch (err) {
       throw new KernelInputError(`删除技能失败：${err instanceof Error ? err.message : String(err)}`);
@@ -1844,9 +1859,10 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
         const previous = existing.find((s) => s.name === group.name && s.source === input.scope);
         if (previous) {
           const oldFile = path.resolve(previous.filePath);
-          if (!oldFile.startsWith(scopeDir + path.sep)) throw new KernelInputError(`技能路径不在可管理目录内：${group.name}`);
+          const oldRoot = managedSkillRoot(input.scope, oldFile);
+          if (!oldRoot) throw new KernelInputError(`技能路径不在可管理目录内：${group.name}`);
           const oldDir = path.dirname(oldFile);
-          if (oldDir === scopeDir) rmSync(oldFile, { force: true });
+          if (oldDir === oldRoot) rmSync(oldFile, { force: true });
           else rmSync(oldDir, { recursive: true, force: true });
           overwritten.push(group.name);
         }
@@ -2137,14 +2153,21 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
         }
       };
 
+      // Project-level skills live under $AGENT_HOME/workspaces/<workspaceId>/skills; the SDK's
+      // workspace .pi/skills discovery is ignored so nothing project-scoped is read from the repo.
+      const ignoredWorkspaceSkillsDir = path.join(workspace, ".pi", "skills");
+      const additionalSkillPaths = [projectSkillsDir, scenarioSkillDir].filter(
+        (p): p is string => typeof p === "string" && p.length > 0 && existsSync(p),
+      );
       const resourceLoader = new DefaultResourceLoader({
         cwd: workspace,
         agentDir,
         settingsManager,
         extensionFactories: [gateFactory],
-        ...(scenarioSkillDir ? { additionalSkillPaths: [scenarioSkillDir] } : {}),
+        ...(additionalSkillPaths.length > 0 ? { additionalSkillPaths } : {}),
         skillsOverride: (base) => ({
           skills: base.skills.filter((s) => {
+            if (isWithinDir(ignoredWorkspaceSkillsDir, s.filePath)) return false;
             if (disabledSkills.has(s.name)) return false;
             if (scenarioSkills && !scenarioSkills.has(s.name)) return false;
             return true;

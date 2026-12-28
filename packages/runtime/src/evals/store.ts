@@ -2,12 +2,13 @@
 // Eval store — file-based persistence under $AGENT_HOME/evals (ADR-006):
 //   suites/<id>.json, runs/<runId>.json, proposals/<id>.json, sandbox/<runId>/
 // Active prompt snippets live in $AGENT_HOME/agent/prompts/<name>.md;
-// active project skills live in $WORKSPACE/.pi/skills/<name>/SKILL.md.
+// active project skills live in $AGENT_HOME/workspaces/<workspaceId>/skills/<name>/SKILL.md.
 // ---------------------------------------------------------------------------
 import crypto from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { EvalProposal, EvalRun, EvalSuite } from "@reprise-lab/protocol";
+import { projectSkillsDirFor, workspaceIdFor } from "../skills/dirs.js";
 
 export interface EvalStoreOptions {
   agentHome: string;
@@ -57,7 +58,7 @@ export class EvalStore {
     this.proposalsDir = path.join(this.root, "proposals");
     this.sandboxDir = path.join(this.root, "sandbox");
     this.promptsDir = path.join(agentHome, "agent", "prompts");
-    this.skillsDir = path.join(this.workspace, ".pi", "skills");
+    this.skillsDir = projectSkillsDirFor(agentHome, workspaceIdFor(this.workspace));
   }
 
   init(): void {

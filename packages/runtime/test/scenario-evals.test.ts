@@ -9,7 +9,9 @@ import {
   EvalStore,
   extractEvalTasksFromSession,
   McpReplaySession,
+  projectSkillsDirFor,
   ScenarioStore,
+  workspaceIdFor,
   type AgentService,
   type EvalCenterKernel,
 } from "../src/index.js";
@@ -166,8 +168,9 @@ describe("EvalCenter scenario-bound evaluation and promotion", () => {
     agentHome = path.join(tmp, "agent-home");
     workspace = path.join(tmp, "workspace");
     mkdirSync(path.join(agentHome, "agent"), { recursive: true });
-    mkdirSync(path.join(workspace, ".pi", "skills", "base-skill"), { recursive: true });
-    writeFileSync(path.join(workspace, ".pi", "skills", "base-skill", "SKILL.md"), "---\nname: base-skill\ndescription: d\n---\n\nBASE\n");
+    const projectDir = projectSkillsDirFor(agentHome, workspaceIdFor(workspace));
+    mkdirSync(path.join(projectDir, "base-skill"), { recursive: true });
+    writeFileSync(path.join(projectDir, "base-skill", "SKILL.md"), "---\nname: base-skill\ndescription: d\n---\n\nBASE\n");
     const store = new EvalStore({ agentHome, workspace });
     store.init();
     scenarios = new ScenarioStore({ agentHome });
@@ -324,7 +327,7 @@ describe("EvalCenter scenario-bound evaluation and promotion", () => {
     expect(scenarios.get("crm")!.skills).toEqual(["skill-a", "crm-skill"]);
     expect(refreshCount).toBe(1);
     expect(reloadCount).toBe(0);
-    expect(existsSync(path.join(workspace, ".pi", "skills", "crm-skill"))).toBe(false);
+    expect(existsSync(path.join(projectSkillsDirFor(agentHome, workspaceIdFor(workspace)), "crm-skill"))).toBe(false);
 
     const bad = center.createProposal({
       kind: "skill",
