@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type {
   ApiServerKeyUpdate,
@@ -604,6 +604,72 @@ export class Runtime implements AgentService {
     } catch {
       // sidecar is optional
     }
+  }
+
+  async listArchivedSessions(): Promise<SessionSummary[]> {
+    const metas = await this.kernel.listArchivedSessions();
+    const out: SessionSummary[] = [];
+    for (const m of metas) {
+      const marker = await this.kernel.readSessionScenarioId(m.file);
+      out.push({
+        id: m.id,
+        title: m.title,
+        createdAt: m.createdAt,
+        updatedAt: m.updatedAt,
+        model: m.model,
+        entryCount: m.messageCount,
+        scenarioId: marker && this.scenarios.get(marker) ? marker : null,
+      });
+    }
+    return out.sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  async restoreArchivedSession(sessionId: string): Promise<SessionInfo> {
+    if (this.live.has(sessionId)) {
+      throw new RuntimeError("INVALID_COMMAND", `会话正在使用中：${sessionId}`);
+    }
+    const archived = (await this.kernel.listArchivedSessions()).find((m) => m.id === sessionId);
+    const archivedFile = archived?.file ?? (await this.kernel.findArchivedSessionFile(sessionId));
+    if (!archivedFile) throw new RuntimeError("SESSION_NOT_FOUND", `归档会话不存在：${sessionId}`);
+    const activeFile = await this.kernel.findSessionFile(sessionId);
+    if (activeFile) throw new RuntimeError("INVALID_COMMAND", `会话列表中已存在同一会话：${sessionId}`);
+    const restoredFile = path.join(this.kernel.sessionsDir, path.basename(archivedFile));
+    try {
+      await mkdir(this.kernel.sessionsDir, { recursive: true });
+      await rename(archivedFile, restoredFile);
+    } catch (err) {
+      throw new RuntimeError("INTERNAL", `恢复会话文件失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+    const sidecarArchiveFile = path.join(this.kernel.agentHome, SIDECAR_DIR, "archive", `${sessionId}.jsonl`);
+    const sidecarFile = path.join(this.kernel.agentHome, SIDECAR_DIR, `${sessionId}.jsonl`);
+    try {
+      await mkdir(path.dirname(sidecarFile), { recursive: true });
+      await rename(sidecarArchiveFile, sidecarFile);
+    } catch {
+      // sidecar is optional
+    }
+    const times = await this.fileTimes(restoredFile);
+    const marker = await this.kernel.readSessionScenarioId(restoredFile);
+    const title = archived?.title ?? titleFromEntries(await readSessionEntriesFile(restoredFile));
+    return {
+      id: sessionId,
+      title,
+      createdAt: times.createdAt,
+      updatedAt: times.updatedAt,
+      model: archived?.model ?? null,
+      scenarioId: marker && this.scenarios.get(marker) ? marker : null,
+    };
+  }
+
+  async deleteArchivedSession(sessionId: string): Promise<void> {
+    if (this.live.has(sessionId)) {
+      throw new RuntimeError("INVALID_COMMAND", `会话正在使用中：${sessionId}`);
+    }
+    const archivedFile = await this.kernel.findArchivedSessionFile(sessionId);
+    if (!archivedFile) throw new RuntimeError("SESSION_NOT_FOUND", `归档会话不存在：${sessionId}`);
+    await rm(archivedFile, { force: true });
+    const sidecarArchiveFile = path.join(this.kernel.agentHome, SIDECAR_DIR, "archive", `${sessionId}.jsonl`);
+    await rm(sidecarArchiveFile, { force: true });
   }
 
   async forkSession(sessionId: string, input: ForkSessionInput): Promise<SessionInfo> {

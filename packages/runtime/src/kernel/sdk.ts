@@ -253,6 +253,9 @@ export interface Kernel {
   createSession(input: KernelCreateSessionInput): Promise<KernelSession>;
   listSessions(): Promise<KernelSessionMeta[]>;
   findSessionFile(id: string): Promise<string | undefined>;
+  /** Sessions moved to <sessionsDir>/archive by archiving. */
+  listArchivedSessions(): Promise<KernelSessionMeta[]>;
+  findArchivedSessionFile(id: string): Promise<string | undefined>;
   forkFromEntry(sourceFile: string, entryId: string): Promise<{ id: string; file: string }>;
   listSkills(extraSkillPaths?: string[]): SkillInfo[];
   readSkill(name: string, extraSkillPaths?: string[]): SkillDetail | null;
@@ -2266,6 +2269,26 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
 
     async findSessionFile(id: string): Promise<string | undefined> {
       return SessionManager.findById(workspace, id, sessionsDir);
+    },
+
+    async listArchivedSessions(): Promise<KernelSessionMeta[]> {
+      const infos = await SessionManager.list(workspace, path.join(sessionsDir, "archive"));
+      return infos.map((info) => {
+        const title = info.name ?? (info.firstMessage ? truncate(info.firstMessage, 60) : null);
+        return {
+          id: info.id,
+          file: info.path,
+          title,
+          createdAt: info.created.getTime(),
+          updatedAt: info.modified.getTime(),
+          model: null,
+          messageCount: info.messageCount,
+        };
+      });
+    },
+
+    async findArchivedSessionFile(id: string): Promise<string | undefined> {
+      return SessionManager.findById(workspace, id, path.join(sessionsDir, "archive"));
     },
 
     forkFromEntry,

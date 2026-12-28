@@ -71,6 +71,9 @@ export interface AgentService {
   getSession(sessionId: string): Promise<SessionSnapshot>;
   updateSession(sessionId: string, input: UpdateSessionInput): Promise<SessionInfo>;
   archiveSession(sessionId: string): Promise<void>;
+  listArchivedSessions(): Promise<SessionSummary[]>;
+  restoreArchivedSession(sessionId: string): Promise<SessionInfo>;
+  deleteArchivedSession(sessionId: string): Promise<void>;
   forkSession(sessionId: string, input: ForkSessionInput): Promise<SessionInfo>;
   exportSession(sessionId: string, format: ExportFormat): Promise<SessionExport>;
   subscribe(sessionId: string, afterSeq: number, listener: (event: SessionEvent) => void): Promise<Subscription>;

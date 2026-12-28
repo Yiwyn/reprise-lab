@@ -4,7 +4,7 @@ import { Button, Input } from "@heroui/react";
 import { PanelLeft } from "lucide-react";
 import { zh } from "../i18n/zh";
 
-type IconName = "general" | "models" | "scenarios" | "skills" | "mcp" | "api" | "memory" | "evals";
+type IconName = "general" | "models" | "scenarios" | "skills" | "mcp" | "api" | "memory" | "evals" | "archive";
 
 interface SettingsNavItem {
   to: string;
@@ -42,6 +42,7 @@ const NAV_GROUPS: SettingsNavGroup[] = [
     items: [
       { to: "/memory", label: zh.memoryTitle, icon: "memory", testId: "settings-tab-memory" },
       { to: "/evals", label: zh.evalsTitle, icon: "evals", testId: "settings-tab-evals" },
+      { to: "/settings/archive", label: zh.archiveTitle, icon: "archive", testId: "settings-tab-archive" },
     ],
   },
 ];
@@ -129,6 +130,14 @@ function SettingsIcon({ name }: { name: IconName }) {
         <svg {...common}>
           <path d="M9 3h6M10 3v6l-5 9a1.5 1.5 0 0 0 1.3 2h11.4a1.5 1.5 0 0 0 1.3-2l-5-9V3" />
           <path d="M7.5 15h9" />
+        </svg>
+      );
+    case "archive":
+      return (
+        <svg {...common}>
+          <rect x="3" y="4" width="18" height="5" rx="1.5" />
+          <path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9" />
+          <path d="M10 13h4" />
         </svg>
       );
   }

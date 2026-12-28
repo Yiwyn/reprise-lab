@@ -147,6 +147,11 @@ export const api = {
     }),
   archiveSession: (id: string) =>
     apiFetch<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  listArchivedSessions: () => apiFetch<SessionSummary[]>("/api/sessions/archived"),
+  restoreArchivedSession: (id: string) =>
+    apiFetch<SessionInfo>(`/api/sessions/archived/${encodeURIComponent(id)}/restore`, { method: "POST" }),
+  deleteArchivedSession: (id: string) =>
+    apiFetch<{ ok: true }>(`/api/sessions/archived/${encodeURIComponent(id)}`, { method: "DELETE" }),
   forkSession: (id: string, entryId: string) =>
     apiFetch<SessionInfo>(`/api/sessions/${encodeURIComponent(id)}/fork`, {
       method: "POST",

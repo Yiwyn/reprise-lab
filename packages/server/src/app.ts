@@ -200,6 +200,33 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     }
   });
 
+  app.get("/api/sessions/archived", async (_request, reply) => {
+    try {
+      return await runtime.listArchivedSessions();
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/sessions/archived/:id/restore", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      return await runtime.restoreArchivedSession(id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.delete("/api/sessions/archived/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      await runtime.deleteArchivedSession(id);
+      return { ok: true };
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
   app.get("/api/sessions/:id", async (request, reply) => {
     const { id } = request.params as { id: string };
     try {

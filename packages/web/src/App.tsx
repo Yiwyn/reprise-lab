@@ -8,6 +8,7 @@ import { TokenGate } from "./components/TokenGate";
 import { LoadingState } from "./components/ui";
 import { zh } from "./i18n/zh";
 import { ApiServerPage } from "./pages/ApiServerPage";
+import { ArchivePage } from "./pages/ArchivePage";
 import { ChatPage } from "./pages/ChatPage";
 import { EvalsPage } from "./pages/EvalsPage";
 import { HomePage } from "./pages/HomePage";
@@ -163,6 +164,7 @@ export function App() {
             <Route path="/settings/mcp" element={<McpPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />} />
             <Route path="/settings/scenarios" element={<ScenariosPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />} />
             <Route path="/settings/api-server" element={<ApiServerPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />} />
+            <Route path="/settings/archive" element={<ArchivePage onToggleSidebar={() => setSidebarOpen((v) => !v)} />} />
             <Route path="/memory" element={<MemoryPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />} />
             <Route path="/evals" element={<EvalsPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />} />
             <Route path="*" element={<Navigate to="/" replace />} />

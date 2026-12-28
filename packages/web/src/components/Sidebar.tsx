@@ -7,6 +7,7 @@ import { api } from "../api";
 import { SelectField } from "./ui";
 import { zh } from "../i18n/zh";
 import { getSelectedScenarioId, setSelectedScenarioId } from "../scenarioPref";
+import { SESSION_LIST_CHANGED_EVENT } from "../sessionEvents";
 import { useSessionStore } from "../state/sessionStore";
 import { deriveSessionTitle } from "../state/reducer";
 import { filterSessionsByScenario } from "../state/sessionFilter";
@@ -26,6 +27,7 @@ export function Sidebar() {
   const connection = useSessionStore((s) => s.connection);
   const currentTitle = useSessionStore((s) => deriveSessionTitle(s));
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [sessionsVersion, setSessionsVersion] = useState(0);
   const [scenarios, setScenarios] = useState<Scenario[]>([]);
   const [selectedScenario, setSelectedScenario] = useState(getSelectedScenarioId);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -34,6 +36,12 @@ export function Sidebar() {
   const activeId = location.pathname.startsWith("/sessions/")
     ? decodeURIComponent(location.pathname.slice("/sessions/".length))
     : null;
+
+  useEffect(() => {
+    const onListChanged = () => setSessionsVersion((v) => v + 1);
+    window.addEventListener(SESSION_LIST_CHANGED_EVENT, onListChanged);
+    return () => window.removeEventListener(SESSION_LIST_CHANGED_EVENT, onListChanged);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -49,7 +57,7 @@ export function Sidebar() {
     return () => {
       cancelled = true;
     };
-  }, [location.pathname, currentTitle, activeId]);
+  }, [location.pathname, currentTitle, activeId, sessionsVersion]);
 
   useEffect(() => {
     let cancelled = false;

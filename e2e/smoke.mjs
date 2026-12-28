@@ -882,6 +882,40 @@ try {
   ws3.close();
   ws2.close();
 
+  // --- archived sessions: list / restore / permanent delete ---
+  const archList = await http(baseUrl, "/api/sessions/archived");
+  const archListedItem = archList.json?.find((s) => s.id === archiveId);
+  const archRestore = await http(baseUrl, `/api/sessions/archived/${archiveId}/restore`, { method: "POST" });
+  const listAfterRestore = await http(baseUrl, "/api/sessions");
+  const archListAfterRestore = await http(baseUrl, "/api/sessions/archived");
+  const archDel2 = await http(baseUrl, `/api/sessions/${archiveId}`, { method: "DELETE" });
+  const archPermDelete = await http(baseUrl, `/api/sessions/archived/${archiveId}`, { method: "DELETE" });
+  const archivedFilesAfterDelete = await readdir(archiveDir).catch(() => []);
+  const archListAfterDelete = await http(baseUrl, "/api/sessions/archived");
+  const archRestoreMissing = await http(baseUrl, `/api/sessions/archived/${archiveId}/restore`, { method: "POST" });
+  check(
+    "archived sessions can be listed, restored, and permanently deleted",
+    archList.status === 200 &&
+      archListedItem?.title === "To Archive" &&
+      archRestore.status === 200 &&
+      archRestore.json?.id === archiveId &&
+      listAfterRestore.json?.some((s) => s.id === archiveId) &&
+      !archListAfterRestore.json?.some((s) => s.id === archiveId) &&
+      archDel2.status === 200 &&
+      archPermDelete.status === 200 &&
+      archPermDelete.json?.ok === true &&
+      !archivedFilesAfterDelete.some((f) => f.includes(archiveId)) &&
+      !archListAfterDelete.json?.some((s) => s.id === archiveId) &&
+      archRestoreMissing.status === 404 &&
+      archRestoreMissing.json?.code === "SESSION_NOT_FOUND",
+    JSON.stringify({
+      list: archList.status,
+      restore: archRestore.status,
+      del: archPermDelete.status,
+      missing: archRestoreMissing.status,
+    }),
+  );
+
   // ======================================================================
   // M3 checks
   // ======================================================================
