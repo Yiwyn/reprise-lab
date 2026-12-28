@@ -1,5 +1,5 @@
 export const zh = {
-  appName: "Reprise Lab",
+  appName: "回响 · Reprise Lab",
   newSession: "新会话",
   untitledSession: "未命名会话",
   noSessions: "还没有会话",

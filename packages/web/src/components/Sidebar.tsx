@@ -1,7 +1,8 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
 import { Button } from "@heroui/react";
-import { Brain, FlaskConical, MessageSquarePlus, Pencil, Settings, Sparkles, X } from "lucide-react";
+import { Brain, FlaskConical, MessageSquarePlus, Pencil, Settings, X } from "lucide-react";
+import markUrl from "../assets/logo-mark.svg";
 import type { Scenario, SessionSummary } from "@reprise-lab/protocol";
 import { api } from "../api";
 import { SelectField } from "./ui";
@@ -138,9 +139,7 @@ export function Sidebar() {
     <aside data-testid="sidebar" className="flex h-full w-64 shrink-0 flex-col border-r border-separator bg-surface">
       <div className="flex items-center px-4 pb-3 pt-4">
         <Link to="/" className="flex items-center gap-2 text-sm font-semibold tracking-tight text-foreground">
-          <span className="flex h-7 w-7 items-center justify-center rounded-xl bg-accent-soft text-accent-soft-foreground">
-            <Sparkles size={15} />
-          </span>
+          <img src={markUrl} alt="" className="h-7 w-7 shrink-0" draggable={false} />
           <span>{zh.appName}</span>
         </Link>
       </div>
