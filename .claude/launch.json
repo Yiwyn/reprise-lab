@@ -5,7 +5,7 @@
       "name": "reprise-lab",
       "runtimeExecutable": "node",
       "runtimeArgs": [
-        "/Users/yiwyn/ai-workspace/pi-agent-web/e2e/demo.mjs"
+        "e2e/demo.mjs"
       ],
       "port": 3000
     }
