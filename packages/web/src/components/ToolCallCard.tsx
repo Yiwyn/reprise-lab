@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Button, Card, Chip } from "@heroui/react";
+import { Card, Chip } from "@heroui/react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { zh } from "../i18n/zh";
 import type { ToolStatus } from "../state/reducer";
@@ -33,7 +33,7 @@ function isDenied(content: string): boolean {
   return /permission denied/i.test(content);
 }
 
-function formatDuration(ms?: number): string {
+export function formatDuration(ms?: number): string {
   if (typeof ms !== "number") return "";
   return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`;
 }
@@ -61,61 +61,59 @@ export function ToolCallCard({ data }: { data: ToolCardData }) {
           : status === "aborted"
             ? zh.toolAborted
             : zh.toolWaiting;
-  const chipColor = status === "error" ? "danger" : status === "done" ? "success" : status === "running" ? "accent" : "default";
+  const showStatus = status !== "done";
+  const chipColor = status === "error" ? "danger" : status === "running" ? "accent" : "default";
   const summary = summarize(tool, args);
-  const preview = (content || partial || "").replace(/\s+/g, " ").trim().slice(0, 160);
+  const output = content || partial || "";
 
   return (
     <Card
       data-testid="tool-card"
       data-tool={tool}
       data-status={status}
-      className="my-1.5 gap-0 overflow-hidden p-0"
+      className="gap-0 overflow-hidden rounded-xl p-0"
     >
-      <Button
+      <button
         type="button"
-        fullWidth
-        variant="ghost"
-        onPress={() => setOpen((v) => !v)}
+        onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        className="h-auto justify-start gap-2 rounded-none px-3 py-2 font-normal"
+        className="flex w-full items-center gap-2 px-3 py-1.5 text-left outline-none transition-colors hover:bg-surface-secondary/40 focus-visible:bg-surface-secondary/50"
       >
-        <span className="shrink-0 rounded-md bg-surface-secondary px-1.5 py-0.5 font-mono text-xs font-medium text-foreground">
+        <span className="shrink-0 rounded-md bg-surface-secondary px-1.5 py-0.5 font-mono text-[11px] font-medium text-foreground/85">
           {tool}
         </span>
         <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted">{summary}</span>
+        {showStatus ? (
+          <Chip color={chipColor} variant="soft" size="sm" className="shrink-0">
+            {label}
+          </Chip>
+        ) : (
+          <span className="sr-only">{label}</span>
+        )}
         {formatDuration(durationMs) && <span className="shrink-0 text-[11px] text-muted">{formatDuration(durationMs)}</span>}
-        <Chip color={chipColor} variant="soft" size="sm" className="shrink-0">
-          {label}
-        </Chip>
         <span className="shrink-0 text-muted" aria-hidden>
           {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
         </span>
-      </Button>
-      {!open && preview && (
-        <div className="line-clamp-2 whitespace-pre-wrap break-words border-t border-separator px-3 py-1.5 font-mono text-xs text-muted">
-          {preview}
-        </div>
-      )}
+      </button>
       {open && (
-        <div className="space-y-2.5 border-t border-separator px-3 py-2.5">
+        <div className="space-y-3 border-t border-separator px-3 py-2.5">
           <div>
             <div className="mb-1 text-[11px] font-medium text-muted">{zh.toolArgs}</div>
-            <pre className="max-h-56 overflow-auto rounded-xl bg-surface-secondary p-2.5 font-mono text-xs text-foreground">
+            <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-surface-secondary/70 p-2.5 font-mono text-xs leading-relaxed text-foreground">
               {formatArgs(args)}
             </pre>
           </div>
-          {(content || partial) && (
+          {output && (
             <div>
               <div className="mb-1 text-[11px] font-medium text-muted">{zh.toolOutput}</div>
               <pre
-                className={`max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-xl p-2.5 font-mono text-xs ${
+                className={`max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-lg p-2.5 font-mono text-xs leading-relaxed ${
                   status === "error"
                     ? "bg-danger-soft text-danger-soft-foreground"
-                    : "bg-surface-secondary text-foreground"
+                    : "bg-surface-secondary/70 text-foreground"
                 }`}
               >
-                {content || partial}
+                {output}
               </pre>
             </div>
           )}

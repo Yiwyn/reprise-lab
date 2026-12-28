@@ -165,6 +165,7 @@ export function applySessionEvent(state: SessionViewState, event: SessionEvent):
           provider: p.meta.provider,
           usage: p.meta.usage,
           stopReason: p.meta.stopReason,
+          durationMs: p.meta.durationMs,
         },
       };
       next.entries = [...state.entries, entry];

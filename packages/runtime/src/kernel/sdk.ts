@@ -438,6 +438,7 @@ function mapSessionEvent(event: AgentSessionEvent, emit: (draft: SessionEventInp
             provider: typeof msg.provider === "string" ? msg.provider : undefined,
             usage,
             stopReason: typeof msg.stopReason === "string" ? msg.stopReason : undefined,
+            durationMs: typeof msg.durationMs === "number" ? msg.durationMs : undefined,
           },
         },
       });

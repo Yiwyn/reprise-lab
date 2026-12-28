@@ -59,6 +59,7 @@ export const ContentBlockSchema = z.discriminatedUnion("type", [
     toolName: z.string(),
     content: z.string(),
     isError: z.boolean(),
+    durationMs: z.number().optional(),
   }),
   z.object({ type: z.literal("summary"), summary: z.string() }),
 ]);
@@ -72,6 +73,8 @@ export const SessionEntryMetaSchema = z.object({
   isError: z.boolean().optional(),
   toolName: z.string().optional(),
   toolCallId: z.string().optional(),
+  /** Recorded execution/response time from the SDK session log (model call or tool run). */
+  durationMs: z.number().optional(),
 });
 export type SessionEntryMeta = z.infer<typeof SessionEntryMetaSchema>;
 
@@ -1535,6 +1538,7 @@ export const EventMetaSchema = z.object({
   provider: z.string().optional(),
   usage: UsageSchema.optional(),
   stopReason: z.string().optional(),
+  durationMs: z.number().optional(),
   entryId: z.string().optional(),
 });
 export type EventMeta = z.infer<typeof EventMetaSchema>;

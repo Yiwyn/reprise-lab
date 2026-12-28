@@ -140,6 +140,7 @@ function toEntryView(entry: Record<string, unknown>): SessionEntryView | null {
       provider: typeof msg.provider === "string" ? msg.provider : undefined,
       usage: normalizeUsage(msg.usage),
       stopReason: typeof msg.stopReason === "string" ? msg.stopReason : undefined,
+      durationMs: typeof msg.durationMs === "number" && Number.isFinite(msg.durationMs) ? msg.durationMs : undefined,
     };
     if (blocks.length === 0) return null;
     return { id, parentId, ts, author: "assistant", blocks, meta };
@@ -150,13 +151,14 @@ function toEntryView(entry: Record<string, unknown>): SessionEntryView | null {
     const toolCallId = String(msg.toolCallId ?? "");
     const toolName = String(msg.toolName ?? "");
     const isError = Boolean(msg.isError);
+    const durationMs = typeof msg.durationMs === "number" && Number.isFinite(msg.durationMs) ? msg.durationMs : undefined;
     return {
       id,
       parentId,
       ts,
       author: "tool",
-      blocks: [{ type: "tool_result", toolCallId, toolName, content: contentText, isError }],
-      meta: { toolName, toolCallId, isError },
+      blocks: [{ type: "tool_result", toolCallId, toolName, content: contentText, isError, durationMs }],
+      meta: { toolName, toolCallId, isError, durationMs },
     };
   }
 

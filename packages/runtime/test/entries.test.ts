@@ -35,6 +35,7 @@ const jsonl = [
       ],
       usage: { input: 10, output: 5, totalTokens: 15, cost: { total: 0.002 } },
       stopReason: "toolUse",
+      durationMs: 1234,
       timestamp: 1767225602000,
     },
   }),
@@ -49,6 +50,7 @@ const jsonl = [
       toolName: "bash",
       content: [{ type: "text", text: "file.txt\n" }],
       isError: false,
+      durationMs: 42,
       timestamp: 1767225603000,
     },
   }),
@@ -81,11 +83,13 @@ describe("session entries", () => {
     expect(a.meta?.model).toBe("mock-1");
     expect(a.meta?.usage).toEqual({ input: 10, output: 5, cacheRead: undefined, cacheWrite: undefined, totalTokens: 15, cost: 0.002 });
     expect(a.meta?.stopReason).toBe("toolUse");
+    expect(a.meta?.durationMs).toBe(1234);
     expect(a.blocks[2]).toMatchObject({ type: "tool_call", id: "call_1", name: "bash", arguments: { command: "ls" } });
 
     const t = views[2];
-    expect(t.blocks[0]).toMatchObject({ type: "tool_result", toolCallId: "call_1", toolName: "bash", content: "file.txt\n", isError: false });
+    expect(t.blocks[0]).toMatchObject({ type: "tool_result", toolCallId: "call_1", toolName: "bash", content: "file.txt\n", isError: false, durationMs: 42 });
     expect(t.meta?.isError).toBe(false);
+    expect(t.meta?.durationMs).toBe(42);
 
     const c = views[3];
     expect(c.blocks[0]).toEqual({ type: "summary", summary: "Earlier the user asked to fix the build." });

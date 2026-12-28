@@ -1,6 +1,6 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { Alert, Button } from "@heroui/react";
-import { ChevronDown, ChevronRight, GitFork } from "lucide-react";
+import { ChevronDown, ChevronRight, GitFork, ListTree } from "lucide-react";
 import type { ContentBlock, PermissionDecision, SessionEntryView } from "@reprise-lab/protocol";
 import { zh } from "../i18n/zh";
 import { useSessionStore } from "../state/sessionStore";
@@ -8,7 +8,7 @@ import type { ToolStatus, ToolView } from "../state/reducer";
 import { Markdown } from "./Markdown";
 import { PermissionCard } from "./PermissionCard";
 import { ThinkingBlock } from "./ThinkingBlock";
-import { ToolCallCard, type ToolCardData } from "./ToolCallCard";
+import { ToolCallCard, formatDuration, type ToolCardData } from "./ToolCallCard";
 
 type ToolResultBlock = Extract<ContentBlock, { type: "tool_result" }>;
 type ToolCallBlock = Extract<ContentBlock, { type: "tool_call" }>;
@@ -30,7 +30,7 @@ function resolveToolData(
     status,
     content: live?.content ?? hist?.content ?? "",
     partial: live?.partial,
-    durationMs: live?.durationMs,
+    durationMs: live?.durationMs ?? hist?.durationMs,
   };
 }
 
@@ -61,6 +61,29 @@ function UserBubble({ text, onFork }: { text: string; onFork?: () => void }) {
   );
 }
 
+function BlockView({
+  block,
+  tools,
+  toolResults,
+  durationMs,
+}: {
+  block: ContentBlock;
+  tools: Record<string, ToolView>;
+  toolResults: Map<string, ToolResultBlock>;
+  durationMs?: number;
+}) {
+  if (block.type === "thinking") return <ThinkingBlock text={block.thinking} durationMs={durationMs} />;
+  if (block.type === "text") {
+    return (
+      <div className="rounded-2xl rounded-tl-md border border-separator bg-surface px-4 py-3 text-sm text-foreground shadow-surface">
+        <Markdown text={block.text} />
+      </div>
+    );
+  }
+  if (block.type === "tool_call") return <ToolCallCard data={resolveToolData(block, tools, toolResults)} />;
+  return null;
+}
+
 function AssistantBubble({
   entry,
   tools,
@@ -73,34 +96,112 @@ function AssistantBubble({
   onFork?: () => void;
 }) {
   if (entry.blocks.length === 0) return null;
+  const duration = formatDuration(entry.meta?.durationMs);
   return (
     <div data-testid="assistant-message" className="max-w-full">
       <div className="mb-1.5 flex items-center gap-2 text-xs font-medium text-muted">
         <span>
           {zh.assistantLabel}
           {entry.meta?.model ? ` · ${entry.meta.model}` : ""}
+          {duration ? ` · ${duration}` : ""}
         </span>
         {onFork && <ForkButton onFork={onFork} />}
       </div>
       <div className="space-y-1.5">
-        {entry.blocks.map((b, i) => {
-          if (b.type === "thinking") return <ThinkingBlock key={i} text={b.thinking} />;
-          if (b.type === "text") {
-            return (
-              <div
-                key={i}
-                className="rounded-2xl rounded-tl-md border border-separator bg-surface px-4 py-3 text-sm text-foreground shadow-surface"
-              >
-                <Markdown text={b.text} />
-              </div>
-            );
-          }
-          if (b.type === "tool_call") {
-            return <ToolCallCard key={`${b.id}-${i}`} data={resolveToolData(b, tools, toolResults)} />;
-          }
-          return null;
-        })}
+        {entry.blocks.map((b, i) => (
+          <BlockView key={i} block={b} tools={tools} toolResults={toolResults} />
+        ))}
       </div>
+    </div>
+  );
+}
+
+/** One step inside the process fold: its thinking/text/tool blocks, stacked in order. */
+function ProcessStep({
+  entry,
+  tools,
+  toolResults,
+  onFork,
+}: {
+  entry: SessionEntryView;
+  tools: Record<string, ToolView>;
+  toolResults: Map<string, ToolResultBlock>;
+  onFork?: () => void;
+}) {
+  return (
+    <div data-testid="process-step" className="space-y-1.5">
+      {entry.blocks.map((b, i) => (
+        <BlockView key={i} block={b} tools={tools} toolResults={toolResults} durationMs={entry.meta?.durationMs} />
+      ))}
+      {onFork && <ForkButton onFork={onFork} />}
+    </div>
+  );
+}
+
+function isProcessEntry(entry: SessionEntryView): boolean {
+  return entry.author === "assistant" && entry.blocks.some((b) => b.type === "tool_call");
+}
+
+/** Outer fold for the intermediate agent steps of a turn (thinking + tool calls), kept collapsed by default. */
+function ProcessGroup({
+  entries,
+  tools,
+  toolResults,
+  onFork,
+}: {
+  entries: SessionEntryView[];
+  tools: Record<string, ToolView>;
+  toolResults: Map<string, ToolResultBlock>;
+  onFork?: (entryId: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  let toolCalls = 0;
+  let running = false;
+  for (const e of entries) {
+    for (const b of e.blocks) {
+      if (b.type !== "tool_call") continue;
+      toolCalls += 1;
+      const status = tools[b.id]?.status;
+      if (status === "running" || status === "waiting") running = true;
+    }
+  }
+  return (
+    <div data-testid="process-group" className="rounded-xl border border-separator bg-surface-secondary/30">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        data-testid="process-group-toggle"
+        className="flex w-full items-center rounded-xl px-3 py-1.5 text-left text-muted transition-colors hover:text-foreground"
+      >
+        <span className="inline-flex items-center gap-1.5 text-xs leading-4">
+          {open ? <ChevronDown size={13} className="shrink-0" /> : <ChevronRight size={13} className="shrink-0" />}
+          <ListTree size={13} className="shrink-0" />
+          <span>{zh.processFold}</span>
+          <span className="tabular-nums text-muted/70">
+            {entries.length} {zh.processSteps} · {toolCalls} {zh.processToolCalls}
+          </span>
+          {running && (
+            <>
+              <span className="ml-0.5 inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-muted" />
+              <span>{zh.processRunning}</span>
+            </>
+          )}
+        </span>
+      </button>
+      {open && (
+        <div className="space-y-3 border-t border-separator px-3 py-3">
+          {entries.map((e) => (
+            <ProcessStep
+              key={e.id}
+              entry={e}
+              tools={tools}
+              toolResults={toolResults}
+              onFork={onFork ? () => onFork(e.id) : undefined}
+            />
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -109,17 +210,17 @@ function SummaryDivider({ summary }: { summary: string }) {
   const [open, setOpen] = useState(false);
   return (
     <div className="rounded-xl border border-dashed border-border px-3 py-2 text-xs text-muted">
-      <Button
+      <button
         type="button"
-        size="sm"
-        variant="ghost"
-        onPress={() => setOpen((v) => !v)}
+        onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        className="h-6 gap-1 px-1.5 text-xs text-muted"
+        className="rounded-md text-muted outline-none transition-colors hover:text-foreground focus-visible:bg-surface-secondary"
       >
-        {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-        {zh.compactionDivider}
-      </Button>
+        <span className="inline-flex items-center gap-1 text-xs leading-4">
+          {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+          {zh.compactionDivider}
+        </span>
+      </button>
       {open && <pre className="mt-1 whitespace-pre-wrap break-words text-xs text-foreground">{summary}</pre>}
     </div>
   );
@@ -164,7 +265,8 @@ export function EntriesView({
   }, [entries]);
 
   const items: ReactNode[] = [];
-  for (const entry of entries) {
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
     if (entry.author === "user") {
       const text = entry.blocks
         .filter((b): b is Extract<ContentBlock, { type: "text" }> => b.type === "text")
@@ -175,15 +277,44 @@ export function EntriesView({
       const s = entry.blocks.find((b) => b.type === "summary");
       items.push(<SummaryDivider key={entry.id} summary={s?.type === "summary" ? s.summary : ""} />);
     } else if (entry.author === "assistant") {
-      items.push(
-        <AssistantBubble
-          key={entry.id}
-          entry={entry}
-          tools={tools}
-          toolResults={toolResults}
-          onFork={onFork ? () => onFork(entry.id) : undefined}
-        />,
-      );
+      if (isProcessEntry(entry)) {
+        // Collect the consecutive tool-calling steps of this turn (tool results don't render on their own).
+        const group: SessionEntryView[] = [entry];
+        let j = i + 1;
+        while (j < entries.length) {
+          const next = entries[j];
+          if (next.author === "tool") {
+            j++;
+            continue;
+          }
+          if (next.author === "assistant" && isProcessEntry(next)) {
+            group.push(next);
+            j++;
+            continue;
+          }
+          break;
+        }
+        items.push(
+          <ProcessGroup
+            key={entry.id}
+            entries={group}
+            tools={tools}
+            toolResults={toolResults}
+            onFork={onFork}
+          />,
+        );
+        i = j - 1;
+      } else {
+        items.push(
+          <AssistantBubble
+            key={entry.id}
+            entry={entry}
+            tools={tools}
+            toolResults={toolResults}
+            onFork={onFork ? () => onFork(entry.id) : undefined}
+          />,
+        );
+      }
     }
   }
   return <>{items}</>;
