@@ -22,7 +22,7 @@ export function formatRelativeTime(ts: number): string {
   return `${d.getMonth() + 1}/${d.getDate()}`;
 }
 
-export function Sidebar() {
+export function Sidebar({ isAdmin = true }: { isAdmin?: boolean }) {
   const location = useLocation();
   const navigate = useNavigate();
   const connection = useSessionStore((s) => s.connection);
@@ -231,9 +231,13 @@ export function Sidebar() {
         })}
       </nav>
       <div className="border-t border-separator px-2 py-2">
-        <SidebarLink to="/evals" testId="evals-link" icon={<FlaskConical size={15} />} label={zh.evals} />
-        <SidebarLink to="/memory" testId="memory-link" icon={<Brain size={15} />} label={zh.memory} />
-        <SidebarLink to="/settings" testId="settings-link" icon={<Settings size={15} />} label={zh.settings} />
+        {isAdmin && (
+          <>
+            <SidebarLink to="/evals" testId="evals-link" icon={<FlaskConical size={15} />} label={zh.evals} />
+            <SidebarLink to="/memory" testId="memory-link" icon={<Brain size={15} />} label={zh.memory} />
+            <SidebarLink to="/settings" testId="settings-link" icon={<Settings size={15} />} label={zh.settings} />
+          </>
+        )}
         <div className="flex items-center gap-2 px-2.5 py-1.5 text-xs text-muted">
           <span className={`inline-block h-2 w-2 rounded-full ${connDot}`} />
           <span>{connLabel}</span>

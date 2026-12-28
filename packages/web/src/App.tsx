@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { Button } from "@heroui/react";
 import type { RuntimeConfig } from "@reprise-lab/protocol";
@@ -107,10 +107,13 @@ export function App() {
     return <ErrorScreen message={loadError ?? zh.loadErrorTitle} onRetry={() => void load()} />;
   }
 
+  const isAdmin = config?.accessRole !== "normal";
+  const adminOnly = (element: ReactNode) => (isAdmin ? element : <Navigate to="/" replace />);
+
   return (
     <BrowserRouter>
       <div className="flex h-full bg-background text-foreground">
-        {sidebarOpen && <Sidebar />}
+        {sidebarOpen && <Sidebar isAdmin={isAdmin} />}
         <main className="flex min-w-0 flex-1 flex-col bg-background">
           <Routes>
             <Route path="/" element={<HomePage />} />
@@ -138,35 +141,35 @@ export function App() {
             />
             <Route
               path="/settings"
-              element={
+              element={adminOnly(
                 <SettingsPage
                   config={config}
                   onConfigChange={setConfig}
                   onToggleSidebar={() => setSidebarOpen((v) => !v)}
-                />
-              }
+                />,
+              )}
             />
             <Route
               path="/settings/models"
-              element={<ModelsPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />}
+              element={adminOnly(<ModelsPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />)}
             />
             <Route
               path="/settings/permissions"
-              element={
+              element={adminOnly(
                 <SettingsPage
                   config={config}
                   onConfigChange={setConfig}
                   onToggleSidebar={() => setSidebarOpen((v) => !v)}
-                />
-              }
+                />,
+              )}
             />
-            <Route path="/settings/skills" element={<SkillsPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />} />
-            <Route path="/settings/mcp" element={<McpPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />} />
-            <Route path="/settings/scenarios" element={<ScenariosPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />} />
-            <Route path="/settings/api-server" element={<ApiServerPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />} />
-            <Route path="/settings/archive" element={<ArchivePage onToggleSidebar={() => setSidebarOpen((v) => !v)} />} />
-            <Route path="/memory" element={<MemoryPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />} />
-            <Route path="/evals" element={<EvalsPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />} />
+            <Route path="/settings/skills" element={adminOnly(<SkillsPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />)} />
+            <Route path="/settings/mcp" element={adminOnly(<McpPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />)} />
+            <Route path="/settings/scenarios" element={adminOnly(<ScenariosPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />)} />
+            <Route path="/settings/api-server" element={adminOnly(<ApiServerPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />)} />
+            <Route path="/settings/archive" element={adminOnly(<ArchivePage onToggleSidebar={() => setSidebarOpen((v) => !v)} />)} />
+            <Route path="/memory" element={adminOnly(<MemoryPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />)} />
+            <Route path="/evals" element={adminOnly(<EvalsPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />)} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </main>

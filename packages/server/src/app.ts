@@ -1,13 +1,16 @@
 import crypto from "node:crypto";
 import path from "node:path";
 import { existsSync } from "node:fs";
+import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import websocket from "@fastify/websocket";
 import fastifyStatic from "@fastify/static";
 import {
+  AccessKeyCreateInputSchema,
   ApiServerKeyUpdateSchema,
   ClientFrameSchema,
+  DEFAULT_ADMIN_AK,
   ConfirmEvalTaskExpectationsInputSchema,
   ConfirmRecordedMcpReplayInputSchema,
   CreateEvalDiagnosisInputSchema,
@@ -112,15 +115,62 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   // Config-backed API Server key (ADR-012). AGENT_TOKEN env var takes precedence over this value.
   // Kept in sync by the /api/api-server routes below; the runtime persists it to config.json.
   let configKey: string | null = await runtime.getApiServerKey();
-  const effectiveToken = (): string => envToken || configKey || "";
+  // Temporary AK feature. The built-in admin AK is always accepted; extra "normal" AKs are
+  // persisted next to config.json and only get chat access (no evals / memory / settings).
+  type AccessRole = "admin" | "normal";
+  const accessKeysPath = path.join(path.resolve(options.runtimeOptions.agentHome), "access-keys.json");
+  const loadNormalKeys = async (): Promise<string[]> => {
+    try {
+      const parsed = JSON.parse(await readFile(accessKeysPath, "utf8")) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      return [...new Set(parsed.filter((x): x is string => typeof x === "string").map((x) => x.trim()).filter(Boolean))];
+    } catch {
+      return [];
+    }
+  };
+  let normalKeys = await loadNormalKeys();
+  const persistNormalKeys = () => writeFile(accessKeysPath, `${JSON.stringify(normalKeys, null, 2)}\n`, "utf8");
+  const adminKeys = (): string[] =>
+    [DEFAULT_ADMIN_AK, envToken, configKey ?? ""].map((k) => k.trim()).filter(Boolean);
+  const roleForToken = (token: string): AccessRole | null => {
+    if (!token) return null;
+    if (adminKeys().some((k) => tokenEquals(token, k))) return "admin";
+    if (normalKeys.some((k) => tokenEquals(token, k))) return "normal";
+    return null;
+  };
+  const accessKeyList = (created?: string) => ({
+    items: [
+      { key: maskApiServerKey(DEFAULT_ADMIN_AK), role: "admin" as const },
+      ...normalKeys.map((key) => ({ key, role: "normal" as const })),
+    ],
+    ...(created ? { created } : {}),
+  });
+  const ADMIN_ONLY_PREFIXES = [
+    "/api/evals",
+    "/api/memory",
+    "/api/settings",
+    "/api/api-server",
+    "/api/models",
+    "/api/model-providers",
+    "/api/skills",
+    "/api/mcp",
+    "/api/access-keys",
+    "/api/sessions/archived",
+  ];
+  const isAdminOnlyRequest = (method: string, pathname: string): boolean => {
+    if (ADMIN_ONLY_PREFIXES.some((p) => pathname === p || pathname.startsWith(`${p}/`))) return true;
+    if (pathname === "/api/scenarios" || pathname.startsWith("/api/scenarios/")) return method !== "GET";
+    return false;
+  };
+  const effectiveToken = (): string => envToken || configKey || DEFAULT_ADMIN_AK;
   const apiServerSettings = () => {
     const effective = effectiveToken();
-    const source: "env" | "config" | null = envToken ? "env" : configKey ? "config" : null;
+    const source: "env" | "config" | "default" = envToken ? "env" : configKey ? "config" : "default";
     return {
-      authEnabled: Boolean(effective),
+      authEnabled: true,
       keySource: source,
       envOverride: Boolean(envToken),
-      keyPreview: effective ? maskApiServerKey(effective) : null,
+      keyPreview: maskApiServerKey(effective) ?? null,
     };
   };
   const app = Fastify({ logger: options.logger ?? true, bodyLimit: MAX_WS_PAYLOAD_BYTES });
@@ -129,14 +179,14 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     options: { maxPayload: MAX_WS_PAYLOAD_BYTES },
   });
 
+  const requestRoles = new WeakMap<FastifyRequest, AccessRole>();
   app.addHook("onRequest", async (request, reply) => {
-    const expected = effectiveToken();
-    if (!expected) return;
     const pathname = request.url.split("?")[0] ?? request.url;
     const isOpenAi = pathname === "/v1" || pathname.startsWith("/v1/");
     const needsAuth = (pathname.startsWith("/api/") && pathname !== "/api/health") || pathname === "/ws" || isOpenAi;
     if (!needsAuth) return;
-    if (!tokenEquals(tokenFromRequest(request), expected)) {
+    const role = roleForToken(tokenFromRequest(request));
+    if (!role) {
       if (isOpenAi) {
         return reply
           .code(401)
@@ -144,6 +194,10 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
       }
       return reply.code(401).send({ code: "UNAUTHORIZED", message: "缺少或无效的访问令牌" });
     }
+    if (role === "normal" && isAdminOnlyRequest(request.method, pathname)) {
+      return reply.code(403).send({ code: "FORBIDDEN", message: "普通 AK 无权访问评测、记忆与设置" });
+    }
+    requestRoles.set(request, role);
   });
 
   app.addHook("onClose", async () => {
@@ -176,7 +230,42 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
       return sendError(reply, err);
     }
   });
-  app.get("/api/config", async () => runtime.getConfig());
+  app.get("/api/access-keys", async () => accessKeyList());
+  app.post("/api/access-keys", async (request, reply) => {
+    const parsed = parseJsonSafe(AccessKeyCreateInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    const key = parsed.data.key ?? `ak_${crypto.randomBytes(8).toString("hex")}`;
+    if (adminKeys().includes(key) || normalKeys.includes(key)) {
+      return sendError(reply, new RuntimeError("INVALID_COMMAND", "该 AK 已存在"));
+    }
+    const prev = normalKeys;
+    normalKeys = [...prev, key];
+    try {
+      await persistNormalKeys();
+    } catch (err) {
+      normalKeys = prev;
+      return sendError(reply, new RuntimeError("INTERNAL", `保存 AK 失败：${err instanceof Error ? err.message : String(err)}`));
+    }
+    return accessKeyList(key);
+  });
+  app.delete("/api/access-keys/:key", async (request, reply) => {
+    const { key } = request.params as { key: string };
+    const prev = normalKeys;
+    const next = prev.filter((k) => k !== key);
+    if (next.length === prev.length) return sendError(reply, new RuntimeError("NOT_FOUND", "AK 不存在"));
+    normalKeys = next;
+    try {
+      await persistNormalKeys();
+    } catch (err) {
+      normalKeys = prev;
+      return sendError(reply, new RuntimeError("INTERNAL", `保存 AK 失败：${err instanceof Error ? err.message : String(err)}`));
+    }
+    return accessKeyList();
+  });
+  app.get("/api/config", async (request) => ({
+    ...(await runtime.getConfig()),
+    accessRole: requestRoles.get(request) ?? "admin",
+  }));
   app.get("/api/settings", async () => runtime.getConfig());
   app.put("/api/settings", async (request, reply) => {
     const parsed = parseJsonSafe(UpdateSettingsInputSchema, request.body ?? {});
@@ -961,8 +1050,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   registerOpenAiRunRoutes(app, runtime, runManager);
 
   app.get("/ws", { websocket: true }, (socket, request) => {
-    const expected = effectiveToken();
-    if (expected && !tokenEquals(tokenFromRequest(request), expected)) {
+    if (!roleForToken(tokenFromRequest(request))) {
       socket.close(4401, "Unauthorized");
       return;
     }

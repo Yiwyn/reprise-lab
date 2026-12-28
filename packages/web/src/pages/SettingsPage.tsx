@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { Button, Chip, Label, TextArea } from "@heroui/react";
-import type { RuntimeConfig } from "@reprise-lab/protocol";
+import { Button, Chip, Input, Label, TextArea } from "@heroui/react";
+import type { AccessKey, RuntimeConfig } from "@reprise-lab/protocol";
 import { api } from "../api";
 import { SettingsLayout } from "../components/SettingsLayout";
 import { Segmented, SettingsCard, SettingsRow } from "../components/SettingsUi";
@@ -32,6 +32,68 @@ export function SettingsPage({
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [prefs, setPrefs] = useState<UiPrefs>(() => loadUiPrefs());
+  const [accessKeys, setAccessKeys] = useState<AccessKey[]>([]);
+  const [akLoading, setAkLoading] = useState(true);
+  const [akBusy, setAkBusy] = useState(false);
+  const [akError, setAkError] = useState<string | null>(null);
+  const [newAk, setNewAk] = useState("");
+  const [createdAk, setCreatedAk] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .listAccessKeys()
+      .then((res) => {
+        if (cancelled) return;
+        setAccessKeys(res.items);
+        setAkError(null);
+      })
+      .catch((err) => {
+        if (!cancelled) setAkError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setAkLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const addAk = async (generate: boolean) => {
+    if (akBusy) return;
+    const key = newAk.trim();
+    if (!generate && !key) {
+      setAkError(zh.accessKeysKeyRequired);
+      return;
+    }
+    setAkBusy(true);
+    setAkError(null);
+    try {
+      const res = await api.createAccessKey(generate ? {} : { key });
+      setAccessKeys(res.items);
+      setCreatedAk(res.created ?? null);
+      if (!generate) setNewAk("");
+    } catch (err) {
+      setAkError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAkBusy(false);
+    }
+  };
+
+  const removeAk = async (key: string) => {
+    if (akBusy) return;
+    if (!window.confirm(zh.accessKeysDeleteConfirm)) return;
+    setAkBusy(true);
+    setAkError(null);
+    try {
+      const res = await api.deleteAccessKey(key);
+      setAccessKeys(res.items);
+    } catch (err) {
+      setAkError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAkBusy(false);
+    }
+  };
 
   useEffect(() => {
     setDefaultModel(config.defaultModel ?? "");
@@ -127,6 +189,95 @@ export function SettingsPage({
             {zh.settingsLanguageValue}
           </Chip>
         </SettingsRow>
+      </SettingsCard>
+
+      <SettingsCard title={zh.accessKeysSection} hint={zh.accessKeysHint} testId="settings-ak-card">
+        <div className="flex flex-col gap-2 py-3">
+          {akLoading ? (
+            <div className="text-xs text-muted">{zh.accessKeysLoading}</div>
+          ) : (
+            accessKeys.map((item) => (
+              <div
+                key={item.key}
+                data-testid={`settings-ak-row-${item.role}`}
+                className="flex flex-wrap items-center gap-2 rounded-xl bg-surface-secondary px-3 py-2"
+              >
+                <Chip color={item.role === "admin" ? "accent" : "default"} variant="soft" size="sm">
+                  {item.role === "admin" ? zh.accessKeysAdminBadge : zh.accessKeysNormalBadge}
+                </Chip>
+                {item.role === "admin" ? (
+                  <span className="font-mono text-xs text-muted">••••••••</span>
+                ) : (
+                  <code className="font-mono text-xs text-foreground">{item.key}</code>
+                )}
+                {item.role === "admin" ? (
+                  <span className="ml-auto text-xs text-muted">{zh.accessKeysAdminKeyLabel}</span>
+                ) : (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    data-testid="settings-ak-delete"
+                    isDisabled={akBusy}
+                    onPress={() => void removeAk(item.key)}
+                    className="ml-auto text-danger"
+                  >
+                    {zh.accessKeysDelete}
+                  </Button>
+                )}
+              </div>
+            ))
+          )}
+          {!akLoading && accessKeys.every((item) => item.role !== "normal") && (
+            <div className="text-xs text-muted">{zh.accessKeysEmpty}</div>
+          )}
+        </div>
+        <div className="flex flex-col gap-2 border-t border-separator py-3">
+          <Label htmlFor="settings-ak-input" className="text-xs text-muted">
+            {zh.accessKeysAddPlaceholder}
+          </Label>
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              id="settings-ak-input"
+              data-testid="settings-ak-input"
+              value={newAk}
+              onChange={(e) => setNewAk(e.target.value)}
+              placeholder={zh.accessKeysAddPlaceholder}
+              className="min-w-48 flex-1"
+            />
+            <Button
+              type="button"
+              size="sm"
+              variant="primary"
+              data-testid="settings-ak-add"
+              isDisabled={akBusy}
+              onPress={() => void addAk(false)}
+            >
+              {zh.accessKeysAdd}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              data-testid="settings-ak-generate"
+              isDisabled={akBusy}
+              onPress={() => void addAk(true)}
+            >
+              {zh.accessKeysGenerate}
+            </Button>
+          </div>
+          {createdAk && (
+            <div data-testid="settings-ak-created" className="text-xs text-foreground">
+              {zh.accessKeysCreated}
+              <code className="ml-1 rounded bg-surface-secondary px-1.5 py-0.5 font-mono">{createdAk}</code>
+            </div>
+          )}
+          {akError && (
+            <AlertBox status="danger" testId="settings-ak-error" className="w-auto">
+              {akError}
+            </AlertBox>
+          )}
+        </div>
       </SettingsCard>
 
       <SettingsCard title={zh.settingsModelSection} hint={zh.settingsModelHint} testId="settings-model-card">

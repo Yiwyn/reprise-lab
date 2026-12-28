@@ -1,4 +1,6 @@
 import type {
+  AccessKeyCreateInput,
+  AccessKeyList,
   ApiServerKeyUpdate,
   ApiServerKeyUpdateResult,
   ApiServerSettings,
@@ -240,6 +242,11 @@ export const api = {
   getApiServerSettings: () => apiFetch<ApiServerSettings>("/api/api-server"),
   updateApiServerKey: (input: ApiServerKeyUpdate) =>
     apiFetch<ApiServerKeyUpdateResult>("/api/api-server", { method: "PUT", body: JSON.stringify(input) }),
+  listAccessKeys: () => apiFetch<AccessKeyList>("/api/access-keys"),
+  createAccessKey: (input: AccessKeyCreateInput) =>
+    apiFetch<AccessKeyList>("/api/access-keys", { method: "POST", body: JSON.stringify(input) }),
+  deleteAccessKey: (key: string) =>
+    apiFetch<AccessKeyList>(`/api/access-keys/${encodeURIComponent(key)}`, { method: "DELETE" }),
   listMemories: (query: MemoryQuery = {}) => {
     const params = new URLSearchParams();
     if (query.q) params.set("q", query.q);

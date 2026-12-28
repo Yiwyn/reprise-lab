@@ -12,7 +12,7 @@ export function TokenGate({ onSubmit }: { onSubmit: (token: string) => void }) {
     e.preventDefault();
     const token = value.trim();
     if (!token) {
-      setError("请输入访问令牌");
+      setError("请输入 AK");
       return;
     }
     setError(null);

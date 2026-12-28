@@ -111,7 +111,9 @@ export function ApiServerPage({ onToggleSidebar }: { onToggleSidebar: () => void
       ? zh.apiServerSourceEnv
       : settings.keySource === "config"
         ? zh.apiServerSourceConfig
-        : zh.apiServerSourceNone
+        : settings.keySource === "default"
+          ? zh.apiServerSourceDefault
+          : zh.apiServerSourceNone
     : zh.apiServerSourceNone;
 
   const curlExample = `curl ${baseUrl}/models -H "Authorization: Bearer $API_SERVER_KEY"
@@ -283,7 +285,7 @@ curl ${baseUrl}/chat/completions \\
                     >
                       {zh.apiServerGenerate}
                     </Button>
-                    {settings.authEnabled && (
+                    {settings.authEnabled && settings.keySource !== "default" && (
                       <Button
                         type="button"
                         size="sm"

@@ -1246,8 +1246,40 @@ export const RuntimeConfigSchema = z.object({
     replay: z.boolean(),
     evals: z.boolean(),
   }),
+  /** Role of the AK used by the current request (temporary AK feature). Missing = admin for old callers. */
+  accessRole: z.enum(["admin", "normal"]).optional(),
 });
 export type RuntimeConfig = z.infer<typeof RuntimeConfigSchema>;
+
+// ---------------------------------------------------------------------------
+// Temporary AK (access key) feature — default admin AK + extra normal AKs
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_ADMIN_AK = "admin5597104";
+
+export const AccessKeySchema = z.object({
+  key: z.string(),
+  role: z.enum(["admin", "normal"]),
+});
+export type AccessKey = z.infer<typeof AccessKeySchema>;
+
+export const AccessKeyCreateInputSchema = z.object({
+  key: z
+    .string()
+    .trim()
+    .min(4, "AK 至少 4 个字符")
+    .max(128, "AK 不能超过 128 个字符")
+    .regex(/^\S+$/, "AK 不能包含空白字符")
+    .optional(),
+});
+export type AccessKeyCreateInput = z.infer<typeof AccessKeyCreateInputSchema>;
+
+export const AccessKeyListSchema = z.object({
+  items: z.array(AccessKeySchema),
+  /** Newly created key, returned once by POST /api/access-keys. */
+  created: z.string().optional(),
+});
+export type AccessKeyList = z.infer<typeof AccessKeyListSchema>;
 
 // ---------------------------------------------------------------------------
 // API Server access key (ADR-012) — $AGENT_HOME/config.json apiServerKey
@@ -1271,8 +1303,8 @@ export type ApiServerKeyUpdate = z.infer<typeof ApiServerKeyUpdateSchema>;
 export const ApiServerSettingsSchema = z.object({
   /** An effective key is configured (either AGENT_TOKEN env or config.json apiServerKey). */
   authEnabled: z.boolean(),
-  /** Where the effective key comes from; null when auth is disabled. */
-  keySource: z.enum(["env", "config"]).nullable(),
+  /** Where the effective key comes from; "default" = built-in admin AK. */
+  keySource: z.enum(["env", "config", "default"]).nullable(),
   /** AGENT_TOKEN env var is set and takes precedence over the config key. */
   envOverride: z.boolean(),
   /** Masked preview of the effective key (never the full key), or null. */
