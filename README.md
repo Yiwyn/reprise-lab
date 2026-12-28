@@ -119,6 +119,8 @@ AGENT_WORKSPACE=/path/to/your/project pnpm start
 
 使用真实模型前，把凭据放到 `$AGENT_HOME/agent/auth.json` 或设置为环境变量，也可以在 Web 的「设置 → 模型配置」（`/settings/models`）中添加 OpenAI / Anthropic / Google 兼容端点，或直接编辑 `$AGENT_HOME/agent/models.json`。
 
+> 服务器 / 生产部署（systemd、端口暴露与 HTTPS、备份升级、安全清单）见 [部署手册](docs/deployment.md)。
+
 ### 常用环境变量
 
 | 变量 | 默认值 | 说明 |
