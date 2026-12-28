@@ -59,7 +59,7 @@ import type {
   UploadSkillsResult,
 } from "@reprise-lab/protocol";
 
-const TOKEN_KEY = "pi-agent-web.token"; // legacy localStorage key kept so signed-in browsers stay signed in after the rename
+const TOKEN_KEY = "reprise-lab.token";
 
 export function getToken(): string {
   try {

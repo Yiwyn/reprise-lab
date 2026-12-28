@@ -429,7 +429,7 @@ describe("Runtime.createEvalSuiteFromSession", () => {
         id: "c1",
         parentId: null,
         timestamp: now,
-        customType: "pi-agent-web.scenario",
+        customType: "reprise-lab.scenario",
         data: { scenarioId: withScenario },
       });
     }

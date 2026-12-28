@@ -1,4 +1,4 @@
-const SCENARIO_KEY = "pi-agent-web.scenario"; // legacy localStorage key kept so existing preferences survive the rename
+const SCENARIO_KEY = "reprise-lab.scenario";
 
 /** Dispatched on window whenever the preselected scenario changes (used by the new-session draft page). */
 export const SCENARIO_PREF_EVENT = "reprise-lab:scenario-pref-changed";

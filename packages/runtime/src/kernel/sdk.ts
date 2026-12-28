@@ -200,7 +200,7 @@ export interface KernelScenarioConfig {
 }
 
 /** Custom session entry type used to persist the scenario binding in the session JSONL. */
-const SCENARIO_CUSTOM_TYPE = "pi-agent-web.scenario"; // legacy marker kept for compatibility with existing session files
+const SCENARIO_CUSTOM_TYPE = "reprise-lab.scenario";
 
 export interface KernelCreateSessionInput {
   sessionFile?: string;

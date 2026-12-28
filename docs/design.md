@@ -534,7 +534,7 @@ type ServerFrame =
 
 ### 6.7 场景配置（Scenario；ADR-010）
 
-场景（Scenario）把一组按场景复用的配置打包：默认模型、可用 MCP 服务器、技能白名单、权限规则覆盖与系统提示词规则；会话创建时绑定场景，绑定关系写入会话 JSONL 自定义条目 `pi-agent-web.scenario`（兼容旧会话、分叉可继承）：
+场景（Scenario）把一组按场景复用的配置打包：默认模型、可用 MCP 服务器、技能白名单、权限规则覆盖与系统提示词规则；会话创建时绑定场景，绑定关系写入会话 JSONL 自定义条目 `reprise-lab.scenario`（分叉可继承）：
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -579,7 +579,7 @@ type ServerFrame =
 
 - **场景绑定评测**：`EvalSuite.scenarioId` 可选；`EvalRun` / `EvalProposal` 记录 `scenarioId`。绑定的任务集在隔离沙箱中叠加场景上下文：模型 = 场景 `model` ?? 运行时默认模型；技能 = 场景白名单（有限时；候选技能评测时并入候选名）+ `$AGENT_HOME/scenarios/<id>/skills`；提示词追加顺序 = 全局活跃提示词 → 场景 `systemPrompt` → 场景提示词片段（`prompts/*.md`）→ 候选内容（同名片段被候选替换）。沙箱仍自动允许工具、不连接真实 MCP/记忆，权限策略不在评测中强制执行。场景被删除后绑定任务集运行返回 404 `NOT_FOUND`（「场景不存在：…」）。
 - **离线 MCP 回放**：任务可带 `mcpReplay: [{ tool, args?, result, isError?, description? }]`（`tool` 匹配 `^[A-Za-z_][A-Za-z0-9_]{0,79}$`，`result` ≤ 200000 字符，最多 50 条）。隔离内核为每个录制工具注册桩工具（参数 schema 从录制参数推断，`additionalProperties: true`），执行时由 `McpReplaySession` 返回录制文本：优先参数完全一致，其次无参数录制条目，否则同工具条目按使用次数最少 + 录制顺序轮转；未录制工具返回错误文本。桩工具走同一轨迹收集，`tool_called` 检查照常评分。
-- **从场景会话导入**：`POST /api/evals/suites/from-session`（`createEvalSuiteFromSession`）读取会话 JSONL（须含 `pi-agent-web.scenario` 绑定条目）：默认取最后一个用户轮次（`includeAllTurns: true` 每轮一个任务），段内配对 `mcp__*` 工具调用与录制结果（无结果的调用跳过，重复调用保留，超过 200000 字符截断），生成任务 `turn-N` / 「第 N 轮」、`mcpReplay` 夹具与检查项（调用方 `checks` + 去重后的录制工具 `tool_called`；为空时回退输出非空正则）。导入为导入时刻的快照，之后修改会话需重新导入。
+- **从场景会话导入**：`POST /api/evals/suites/from-session`（`createEvalSuiteFromSession`）读取会话 JSONL（须含 `reprise-lab.scenario` 绑定条目）：默认取最后一个用户轮次（`includeAllTurns: true` 每轮一个任务），段内配对 `mcp__*` 工具调用与录制结果（无结果的调用跳过，重复调用保留，超过 200000 字符截断），生成任务 `turn-N` / 「第 N 轮」、`mcpReplay` 夹具与检查项（调用方 `checks` + 去重后的录制工具 `tool_called`；为空时回退输出非空正则）。导入为导入时刻的快照，之后修改会话需重新导入。
 - **场景内晋升**：绑定场景的任务集提案批准后：技能写入 `$AGENT_HOME/scenarios/<id>/skills/<name>/SKILL.md`，有限白名单自动追加该技能并重建空闲场景会话；提示词写入 `$AGENT_HOME/scenarios/<id>/prompts/<name>.md`（下一轮 agent loop 生效）。不写项目级技能目录与 `$AGENT_HOME/agent/prompts/`、不做 git 提交；全局任务集提案晋升到 `$AGENT_HOME/workspaces/<workspaceId>/skills/`（ADR-020，同样不做 git 提交）。
 - **Web**：`/evals` 增加场景筛选（全部 / 具体场景 / 全局）、从场景对话记录导入表单（场景 → 会话 → 任务集 ID/名称 → 额外关键词 / 全部轮次）、任务集/运行/提案场景徽标、任务「离线回放 MCP：…（N 次调用）」摘要、提案场景晋升目标提示。
 - **限制**：不采集非 MCP 工具与任务 `files`；多轮任务不携带前序上下文；回放匹配为参数精确/顺序轮转的启发式；尚未自动挖掘轨迹生成提案；场景任务集不能晋升到全局目录（反之亦然）；场景删除后需手动改绑任务集。
@@ -761,7 +761,7 @@ $AGENT_WORKSPACE（默认进程 cwd）             # 项目目录，随 git 管�
 - 区分两种 id：`sessionId`（与 pi 会话文件头 `id` 对应）与 `entryId`（pi 条目 id，8 位十六进制或 UUID）。sidecar 关联规则（ADR-001 A5）：工具相关用 `toolCallId`；消息条目用 `turn_end` 钩子的 `messageEntryId` / `toolResultEntryIds`；自研扩展写自有条目用 `ctx.sessionManager.appendCustomEntry()`（同步返回 id；`pi.appendEntry()` 写入但不返回 id）。
 - 大内容（超过 32KB 的工具输出、原始 provider payload）写 `artifacts/`，按 sha256 引用。
 - `agent/models.json` 由模型配置 API/页面（ADR-011）读写并热刷新；明文 `apiKey`/敏感请求头仅存服务端文件，API 响应只返回来源分类或 `••••` 占位。
-- 浏览器本地偏好：`localStorage` 的 `reprise-lab.uiPrefs`（主题 / 强调色 / 字号，ADR-014）与既有 `pi-agent-web.token`、`pi-agent-web.scenario` 仅存在浏览器，不写入服务端。
+- 浏览器本地偏好：`localStorage` 的 `reprise-lab.uiPrefs`（主题 / 强调色 / 字号，ADR-014）与 `reprise-lab.token`、`reprise-lab.scenario` 仅存在浏览器，不写入服务端。
 - 场景目录（ADR-010/ADR-013）：`scenarios/<id>/` 下 `scenario.json`、`skills/`、`prompts/`；场景内提案晋升只写该目录（无 git 提交），删除场景会连同目录一起移除。
 - `config.json` 的 `apiServerKey` 由 API Server 设置页/接口（ADR-012）管理，用于 `/api`、`/ws`、`/v1` 的 Bearer 鉴权；`GET /api/api-server` 只返回脱敏预览，完整密钥仅在设置/生成的 PUT 响应中出现一次；`AGENT_TOKEN` 环境变量优先。
 - `sessions/` 下的 `*.jsonl` 就是回放与分叉的数据源；归档 = 移动到 `sessions/archive/`（对应 sidecar 移到 `sidecar/archive/`；归档会话不再出现在列表，也不可再通过 API 访问，M2 无恢复 UI）。
@@ -882,7 +882,7 @@ $AGENT_WORKSPACE（默认进程 cwd）             # 项目目录，随 git 管�
 
 | # | 议题 | 决策 | 落点 |
 | --- | --- | --- | --- |
-| 1 | 项目名与目录 | 项目名 Reprise Lab（原名 pi-agent-web），根包 `reprise-lab`，内部包 `@reprise-lab/protocol`、`@reprise-lab/runtime`、`@reprise-lab/server`、`@reprise-lab/web`；本地仓库目录沿用 `pi-agent-web` | 4.1 |
+| 1 | 项目名与目录 | 项目名 Reprise Lab（原名 pi-agent-web），根包 `reprise-lab`，内部包 `@reprise-lab/protocol`、`@reprise-lab/runtime`、`@reprise-lab/server`、`@reprise-lab/web`；本地仓库目录为 `reprise-lab` | 4.1 |
 | 2 | 使用形态 | 本机单用户，只监听 `127.0.0.1`；鉴权中间件从 M1 起存在，`AGENT_TOKEN` 未设放行、设置后强制 token；不做多用户与账号体系；远程访问将来靠 token + 反向代理 | 6.4 / 6.5 |
 | 3 | 工作区模型 | 一个服务实例绑定一个 `AGENT_WORKSPACE`；`CreateSessionInput.workspaceId` 预留并校验；多项目用多实例 | 5.1 / 6.2 |
 | 4 | 模型供应商 | 不写死；`/api/config` 从 pi 已配置凭据的 provider 动态列出，`AGENT_DEFAULT_MODEL` 设默认。首个真实使用的 provider 以本地已配置凭据为准（推荐 Anthropic，多模型对比用 OpenRouter）；开发与测试用回放内核不耗 token | 6.2 / 6.4 |

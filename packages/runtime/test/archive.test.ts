@@ -38,7 +38,7 @@ function sessionJsonl(id: string, cwd: string, options: { title?: string; prompt
       id: "c1",
       parentId: options.title ? "n1" : "a1",
       timestamp: base,
-      customType: "pi-agent-web.scenario",
+      customType: "reprise-lab.scenario",
       data: { scenarioId: options.scenarioId },
     });
   }
@@ -72,7 +72,11 @@ describe("archived sessions", () => {
   const archiveDir = () => path.join(home, "sessions", "archive");
   const sessionsDir = () => path.join(home, "sessions");
   const sidecarDir = () => path.join(home, "sidecar");
-  const writeArchived = (id: string, fileName: string, options?: { title?: string; prompt?: string; scenarioId?: string }) => {
+  const writeArchived = (
+    id: string,
+    fileName: string,
+    options?: { title?: string; prompt?: string; scenarioId?: string },
+  ) => {
     mkdirSync(archiveDir(), { recursive: true });
     const file = path.join(archiveDir(), fileName);
     writeFileSync(file, sessionJsonl(id, path.resolve(workspace), options));
