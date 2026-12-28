@@ -85,6 +85,22 @@ describe("session reducer", () => {
     expect(s.runStatus).toBe("idle");
   });
 
+  it("builds user entries with image attachments from user.message events", () => {
+    seq = 0;
+    let s = stateFromSnapshot({ ...snapshot, entries: [] });
+    const id = "b".repeat(64);
+    s = applySessionEvent(s, ev("user.message", { text: "", images: [{ attachmentId: id, mimeType: "image/png", name: "a.png" }] }));
+    expect(s.entries[0].author).toBe("user");
+    expect(s.entries[0].blocks).toEqual([{ type: "image", attachmentId: id, mimeType: "image/png", name: "a.png" }]);
+    expect(deriveSessionTitle(s)).toBe("[图片]");
+    seq += 1;
+    s = applySessionEvent(s, ev("user.message", { text: "look", images: [{ attachmentId: id, mimeType: "image/png" }] }));
+    expect(s.entries[1].blocks).toEqual([
+      { type: "text", text: "look" },
+      { type: "image", attachmentId: id, mimeType: "image/png" },
+    ]);
+  });
+
   it("derives title from info.title or the first user message", () => {
     seq = 0;
     let s = stateFromSnapshot({ ...snapshot, info: { ...snapshot.info, title: null }, entries: [] });

@@ -38,8 +38,8 @@ await writeFile(
           api: "openai-completions",
           apiKey: "mock-key",
           models: [
-            { id: "mock-1", name: "Mock 1", reasoning: true, input: ["text"], contextWindow: 128000, maxTokens: 4096 },
-            { id: "mock-2", name: "Mock 2", reasoning: true, input: ["text"], contextWindow: 64000, maxTokens: 4096 },
+            { id: "mock-1", name: "Mock 1", reasoning: true, input: ["text", "image"], contextWindow: 128000, maxTokens: 4096 },
+            { id: "mock-2", name: "Mock 2", reasoning: true, input: ["text", "image"], contextWindow: 64000, maxTokens: 4096 },
           ],
         },
       },

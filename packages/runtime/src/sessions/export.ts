@@ -12,6 +12,8 @@ function renderBlocks(block: ContentBlock): string {
       return `<details>\n<summary>思考过程</summary>\n\n${block.thinking}\n\n</details>`;
     case "text":
       return block.text;
+    case "image":
+      return `![图片附件](attachment:${block.attachmentId})`;
     case "tool_call": {
       let args = "";
       try {

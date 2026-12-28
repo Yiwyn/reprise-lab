@@ -4,6 +4,14 @@ export { applyDotenvFiles, parseDotenv } from "./env.js";
 export type { DotenvLoadResult, DotenvParseResult } from "./env.js";
 export { projectSkillsDirFor, workspaceIdFor } from "./skills/dirs.js";
 export { EventHub } from "./events/event-hub.js";
+export {
+  AttachmentStore,
+  attachmentIdForBytes,
+  decodeBase64Image,
+  normalizeImageMime,
+  sniffImageMime,
+} from "./attachments/store.js";
+export type { StoredAttachment } from "./attachments/store.js";
 export { renderSessionMarkdown } from "./sessions/export.js";
 export {
   PermissionBroker,

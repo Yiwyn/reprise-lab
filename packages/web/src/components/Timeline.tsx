@@ -1,10 +1,11 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { Alert, Button } from "@heroui/react";
 import { ChevronDown, ChevronRight, GitFork, ListTree } from "lucide-react";
-import type { ContentBlock, PermissionDecision, SessionEntryView } from "@reprise-lab/protocol";
+import type { ContentBlock, ImageAttachmentRef, PermissionDecision, SessionEntryView } from "@reprise-lab/protocol";
 import { zh } from "../i18n/zh";
 import { useSessionStore } from "../state/sessionStore";
 import type { ToolStatus, ToolView } from "../state/reducer";
+import { AttachmentImage } from "./AttachmentImage";
 import { Markdown } from "./Markdown";
 import { PermissionCard } from "./PermissionCard";
 import { ThinkingBlock } from "./ThinkingBlock";
@@ -50,12 +51,35 @@ function ForkButton({ onFork }: { onFork: () => void }) {
   );
 }
 
-function UserBubble({ text, onFork }: { text: string; onFork?: () => void }) {
+function UserBubble({
+  text,
+  images = [],
+  onFork,
+}: {
+  text: string;
+  images?: ImageAttachmentRef[];
+  onFork?: () => void;
+}) {
   return (
-    <div data-testid="user-message" className="flex items-center justify-end gap-2">
+    <div data-testid="user-message" className="flex items-start justify-end gap-2">
       {onFork && <ForkButton onFork={onFork} />}
-      <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-2xl rounded-tr-md bg-accent px-3.5 py-2.5 text-sm text-accent-foreground shadow-surface">
-        {text}
+      <div className="flex max-w-[85%] flex-col items-end gap-2">
+        {images.length > 0 && (
+          <div data-testid="user-message-images" className="flex flex-wrap justify-end gap-2">
+            {images.map((image, index) => (
+              <AttachmentImage
+                key={`${image.attachmentId}-${index}`}
+                attachmentId={image.attachmentId}
+                alt={image.name ?? zh.imageAlt}
+              />
+            ))}
+          </div>
+        )}
+        {text ? (
+          <div className="whitespace-pre-wrap break-words rounded-2xl rounded-tr-md bg-accent px-3.5 py-2.5 text-sm text-accent-foreground shadow-surface">
+            {text}
+          </div>
+        ) : null}
       </div>
     </div>
   );
@@ -272,7 +296,12 @@ export function EntriesView({
         .filter((b): b is Extract<ContentBlock, { type: "text" }> => b.type === "text")
         .map((b) => b.text)
         .join("\n");
-      items.push(<UserBubble key={entry.id} text={text} onFork={onFork ? () => onFork(entry.id) : undefined} />);
+      const images: ImageAttachmentRef[] = entry.blocks
+        .filter((b): b is Extract<ContentBlock, { type: "image" }> => b.type === "image")
+        .map((b) => ({ attachmentId: b.attachmentId, mimeType: b.mimeType, ...(b.name ? { name: b.name } : {}) }));
+      items.push(
+        <UserBubble key={entry.id} text={text} images={images} onFork={onFork ? () => onFork(entry.id) : undefined} />,
+      );
     } else if (entry.author === "summary") {
       const s = entry.blocks.find((b) => b.type === "summary");
       items.push(<SummaryDivider key={entry.id} summary={s?.type === "summary" ? s.summary : ""} />);

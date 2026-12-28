@@ -156,14 +156,22 @@ export interface KernelIsolatedRunResult {
   replay?: { calls: number; exact: number; noArgs: number; fallback: number; misses: number };
 }
 
+/** Image input passed to the pi SDK (base64 data without a data-URL prefix). */
+export interface KernelImageInput {
+  data: string;
+  mimeType: string;
+}
+
 export interface KernelSession {
   readonly id: string;
   readonly file: string | undefined;
   readonly modelLabel: string | null;
   readonly sessionName: string | null;
-  prompt(text: string): Promise<void>;
-  steer(text: string): Promise<unknown>;
-  followUp(text: string): Promise<unknown>;
+  /** Current model accepts image input (models.json `input` includes "image"). */
+  readonly supportsImages: boolean;
+  prompt(text: string, images?: KernelImageInput[]): Promise<void>;
+  steer(text: string, images?: KernelImageInput[]): Promise<unknown>;
+  followUp(text: string, images?: KernelImageInput[]): Promise<unknown>;
   abort(): Promise<void>;
   setModel(ref: string): Promise<void>;
   setTitle(title: string): void;
@@ -290,6 +298,10 @@ export interface SdkKernelOptions {
   agentHome: string;
   defaultModel?: string | null;
   disabledSkills?: Iterable<string>;
+}
+
+function toPiImages(images: KernelImageInput[]): Array<{ type: "image"; data: string; mimeType: string }> {
+  return images.map((image) => ({ type: "image" as const, data: image.data, mimeType: image.mimeType }));
 }
 
 function splitModelRef(ref: string): { provider: string; id: string } | null {
@@ -2221,9 +2233,16 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
         get sessionName() {
           return session.sessionName ?? null;
         },
-        prompt: (text: string) => session.prompt(text),
-        steer: (text: string) => session.steer(text),
-        followUp: (text: string) => session.followUp(text),
+        get supportsImages() {
+          const input = (session.model as { input?: unknown } | undefined)?.input;
+          return Array.isArray(input) && input.includes("image");
+        },
+        prompt: (text: string, images?: KernelImageInput[]) =>
+          session.prompt(text, images && images.length > 0 ? { images: toPiImages(images) } : undefined),
+        steer: (text: string, images?: KernelImageInput[]) =>
+          session.steer(text, images && images.length > 0 ? toPiImages(images) : undefined),
+        followUp: (text: string, images?: KernelImageInput[]) =>
+          session.followUp(text, images && images.length > 0 ? toPiImages(images) : undefined),
         abort: async () => {
           await session.abort();
         },

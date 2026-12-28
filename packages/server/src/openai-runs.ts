@@ -16,6 +16,7 @@ import { CreateOpenAiRunInputSchema, parseJsonSafe } from "@reprise-lab/protocol
 import type {
   AgentService,
   CreateOpenAiRunInput,
+  ImageAttachmentRef,
   OpenAiPermissionMode,
   OpenAiRun,
   OpenAiRunStatus,
@@ -27,12 +28,15 @@ import type {
 import {
   buildPromptFromMessages,
   captureRequestHeaders,
+  checkModelImageSupport,
   deltaUsage,
   firstHeader,
   mapRuntimeError,
   resolveModel,
   resolveRequestedScenario,
   sendOpenAiError,
+  storeOpenAiImages,
+  type OpenAiImageInput,
   type ResolvedModel,
 } from "./openai.js";
 
@@ -212,6 +216,7 @@ export class OpenAiRunManager {
     const scenario = scenarioLookup.scenario;
 
     let prompt: string;
+    let rawImages: OpenAiImageInput[] = [];
     if (typeof body.input === "string") {
       const user = body.input.trim();
       if (!user) throw new OpenAiHttpError(400, "invalid_request_error", "invalid_messages", "input 不能为空", "input");
@@ -219,11 +224,20 @@ export class OpenAiRunManager {
       prompt = instructions ? `${instructions}\n\n---\n\n${user}` : user;
     } else {
       const messages = body.input.map((item) => (typeof item === "string" ? { role: "user", content: item } : item));
-      const built = buildPromptFromMessages(messages, body.instructions);
+      const built = await buildPromptFromMessages(messages, body.instructions);
       if (!built.ok) {
         throw new OpenAiHttpError(400, "invalid_request_error", "invalid_messages", built.message, "input");
       }
       prompt = built.prompt;
+      rawImages = built.images;
+    }
+    let imageRefs: ImageAttachmentRef[] = [];
+    if (rawImages.length > 0) {
+      const stored = await storeOpenAiImages(this.runtime, rawImages);
+      if (!stored.ok) {
+        throw new OpenAiHttpError(400, "invalid_request_error", "invalid_image", stored.message, "input");
+      }
+      imageRefs = stored.refs;
     }
 
     const requestedConv = body.conversation_id ?? body.session_id ?? body.thread_id ?? headerConv;
@@ -278,6 +292,16 @@ export class OpenAiRunManager {
     }
 
     const permissionMode: OpenAiPermissionMode = body.permission_mode ?? "deny_ask";
+    const imageSupportError = await checkModelImageSupport(this.runtime, model, imageRefs.length > 0);
+    if (imageSupportError) {
+      throw new OpenAiHttpError(
+        imageSupportError.status,
+        imageSupportError.type,
+        imageSupportError.code,
+        imageSupportError.message,
+        imageSupportError.param,
+      );
+    }
     const run: OpenAiRun = {
       id: `run_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
       object: "run",
@@ -306,6 +330,7 @@ export class OpenAiRunManager {
       conversationId,
       permissionMode,
       prompt,
+      ...(imageRefs.length > 0 ? { images: imageRefs } : {}),
       beforeUsage: snapshot.usage ?? null,
       lastSeq: snapshot.lastSeq,
     });
@@ -318,6 +343,7 @@ export class OpenAiRunManager {
       conversationId: string;
       permissionMode: OpenAiPermissionMode;
       prompt: string;
+      images?: ImageAttachmentRef[];
       beforeUsage: UsageInfo | null;
       lastSeq: number;
     },
@@ -356,7 +382,11 @@ export class OpenAiRunManager {
     this.recordEvent(run.id, "run", cloneRun(run));
     state.started = true;
     try {
-      await this.runtime.send(ctx.conversationId, { type: "prompt", text: ctx.prompt });
+      await this.runtime.send(ctx.conversationId, {
+        type: "prompt",
+        text: ctx.prompt,
+        ...(ctx.images && ctx.images.length > 0 ? { images: ctx.images } : {}),
+      });
     } catch (err) {
       state.started = false;
       sub.unsubscribe();

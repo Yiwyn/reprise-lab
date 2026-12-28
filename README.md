@@ -57,6 +57,7 @@ Reprise Lab 把编码 Agent 的内核（`@earendil-works/pi-coding-agent`）包�
 - SSE/WebSocket 流式输出，思考块默认折叠，Markdown + Shiki 代码高亮
 - 工具调用卡片（运行中 / 成功 / 失败、参数与输出可展开）
 - 权限确认卡片：允许一次 / 本会话允许 / 拒绝，超时自动拒绝
+- 多模态输入：支持选择、拖拽或粘贴 PNG / JPEG / GIF / WebP 图片（单张 ≤ 10MB，最多 4 张），随消息发送给支持图像输入的模型；历史、回放与导出中保留图片附件
 - 模型切换、上下文占用可视化、手动 `/compact`、斜杠命令面板
 - 会话重命名、归档、断线重连与事件级续传、失败重试
 - 只读回放 `/replay/:id`、从任意条目分叉、导出 JSONL / Markdown
@@ -89,7 +90,7 @@ Reprise Lab 把编码 Agent 的内核（`@earendil-works/pi-coding-agent`）包�
 - `mcp.json` 支持 `${VAR}` 环境变量插值，`POST /api/mcp/reload` 热加载
 
 ### 🔌 OpenAI 兼容 API 与异步 Runs
-- `GET /v1/models`、`GET /v1/models/:id`、`POST /v1/chat/completions`（JSON 或 SSE 流式）
+- `GET /v1/models`、`GET /v1/models/:id`、`POST /v1/chat/completions`（JSON 或 SSE 流式），支持 OpenAI `image_url` 多模态内容（base64 data URL 或 http(s) 图片地址）
 - `conversation_id` / `X-Conversation-Id` 多轮续聊，`permission_mode` 控制 `ask` 类工具策略
 - 异步 `POST /v1/runs`（立即返回 `run_id`）、`GET /v1/runs/:id`、`GET /v1/runs/:id/events`（SSE，支持 `Last-Event-ID` 回放）、`POST /v1/runs/:id/cancel`
 - 访问密钥：`AGENT_TOKEN` 环境变量或 `/settings/api-server` 页面配置（`config.json` 的 `apiServerKey`），热生效、脱敏展示、`/api`、`/ws`、`/v1` 统一鉴权

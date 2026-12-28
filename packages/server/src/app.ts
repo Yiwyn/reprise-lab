@@ -9,6 +9,7 @@ import fastifyStatic from "@fastify/static";
 import {
   AccessKeyCreateInputSchema,
   ApiServerKeyUpdateSchema,
+  AttachmentUploadSchema,
   ClientFrameSchema,
   DEFAULT_ADMIN_AK,
   ConfirmEvalTaskExpectationsInputSchema,
@@ -277,6 +278,32 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     }
   });
   app.get("/api/commands", async () => runtime.listCommands());
+
+  // Multimodal image attachments: upload (base64/data URL, images up to 10MB) and content-addressed fetch.
+  app.post("/api/attachments", { bodyLimit: 21 * 1024 * 1024 }, async (request, reply) => {
+    const parsed = parseJsonSafe(AttachmentUploadSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return reply.code(201).send(await runtime.saveAttachment(parsed.data));
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.get("/api/attachments/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      const attachment = await runtime.getAttachment(id);
+      return reply
+        .header("content-type", attachment.mimeType)
+        .header("content-length", String(attachment.size))
+        .header("cache-control", "private, max-age=31536000, immutable")
+        .header("x-content-type-options", "nosniff")
+        .send(attachment.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
 
   app.get("/api/sessions", async (_request, reply) => {
     try {

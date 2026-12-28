@@ -1,5 +1,7 @@
 import type {
   ApiServerKeyUpdate,
+  AttachmentInfo,
+  AttachmentUpload,
   CreateEvalAdviceInput,
   CreateEvalProposalInput,
   CreateEvalRunInput,
@@ -90,6 +92,10 @@ export interface AgentService {
   exportSession(sessionId: string, format: ExportFormat): Promise<SessionExport>;
   subscribe(sessionId: string, afterSeq: number, listener: (event: SessionEvent) => void): Promise<Subscription>;
   send(sessionId: string, command: SessionCommand): Promise<SendResult>;
+  /** Store an uploaded image (base64 or data URL) and return its content-addressed attachment info. */
+  saveAttachment(input: AttachmentUpload): Promise<AttachmentInfo>;
+  /** Read a stored image attachment for display / multimodal input. */
+  getAttachment(id: string): Promise<{ data: Buffer; mimeType: string; size: number }>;
   getConfig(): Promise<RuntimeConfig>;
   updateSettings(input: UpdateSettingsInput): Promise<RuntimeConfig>;
   listCommands(): Promise<SlashCommandInfo[]>;

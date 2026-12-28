@@ -2,7 +2,14 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { Alert, Button, Chip } from "@heroui/react";
 import { History, Minimize2, PanelLeft } from "lucide-react";
-import type { ContentBlock, PermissionDecision, RuntimeConfig, Scenario, SlashCommandInfo } from "@reprise-lab/protocol";
+import type {
+  ContentBlock,
+  ImageAttachmentRef,
+  PermissionDecision,
+  RuntimeConfig,
+  Scenario,
+  SlashCommandInfo,
+} from "@reprise-lab/protocol";
 import { api } from "../api";
 import { Composer } from "../components/Composer";
 import { ContextMeter } from "../components/ContextMeter";
@@ -15,13 +22,13 @@ import { deriveSessionTitle } from "../state/reducer";
 import { wsClient } from "../ws";
 
 // First message typed on the /new draft page, delivered once the freshly created session is subscribed.
-let pendingPrompt: { sessionId: string; text: string; ts: number } | null = null;
+let pendingPrompt: { sessionId: string; text: string; images: ImageAttachmentRef[]; ts: number } | null = null;
 
-function takePendingPrompt(sessionId: string): string | null {
+function takePendingPrompt(sessionId: string): { text: string; images: ImageAttachmentRef[] } | null {
   if (!pendingPrompt || pendingPrompt.sessionId !== sessionId) return null;
-  const { text, ts } = pendingPrompt;
+  const { text, images, ts } = pendingPrompt;
   pendingPrompt = null;
-  return Date.now() - ts > 30_000 ? null : text;
+  return Date.now() - ts > 30_000 ? null : { text, images };
 }
 
 export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; onToggleSidebar: () => void }) {
@@ -245,9 +252,9 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
     return opts;
   }, [config.models, currentModel]);
 
-  const send = async (text: string) => {
+  const send = async (text: string, images: ImageAttachmentRef[] = []) => {
     if (!sessionId) return;
-    if (text.startsWith("/")) {
+    if (images.length === 0 && text.startsWith("/")) {
       const match = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text);
       const cmdName = match?.[1]?.toLowerCase();
       const matched = cmdName ? commands.find((c) => c.name.toLowerCase() === cmdName) : undefined;
@@ -256,10 +263,14 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
         return;
       }
     }
-    await wsClient.command(sessionId, { type: "prompt", text });
+    await wsClient.command(sessionId, {
+      type: "prompt",
+      text,
+      ...(images.length > 0 ? { images } : {}),
+    });
   };
 
-  const sendDraft = async (text: string) => {
+  const sendDraft = async (text: string, images: ImageAttachmentRef[] = []) => {
     const scenarioId = draftScenario?.id;
     if (!scenarioId) {
       setActionError(draftScenarioCount === 0 ? zh.scenarioRequiredNoScenarios : zh.scenarioRequiredDraft);
@@ -269,7 +280,7 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
       scenarioId,
       ...(draftModel ? { model: draftModel } : {}),
     });
-    pendingPrompt = { sessionId: info.id, text, ts: Date.now() };
+    pendingPrompt = { sessionId: info.id, text, images, ts: Date.now() };
     navigate(`/sessions/${info.id}`, { replace: true });
   };
 
@@ -278,7 +289,7 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
     if (!sessionId || !ready) return;
     const pending = takePendingPrompt(sessionId);
     if (!pending) return;
-    void send(pending).catch((err) => {
+    void send(pending.text, pending.images).catch((err) => {
       setActionError(err instanceof Error ? err.message : String(err));
     });
   }, [sessionId, ready]);
@@ -337,9 +348,16 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
         .map((b) => b.text)
         .join("\n")
         .trim();
-      if (text) {
+      const images: ImageAttachmentRef[] = e.blocks
+        .filter((b): b is Extract<ContentBlock, { type: "image" }> => b.type === "image")
+        .map((b) => ({ attachmentId: b.attachmentId, mimeType: b.mimeType, ...(b.name ? { name: b.name } : {}) }));
+      if (text || images.length > 0) {
         st.clearError();
-        await wsClient.command(sessionId, { type: "prompt", text });
+        await wsClient.command(sessionId, {
+          type: "prompt",
+          text,
+          ...(images.length > 0 ? { images } : {}),
+        });
         return;
       }
     }
@@ -486,7 +504,7 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
         disabled={composerDisabled}
         disabledPlaceholder={composerDisabledPlaceholder}
         commands={commands}
-        onSend={(text) => (isDraft ? sendDraft(text) : send(text))}
+        onSend={(text, images) => (isDraft ? sendDraft(text, images) : send(text, images))}
         onStop={stop}
       />
     </div>

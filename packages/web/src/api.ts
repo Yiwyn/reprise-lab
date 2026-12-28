@@ -4,6 +4,8 @@ import type {
   ApiServerKeyUpdate,
   ApiServerKeyUpdateResult,
   ApiServerSettings,
+  AttachmentInfo,
+  AttachmentUpload,
   CreateEvalDiagnosisInput,
   CreateEvalProposalInput,
   CreateEvalRunInput,
@@ -149,6 +151,21 @@ export const api = {
   updateSettings: (input: UpdateSettingsInput) =>
     apiFetch<RuntimeConfig>("/api/settings", { method: "PUT", body: JSON.stringify(input) }),
   listCommands: () => apiFetch<SlashCommandInfo[]>("/api/commands"),
+  uploadAttachment: (input: AttachmentUpload) =>
+    apiFetch<AttachmentInfo>("/api/attachments", { method: "POST", body: JSON.stringify(input) }),
+  getAttachmentBlob: async (id: string): Promise<Blob> => {
+    const headers = new Headers();
+    const token = getToken();
+    if (token) headers.set("Authorization", `Bearer ${token}`);
+    let res: Response;
+    try {
+      res = await fetch(`/api/attachments/${encodeURIComponent(id)}`, { headers });
+    } catch (err) {
+      throw new ApiError("NETWORK", err instanceof Error ? err.message : "网络错误", 0);
+    }
+    if (!res.ok) await throwApiError(res);
+    return await res.blob();
+  },
   listSessions: () => apiFetch<SessionSummary[]>("/api/sessions"),
   createSession: (input: CreateSessionInput = {}) =>
     apiFetch<SessionInfo>("/api/sessions", { method: "POST", body: JSON.stringify(input) }),

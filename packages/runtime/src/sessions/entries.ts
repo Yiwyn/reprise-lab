@@ -1,5 +1,13 @@
+import crypto from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type { ContentBlock, SessionEntryMeta, SessionEntryView, Usage } from "@reprise-lab/protocol";
+
+/** Inline image extracted from a pi session log (base64) for persistence into the attachment store. */
+export interface ParsedEntryImage {
+  attachmentId: string;
+  mimeType: string;
+  data: string;
+}
 
 export function normalizeUsage(raw: unknown): Usage | undefined {
   if (!raw || typeof raw !== "object") return undefined;
@@ -69,17 +77,32 @@ function mapAssistantBlocks(content: unknown): ContentBlock[] {
  * Normalize the pi session JSONL into UI-facing SessionEntryView values.
  * Linear file order is sufficient for M1 (no branching yet).
  */
-export async function readSessionEntriesFile(filePath: string): Promise<SessionEntryView[]> {
+export async function readSessionEntriesFile(
+  filePath: string,
+  onImage?: (image: ParsedEntryImage) => void | Promise<void>,
+): Promise<SessionEntryView[]> {
   let raw: string;
   try {
     raw = await readFile(filePath, "utf8");
   } catch {
     return [];
   }
-  return parseSessionEntriesJsonl(raw);
+  const images = new Map<string, ParsedEntryImage>();
+  const views = parseSessionEntriesJsonl(raw, (img) => {
+    if (!images.has(img.attachmentId)) images.set(img.attachmentId, img);
+  });
+  if (onImage) {
+    for (const img of images.values()) {
+      await onImage(img);
+    }
+  }
+  return views;
 }
 
-export function parseSessionEntriesJsonl(raw: string): SessionEntryView[] {
+export function parseSessionEntriesJsonl(
+  raw: string,
+  onImage?: (image: ParsedEntryImage) => void,
+): SessionEntryView[] {
   const out: SessionEntryView[] = [];
   for (const line of raw.split("\n")) {
     if (!line.trim()) continue;
@@ -89,10 +112,44 @@ export function parseSessionEntriesJsonl(raw: string): SessionEntryView[] {
     } catch {
       continue;
     }
-    const view = toEntryView(entry);
+    const view = toEntryView(entry, onImage);
     if (view) out.push(view);
   }
   return out;
+}
+
+/** Build user-facing blocks from a session user message (text + inline images). */
+function userBlocks(content: unknown, onImage?: (image: ParsedEntryImage) => void): ContentBlock[] {
+  if (typeof content === "string") {
+    const text = displayUserText(content);
+    return text ? [{ type: "text", text }] : [];
+  }
+  if (!Array.isArray(content)) return [];
+  const blocks: ContentBlock[] = [];
+  let hasImage = false;
+  for (const raw of content) {
+    if (typeof raw === "string") {
+      const text = displayUserText(raw);
+      if (text) blocks.push({ type: "text", text });
+      continue;
+    }
+    if (!raw || typeof raw !== "object") continue;
+    const part = raw as Record<string, unknown>;
+    if (part.type === "text" && typeof part.text === "string") {
+      const text = displayUserText(part.text);
+      if (text) blocks.push({ type: "text", text });
+    } else if (part.type === "image" && typeof part.data === "string") {
+      const bytes = Buffer.from(part.data, "base64");
+      if (bytes.length === 0) continue;
+      const attachmentId = crypto.createHash("sha256").update(bytes).digest("hex");
+      const mimeType = typeof part.mimeType === "string" && part.mimeType ? part.mimeType : "image/png";
+      onImage?.({ attachmentId, mimeType, data: part.data });
+      blocks.push({ type: "image", attachmentId, mimeType });
+      hasImage = true;
+    }
+  }
+  // Image-only turns carry a whitespace placeholder text for providers; keep the transcript clean.
+  return hasImage ? blocks.filter((b) => b.type !== "text" || b.text.trim().length > 0) : blocks;
 }
 
 /** Show SDK-expanded `/skill:name` user blocks compactly in transcripts. */
@@ -104,7 +161,10 @@ function displayUserText(text: string): string {
   return rest ? `/skill:${m[1]} ${rest}` : `/skill:${m[1]}`;
 }
 
-function toEntryView(entry: Record<string, unknown>): SessionEntryView | null {
+function toEntryView(
+  entry: Record<string, unknown>,
+  onImage?: (image: ParsedEntryImage) => void,
+): SessionEntryView | null {
   const type = entry.type;
   const id = typeof entry.id === "string" ? entry.id : null;
   if (!id) return null;
@@ -129,8 +189,7 @@ function toEntryView(entry: Record<string, unknown>): SessionEntryView | null {
   const ts = typeof msg.timestamp === "number" ? msg.timestamp : Number.isFinite(entryTs) ? entryTs : 0;
 
   if (role === "user") {
-    const text = displayUserText(extractText(msg.content));
-    return { id, parentId, ts, author: "user", blocks: text ? [{ type: "text", text }] : [] };
+    return { id, parentId, ts, author: "user", blocks: userBlocks(msg.content, onImage) };
   }
 
   if (role === "assistant") {
@@ -175,6 +234,7 @@ export function titleFromEntries(entries: SessionEntryView[]): string | null {
       .replace(/\s+/g, " ")
       .trim();
     if (text) return text.length > 60 ? `${text.slice(0, 60)}…` : text;
+    if (e.blocks.some((b) => b.type === "image")) return "[图片]";
   }
   return null;
 }

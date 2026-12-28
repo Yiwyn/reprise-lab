@@ -1,6 +1,10 @@
 // Minimal OpenAI Chat Completions compatible mock server for M1 e2e (no API key, no network).
 import http from "node:http";
 
+// 32x24 PNG served at GET /assets/pixel.png for remote image_url tests (must be decodable by pi's Photon WASM).
+const PIXEL_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAACAAAAAYCAIAAAAUMWhjAAAALElEQVR42mPQrbhDU8QwasGoBTS14P8qDeLRqAWjFoxaMFItGC1NRy0gDgEAPPK2zQj39ikAAAAASUVORK5CYII=";
+
 function textOf(content) {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
@@ -9,6 +13,13 @@ function textOf(content) {
       .join("\n");
   }
   return "";
+}
+
+function imageCountOf(content) {
+  if (!Array.isArray(content)) return 0;
+  return content.filter(
+    (part) => part && typeof part === "object" && (part.type === "image_url" || part.type === "image" || part.type === "input_image"),
+  ).length;
 }
 
 function planResponse(payload) {
@@ -224,6 +235,13 @@ function planResponse(payload) {
       toolCall: { name: "memory_read", args: { id: (readMatch[1] ?? "").trim() } },
     };
   }
+  const imageCount = lastRealUser >= 0 ? imageCountOf(messages[lastRealUser]?.content) : 0;
+  if (imageCount > 0) {
+    return {
+      thinking: "A multimodal request with image input.",
+      text: `MOCK-IMAGE: saw ${imageCount} image(s)${lastRealUserText.trim() ? `: ${lastRealUserText.trim().slice(0, 60)}` : ""}`,
+    };
+  }
   return { thinking: "A plain text request; reply with an echo.", text: `MOCK-REPLY: ${lastRealUserText.slice(0, 80)}` };
 }
 
@@ -335,6 +353,12 @@ export async function startMockLLM() {
           ],
         }),
       );
+      return;
+    }
+    if (req.method === "GET" && req.url === "/assets/pixel.png") {
+      const bytes = Buffer.from(PIXEL_PNG_BASE64, "base64");
+      res.writeHead(200, { "content-type": "image/png", "content-length": String(bytes.length) });
+      res.end(bytes);
       return;
     }
     res.writeHead(404);

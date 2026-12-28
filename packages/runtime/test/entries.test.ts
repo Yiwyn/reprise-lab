@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { extractText, normalizeUsage, parseSessionEntriesJsonl, titleFromEntries } from "../src/sessions/entries.js";
 
@@ -110,6 +111,50 @@ describe("session entries", () => {
     expect(normalizeUsage({ input: 1, output: 2, cost: 0.5 })).toMatchObject({ input: 1, output: 2, cost: 0.5 });
     expect(normalizeUsage(null)).toBeUndefined();
     expect(parseSessionEntriesJsonl("not json\n" + jsonl)).toHaveLength(4);
+  });
+
+  it("maps user image parts to image blocks and reports inline images for persistence", () => {
+    const png = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
+    const expectedId = crypto.createHash("sha256").update(png).digest("hex");
+    const withImages = [
+      JSON.stringify({
+        type: "message",
+        id: "u1",
+        parentId: null,
+        timestamp: "2026-01-01T00:00:01.000Z",
+        message: {
+          role: "user",
+          content: [
+            { type: "text", text: "what is in this picture?" },
+            { type: "image", data: png.toString("base64"), mimeType: "image/png" },
+          ],
+          timestamp: 1767225601000,
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "u2",
+        parentId: "u1",
+        timestamp: "2026-01-01T00:00:02.000Z",
+        message: {
+          role: "user",
+          content: [{ type: "text", text: " " }, { type: "image", data: png.toString("base64"), mimeType: "image/png" }],
+          timestamp: 1767225602000,
+        },
+      }),
+    ].join("\n");
+    const seen: Array<{ attachmentId: string; mimeType: string; data: string }> = [];
+    const views = parseSessionEntriesJsonl(withImages, (img) => seen.push(img));
+    expect(views[0].blocks).toEqual([
+      { type: "text", text: "what is in this picture?" },
+      { type: "image", attachmentId: expectedId, mimeType: "image/png" },
+    ]);
+    // whitespace placeholder text from image-only turns is hidden
+    expect(views[1].blocks).toEqual([{ type: "image", attachmentId: expectedId, mimeType: "image/png" }]);
+    expect(seen).toHaveLength(2);
+    expect(seen[0]).toMatchObject({ attachmentId: expectedId, mimeType: "image/png", data: png.toString("base64") });
+    expect(titleFromEntries(views)).toBe("what is in this picture?");
+    expect(titleFromEntries([views[1]])).toBe("[图片]");
   });
 
   it("compacts SDK-expanded /skill blocks back to /skill:<name> for display", () => {

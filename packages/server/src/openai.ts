@@ -7,10 +7,17 @@
 // ---------------------------------------------------------------------------
 import crypto from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { OpenAiChatCompletionRequestSchema, parseJsonSafe } from "@reprise-lab/protocol";
+import {
+  IMAGE_MIME_TYPES,
+  MAX_IMAGE_BYTES,
+  MAX_IMAGES_PER_MESSAGE,
+  OpenAiChatCompletionRequestSchema,
+  parseJsonSafe,
+} from "@reprise-lab/protocol";
 import { toErrorPayload } from "@reprise-lab/runtime";
 import type {
   AgentService,
+  ImageAttachmentRef,
   OpenAiPermissionMode,
   Scenario,
   SessionEvent,
@@ -84,6 +91,145 @@ export function contentToText(content: unknown): string {
   return "";
 }
 
+/** Image part as accepted on the wire (base64 data URL or remote http(s) URL). */
+export interface OpenAiImageInput {
+  data: string;
+  mimeType?: string;
+}
+
+function imageUrlFromPart(part: unknown): string | null {
+  if (!part || typeof part !== "object") return null;
+  const p = part as Record<string, unknown>;
+  if (p.type !== "image_url" && p.type !== "input_image") return null;
+  const raw = p.image_url;
+  if (typeof raw === "string") return raw;
+  if (raw && typeof raw === "object" && typeof (raw as { url?: unknown }).url === "string") {
+    return (raw as { url: string }).url;
+  }
+  return null;
+}
+
+function extractContentParts(content: unknown): { text: string; imageUrls: string[] } {
+  if (typeof content === "string") return { text: content, imageUrls: [] };
+  if (!Array.isArray(content)) return { text: "", imageUrls: [] };
+  const texts: string[] = [];
+  const imageUrls: string[] = [];
+  for (const part of content) {
+    if (typeof part === "string") {
+      if (part.length > 0) texts.push(part);
+      continue;
+    }
+    const url = imageUrlFromPart(part);
+    if (url) {
+      imageUrls.push(url);
+      continue;
+    }
+    if (part && typeof part === "object") {
+      const p = part as { text?: unknown };
+      if (typeof p.text === "string" && p.text.length > 0) texts.push(p.text);
+    }
+  }
+  return { text: texts.join("\n"), imageUrls };
+}
+
+async function readLimitedImageBody(res: Response, url: string): Promise<Buffer> {
+  const contentLength = Number(res.headers.get("content-length") ?? "0");
+  if (Number.isFinite(contentLength) && contentLength > MAX_IMAGE_BYTES) {
+    throw new Error(`远程图片超过大小限制（${Math.floor(MAX_IMAGE_BYTES / (1024 * 1024))}MB）：${url}`);
+  }
+  if (!res.body) return Buffer.from(await res.arrayBuffer());
+  const reader = res.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > MAX_IMAGE_BYTES) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`远程图片超过大小限制（${Math.floor(MAX_IMAGE_BYTES / (1024 * 1024))}MB）：${url}`);
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks);
+}
+
+async function resolveImageUrl(rawUrl: string): Promise<OpenAiImageInput> {
+  const url = rawUrl.trim();
+  if (url.startsWith("data:")) {
+    const match = /^data:([^;,]*)(?:;[^,]*)?;base64,([\s\S]+)$/i.exec(url);
+    if (!match) throw new Error("无效的图片 data URL（需要 base64 编码）");
+    return { data: match[2]!.replace(/\s+/g, ""), mimeType: match[1] || undefined };
+  }
+  if (!/^https?:\/\//i.test(url)) {
+    throw new Error("不支持的图片地址：仅支持 data URL 或 http(s) URL");
+  }
+  let res: Response;
+  try {
+    res = await fetch(url, { signal: AbortSignal.timeout(15_000), redirect: "follow" });
+  } catch (err) {
+    throw new Error(`远程图片下载失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`远程图片下载失败（HTTP ${res.status}）：${url}`);
+  }
+  const contentType = (res.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  if (contentType && !(IMAGE_MIME_TYPES as readonly string[]).includes(contentType)) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`远程图片类型不受支持（${contentType}）：仅支持 PNG、JPEG、GIF、WebP`);
+  }
+  const bytes = await readLimitedImageBody(res, url);
+  if (bytes.length === 0) throw new Error("远程图片内容为空");
+  return { data: bytes.toString("base64"), mimeType: contentType || undefined };
+}
+
+/** Persist resolved OpenAI image inputs as runtime attachments, returning refs for `prompt` commands. */
+export async function storeOpenAiImages(
+  runtime: AgentService,
+  images: OpenAiImageInput[],
+): Promise<{ ok: true; refs: ImageAttachmentRef[] } | { ok: false; message: string }> {
+  const refs: ImageAttachmentRef[] = [];
+  try {
+    for (const image of images) {
+      const info = await runtime.saveAttachment({ data: image.data, ...(image.mimeType ? { mimeType: image.mimeType } : {}) });
+      refs.push({ attachmentId: info.id, mimeType: info.mimeType });
+    }
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+  }
+  return { ok: true, refs };
+}
+
+/** Check whether the resolved model accepts image input; returns an OpenAI error payload when it does not. */
+export async function checkModelImageSupport(
+  runtime: AgentService,
+  model: ResolvedModel,
+  hasImages: boolean,
+): Promise<{ status: number; message: string; type: string; code: string; param?: string } | null> {
+  if (!hasImages) return null;
+  try {
+    const detail = await runtime.getModel(model.provider, model.id);
+    if (!detail.input.includes("image")) {
+      return {
+        status: 400,
+        message: `模型 ${model.ref} 不支持图片输入，请选择支持图像输入的模型（如 gpt-4o、claude-sonnet 等）`,
+        type: "invalid_request_error",
+        code: "model_does_not_support_images",
+        param: "model",
+      };
+    }
+  } catch {
+    // Unknown model metadata: let the runtime enforce image support at prompt time.
+  }
+  return null;
+}
+
 export function firstHeader(value: string | string[] | undefined): string | undefined {
   const raw = Array.isArray(value) ? value[0] : value;
   const trimmed = typeof raw === "string" ? raw.trim() : "";
@@ -108,26 +254,44 @@ export interface PromptMessage {
   content?: unknown;
 }
 
-export function buildPromptFromMessages(
+export async function buildPromptFromMessages(
   messages: PromptMessage[],
   instructions?: string,
-): { ok: true; prompt: string } | { ok: false; message: string } {
+): Promise<{ ok: true; prompt: string; images: OpenAiImageInput[] } | { ok: false; message: string }> {
   const systemParts: string[] = [];
   let userText = "";
+  let imageUrls: string[] = [];
   for (const msg of messages) {
-    const text = contentToText(msg.content);
+    const parts = extractContentParts(msg.content);
     const role = msg.role ?? "user";
     if (role === "system" || role === "developer") {
-      if (text.trim()) systemParts.push(text.trim());
+      if (parts.text.trim()) systemParts.push(parts.text.trim());
     } else if (role === "user") {
-      userText = text;
+      userText = parts.text;
+      imageUrls = parts.imageUrls;
     }
   }
   if (instructions?.trim()) systemParts.unshift(instructions.trim());
-  if (!userText.trim()) return { ok: false, message: "缺少带文本的 user 消息" };
-  const prompt =
-    systemParts.length > 0 ? `${systemParts.join("\n\n")}\n\n---\n\n${userText.trim()}` : userText.trim();
-  return { ok: true, prompt };
+  if (!userText.trim() && imageUrls.length === 0) {
+    return { ok: false, message: "缺少带文本或图片的 user 消息" };
+  }
+  if (imageUrls.length > MAX_IMAGES_PER_MESSAGE) {
+    return { ok: false, message: `一次最多支持 ${MAX_IMAGES_PER_MESSAGE} 张图片` };
+  }
+  const images: OpenAiImageInput[] = [];
+  for (const rawUrl of imageUrls) {
+    try {
+      images.push(await resolveImageUrl(rawUrl));
+    } catch (err) {
+      return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    }
+  }
+  const trimmedUser = userText.trim();
+  let prompt = trimmedUser;
+  if (systemParts.length > 0) {
+    prompt = trimmedUser ? `${systemParts.join("\n\n")}\n\n---\n\n${trimmedUser}` : systemParts.join("\n\n");
+  }
+  return { ok: true, prompt, images };
 }
 
 export type ScenarioLookupResult =
@@ -259,20 +423,16 @@ export function registerOpenAiRoutes(app: FastifyInstance, runtime: AgentService
     if (!parsed.ok) return sendOpenAiError(reply, 400, parsed.error, "invalid_request_error", "invalid_request");
     const body = parsed.data;
 
-    const systemParts: string[] = [];
-    let userText = "";
-    for (const msg of body.messages) {
-      const text = contentToText(msg.content);
-      if (msg.role === "system" || msg.role === "developer") {
-        if (text.trim()) systemParts.push(text.trim());
-      } else if (msg.role === "user") {
-        userText = text;
-      }
+    const built = await buildPromptFromMessages(body.messages);
+    if (!built.ok) {
+      return sendOpenAiError(reply, 400, built.message, "invalid_request_error", "invalid_messages", "messages");
     }
-    if (!userText.trim()) {
-      return sendOpenAiError(reply, 400, "messages 中缺少带文本的 user 消息", "invalid_request_error", "invalid_messages", "messages");
+    const prompt = built.prompt;
+    const storedImages = await storeOpenAiImages(runtime, built.images);
+    if (!storedImages.ok) {
+      return sendOpenAiError(reply, 400, storedImages.message, "invalid_request_error", "invalid_image", "messages");
     }
-    const prompt = systemParts.length > 0 ? `${systemParts.join("\n\n")}\n\n---\n\n${userText.trim()}` : userText.trim();
+    const imageRefs = storedImages.refs;
 
     const headerConv = firstHeader(request.headers["x-conversation-id"]) ?? firstHeader(request.headers["x-session-id"]);
     const headerScenario = firstHeader(request.headers["x-scenario-id"]);
@@ -333,6 +493,17 @@ export function registerOpenAiRoutes(app: FastifyInstance, runtime: AgentService
       return sendOpenAiError(reply, mapped.status, mapped.message, mapped.type, mapped.code);
     }
     const scenarioId = snapshot.info.scenarioId ?? null;
+    const imageSupportError = await checkModelImageSupport(runtime, model, imageRefs.length > 0);
+    if (imageSupportError) {
+      return sendOpenAiError(
+        reply,
+        imageSupportError.status,
+        imageSupportError.message,
+        imageSupportError.type,
+        imageSupportError.code,
+        imageSupportError.param,
+      );
+    }
 
     const permissionMode: OpenAiPermissionMode = body.permission_mode ?? "deny_ask";
     const useStream = body.stream === true;
@@ -482,7 +653,13 @@ export function registerOpenAiRoutes(app: FastifyInstance, runtime: AgentService
       started = true;
       try {
         const requestHeaders = captureRequestHeaders(request);
-        await runtime.withRequestHeaders(requestHeaders, () => runtime.send(conversationId, { type: "prompt", text: prompt }));
+        await runtime.withRequestHeaders(requestHeaders, () =>
+          runtime.send(conversationId, {
+            type: "prompt",
+            text: prompt,
+            ...(imageRefs.length > 0 ? { images: imageRefs } : {}),
+          }),
+        );
       } catch (err) {
         runFinished = true;
         const mapped = mapRuntimeError(err);

@@ -3,6 +3,8 @@ import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type {
   ApiServerKeyUpdate,
+  AttachmentInfo,
+  AttachmentUpload,
   CreateEvalAdviceInput,
   CreateEvalDiagnosisInput,
   CreateEvalProposalInput,
@@ -27,6 +29,7 @@ import type {
   ExportFormat,
   GenerateEvalCandidateInput,
   ForkSessionInput,
+  ImageAttachmentRef,
   McpFixtureSet,
   McpServerConfigInput,
   McpStatus,
@@ -50,6 +53,7 @@ import type {
   ScenarioInput,
   SessionCommand,
   SessionEvent,
+  SessionEntryView,
   SessionInfo,
   SessionSnapshot,
   SessionSummary,
@@ -66,6 +70,7 @@ import type {
 } from "@reprise-lab/protocol";
 import { ModelProviderIdSchema } from "@reprise-lab/protocol";
 import { RuntimeError } from "./errors.js";
+import { AttachmentStore } from "./attachments/store.js";
 import { EvalCenter } from "./evals/center.js";
 import { extractEvalTasksFromSession } from "./evals/from-session.js";
 import { EvalStore } from "./evals/store.js";
@@ -77,6 +82,7 @@ import {
   type KernelGateDecision,
   type KernelGateRequest,
   type KernelHooks,
+  type KernelImageInput,
   type KernelMemoryWriteInput,
   type KernelScenarioConfig,
   type KernelSession,
@@ -163,6 +169,7 @@ export class Runtime implements AgentService {
     private readonly evals: EvalCenter,
     private readonly scenarios: ScenarioStore,
     private readonly modelStore: ModelConfigStore,
+    private readonly attachments: AttachmentStore,
     private readonly live: Map<string, LiveSession>,
     private readonly configPath: string,
     rawConfig: Record<string, unknown>,
@@ -244,7 +251,8 @@ export class Runtime implements AgentService {
       policy: initialPolicy,
       timeoutMs: options.permissionTimeoutMs,
     });
-    runtime = new Runtime(kernel, hub, broker, sidecar, memory, evals, scenarios, modelStore, new Map(), configPath, rawConfig, settings);
+    const attachments = new AttachmentStore(path.join(kernel.agentHome, "attachments"));
+    runtime = new Runtime(kernel, hub, broker, sidecar, memory, evals, scenarios, modelStore, attachments, new Map(), configPath, rawConfig, settings);
     return runtime;
   }
 
@@ -553,7 +561,7 @@ export class Runtime implements AgentService {
   async getSession(sessionId: string): Promise<SessionSnapshot> {
     const live = await this.ensureLive(sessionId);
     const file = live.kernel.file;
-    const entries = file ? await readSessionEntriesFile(file) : [];
+    const entries = file ? await this.readEntries(file) : [];
     const times = await this.fileTimes(file);
     const pending: PermissionRequest[] = this.broker.listPending(sessionId);
     const runStatus: RunStatus = live.running ? (pending.length > 0 ? "awaiting_permission" : "running") : "idle";
@@ -666,7 +674,7 @@ export class Runtime implements AgentService {
     }
     const times = await this.fileTimes(restoredFile);
     const marker = await this.kernel.readSessionScenarioId(restoredFile);
-    const title = archived?.title ?? titleFromEntries(await readSessionEntriesFile(restoredFile));
+    const title = archived?.title ?? titleFromEntries(await this.readEntries(restoredFile));
     return {
       id: sessionId,
       title,
@@ -731,6 +739,57 @@ export class Runtime implements AgentService {
     return this.hub.subscribe(sessionId, afterSeq, listener);
   }
 
+  /** Resolve image attachment refs into pi kernel image inputs plus event metadata. */
+  private async resolveImages(images: ImageAttachmentRef[] | undefined): Promise<{
+    kernelImages: KernelImageInput[];
+    metas: ImageAttachmentRef[];
+  }> {
+    if (!images || images.length === 0) return { kernelImages: [], metas: [] };
+    const kernelImages: KernelImageInput[] = [];
+    const metas: ImageAttachmentRef[] = [];
+    for (const ref of images) {
+      let stored: { data: Buffer; mimeType: string };
+      try {
+        stored = await this.attachments.read(ref.attachmentId);
+      } catch {
+        throw new RuntimeError("INVALID_COMMAND", `图片附件不存在或已失效：${ref.attachmentId}`);
+      }
+      kernelImages.push({ data: stored.data.toString("base64"), mimeType: stored.mimeType });
+      metas.push({
+        attachmentId: ref.attachmentId,
+        mimeType: stored.mimeType,
+        ...(ref.name ? { name: ref.name } : {}),
+      });
+    }
+    return { kernelImages, metas };
+  }
+
+  private requireImageCapable(live: LiveSession, imageCount: number): void {
+    if (imageCount === 0) return;
+    if (live.kernel.modelLabel && !live.kernel.supportsImages) {
+      throw new RuntimeError("INVALID_COMMAND", "当前模型不支持图片输入，请切换到支持图像输入的模型");
+    }
+  }
+
+  /** Read session entries from disk, ensuring images referenced inside the JSONL exist in the attachment store. */
+  private async readEntries(file: string): Promise<SessionEntryView[]> {
+    return readSessionEntriesFile(file, async (image) => {
+      try {
+        await this.attachments.ensureBase64(image.data, image.mimeType);
+      } catch {
+        // ignore corrupted / oversized historical images
+      }
+    });
+  }
+
+  async saveAttachment(input: AttachmentUpload): Promise<AttachmentInfo> {
+    return this.attachments.saveBase64(input.data, input.mimeType, input.name);
+  }
+
+  async getAttachment(id: string): Promise<{ data: Buffer; mimeType: string; size: number }> {
+    return this.attachments.read(id);
+  }
+
   async send(sessionId: string, command: SessionCommand): Promise<SendResult> {
     const live = await this.ensureLive(sessionId);
     switch (command.type) {
@@ -738,10 +797,19 @@ export class Runtime implements AgentService {
         if (live.running || live.compacting) {
           throw new RuntimeError("BUSY", live.compacting ? "正在压缩上下文，请稍候" : "会话正在运行，请等待完成或先停止");
         }
+        const text = command.text;
+        const { kernelImages, metas } = await this.resolveImages(command.images);
+        if (!text.trim() && kernelImages.length === 0) {
+          throw new RuntimeError("INVALID_COMMAND", "消息不能为空");
+        }
+        this.requireImageCapable(live, kernelImages.length);
         live.running = true;
-        live.userTexts = [command.text];
-        this.hub.emit(sessionId, { type: "user.message", payload: { text: command.text } });
-        void this.runPrompt(sessionId, live, command.text);
+        live.userTexts = [text];
+        this.hub.emit(sessionId, {
+          type: "user.message",
+          payload: { text, ...(metas.length > 0 ? { images: metas } : {}) },
+        });
+        void this.runPrompt(sessionId, live, text, kernelImages);
         return { accepted: true };
       }
       case "steer":
@@ -749,11 +817,20 @@ export class Runtime implements AgentService {
         if (!live.running) {
           throw new RuntimeError("INVALID_STATE", "会话当前空闲，无法插话或排队");
         }
-        live.userTexts.push(command.text);
-        this.hub.emit(sessionId, { type: "user.message", payload: { text: command.text } });
+        const text = command.text;
+        const { kernelImages, metas } = await this.resolveImages(command.images);
+        if (!text.trim() && kernelImages.length === 0) {
+          throw new RuntimeError("INVALID_COMMAND", "消息不能为空");
+        }
+        this.requireImageCapable(live, kernelImages.length);
+        live.userTexts.push(text);
+        this.hub.emit(sessionId, {
+          type: "user.message",
+          payload: { text, ...(metas.length > 0 ? { images: metas } : {}) },
+        });
         try {
-          if (command.type === "steer") await live.kernel.steer(command.text);
-          else await live.kernel.followUp(command.text);
+          if (command.type === "steer") await live.kernel.steer(text, kernelImages);
+          else await live.kernel.followUp(text, kernelImages);
         } catch (err) {
           throw new RuntimeError("KERNEL_ERROR", err instanceof Error ? err.message : String(err));
         }
@@ -860,9 +937,11 @@ export class Runtime implements AgentService {
     }
   }
 
-  private async runPrompt(sessionId: string, live: LiveSession, text: string): Promise<void> {
+  private async runPrompt(sessionId: string, live: LiveSession, text: string, images: KernelImageInput[] = []): Promise<void> {
     try {
-      await live.kernel.prompt(text);
+      // Some providers reject empty text blocks; send a single space alongside image-only turns.
+      const promptText = images.length > 0 && !text.trim() ? " " : text;
+      await live.kernel.prompt(promptText, images.length > 0 ? images : undefined);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.hub.emit(sessionId, { type: "error", payload: { code: "KERNEL_ERROR", message } });
@@ -1621,7 +1700,7 @@ export class Runtime implements AgentService {
     if (!scenarioId) throw new RuntimeError("INVALID_COMMAND", `会话未绑定场景，无法用于场景 RSI：${input.sessionId}`);
     const scenario = this.scenarios.get(scenarioId);
     if (!scenario) throw new RuntimeError("NOT_FOUND", `场景不存在：${scenarioId}`);
-    const entries = await readSessionEntriesFile(file);
+    const entries = await this.readEntries(file);
     const extendedImport =
       input.turnRange !== undefined ||
       input.timeRange !== undefined ||
@@ -1715,7 +1794,7 @@ export class Runtime implements AgentService {
     if (!scenarioId) throw new RuntimeError("INVALID_COMMAND", `会话未绑定场景，无法进行链路分析：${input.sessionId}`);
     const scenario = this.scenarios.get(scenarioId);
     if (!scenario) throw new RuntimeError("NOT_FOUND", `场景不存在：${scenarioId}`);
-    const entries = await readSessionEntriesFile(file);
+    const entries = await this.readEntries(file);
     return this.evals.analyzeSession({ input, scenario, entries, sessionId: input.sessionId });
   }
 

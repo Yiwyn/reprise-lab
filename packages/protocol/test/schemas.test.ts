@@ -3,6 +3,7 @@ import {
   ApiServerKeyUpdateResultSchema,
   ApiServerKeyUpdateSchema,
   ApiServerSettingsSchema,
+  AttachmentUploadSchema,
   ClientFrameSchema,
   CreateEvalProposalInputSchema,
   CreateEvalRunInputSchema,
@@ -127,6 +128,27 @@ describe("protocol schemas", () => {
         payload: { inputTokens: 1, outputTokens: 2, totalTokens: 3, contextTokens: 3, contextWindow: 1000, contextPercent: 0.3 },
       }).ok,
     ).toBe(true);
+  });
+
+  it("accepts image attachments on prompt commands and rejects empty messages", () => {
+    const image = { attachmentId: "a".repeat(64), mimeType: "image/png", name: "shot.png" };
+    expect(parseJsonSafe(SessionCommandSchema, { type: "prompt", text: "", images: [image] }).ok).toBe(true);
+    expect(parseJsonSafe(SessionCommandSchema, { type: "prompt", text: "describe", images: [image] }).ok).toBe(true);
+    expect(parseJsonSafe(SessionCommandSchema, { type: "steer", text: "", images: [image] }).ok).toBe(true);
+    expect(parseJsonSafe(SessionCommandSchema, { type: "followUp", text: "", images: [image] }).ok).toBe(true);
+    expect(parseJsonSafe(SessionCommandSchema, { type: "prompt", text: "   " }).ok).toBe(false);
+    expect(parseJsonSafe(SessionCommandSchema, { type: "prompt", text: "", images: [] }).ok).toBe(false);
+    expect(
+      parseJsonSafe(SessionCommandSchema, {
+        type: "prompt",
+        text: "too many",
+        images: Array.from({ length: 5 }, (_, i) => ({ ...image, attachmentId: `id-${i}` })),
+      }).ok,
+    ).toBe(false);
+    expect(parseJsonSafe(SessionCommandSchema, { type: "prompt", text: "x", images: [{ attachmentId: "../bad" }] }).ok).toBe(false);
+
+    expect(parseJsonSafe(AttachmentUploadSchema, { data: "iVBORw0KGgo=", mimeType: "image/png", name: "a.png" }).ok).toBe(true);
+    expect(parseJsonSafe(AttachmentUploadSchema, { data: "" }).ok).toBe(false);
   });
 
   it("accepts valid event envelopes", () => {

@@ -1,9 +1,47 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent } from "react";
 import { Button, TextArea } from "@heroui/react";
-import { Send, Square } from "lucide-react";
-import type { SlashCommandInfo } from "@reprise-lab/protocol";
+import { AlertCircle, ImagePlus, Loader2, Send, Square, X } from "lucide-react";
+import {
+  IMAGE_MIME_TYPES,
+  MAX_IMAGE_BYTES,
+  MAX_IMAGES_PER_MESSAGE,
+  type AttachmentInfo,
+  type ImageAttachmentRef,
+  type SlashCommandInfo,
+} from "@reprise-lab/protocol";
+import { api } from "../api";
 import { zh } from "../i18n/zh";
 import { AlertBox } from "./ui";
+
+interface PendingImage {
+  key: string;
+  name: string;
+  previewUrl: string;
+  status: "uploading" | "ready" | "error";
+  info?: AttachmentInfo;
+  error?: string;
+}
+
+function newKey(): string {
+  try {
+    return crypto.randomUUID();
+  } catch {
+    return `img_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  }
+}
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const comma = result.indexOf(",");
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error(zh.imageUploadFailed));
+    reader.readAsDataURL(file);
+  });
+}
 
 export function Composer({
   running,
@@ -18,15 +56,20 @@ export function Composer({
   /** Placeholder shown while the composer is disabled (defaults to the offline copy). */
   disabledPlaceholder?: string;
   commands: SlashCommandInfo[];
-  onSend: (text: string) => Promise<void>;
+  onSend: (text: string, images: ImageAttachmentRef[]) => Promise<void>;
   onStop: () => Promise<void>;
 }) {
   const [value, setValue] = useState("");
+  const [images, setImages] = useState<PendingImage[]>([]);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [paletteIndex, setPaletteIndex] = useState(0);
   const [paletteDismissed, setPaletteDismissed] = useState(false);
+  const [dragging, setDragging] = useState(false);
   const ref = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const imagesRef = useRef(images);
+  imagesRef.current = images;
 
   useEffect(() => {
     const el = ref.current;
@@ -34,6 +77,17 @@ export function Composer({
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
   }, [value]);
+
+  useEffect(
+    () => () => {
+      for (const image of imagesRef.current) URL.revokeObjectURL(image.previewUrl);
+    },
+    [],
+  );
+
+  const uploading = images.some((img) => img.status === "uploading");
+  const hasFailedImage = images.some((img) => img.status === "error");
+  const readyImages = images.filter((img) => img.status === "ready" && img.info);
 
   const slashQuery = useMemo(() => {
     const m = /^\/(\S*)$/.exec(value.trimStart());
@@ -44,20 +98,107 @@ export function Composer({
     () => (slashQuery === null ? [] : commands.filter((c) => c.name.toLowerCase().startsWith(slashQuery))),
     [commands, slashQuery],
   );
-  const paletteOpen = slashQuery !== null && !paletteDismissed && !running && !disabled && !sending && filtered.length > 0;
+  const paletteOpen =
+    slashQuery !== null &&
+    !paletteDismissed &&
+    !running &&
+    !disabled &&
+    !sending &&
+    images.length === 0 &&
+    filtered.length > 0;
 
   useEffect(() => {
     setPaletteIndex(0);
   }, [slashQuery]);
 
+  const addFiles = async (incoming: File[]) => {
+    if (incoming.length === 0 || disabled || running || sending) return;
+    setError(null);
+    const available = MAX_IMAGES_PER_MESSAGE - imagesRef.current.length;
+    if (available <= 0) {
+      setError(zh.imageTooMany);
+      return;
+    }
+    let toAdd = incoming;
+    if (toAdd.length > available) {
+      setError(zh.imageTooMany);
+      toAdd = toAdd.slice(0, available);
+    }
+    const accepted: Array<{ file: File; placeholder: PendingImage }> = [];
+    for (const file of toAdd) {
+      if (file.type && !(IMAGE_MIME_TYPES as readonly string[]).includes(file.type)) {
+        setError(zh.imageUnsupported);
+        continue;
+      }
+      if (file.size > MAX_IMAGE_BYTES) {
+        setError(zh.imageTooLarge);
+        continue;
+      }
+      const placeholder: PendingImage = {
+        key: newKey(),
+        name: file.name || zh.imageAlt,
+        previewUrl: URL.createObjectURL(file),
+        status: "uploading",
+      };
+      accepted.push({ file, placeholder });
+    }
+    if (accepted.length === 0) return;
+    setImages((prev) => [...prev, ...accepted.map((item) => item.placeholder)]);
+    for (const { file, placeholder } of accepted) {
+      void (async () => {
+        try {
+          const data = await readFileAsBase64(file);
+          const info = await api.uploadAttachment({
+            data,
+            ...(file.type ? { mimeType: file.type } : {}),
+            ...(file.name ? { name: file.name } : {}),
+          });
+          setImages((prev) =>
+            prev.map((img) => (img.key === placeholder.key ? { ...img, status: "ready", info } : img)),
+          );
+        } catch (err) {
+          const message = err instanceof Error ? err.message : zh.imageUploadFailed;
+          setImages((prev) =>
+            prev.map((img) => (img.key === placeholder.key ? { ...img, status: "error", error: message } : img)),
+          );
+          setError(message);
+        }
+      })();
+    }
+  };
+
+  const removeImage = (key: string) => {
+    setImages((prev) => {
+      const target = prev.find((img) => img.key === key);
+      if (target) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((img) => img.key !== key);
+    });
+  };
+
+  const clearImages = () => {
+    setImages((prev) => {
+      for (const img of prev) URL.revokeObjectURL(img.previewUrl);
+      return [];
+    });
+  };
+
   const submitText = async (raw: string) => {
     const text = raw.trim();
-    if (!text || sending || running || disabled) return;
+    if (sending || running || disabled || uploading || hasFailedImage) return;
+    const attachments: ImageAttachmentRef[] = images
+      .filter((img): img is PendingImage & { info: AttachmentInfo } => img.status === "ready" && !!img.info)
+      .map((img) => ({
+        attachmentId: img.info.id,
+        mimeType: img.info.mimeType,
+        name: img.name,
+      }));
+    if (!text && attachments.length === 0) return;
     setSending(true);
     setError(null);
     try {
-      await onSend(text);
+      await onSend(text, attachments);
       setValue("");
+      clearImages();
       setPaletteDismissed(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -117,8 +258,45 @@ export function Composer({
     }
   };
 
+  const onDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (disabled || running || sending) return;
+    if (!Array.from(e.dataTransfer.types).includes("Files")) return;
+    e.preventDefault();
+    setDragging(true);
+  };
+
+  const onDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    setDragging(false);
+  };
+
+  const onDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragging(false);
+    if (disabled || running || sending) return;
+    const files = Array.from(e.dataTransfer.files ?? []);
+    void addFiles(files);
+  };
+
+  const canSend =
+    !disabled && !sending && !uploading && !hasFailedImage && (value.trim().length > 0 || readyImages.length > 0);
+
   return (
-    <div className="border-t border-separator bg-surface px-4 py-3.5">
+    <div
+      data-testid="composer"
+      className="relative border-t border-separator bg-surface px-4 py-3.5"
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+    >
+      {dragging && (
+        <div
+          data-testid="composer-drop-overlay"
+          className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center border-2 border-dashed border-accent bg-background/85 text-sm font-medium text-accent"
+        >
+          {zh.imageDropHint}
+        </div>
+      )}
       <div className="relative mx-auto flex max-w-3xl flex-col gap-2">
         {paletteOpen && (
           <div
@@ -145,7 +323,67 @@ export function Composer({
             ))}
           </div>
         )}
+        {images.length > 0 && (
+          <div data-testid="composer-images" className="flex flex-wrap gap-2.5 pb-0.5">
+            {images.map((image) => (
+              <div
+                key={image.key}
+                data-testid="composer-image-chip"
+                className={`relative h-16 w-16 overflow-hidden rounded-xl border ${
+                  image.status === "error" ? "border-danger" : "border-separator"
+                } bg-surface-secondary/40 shadow-surface`}
+                title={image.error ?? image.name}
+              >
+                <img src={image.previewUrl} alt={image.name} className="h-full w-full object-cover" />
+                {image.status === "uploading" && (
+                  <div className="absolute inset-0 flex items-center justify-center bg-background/60">
+                    <Loader2 size={16} className="animate-spin text-muted" />
+                  </div>
+                )}
+                {image.status === "error" && (
+                  <div className="absolute inset-0 flex items-center justify-center bg-danger/50">
+                    <AlertCircle size={16} className="text-danger-foreground" />
+                  </div>
+                )}
+                <button
+                  type="button"
+                  aria-label={zh.imageRemove}
+                  data-testid="composer-image-remove"
+                  onClick={() => removeImage(image.key)}
+                  className="absolute right-0.5 top-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-background/85 text-foreground shadow-surface transition-colors hover:bg-background"
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
         <div className="flex items-end gap-2">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept={IMAGE_MIME_TYPES.join(",")}
+            multiple
+            className="hidden"
+            data-testid="image-file-input"
+            onChange={(e) => {
+              const files = Array.from(e.target.files ?? []);
+              e.target.value = "";
+              void addFiles(files);
+            }}
+          />
+          <Button
+            type="button"
+            isIconOnly
+            variant="ghost"
+            aria-label={zh.attachImage}
+            data-testid="attach-image-button"
+            isDisabled={disabled || running || sending}
+            onPress={() => fileInputRef.current?.click()}
+            className="h-10 w-10 shrink-0"
+          >
+            <ImagePlus size={16} />
+          </Button>
           <TextArea
             ref={ref}
             data-testid="composer-input"
@@ -156,6 +394,22 @@ export function Composer({
             onChange={(e) => {
               setValue(e.target.value);
               setPaletteDismissed(false);
+            }}
+            onPaste={(e) => {
+              const files = Array.from(e.clipboardData.files ?? []).filter(
+                (file) => !file.type || file.type.startsWith("image/"),
+              );
+              if (files.length === 0) {
+                for (const item of Array.from(e.clipboardData.items ?? [])) {
+                  if (item.kind !== "file") continue;
+                  const file = item.getAsFile();
+                  if (file && (!file.type || file.type.startsWith("image/"))) files.push(file);
+                }
+              }
+              if (files.length > 0) {
+                e.preventDefault();
+                void addFiles(files);
+              }
             }}
             onKeyDown={onKeyDown}
             placeholder={disabled ? (disabledPlaceholder ?? zh.connectionOffline) : zh.inputPlaceholder}
@@ -177,7 +431,7 @@ export function Composer({
               type="button"
               variant="primary"
               data-testid="send-button"
-              isDisabled={disabled || sending || !value.trim()}
+              isDisabled={!canSend}
               onPress={() => void submitText(value)}
               className="h-10 shrink-0 gap-1.5"
             >

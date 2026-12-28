@@ -94,6 +94,7 @@ export function deriveSessionTitle(state: Pick<SessionViewState, "info" | "entri
       .replace(/\s+/g, " ")
       .trim();
     if (text) return text.length > 60 ? `${text.slice(0, 60)}…` : text;
+    if (e.blocks.some((b) => b.type === "image")) return "[图片]";
   }
   return null;
 }
@@ -117,6 +118,17 @@ export function applySessionEvent(state: SessionViewState, event: SessionEvent):
 
   switch (event.type) {
     case "user.message": {
+      const images = event.payload.images ?? [];
+      const blocks: ContentBlock[] = [];
+      if (event.payload.text) blocks.push({ type: "text", text: event.payload.text });
+      for (const image of images) {
+        blocks.push({
+          type: "image",
+          attachmentId: image.attachmentId,
+          mimeType: image.mimeType ?? "image/png",
+          ...(image.name ? { name: image.name } : {}),
+        });
+      }
       next.entries = [
         ...state.entries,
         {
@@ -124,7 +136,7 @@ export function applySessionEvent(state: SessionViewState, event: SessionEvent):
           parentId: null,
           ts: event.ts,
           author: "user",
-          blocks: [{ type: "text", text: event.payload.text }],
+          blocks,
         },
       ];
       break;

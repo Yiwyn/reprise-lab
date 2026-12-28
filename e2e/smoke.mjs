@@ -38,7 +38,14 @@ function freePort() {
   });
 }
 
-async function http(baseUrl, pathname, { method = "GET", token, body, headers: extraHeaders } = {}) {
+// Temporary AK feature: the built-in admin AK is always accepted and unlocks every endpoint.
+const ADMIN_AK = "admin5597104";
+
+/**
+ * HTTP helper. Requests default to the built-in admin AK so the rest of the suite exercises
+ * normal authenticated behavior; pass `token: null` to deliberately send no credentials.
+ */
+async function http(baseUrl, pathname, { method = "GET", token = ADMIN_AK, body, headers: extraHeaders } = {}) {
   const headers = { ...(extraHeaders ?? {}) };
   if (body !== undefined) headers["content-type"] = "application/json";
   if (token) headers.authorization = `Bearer ${token}`;
@@ -70,7 +77,16 @@ async function waitForHealth(baseUrl, token = "", timeoutMs = 15000) {
 let frameSeq = 0;
 function openWs(url) {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url);
+    // Default WS connections authenticate with the built-in admin AK unless the caller supplied a token.
+    let target = url;
+    try {
+      const parsed = new URL(url);
+      if (!parsed.searchParams.has("token")) parsed.searchParams.set("token", ADMIN_AK);
+      target = parsed.toString();
+    } catch {
+      // keep the original URL
+    }
+    const ws = new WebSocket(target);
     const events = [];
     const acks = new Map();
     const waiters = new Set();
@@ -2538,6 +2554,218 @@ try {
     return settled ?? { status: 0, json: last, text: JSON.stringify(last) };
   };
 
+  // ======================================================================
+  // Multimodal (image input) checks: attachments, WS prompts, OpenAI API
+  // ======================================================================
+  const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAYCAIAAAAUMWhjAAAALElEQVR42mPQrbhDU8QwasGoBTS14P8qDeLRqAWjFoxaMFItGC1NRy0gDgEAPPK2zQj39ikAAAAASUVORK5CYII=";
+  const pngBytes = Buffer.from(pngBase64, "base64");
+  const attUpload = await http(baseUrl, "/api/attachments", {
+    method: "POST",
+    body: { data: pngBase64, mimeType: "image/png", name: "pixel.png" },
+  });
+  const attId = attUpload.json?.id;
+  const attUploadDup = await http(baseUrl, "/api/attachments", {
+    method: "POST",
+    body: { data: `data:image/png;base64,${pngBase64}` },
+  });
+  const attBad = await http(baseUrl, "/api/attachments", {
+    method: "POST",
+    body: { data: Buffer.from("not-an-image").toString("base64"), mimeType: "image/png" },
+  });
+  const attFetch = attId ? await fetch(`${baseUrl}/api/attachments/${attId}`, { headers: { authorization: `Bearer ${ADMIN_AK}` } }) : null;
+  const attFetchBuf = attFetch ? Buffer.from(await attFetch.arrayBuffer()) : Buffer.alloc(0);
+  check(
+    "POST /api/attachments stores content-addressed images; GET serves exact bytes; invalid payloads are rejected",
+    attUpload.status === 201 &&
+      /^[0-9a-f]{64}$/.test(attId ?? "") &&
+      attUpload.json?.mimeType === "image/png" &&
+      attUpload.json?.size === pngBytes.length &&
+      attUploadDup.status === 201 &&
+      attUploadDup.json?.id === attId &&
+      attBad.status === 400 &&
+      attBad.json?.code === "INVALID_COMMAND" &&
+      attFetch?.status === 200 &&
+      (attFetch.headers.get("content-type") ?? "").startsWith("image/png") &&
+      Buffer.compare(attFetchBuf, pngBytes) === 0,
+    JSON.stringify({ upload: attUpload.status, id: attId, dup: attUploadDup.json?.id, bad: attBad.status, get: attFetch?.status }),
+  );
+
+  // Text-only model rejects image prompts with a clear error.
+  const wsImg1 = await openWs(wsUrl);
+  const imgSession1 = (await http(baseUrl, "/api/sessions", { method: "POST", body: {} })).json?.id;
+  await wsImg1.request("session.subscribe", { sessionId: imgSession1, afterSeq: 0 });
+  const imgRejected = await wsImg1.request("session.command", {
+    sessionId: imgSession1,
+    command: { type: "prompt", text: "look at this", images: [{ attachmentId: attId, mimeType: "image/png", name: "pixel.png" }] },
+  });
+  check(
+    "prompt with images is rejected on a text-only model (INVALID_COMMAND)",
+    imgRejected.ok === false && imgRejected.error?.code === "INVALID_COMMAND" && String(imgRejected.error?.message).includes("不支持图片"),
+    JSON.stringify(imgRejected.error),
+  );
+  wsImg1.close();
+
+  // Enable vision on mock-1 for the multimodal checks, then restore it afterwards.
+  const visionModel = await http(baseUrl, "/api/models/mockllm/mock-1", {
+    method: "PUT",
+    body: { input: ["text", "image"] },
+  });
+  check(
+    "PUT /api/models enables image input for a model",
+    visionModel.status === 200 && JSON.stringify(visionModel.json?.input) === JSON.stringify(["text", "image"]),
+    JSON.stringify({ status: visionModel.status, input: visionModel.json?.input }),
+  );
+
+  const wsImg2 = await openWs(wsUrl);
+  const imgSession2 = (await http(baseUrl, "/api/sessions", { method: "POST", body: {} })).json?.id;
+  await wsImg2.request("session.subscribe", { sessionId: imgSession2, afterSeq: 0 });
+  const imgStart = wsImg2.nextSeq();
+  const imgAck = await wsImg2.request("session.command", {
+    sessionId: imgSession2,
+    command: { type: "prompt", text: "", images: [{ attachmentId: attId, mimeType: "image/png", name: "pixel.png" }] },
+  });
+  const imgDone = await wsImg2.waitEvent((e) => e.type === "run.completed", { from: imgStart });
+  const imgEvents = wsImg2.events.slice(imgStart);
+  const imgUserEvent = imgEvents.find((e) => e.type === "user.message");
+  const imgAssistant = imgEvents.filter((e) => e.type === "message.completed").pop();
+  const imgReplyText = imgAssistant?.payload?.blocks?.filter((b) => b.type === "text").map((b) => b.text).join("") ?? "";
+  const imgReq = llm.requests[llm.requests.length - 1];
+  const imgReqUser = [...(imgReq?.messages ?? [])].reverse().find((m) => m?.role === "user");
+  const imgReqHasImage =
+    Array.isArray(imgReqUser?.content) &&
+    imgReqUser.content.some((p) => {
+      if (!p || typeof p !== "object") return false;
+      if (p.type === "image_url") {
+        const url = typeof p.image_url === "string" ? p.image_url : p.image_url?.url;
+        return typeof url === "string" && url.startsWith("data:image/png;base64,");
+      }
+      return p.type === "image" && typeof p.data === "string";
+    });
+  check(
+    "WS prompt with image-only message reaches the model as image content and echoes MOCK-IMAGE",
+    imgAck.ok === true &&
+      imgDone.payload.stopReason === "completed" &&
+      imgUserEvent?.payload?.images?.[0]?.attachmentId === attId &&
+      imgUserEvent?.payload?.text === "" &&
+      imgReplyText.includes("MOCK-IMAGE: saw 1 image(s)") &&
+      imgReqHasImage,
+    JSON.stringify({ ack: imgAck.ok, text: imgReplyText.slice(0, 120), hasImage: imgReqHasImage }),
+  );
+  const imgSnap = await http(baseUrl, `/api/sessions/${imgSession2}`);
+  const imgUserEntry = imgSnap.json?.entries?.find((e) => e.author === "user");
+  const imgBlock = imgUserEntry?.blocks?.find((b) => b.type === "image");
+  const persAttId = imgBlock?.attachmentId;
+  const persAttRes = persAttId
+    ? await fetch(`${baseUrl}/api/attachments/${persAttId}`, { headers: { authorization: `Bearer ${ADMIN_AK}` } })
+    : null;
+  const persAttBuf = persAttRes ? Buffer.from(await persAttRes.arrayBuffer()) : Buffer.alloc(0);
+  check(
+    "snapshot exposes user image blocks whose persisted attachment is fetchable after reload",
+    imgSnap.status === 200 &&
+      /^[0-9a-f]{64}$/.test(persAttId ?? "") &&
+      imgBlock?.mimeType?.startsWith("image/") &&
+      !imgUserEntry?.blocks?.some((b) => b.type === "text" && !b.text.trim()) &&
+      persAttRes?.status === 200 &&
+      (persAttRes.headers.get("content-type") ?? "").startsWith("image/") &&
+      persAttBuf.length > 0,
+    JSON.stringify({ block: imgBlock, status: persAttRes?.status, bytes: persAttBuf.length }),
+  );
+  wsImg2.close();
+
+  const v1ImgChat = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    body: {
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "describe pixel" },
+            { type: "image_url", image_url: { url: `data:image/png;base64,${pngBase64}` } },
+          ],
+        },
+      ],
+    },
+  });
+  const v1ImgChatSnap = await http(baseUrl, `/api/sessions/${v1ImgChat.json?.conversation_id}`);
+  check(
+    "POST /v1/chat/completions accepts OpenAI image_url data URLs and persists the image in the session",
+    v1ImgChat.status === 200 &&
+      v1ImgChat.json?.choices?.[0]?.message?.content?.includes("MOCK-IMAGE: saw 1 image(s): describe pixel") &&
+      v1ImgChatSnap.json?.entries?.some((e) => e.author === "user" && e.blocks.some((b) => b.type === "image")),
+    v1ImgChat.text.slice(0, 260),
+  );
+  const v1ImgRemoteUrl = `${llm.baseUrl.replace(/\/v1$/, "")}/assets/pixel.png`;
+  const v1ImgRemote = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    body: {
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "remote pixel" },
+            { type: "image_url", image_url: { url: v1ImgRemoteUrl } },
+          ],
+        },
+      ],
+    },
+  });
+  check(
+    "OpenAI image_url http(s) URLs are fetched and forwarded as image input",
+    v1ImgRemote.status === 200 &&
+      v1ImgRemote.json?.choices?.[0]?.message?.content?.includes("MOCK-IMAGE: saw 1 image(s): remote pixel"),
+    v1ImgRemote.text.slice(0, 260),
+  );
+
+  const v1ImgBad = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    body: {
+      messages: [
+        {
+          role: "user",
+          content: [{ type: "image_url", image_url: { url: `data:image/svg+xml;base64,${Buffer.from("<svg/>").toString("base64")}` } }],
+        },
+      ],
+    },
+  });
+  check(
+    "OpenAI image input rejects unsupported image types with invalid_image",
+    v1ImgBad.status === 400 && v1ImgBad.json?.error?.type === "invalid_request_error" && v1ImgBad.json?.error?.code === "invalid_image",
+    v1ImgBad.text.slice(0, 200),
+  );
+
+  const v1ImgRun = await http(baseUrl, "/v1/runs", {
+    method: "POST",
+    body: {
+      input: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "run pixel" },
+            { type: "image_url", image_url: `data:image/png;base64,${pngBase64}` },
+          ],
+        },
+      ],
+    },
+  });
+  const v1ImgRunDone = await waitRunTerminal(baseUrl, v1ImgRun.json?.id);
+  check(
+    "POST /v1/runs accepts image_url content parts",
+    v1ImgRun.status === 202 &&
+      v1ImgRunDone.json?.status === "completed" &&
+      v1ImgRunDone.json?.output?.includes("MOCK-IMAGE: saw 1 image(s): run pixel"),
+    JSON.stringify({ status: v1ImgRun.status, done: v1ImgRunDone.json?.status, output: v1ImgRunDone.json?.output?.slice(0, 120) }),
+  );
+
+  const restoreModel = await http(baseUrl, "/api/models/mockllm/mock-1", {
+    method: "PUT",
+    body: { input: ["text"] },
+  });
+  check(
+    "mock-1 restored to text-only after multimodal checks",
+    restoreModel.status === 200 && JSON.stringify(restoreModel.json?.input) === JSON.stringify(["text"]),
+    JSON.stringify({ status: restoreModel.status, input: restoreModel.json?.input }),
+  );
+
   const v1Run1 = await http(baseUrl, "/v1/runs", {
     method: "POST",
     body: { model: "mockllm/mock-1", input: "hello via runs api" },
@@ -3885,17 +4113,111 @@ try {
   );
 
   // ======================================================================
+  // Temporary AK feature: built-in admin AK + normal AKs (chat-only)
+  // ======================================================================
+  const akAdminCfg = await http(baseUrl, "/api/config", { token: ADMIN_AK });
+  const akInitial = await http(baseUrl, "/api/access-keys");
+  const akNormalKey = "normal-ak-e2e-01";
+  const akCreated = await http(baseUrl, "/api/access-keys", { method: "POST", body: { key: akNormalKey } });
+  const akDup = await http(baseUrl, "/api/access-keys", { method: "POST", body: { key: akNormalKey } });
+  const akFile = await readFile(path.join(agentHome, "access-keys.json"), "utf8").catch(() => "");
+  check(
+    "access-keys API keeps the default admin AK hidden, creates normal AKs, persists them and rejects duplicates",
+    akAdminCfg.status === 200 &&
+      akAdminCfg.json?.accessRole === "admin" &&
+      akInitial.status === 200 &&
+      akInitial.json?.items?.length === 1 &&
+      akInitial.json?.items?.[0]?.role === "admin" &&
+      akInitial.json?.items?.[0]?.key !== ADMIN_AK &&
+      !akInitial.text.includes(ADMIN_AK) &&
+      akCreated.status === 200 &&
+      akCreated.json?.created === akNormalKey &&
+      akCreated.json?.items?.some((i) => i.key === akNormalKey && i.role === "normal") &&
+      akDup.status === 400 &&
+      akDup.json?.code === "INVALID_COMMAND" &&
+      JSON.parse(akFile).includes(akNormalKey),
+    JSON.stringify({ initial: akInitial.json, created: akCreated.status, dup: akDup.status }),
+  );
+
+  const normalCfg = await http(baseUrl, "/api/config", { token: akNormalKey });
+  const normalModels = await http(baseUrl, "/api/models", { token: akNormalKey });
+  const normalMemory = await http(baseUrl, "/api/memory", { token: akNormalKey });
+  const normalSettings = await http(baseUrl, "/api/settings", { token: akNormalKey });
+  const normalEvals = await http(baseUrl, "/api/evals/suites", { token: akNormalKey });
+  const normalScenariosGet = await http(baseUrl, "/api/scenarios", { token: akNormalKey });
+  const normalScenarioCreate = await http(baseUrl, "/api/scenarios", {
+    method: "POST",
+    token: akNormalKey,
+    body: { id: "normal-denied", name: "不应创建" },
+  });
+  const normalAkList = await http(baseUrl, "/api/access-keys", { token: akNormalKey });
+  const normalV1 = await http(baseUrl, "/v1/models", { token: akNormalKey });
+  const normalSession = await http(baseUrl, "/api/sessions", { method: "POST", token: akNormalKey, body: {} });
+  const wsNormal = await openWs(`${wsUrl}?token=${akNormalKey}`);
+  await wsNormal.request("session.subscribe", { sessionId: normalSession.json?.id, afterSeq: 0 });
+  const normalPromptStart = wsNormal.nextSeq();
+  const normalPrompt = await wsNormal.request("session.command", {
+    sessionId: normalSession.json?.id,
+    command: { type: "prompt", text: "hello normal ak" },
+  });
+  const normalDone = await wsNormal.waitEvent((e) => e.type === "run.completed", { from: normalPromptStart });
+  const normalReply = wsNormal.events
+    .slice(normalPromptStart)
+    .filter((e) => e.type === "message.completed")
+    .pop();
+  const normalReplyText =
+    normalReply?.payload?.blocks?.filter((b) => b.type === "text").map((b) => b.text).join("") ?? "";
+  wsNormal.close();
+  check(
+    "normal AK can chat (REST + WS + /v1) but is blocked from evals, memory, models, settings and AK management",
+    normalCfg.status === 200 &&
+      normalCfg.json?.accessRole === "normal" &&
+      normalV1.status === 200 &&
+      normalSession.status === 200 &&
+      normalPrompt.ok === true &&
+      normalDone.payload.stopReason === "completed" &&
+      normalReplyText.includes("MOCK-REPLY: hello normal ak") &&
+      normalScenariosGet.status === 200 &&
+      normalModels.status === 403 &&
+      normalModels.json?.code === "FORBIDDEN" &&
+      normalMemory.status === 403 &&
+      normalSettings.status === 403 &&
+      normalEvals.status === 403 &&
+      normalScenarioCreate.status === 403 &&
+      normalAkList.status === 403,
+    JSON.stringify({
+      cfg: normalCfg.json?.accessRole,
+      v1: normalV1.status,
+      session: normalSession.status,
+      prompt: normalPrompt.ok,
+      reply: normalReplyText.slice(0, 80),
+      blocked: [normalModels.status, normalMemory.status, normalSettings.status, normalEvals.status, normalScenarioCreate.status, normalAkList.status],
+    }),
+  );
+  const akDeleted = await http(baseUrl, `/api/access-keys/${encodeURIComponent(akNormalKey)}`, { method: "DELETE" });
+  const normalAfterDelete = await http(baseUrl, "/api/config", { token: akNormalKey });
+  check(
+    "deleting a normal AK revokes it immediately",
+    akDeleted.status === 200 &&
+      !akDeleted.json?.items?.some((i) => i.key === akNormalKey) &&
+      normalAfterDelete.status === 401 &&
+      normalAfterDelete.json?.code === "UNAUTHORIZED",
+    JSON.stringify({ deleted: akDeleted.status, after: normalAfterDelete.status }),
+  );
+
+  // ======================================================================
   // API Server access key (ADR-012)
   // ======================================================================
   const apiServerInitial = await http(baseUrl, "/api/api-server");
   check(
-    "GET /api/api-server reports auth disabled when neither a config key nor AGENT_TOKEN is set",
+    "GET /api/api-server reports the built-in default admin AK when neither a config key nor AGENT_TOKEN is set",
     apiServerInitial.status === 200 &&
-      apiServerInitial.json?.authEnabled === false &&
-      apiServerInitial.json?.keySource === null &&
+      apiServerInitial.json?.authEnabled === true &&
+      apiServerInitial.json?.keySource === "default" &&
       apiServerInitial.json?.envOverride === false &&
-      apiServerInitial.json?.keyPreview === null &&
-      apiServerInitial.json?.key === undefined,
+      apiServerInitial.json?.keyPreview === "••••" &&
+      apiServerInitial.json?.key === undefined &&
+      !apiServerInitial.text.includes(ADMIN_AK),
     apiServerInitial.text,
   );
 
@@ -3919,15 +4241,16 @@ try {
     body: { action: "set", key: "  e2e-api-key-12345  " },
   });
   const configWithKey = JSON.parse(await readFile(path.join(agentHome, "config.json"), "utf8"));
-  const cfgNoToken = await http(baseUrl, "/api/config");
+  const cfgNoToken = await http(baseUrl, "/api/config", { token: null });
   const cfgWrongToken = await http(baseUrl, "/api/config", { token: "wrong-key-12345" });
   const cfgWithToken = await http(baseUrl, "/api/config", { token: "e2e-api-key-12345" });
-  const v1NoToken = await http(baseUrl, "/v1/models");
+  const cfgWithDefaultAk = await http(baseUrl, "/api/config", { token: ADMIN_AK });
+  const v1NoToken = await http(baseUrl, "/v1/models", { token: null });
   const v1WrongToken = await http(baseUrl, "/v1/models", { token: "wrong-key-12345" });
   const v1WithToken = await http(baseUrl, "/v1/models", { token: "e2e-api-key-12345" });
-  const healthNoToken = await http(baseUrl, "/api/health");
+  const healthNoToken = await http(baseUrl, "/api/health", { token: null });
   check(
-    "setting an API Server key persists apiServerKey, enables REST + /v1 auth immediately and keeps /api/health open",
+    "setting an API Server key persists apiServerKey and keeps REST + /v1 auth enforced (default admin AK stays valid, /api/health open)",
     apiKeySet.status === 200 &&
       apiKeySet.json?.key === "e2e-api-key-12345" &&
       apiKeySet.json?.authEnabled === true &&
@@ -3940,6 +4263,7 @@ try {
       cfgWrongToken.status === 401 &&
       cfgWrongToken.json?.code === "UNAUTHORIZED" &&
       cfgWithToken.status === 200 &&
+      cfgWithDefaultAk.status === 200 &&
       v1NoToken.status === 401 &&
       v1NoToken.json?.error?.code === "invalid_api_key" &&
       v1WrongToken.status === 401 &&
@@ -3949,7 +4273,7 @@ try {
       healthNoToken.status === 200,
     JSON.stringify({
       set: apiKeySet.json,
-      cfg: [cfgNoToken.status, cfgWrongToken.status, cfgWithToken.status],
+      cfg: [cfgNoToken.status, cfgWrongToken.status, cfgWithToken.status, cfgWithDefaultAk.status],
       v1: [v1NoToken.status, v1WrongToken.status, v1WithToken.status],
       health: healthNoToken.status,
     }),
@@ -4001,19 +4325,27 @@ try {
     body: { action: "disable" },
   });
   const cfgAfterDisable = await http(baseUrl, "/api/config");
+  const cfgAfterDisableNoToken = await http(baseUrl, "/api/config", { token: null });
   const serverAfterDisable = await http(baseUrl, "/api/api-server");
   const configFileAfterDisable = JSON.parse(await readFile(path.join(agentHome, "config.json"), "utf8"));
   check(
-    "PUT /api/api-server disable removes apiServerKey from config.json and turns auth off immediately",
+    "PUT /api/api-server disable removes apiServerKey from config.json and falls back to the default admin AK",
     apiKeyDisabled.status === 200 &&
       apiKeyDisabled.json?.key === null &&
-      apiKeyDisabled.json?.authEnabled === false &&
-      apiKeyDisabled.json?.keySource === null &&
-      apiKeyDisabled.json?.keyPreview === null &&
+      apiKeyDisabled.json?.authEnabled === true &&
+      apiKeyDisabled.json?.keySource === "default" &&
+      apiKeyDisabled.json?.keyPreview === "••••" &&
       cfgAfterDisable.status === 200 &&
+      cfgAfterDisableNoToken.status === 401 &&
       !("apiServerKey" in configFileAfterDisable) &&
-      serverAfterDisable.json?.authEnabled === false,
-    JSON.stringify({ disabled: apiKeyDisabled.json, cfg: cfgAfterDisable.status, hasKey: "apiServerKey" in configFileAfterDisable }),
+      serverAfterDisable.json?.authEnabled === true &&
+      serverAfterDisable.json?.keySource === "default",
+    JSON.stringify({
+      disabled: apiKeyDisabled.json,
+      cfg: [cfgAfterDisable.status, cfgAfterDisableNoToken.status],
+      hasKey: "apiServerKey" in configFileAfterDisable,
+      source: serverAfterDisable.json?.keySource,
+    }),
   );
 
   // ======================================================================
@@ -4914,12 +5246,12 @@ try {
   const authBase = `http://127.0.0.1:${authPort}`;
   const authProc = await spawnServer(authPort, { AGENT_TOKEN: "s3cret-token" });
   await waitForHealth(authBase);
-  const noAuth = await http(authBase, "/api/config");
+  const noAuth = await http(authBase, "/api/config", { token: null });
   check("with AGENT_TOKEN set, /api/config without token is 401", noAuth.status === 401 && noAuth.json?.code === "UNAUTHORIZED", noAuth.text);
   const withAuth = await http(authBase, "/api/config", { token: "s3cret-token" });
   check("with AGENT_TOKEN set, bearer token is accepted", withAuth.status === 200);
   const authApiServer = await http(authBase, "/api/api-server", { token: "s3cret-token" });
-  const authApiServerNoToken = await http(authBase, "/api/api-server");
+  const authApiServerNoToken = await http(authBase, "/api/api-server", { token: null });
   const authApiServerPut = await http(authBase, "/api/api-server", {
     method: "PUT",
     token: "s3cret-token",
@@ -4940,9 +5272,10 @@ try {
       authApiServerPut.json?.message?.includes("AGENT_TOKEN"),
     JSON.stringify({ settings: authApiServer.json, noAuth: authApiServerNoToken.status, put: authApiServerPut.status }),
   );
-  const v1NoAuth = await http(authBase, "/v1/models");
+  const v1NoAuth = await http(authBase, "/v1/models", { token: null });
   const v1ChatNoAuth = await http(authBase, "/v1/chat/completions", {
     method: "POST",
+    token: null,
     body: { messages: [{ role: "user", content: "hi" }] },
   });
   check(
@@ -4973,8 +5306,8 @@ try {
       !JSON.stringify(authFwdCall?.headers ?? {}).includes("s3cret-token"),
     JSON.stringify({ status: authFwd.status, headers: authFwdCall?.headers }),
   );
-  const v1RunsNoAuth = await http(authBase, "/v1/runs");
-  const v1RunCreateNoAuth = await http(authBase, "/v1/runs", { method: "POST", body: { input: "hi" } });
+  const v1RunsNoAuth = await http(authBase, "/v1/runs", { token: null });
+  const v1RunCreateNoAuth = await http(authBase, "/v1/runs", { method: "POST", token: null, body: { input: "hi" } });
   const v1RunsWithAuth = await http(authBase, "/v1/runs", { token: "s3cret-token" });
   const v1StaleRun = await http(authBase, "/v1/runs/run_stale000001", { token: "s3cret-token" });
   check(

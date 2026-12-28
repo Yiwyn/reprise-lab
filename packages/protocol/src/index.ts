@@ -49,9 +49,49 @@ export const UsageSchema = z.looseObject({
 });
 export type Usage = z.infer<typeof UsageSchema>;
 
+/** Multimodal input limits (images). Shared by the web client, server and runtime. */
+export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+export const MAX_IMAGES_PER_MESSAGE = 4;
+export const IMAGE_MIME_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"] as const;
+export type ImageMimeType = (typeof IMAGE_MIME_TYPES)[number];
+
+/** Reference to a stored image attachment (content-addressed id from POST /api/attachments). */
+export const ImageAttachmentRefSchema = z.object({
+  attachmentId: z
+    .string()
+    .min(1)
+    .max(128)
+    .regex(/^[A-Za-z0-9_.-]+$/, "无效的附件 ID"),
+  mimeType: z.string().min(1).max(64).optional(),
+  name: z.string().max(255).optional(),
+});
+export type ImageAttachmentRef = z.infer<typeof ImageAttachmentRefSchema>;
+
+export const AttachmentInfoSchema = z.object({
+  id: z.string(),
+  mimeType: z.string(),
+  size: z.number().int().nonnegative(),
+  name: z.string().optional(),
+});
+export type AttachmentInfo = z.infer<typeof AttachmentInfoSchema>;
+
+/** Upload payload for POST /api/attachments: raw base64 or a `data:<mime>;base64,...` URL. */
+export const AttachmentUploadSchema = z.object({
+  data: z.string().min(1).max(20_000_000),
+  mimeType: z.string().max(64).optional(),
+  name: z.string().max(255).optional(),
+});
+export type AttachmentUpload = z.infer<typeof AttachmentUploadSchema>;
+
 export const ContentBlockSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("text"), text: z.string() }),
   z.object({ type: z.literal("thinking"), thinking: z.string() }),
+  z.object({
+    type: z.literal("image"),
+    attachmentId: z.string(),
+    mimeType: z.string(),
+    name: z.string().optional(),
+  }),
   z.object({ type: z.literal("tool_call"), id: z.string(), name: z.string(), arguments: z.unknown() }),
   z.object({
     type: z.literal("tool_result"),
@@ -1544,10 +1584,25 @@ export type SessionSnapshot = z.infer<typeof SessionSnapshotSchema>;
 // Commands (client -> runtime)
 // ---------------------------------------------------------------------------
 
+const PromptInputFields = {
+  /** May be empty when images are attached. */
+  text: z.string().max(100_000),
+  images: z.array(ImageAttachmentRefSchema).max(MAX_IMAGES_PER_MESSAGE).optional(),
+};
+
+function refinePromptInput(
+  value: { text: string; images?: ImageAttachmentRef[] },
+  ctx: z.RefinementCtx,
+): void {
+  if (!value.text.trim() && (!value.images || value.images.length === 0)) {
+    ctx.addIssue({ code: "custom", path: ["text"], message: "消息不能为空" });
+  }
+}
+
 export const SessionCommandSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("prompt"), text: z.string().min(1).max(100_000) }),
-  z.object({ type: z.literal("steer"), text: z.string().min(1).max(100_000) }),
-  z.object({ type: z.literal("followUp"), text: z.string().min(1).max(100_000) }),
+  z.object({ type: z.literal("prompt"), ...PromptInputFields }).superRefine(refinePromptInput),
+  z.object({ type: z.literal("steer"), ...PromptInputFields }).superRefine(refinePromptInput),
+  z.object({ type: z.literal("followUp"), ...PromptInputFields }).superRefine(refinePromptInput),
   z.object({ type: z.literal("abort") }),
   z.object({
     type: z.literal("permission.respond"),
@@ -1576,7 +1631,7 @@ export const EventMetaSchema = z.object({
 export type EventMeta = z.infer<typeof EventMetaSchema>;
 
 export const SessionEventPayloadSchemas = {
-  "user.message": z.object({ text: z.string() }),
+  "user.message": z.object({ text: z.string(), images: z.array(ImageAttachmentRefSchema).optional() }),
   "run.started": z.object({ runId: z.string(), model: z.string().nullable() }),
   "message.delta": z.object({
     messageId: z.string(),

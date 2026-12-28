@@ -27,6 +27,13 @@ const snapshot: SessionSnapshot = {
     },
     { id: "cmp", parentId: "t1", ts: 4, author: "summary", blocks: [{ type: "summary", summary: "之前聊了 hello。" }] },
     { id: "u2", parentId: "cmp", ts: 5, author: "user", blocks: [{ type: "text", text: "" }] },
+    {
+      id: "u3",
+      parentId: "u2",
+      ts: 6,
+      author: "user",
+      blocks: [{ type: "image", attachmentId: "abc123", mimeType: "image/png" }],
+    },
   ],
   lastSeq: 0,
   runStatus: "idle",
@@ -49,8 +56,9 @@ describe("renderSessionMarkdown", () => {
     // a fence containing ``` must be longer than the embedded run
     expect(md).toContain("````\na.txt\n```x```\n````");
     expect(md).toContain("**上下文压缩摘要**\n\n之前聊了 hello。");
-    // empty user entry is skipped
-    expect(md.match(/## 用户/g)).toHaveLength(1);
+    // empty user entries are skipped; image-only user entries render an attachment reference
+    expect(md.match(/## 用户/g)).toHaveLength(2);
+    expect(md).toContain("![图片附件](attachment:abc123)");
   });
 
   it("falls back to a placeholder title", () => {
