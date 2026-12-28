@@ -36,6 +36,7 @@ describe("skills and MCP page-side management (ADR-018)", () => {
     return runtime;
   };
   const projectSkillsDir = () => projectSkillsDirFor(home, workspaceIdFor(workspace));
+  const projectMcpPath = () => path.join(home, "workspaces", workspaceIdFor(workspace), "mcp.json");
 
   describe("skill helpers", () => {
     it("validates frontmatter and builds SKILL.md", () => {
@@ -198,7 +199,7 @@ describe("skills and MCP page-side management (ADR-018)", () => {
   describe("MCP configuration API", () => {
     it("creates, masks, edits (keeping stored secrets), moves scope and deletes servers", async () => {
       // Preserve unrelated top-level keys and existing servers in mcp.json.
-      const projectMcp = path.join(workspace, ".pi", "mcp.json");
+      const projectMcp = projectMcpPath();
       mkdirSync(path.dirname(projectMcp), { recursive: true });
       writeFileSync(
         projectMcp,
@@ -354,11 +355,34 @@ describe("skills and MCP page-side management (ADR-018)", () => {
       expect((await rt2.getMcpStatus()).servers.map((s) => s.name)).toEqual(["keep"]);
     });
 
+    it("stores project MCP config under $AGENT_HOME/workspaces/<workspaceId>/mcp.json and ignores workspace .pi/mcp.json", async () => {
+      mkdirSync(path.join(workspace, ".pi"), { recursive: true });
+      writeFileSync(
+        path.join(workspace, ".pi", "mcp.json"),
+        JSON.stringify({ mcpServers: { legacy: { command: "echo", enabled: false } } }),
+        "utf8",
+      );
+      const rt = await open();
+      expect((await rt.getMcpStatus()).servers).toEqual([]);
+      const created = await rt.createMcpServer({
+        name: "project-server",
+        scope: "project",
+        transport: "stdio",
+        enabled: false,
+        command: "echo",
+      });
+      expect(created.servers.map((s) => `${s.name}:${s.source}`)).toEqual(["project-server:project"]);
+      expect(existsSync(projectMcpPath())).toBe(true);
+      const raw = JSON.parse(readFileSync(projectMcpPath(), "utf8")) as { mcpServers: Record<string, unknown> };
+      expect(raw.mcpServers["project-server"]).toBeTruthy();
+      expect(existsSync(path.join(workspace, ".pi", "mcp.json"))).toBe(true);
+    });
+
     it("deletes a server present in both scopes from both mcp.json files", async () => {
       const rt = await open();
       await rt.createMcpServer({ name: "both", scope: "global", transport: "stdio", command: "echo", enabled: false });
       // Simulate a hand-written project override.
-      const projectMcp = path.join(workspace, ".pi", "mcp.json");
+      const projectMcp = projectMcpPath();
       mkdirSync(path.dirname(projectMcp), { recursive: true });
       writeFileSync(projectMcp, JSON.stringify({ mcpServers: { both: { enabled: false, timeout: 5 } } }), "utf8");
       expect((await rt.reloadMcp()).servers.find((s) => s.name === "both")!.source).toBe("project");

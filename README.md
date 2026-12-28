@@ -142,7 +142,9 @@ $AGENT_HOME（默认 ~/.reprise-lab） # 运行时数据，跨项目共享
 │  ├─ auth.json                   # 凭据（或走环境变量）
 │  ├─ skills/                     # 用户级技能
 │  └─ mcp.json                    # 用户级 MCP 服务器
-├─ workspaces/<workspaceId>/skills/  # 项目级技能（按工作区隔离，不写入工作区）
+├─ workspaces/<workspaceId>/       # 项目级数据（按工作区隔离，不写入工作区）
+│  ├─ skills/                      # 项目级技能
+│  └─ mcp.json                     # 项目级 MCP 服务器
 ├─ sessions/                      # 会话 JSONL（事实来源）
 ├─ sidecar/                       # 遥测事件（与 entryId / toolCallId 关联）
 ├─ memory/<workspaceId>/<id>.md   # 记忆 Markdown（事实来源）
@@ -171,7 +173,7 @@ cp .env.example .env   # 仓库已提供模板
 
 ### MCP 服务器
 
-`$AGENT_HOME/agent/mcp.json`（全局）与 `$AGENT_WORKSPACE/.pi/mcp.json`（项目覆盖）：
+`$AGENT_HOME/agent/mcp.json`（全局）与 `$AGENT_HOME/workspaces/<workspaceId>/mcp.json`（项目覆盖）：
 
 ```json
 {
@@ -320,6 +322,7 @@ pnpm e2e       # 276 项端到端检查（离线 mock LLM / MCP）
 | [ADR-018](docs/adr-018-skills-mcp-page-config.md) | 页面内配置 Skills / MCP 与 Skills 拖拽上传 |
 | [ADR-019](docs/adr-019-dotenv-and-reprise-lab-home.md) | 默认数据目录改为 `~/.reprise-lab` 与 `.env` 密钥加载 |
 | [ADR-020](docs/adr-020-project-skills-in-agent-home.md) | 项目级技能迁移到 `$AGENT_HOME/workspaces/<workspaceId>/skills` |
+| [ADR-021](docs/adr-021-project-mcp-config-in-agent-home.md) | 项目级 MCP 配置迁移到 `$AGENT_HOME/workspaces/<workspaceId>/mcp.json`，停止读取工作区 `.pi/` |
 
 </details>
 

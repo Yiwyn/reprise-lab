@@ -142,7 +142,7 @@ export const zh = {
   skillFormError: "操作失败",
   mcpTitle: "MCP",
   mcpHint:
-    "服务器来自 $AGENT_HOME/agent/mcp.json（全局）与工作区 .pi/mcp.json（项目）。可直接在页面添加、编辑、删除与启停，保存后写回对应 mcp.json 并热加载；工具名为 mcp__<server>__<tool>，权限沿用设置页策略。HTTP 服务器支持 forwardHeaders / headersFromRequest 透传 API 请求头；${VAR} 插值可读取进程环境变量、工作区 .env 或 $AGENT_HOME/.env 中的密钥（修改 .env 后需重启）。",
+    "服务器来自 $AGENT_HOME/agent/mcp.json（全局）与 $AGENT_HOME/workspaces/<workspaceId>/mcp.json（项目）。可直接在页面添加、编辑、删除与启停，保存后写回对应 mcp.json 并热加载；工具名为 mcp__<server>__<tool>，权限沿用设置页策略。HTTP 服务器支持 forwardHeaders / headersFromRequest 透传 API 请求头；${VAR} 插值可读取进程环境变量、工作区 .env 或 $AGENT_HOME/.env 中的密钥（修改 .env 后需重启）。",
   mcpLoading: "加载 MCP 状态中…",
   mcpEmpty: "未配置 MCP 服务器。点击右上角「添加服务器」在页面内直接配置。",
   mcpRefresh: "刷新",
@@ -165,7 +165,7 @@ export const zh = {
   mcpFormNamePlaceholder: "字母、数字、下划线或中划线，例如 crm",
   mcpFormScope: "保存到",
   mcpFormScopeGlobal: "全局（$AGENT_HOME/agent/mcp.json）",
-  mcpFormScopeProject: "项目（.pi/mcp.json）",
+  mcpFormScopeProject: "项目（$AGENT_HOME/workspaces/<workspaceId>/mcp.json）",
   mcpFormTransport: "传输方式",
   mcpFormDescription: "描述（可选）",
   mcpFormTimeout: "超时（秒，可选）",

@@ -194,7 +194,7 @@ describe("EvalCenter scenario-bound evaluation and promotion", () => {
       defaultModel: "mock/default",
       async runIsolated(input) {
         calls.push(input);
-        const skillFile = path.join(input.workspace, ".pi", "skills", "crm-skill", "SKILL.md");
+        const skillFile = path.join(input.workspace, "skills", "crm-skill", "SKILL.md");
         const skillBody = existsSync(skillFile) ? readFileSync(skillFile, "utf8") : "";
         const append = input.promptAppend ?? "";
         const finalText = [

@@ -152,7 +152,7 @@ describe("EvalCenter", () => {
       defaultModel: "mock/mock-1",
       async runIsolated(input) {
         calls.push(input);
-        const skillFile = path.join(input.workspace, ".pi", "skills", "eval-skill", "SKILL.md");
+        const skillFile = path.join(input.workspace, "skills", "eval-skill", "SKILL.md");
         const fixturePath = path.join(input.workspace, "fixture.txt");
         observations.push({
           workspace: input.workspace,

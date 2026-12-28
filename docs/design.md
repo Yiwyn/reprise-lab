@@ -3,7 +3,7 @@
 - 状态：**M0、M1、M2、M3、M4、M5 已完成**（设计里程碑全部达成；R-12 的轨迹挖掘等 M5+ 演进项继续迭代），并新增 OpenAI 兼容 API 层（`/v1`，[ADR-007](adr-007-openai-compatible-api.md)）、轻量异步 Runs API（`/v1/runs`，[ADR-008](adr-008-async-runs-api.md)）、MCP 请求头透传 / 热加载（[ADR-009](adr-009-mcp-request-headers.md)）、场景配置（[ADR-010](adr-010-scenarios.md)）、模型配置管理（[ADR-011](adr-011-model-configuration.md)）、API Server 访问密钥管理（[ADR-012](adr-012-api-server-key.md)）、场景 RSI / MCP 离线回放（[ADR-013](adr-013-scenario-rsi.md)）、设置中心 / 模型检测（[ADR-014](adr-014-settings-and-model-probe.md)）、记忆召回增强（[ADR-015](adr-015-memory-recall-profile.md)）与场景级记忆隔离（[ADR-016](adr-016-scenario-memory.md)），将前端迁移到 HeroUI v3 统一样式（[ADR-017](adr-017-hero-ui.md)），支持在页面内直接配置 MCP 与 Skills（Skills 支持拖拽上传，[ADR-018](adr-018-skills-mcp-page-config.md)），并将默认数据目录改为 `~/.reprise-lab`、支持 `.env` 密钥加载（[ADR-019](adr-019-dotenv-and-reprise-lab-home.md)）；核心设计已定稿
 - 日期：2026-12-27
 - 前置决策：内核采用 `@earendil-works/pi-coding-agent@1.12.0`（TypeScript / Node），Web 优先，不内置 TUI / CLI
-- 版本记录：v0.1 初稿 → v0.2 定稿（第 13 节默认决策）→ v0.3 同步 M0 接缝验证结论（[ADR-001](adr-001-seams.md)）→ v0.4 同步 M1 实现与验收（[ADR-002](adr-002-m1-implementation-notes.md)）→ v0.5 同步 M2 实现与验收（[ADR-003](adr-003-m2-implementation-notes.md)）→ v0.6 同步 M3 实现与验收（[ADR-004](adr-004-m3-implementation-notes.md)）→ v0.7 同步 M4 实现与验收（[ADR-005](adr-005-m4-implementation-notes.md)）→ v0.8 同步 M5 实现与验收（[ADR-006](adr-006-m5-implementation-notes.md)）→ v0.9 新增 OpenAI 兼容 API 层（`/v1`，[ADR-007](adr-007-openai-compatible-api.md)）→ v0.10 新增轻量异步 Runs API（`/v1/runs`，[ADR-008](adr-008-async-runs-api.md)）→ v0.11 新增 MCP 请求头透传、`${VAR}` 内联插值与配置热加载（[ADR-009](adr-009-mcp-request-headers.md)）→ v0.12 新增场景配置（Scenario，[ADR-010](adr-010-scenarios.md)）→ v0.13 新增模型配置管理（models.json CRUD、动态刷新与 `/settings/models` 页，[ADR-011](adr-011-model-configuration.md)）→ v0.14 新增 API Server 访问密钥管理（`config.json` 的 `apiServerKey`、热生效鉴权与 `/settings/api-server` 页，[ADR-012](adr-012-api-server-key.md)）→ v0.15 新增场景 RSI 与 MCP 离线回放（场景绑定评测集、从场景会话导入、离线回放桩工具与场景目录晋升，[ADR-013](adr-013-scenario-rsi.md)）→ v0.16 项目更名为 Reprise Lab，根包 `reprise-lab`、内部包改为 `@reprise-lab/*`（`~/.pi-web` 数据目录、`AGENT_*` 环境变量与 `pi-agent-web.scenario` 会话标记保持不变以兼容旧数据）→ v0.17 新增 magpie 风格设置中心与外观偏好、模型检测 / 获取模型 / 上下文默认值（[ADR-014](adr-014-settings-and-model-probe.md)）→ v0.18 记忆召回增强：身份 / 偏好问句查询扩展与核心画像记忆常驻注入（[ADR-015](adr-015-memory-recall-profile.md)）→ v0.19 记忆按场景区分：全局记忆 + 场景专属记忆，场景会话读写仅限自身场景与全局、场景间互不可见（[ADR-016](adr-016-scenario-memory.md)）→ v0.20 前端迁移到 HeroUI v3 并统一各页面视觉与交互组件（语义化令牌、共享适配层、明暗主题桥接，[ADR-017](adr-017-hero-ui.md)）→ v0.21 页面内直接配置 MCP 与 Skills：MCP 服务器增删改（全局 / 项目作用域、密文脱敏保留）、Skills 新建 / 编辑 / 删除与拖拽上传（文件夹 / SKILL.md / .md，[ADR-018](adr-018-skills-mcp-page-config.md)）→ v0.22 默认数据目录由 `~/.pi-web` 改为 `~/.reprise-lab`；启动时加载 `$AGENT_HOME/.env` 与 `$AGENT_WORKSPACE/.env`（真实环境变量优先），供 MCP `${VAR}` 插值与技能 bash 命令读取密钥（[ADR-019](adr-019-dotenv-and-reprise-lab-home.md)）→ v0.23 项目级技能迁移到 `$AGENT_HOME/workspaces/<workspaceId>/skills`，不再读取/写入工作区 `.pi/skills`（[ADR-020](adr-020-project-skills-in-agent-home.md)）
+- 版本记录：v0.1 初稿 → v0.2 定稿（第 13 节默认决策）→ v0.3 同步 M0 接缝验证结论（[ADR-001](adr-001-seams.md)）→ v0.4 同步 M1 实现与验收（[ADR-002](adr-002-m1-implementation-notes.md)）→ v0.5 同步 M2 实现与验收（[ADR-003](adr-003-m2-implementation-notes.md)）→ v0.6 同步 M3 实现与验收（[ADR-004](adr-004-m3-implementation-notes.md)）→ v0.7 同步 M4 实现与验收（[ADR-005](adr-005-m4-implementation-notes.md)）→ v0.8 同步 M5 实现与验收（[ADR-006](adr-006-m5-implementation-notes.md)）→ v0.9 新增 OpenAI 兼容 API 层（`/v1`，[ADR-007](adr-007-openai-compatible-api.md)）→ v0.10 新增轻量异步 Runs API（`/v1/runs`，[ADR-008](adr-008-async-runs-api.md)）→ v0.11 新增 MCP 请求头透传、`${VAR}` 内联插值与配置热加载（[ADR-009](adr-009-mcp-request-headers.md)）→ v0.12 新增场景配置（Scenario，[ADR-010](adr-010-scenarios.md)）→ v0.13 新增模型配置管理（models.json CRUD、动态刷新与 `/settings/models` 页，[ADR-011](adr-011-model-configuration.md)）→ v0.14 新增 API Server 访问密钥管理（`config.json` 的 `apiServerKey`、热生效鉴权与 `/settings/api-server` 页，[ADR-012](adr-012-api-server-key.md)）→ v0.15 新增场景 RSI 与 MCP 离线回放（场景绑定评测集、从场景会话导入、离线回放桩工具与场景目录晋升，[ADR-013](adr-013-scenario-rsi.md)）→ v0.16 项目更名为 Reprise Lab，根包 `reprise-lab`、内部包改为 `@reprise-lab/*`（`~/.pi-web` 数据目录、`AGENT_*` 环境变量与 `pi-agent-web.scenario` 会话标记保持不变以兼容旧数据）→ v0.17 新增 magpie 风格设置中心与外观偏好、模型检测 / 获取模型 / 上下文默认值（[ADR-014](adr-014-settings-and-model-probe.md)）→ v0.18 记忆召回增强：身份 / 偏好问句查询扩展与核心画像记忆常驻注入（[ADR-015](adr-015-memory-recall-profile.md)）→ v0.19 记忆按场景区分：全局记忆 + 场景专属记忆，场景会话读写仅限自身场景与全局、场景间互不可见（[ADR-016](adr-016-scenario-memory.md)）→ v0.20 前端迁移到 HeroUI v3 并统一各页面视觉与交互组件（语义化令牌、共享适配层、明暗主题桥接，[ADR-017](adr-017-hero-ui.md)）→ v0.21 页面内直接配置 MCP 与 Skills：MCP 服务器增删改（全局 / 项目作用域、密文脱敏保留）、Skills 新建 / 编辑 / 删除与拖拽上传（文件夹 / SKILL.md / .md，[ADR-018](adr-018-skills-mcp-page-config.md)）→ v0.22 默认数据目录由 `~/.pi-web` 改为 `~/.reprise-lab`；启动时加载 `$AGENT_HOME/.env` 与 `$AGENT_WORKSPACE/.env`（真实环境变量优先），供 MCP `${VAR}` 插值与技能 bash 命令读取密钥（[ADR-019](adr-019-dotenv-and-reprise-lab-home.md)）→ v0.23 项目级技能迁移到 `$AGENT_HOME/workspaces/<workspaceId>/skills`，不再读取/写入工作区 `.pi/skills`（[ADR-020](adr-020-project-skills-in-agent-home.md)）→ v0.24 项目级 MCP 配置迁移到 `$AGENT_HOME/workspaces/<workspaceId>/mcp.json`，关闭项目信任不再读取工作区 `.pi/`（[ADR-021](adr-021-project-mcp-config-in-agent-home.md)）
 
 ---
 
@@ -53,7 +53,7 @@
 | R-05 | 模型切换 | 会话级切换 provider / model，顶部展示当前模型 | M2 |
 | R-06 | 上下文管理界面 | 上下文占用指示、`/compact`、压缩分隔条（摘要可展开） | M2 |
 | R-07 | Skills | 用户级 `$AGENT_HOME/agent/skills` + 项目级 `$AGENT_HOME/workspaces/<workspaceId>/skills`（ADR-020）；列表、查看、启停、斜杠命令触发 | M3 |
-| R-08 | MCP | 复用 `.pi/mcp.json`；server 状态、工具清单、启停、重连 | M3 |
+| R-08 | MCP | 全局 `$AGENT_HOME/agent/mcp.json` + 项目 `$AGENT_HOME/workspaces/<workspaceId>/mcp.json`（ADR-021）；server 状态、工具清单、启停、重连 | M3 |
 | R-09 | 对话回放 | 只读回放时间线、导出；从任意节点分叉出新会话；对照复跑（远期） | M3（回放/分叉）/ M5（对照） |
 | R-10 | 记忆 | 记忆读写工具、Markdown 存储、SQLite 检索、会话结束反思、记忆管理页 | M4 |
 | R-11 | 评测 | 黄金轨迹任务集与评分器，作为自进化的地基 | M5 |
@@ -104,8 +104,8 @@
 │  └─ pi-ai：多模型供应商                                        │
 └───────────────┬──────────────────────────────────────────────┘
                 │ 读写
-   AGENT_HOME/（sessions · sidecar · memory · workspaces/<id>/skills · artifacts · index.sqlite）
-   WORKSPACE/（.pi/extensions · .pi/mcp.json）
+   AGENT_HOME/（sessions · sidecar · memory · workspaces/<id>/{skills,mcp.json} · artifacts · index.sqlite）
+   WORKSPACE/（项目源码；不存放运行时配置）
 ```
 
 ### 4.1 仓库与包结构
@@ -362,8 +362,8 @@ idle ──prompt──▶ running ──permission.requested──▶ awaiting_
 - 订阅：`session.subscribe(listener)` 收到全部事件（见 5.4）；收到 `agent_settled` 才把状态置回 `idle`。
 - 输入：运行中用 `session.prompt(text, { streamingBehavior: "steer" | "followUp" })`，或 `session.steer()` / `session.followUp()`；`abort()` 等空闲用 `waitForIdle()`。
 - 隔离：每个会话有独立的 `DefaultResourceLoader`（`cwd`、`agentDir`、`extensionFactories`，`reload({ resolveProjectTrust })`）与 `ModelRuntime`（`modelsPath = $AGENT_HOME/agent/models.json`、`allowModelNetwork: false`）；M0 已验证同进程两个会话可并发且互不串扰。
-- 权限门 / 遥测 / 记忆注入都是**内联扩展**（`extensionFactories`），不放项目 `.pi/extensions/`，避免被工作区文件替换或绕过。
-- Skills / MCP（M3，[ADR-004](adr-004-m3-implementation-notes.md)）：技能列表/启停用 SDK `loadSkills` + `skillsOverride`（禁用名单存 `config.json.disabledSkills`，斜杠命令 `/skill:<name>` 由 SDK 展开）；MCP 用 `@earendil-works/pi-mcp@1.12.0` 自研轻量 `McpManager`（全局 `$AGENT_HOME/agent/mcp.json` + 项目 `.pi/mcp.json`，工具以 `mcp__<server>__<tool>` 经 `pi.registerTool` 注册进各会话，走同一套权限门与事件流；支持状态/工具清单/启停/重连；未启用 SDK 内置 MCP 扩展的 codemode/deferred/resources/OAuth 特性）。SDK / pi-mcp 仍只在 `kernel/sdk.ts` 导入。
+- 权限门 / 遥测 / 记忆注入都是**内联扩展**（`extensionFactories`），不使用工作区 `.pi/extensions/`，避免被工作区文件替换或绕过。
+- Skills / MCP（M3，[ADR-004](adr-004-m3-implementation-notes.md)）：技能列表/启停用 SDK `loadSkills` + `skillsOverride`（禁用名单存 `config.json.disabledSkills`，斜杠命令 `/skill:<name>` 由 SDK 展开）；MCP 用 `@earendil-works/pi-mcp@1.12.0` 自研轻量 `McpManager`（全局 `$AGENT_HOME/agent/mcp.json` + 项目 `$AGENT_HOME/workspaces/<workspaceId>/mcp.json`，工具以 `mcp__<server>__<tool>` 经 `pi.registerTool` 注册进各会话，走同一套权限门与事件流；支持状态/工具清单/启停/重连；未启用 SDK 内置 MCP 扩展的 codemode/deferred/resources/OAuth 特性）。SDK / pi-mcp 仍只在 `kernel/sdk.ts` 导入。
 - 记忆（M4，[ADR-005](adr-005-m4-implementation-notes.md)）：内核同样以 `pi.registerTool` 注册 `memory_write / memory_search / memory_read`（走权限门与事件流），以 `pi.on("context")` 追加 `MEMORY-INJECT:` 召回消息（不落会话历史；ADR-015 起合并词面召回与核心画像记忆，见 §9.5）；记忆可按场景区分（ADR-016）：内核记忆钩子携带 `sessionId`，runtime 按会话绑定的场景解析作用域（全局 + 当前场景 / 默认会话仅全局）；`MemoryStore`（`runtime/src/memory/`，用 Node 内置 `node:sqlite`）按 `workspaceId` 分目录存 Markdown、索引存 `$AGENT_HOME/index.sqlite`；`run.completed(completed)` 后由 runtime 对显式「记住 X」做确定性反思抽取（v1 不额外调用 LLM）。
 - 评测与自进化（M5，[ADR-006](adr-006-m5-implementation-notes.md)）：`kernel.runIsolated` 在一次性的沙箱工作区创建独立 SDK 会话（独立 sessions 目录、自动允许 `tool_call`、不加载 MCP/记忆工具、`before_agent_start` 追加活跃提示词与候选提示词），收集最终输出与工具调用；活跃提示词放在 `$AGENT_HOME/agent/prompts/*.md`，对每个会话的每次 agent loop 追加到系统提示词（晋升后下一轮生效）。场景绑定的评测（ADR-013）额外使用场景默认模型、技能白名单与场景技能目录、场景规则与 `$AGENT_HOME/scenarios/<id>/prompts/*.md`，并为任务的 `mcpReplay` 注册离线回放桩工具（`McpReplaySession`，不连接真实 MCP）。
 - MCP 请求头透传与热加载（ADR-009）：HTTP MCP 条目可配 `forwardHeaders` / `headersFromRequest` 白名单（入站 `authorization`/`cookie` 与传输头禁用，`headersFromRequest` 可把业务头映射为 `Authorization`）；`/v1/chat/completions` 与 `POST /v1/runs` 在 `withRequestHeaders`（`AsyncLocalStorage`，仅内存、不落盘/不记录）内运行，工具调用时按转发头指纹选择身份连接池（默认共享静态连接；启动连不上时由请求头预热发现工具）；`url`/`headers`/`env` 支持字符串内 `${VAR}` 插值，缺变量显式报错；`POST /api/mcp/reload`（及 MCP 页「重载配置」）重读 `mcp.json` 增删/重连服务器。
@@ -483,14 +483,14 @@ type ServerFrame =
 | `PORT` | `3000` | 服务端口 |
 | `HOST` | `127.0.0.1` | 默认仅本机；改 `0.0.0.0` 必须同时设 `AGENT_TOKEN` |
 | `AGENT_HOME` | `~/.reprise-lab` | 运行时数据根目录（sessions、sidecar、artifacts、index.sqlite、全局配置）；SDK 的 `agentDir` 指向 `$AGENT_HOME/agent`（放 `models.json`、`auth.json`、`skills/`、`mcp.json`、`settings.json`），会话目录经 `SessionManager.create(cwd, $AGENT_HOME/sessions)` 指定 |
-| `AGENT_WORKSPACE` | 进程 cwd | Agent 的工作目录（工具的 cwd；项目级 `.pi/mcp.json` 在这里；项目级技能在 `$AGENT_HOME/workspaces/<workspaceId>/skills`） |
+| `AGENT_WORKSPACE` | 进程 cwd | Agent 的工作目录（工具的 cwd）；工作区不存放应用托管的运行时配置，项目级技能 / MCP 配置在 `$AGENT_HOME/workspaces/<workspaceId>/` |
 | `AGENT_TOKEN` | 空 | 设置后 REST/WS/`/v1` 需带 Bearer token；优先于 `config.json` 的 `apiServerKey`；本地默认不设 |
 | `AGENT_DEFAULT_MODEL` | 配置文件 | 形如 `provider/modelId`；优先级高于 `config.json` |
 | `AGENT_RING_SIZE` | `1000` | EventHub 每会话环形缓冲大小（越小越容易触发 needSnapshot） |
 | `AGENT_PERMISSION_TIMEOUT_MS` | `300000` | 权限请求超时（毫秒），超时自动 deny |
 | 模型密钥 | — | 沿用 pi-ai 约定（如 `ANTHROPIC_API_KEY` 等，以 SDK 为准） |
 
-文件配置：`$AGENT_HOME/config.json`（我们自己的配置：`defaultModel`、`permissions: { allow, deny }`、`disabledSkills`、`apiServerKey`，由 runtime 读取并持久化，未知字段保留）；SDK 的全局设置文件是 `$AGENT_HOME/agent/settings.json`，项目级 SDK 设置是 `$AGENT_WORKSPACE/.pi/settings.json`（受项目信任控制）。
+文件配置：`$AGENT_HOME/config.json`（我们自己的配置：`defaultModel`、`permissions: { allow, deny }`、`disabledSkills`、`apiServerKey`，由 runtime 读取并持久化，未知字段保留）；SDK 的全局设置文件是 `$AGENT_HOME/agent/settings.json`；项目级 SDK 设置（`$AGENT_WORKSPACE/.pi/settings.json`）不再读取（项目信任关闭，ADR-021）。
 
 `.env` 文件（ADR-019）：服务启动时在读取其他环境变量之前，按顺序加载 `$AGENT_HOME/.env`（默认 `~/.reprise-lab/.env`）与 `$AGENT_WORKSPACE/.env` 到 `process.env`；优先级为 进程真实环境变量 > 工作区 `.env` > `$AGENT_HOME/.env`。仅补齐未定义变量，值不回显、不写日志（启动日志只报告文件与数量）；修改后需重启生效。加载后的变量可供 MCP 配置 `${VAR}` 插值（`headers` / `url` / stdio `env`）与技能中的 bash 命令（`$VAR` / `${VAR}`）使用；仓库提供 `.env.example` 模板，`.env` 保持被 `.gitignore` 忽略。
 
@@ -503,7 +503,7 @@ type ServerFrame =
 - 记忆隔离（M4，ADR-005）：记忆目录 `$AGENT_HOME/memory/<workspaceId>/` 与索引表 `workspace_id` 均按 `AGENT_WORKSPACE` 派生 id 隔离；`index.sqlite` 的所有查询/更新/删除都带工作区条件，启动时只从本工作区 Markdown 重建索引行，因此共享同一 `AGENT_HOME` 的不同项目实例互不可见。上下文注入只作用于单次 provider 请求（不落 JSONL）。
 - `allow_session`（ADR-003 澄清）：按 `sessionId + 工具名` 缓存在 runtime 进程内（不在浏览器），**刷新页面/重连仍有效**；**归档会话、会话 dispose、服务端重启后失效**。每次调用仍先评估策略：deny 策略优先于会话授权；`abort` 只取消挂起请求，不清除会话授权。
 - 权限门实现（ADR-001 A1）：作为**内联扩展**（`extensionFactories`）注册 `pi.on("tool_call")`，`await` `PermissionBroker` 的决策（经 WS 往返），拒绝时返回 `{ block: true, reason }`。M0 实测对内置工具、自定义工具、MCP 工具均生效；被 block 的调用不执行、不触发 `tool_result`，拒绝原因作为工具错误回填给模型。fail closed：钩子异常或超时按 deny 处理。权限门是策略与体验门，不是沙箱（工具在服务端进程权限下运行）。
-- 项目信任（ADR-001 A6）：SDK 的 `DefaultResourceLoader.reload()` 不传 `resolveProjectTrust` 时**默认信任**项目资源；runtime 加载时显式传 `resolveProjectTrust: async () => true`（仅针对用户配置的 `AGENT_WORKSPACE`），即允许项目 `.pi/extensions` 等资源生效——需在设置页/文档明示后果；项目级技能已迁移到 `$AGENT_HOME`，工作区 `.pi/skills` 不再被加载（ADR-020）；将来若开放"打开任意目录"再引入信任确认。
+- 项目信任（ADR-001 A6 / ADR-021）：SDK 的 `DefaultResourceLoader.reload()` 不传 `resolveProjectTrust` 时**默认信任**项目资源；runtime 加载时显式传 `resolveProjectTrust: async () => false`，不读取工作区 `.pi/` 下的 skills / extensions / prompts / themes / SYSTEM.md / settings.json——应用托管的项目级数据都在 `$AGENT_HOME/workspaces/<workspaceId>/`（ADR-020 / ADR-021）；工作区的 AGENTS.md / CLAUDE.md 上下文仍按 SDK 规则加载。
 - 上下文注入（ADR-001 A3）：记忆召回等用 `pi.on("context")` 在每次 provider 请求前追加/裁剪消息（不落会话历史）；要持久写入用 `before_agent_start` 返回的 `message`，或 `ctx.sessionManager.appendCustomEntry` 自存状态；工具结果外置用 `pi.on("tool_result")` 改写 `content`（改写后的内容才落库与回给模型）。
 - 评测隔离与晋升门禁（M5，ADR-006）：评测会话运行在 `$AGENT_HOME/evals/sandbox/<runId>/task-<n>/` 的一次性沙箱中（复制工作区技能快照 + 候选覆盖 + 任务 fixture），自动允许工具但不加载 MCP/记忆工具，不触碰真实会话/工作区，结束后删除沙箱；任务文件路径必须为安全相对路径（拒绝绝对路径/`..`）。提案晋升要求 `status=passed` 且回查评测记录与提案内容严格一致，未通过门禁的改动静止于提案记录，无法写入生效目录；git 提交为尽力而为（仅工作区内文件、无仓库时跳过）。场景绑定评测（ADR-013）额外读取 `$AGENT_HOME/scenarios/<id>/` 下的场景技能目录与提示词目录，并通过桩工具离线回放录制的 MCP 返回值，仍不连接真实 MCP；场景内晋升只写场景目录，不触碰工作区与全局提示词。
 - 离线回放/测试内核（ADR-001 A4）：`$AGENT_HOME/agent/models.json` 注册一个指向本地 OpenAI 兼容 mock 服务的自定义 provider，可全离线跑通 SDK 闭环（`spikes/m0` 已验证）；真实供应商凭据走 `auth.json` 或环境变量。
@@ -747,13 +747,11 @@ $AGENT_HOME（默认 ~/.reprise-lab）          # 运行时数据，跨项目共
 
 $AGENT_HOME/agent/prompts/<name>.md         # 生效的提示词片段（M5，晋升后放在 agentDir 下，对所有会话追加到系统提示词）
 
-$AGENT_HOME/workspaces/<workspaceId>/skills/<name>/SKILL.md  # 项目级技能（ADR-020；按工作区隔离，不写入工作区）
+$AGENT_HOME/workspaces/<workspaceId>/       # 项目级数据（ADR-020 / ADR-021；按工作区隔离，不写入工作区）
+├─ skills/<name>/SKILL.md                   # 项目级技能
+└─ mcp.json                                 # 项目级 MCP server
 
-$AGENT_WORKSPACE（默认进程 cwd）             # 项目目录，随 git 管理
-└─ .pi/
-   ├─ extensions/                           # 项目扩展（M1 不依赖它承载权限门）
-   ├─ mcp.json                              # 项目 MCP server
-   └─ settings.json                         # 项目级 SDK 设置（受项目信任控制；.pi/skills 不再被加载）
+$AGENT_WORKSPACE（默认进程 cwd）             # 项目目录，随 git 管理；不存放应用托管的运行时配置（不读取 .pi/，ADR-021）
 ```
 
 **归属规则**

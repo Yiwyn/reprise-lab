@@ -178,7 +178,8 @@ const agentHome = path.join(tmpRoot, "agent-home");
 const workspace = path.join(tmpRoot, "workspace");
 // Project-level skills live under $AGENT_HOME/workspaces/<workspaceId>/skills (not in the workspace).
 const workspaceIdForTest = `w_${crypto.createHash("sha256").update(path.resolve(workspace)).digest("hex").slice(0, 8)}`;
-const projectSkillsDir = path.join(agentHome, "workspaces", workspaceIdForTest, "skills");
+const projectWorkspaceDir = path.join(agentHome, "workspaces", workspaceIdForTest);
+const projectSkillsDir = path.join(projectWorkspaceDir, "skills");
 const procs = [];
 let llm;
 let mcpHttp;
@@ -1004,9 +1005,9 @@ try {
       Array.isArray(uiServer?.config?.forwardHeaders),
     JSON.stringify(uiServer?.config ?? {}),
   );
-  const uiMcpFile = JSON.parse(await readFile(path.join(workspace, ".pi", "mcp.json"), "utf8"));
+  const uiMcpFile = JSON.parse(await readFile(path.join(projectWorkspaceDir, "mcp.json"), "utf8"));
   check(
-    "MCP page config is persisted to the workspace .pi/mcp.json",
+    "MCP page config is persisted to $AGENT_HOME/workspaces/<workspaceId>/mcp.json",
     uiMcpFile.mcpServers?.["ui-server"]?.url === "https://example.com/mcp" &&
       uiMcpFile.mcpServers?.["ui-server"]?.headers?.Authorization === "Bearer very-secret" &&
       uiMcpFile.mcpServers?.["ui-server"]?.enabled === false,
@@ -1022,7 +1023,7 @@ try {
     },
   });
   const uiUpdated = mcpUpdated.json?.servers?.find((s) => s.name === "ui-server");
-  const uiMcpFileAfter = JSON.parse(await readFile(path.join(workspace, ".pi", "mcp.json"), "utf8"));
+  const uiMcpFileAfter = JSON.parse(await readFile(path.join(projectWorkspaceDir, "mcp.json"), "utf8"));
   check(
     "PUT /api/mcp/servers/:name keeps masked secrets and updates the config",
     mcpUpdated.status === 200 &&
@@ -1055,7 +1056,7 @@ try {
     `${mcpBadCreate.status}/${mcpBadUpdate.status}/${mcpDuplicate.status}`,
   );
   const mcpDeleted = await http(baseUrl, "/api/mcp/servers/ui-server", { method: "DELETE" });
-  const uiMcpFileAfterDelete = JSON.parse(await readFile(path.join(workspace, ".pi", "mcp.json"), "utf8"));
+  const uiMcpFileAfterDelete = JSON.parse(await readFile(path.join(projectWorkspaceDir, "mcp.json"), "utf8"));
   check(
     "DELETE /api/mcp/servers/:name removes the server from mcp.json",
     mcpDeleted.status === 200 &&

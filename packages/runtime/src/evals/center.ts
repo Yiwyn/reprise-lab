@@ -240,12 +240,12 @@ export class EvalCenter {
   private prepareSandbox(sandbox: string, task: EvalTask, candidate: CreateEvalRunInput["candidate"]): void {
     mkdirSync(sandbox, { recursive: true });
     // Baseline: snapshot the live project's skill directory into the sandbox.
+    const sandboxSkillsDir = path.join(sandbox, "skills");
     if (existsSync(this.store.skillsDir)) {
-      mkdirSync(path.join(sandbox, ".pi"), { recursive: true });
-      cpSync(this.store.skillsDir, path.join(sandbox, ".pi", "skills"), { recursive: true });
+      cpSync(this.store.skillsDir, sandboxSkillsDir, { recursive: true });
     }
     if (candidate?.kind === "skill") {
-      const file = path.join(sandbox, ".pi", "skills", candidate.name, "SKILL.md");
+      const file = path.join(sandboxSkillsDir, candidate.name, "SKILL.md");
       mkdirSync(path.dirname(file), { recursive: true });
       writeFileSync(file, candidate.content, "utf8");
     }

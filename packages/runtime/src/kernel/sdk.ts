@@ -759,9 +759,10 @@ class McpManager {
   constructor(
     private readonly workspace: string,
     agentDir: string,
+    projectDataDir: string,
   ) {
     this.globalPath = path.join(agentDir, "mcp.json");
-    this.projectPath = path.join(workspace, ".pi", "mcp.json");
+    this.projectPath = path.join(projectDataDir, "mcp.json");
   }
 
   async init(): Promise<void> {
@@ -1563,6 +1564,7 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
   mkdirSync(agentDir, { recursive: true });
   mkdirSync(sessionsDir, { recursive: true });
   const workspaceId = workspaceIdFor(workspace);
+  const workspaceDataDir = path.join(agentHome, "workspaces", workspaceId);
   const disabledSkills = new Set<string>(options.disabledSkills ?? []);
 
   const modelsPath = path.join(agentDir, "models.json");
@@ -1649,7 +1651,7 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
     };
   };
 
-  const mcp = new McpManager(workspace, agentDir);
+  const mcp = new McpManager(workspace, agentDir, workspaceDataDir);
   await mcp.init();
 
   const promptsDir = path.join(agentDir, "prompts");
@@ -2153,9 +2155,8 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
         }
       };
 
-      // Project-level skills live under $AGENT_HOME/workspaces/<workspaceId>/skills; the SDK's
-      // workspace .pi/skills discovery is ignored so nothing project-scoped is read from the repo.
-      const ignoredWorkspaceSkillsDir = path.join(workspace, ".pi", "skills");
+      // Project-level runtime data lives under $AGENT_HOME/workspaces/<workspaceId>/ (skills, MCP
+      // config); the workspace is never used for app-managed .pi/ resources (project trust disabled).
       const additionalSkillPaths = [projectSkillsDir, scenarioSkillDir].filter(
         (p): p is string => typeof p === "string" && p.length > 0 && existsSync(p),
       );
@@ -2167,7 +2168,6 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
         ...(additionalSkillPaths.length > 0 ? { additionalSkillPaths } : {}),
         skillsOverride: (base) => ({
           skills: base.skills.filter((s) => {
-            if (isWithinDir(ignoredWorkspaceSkillsDir, s.filePath)) return false;
             if (disabledSkills.has(s.name)) return false;
             if (scenarioSkills && !scenarioSkills.has(s.name)) return false;
             return true;
@@ -2175,8 +2175,9 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
           diagnostics: base.diagnostics,
         }),
       });
-      // ADR-001 A6: the host owns project trust. This instance only ever serves AGENT_WORKSPACE.
-      await resourceLoader.reload({ resolveProjectTrust: async () => true });
+      // ADR-001 A6 / ADR-021: do not trust project-local .pi/ resources (skills, extensions,
+      // prompts, SYSTEM.md, settings.json) — everything project-scoped lives in $AGENT_HOME.
+      await resourceLoader.reload({ resolveProjectTrust: async () => false });
 
       const created = await createAgentSession({
         cwd: workspace,
@@ -2361,12 +2362,18 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
         pi.on("tool_call", async () => undefined);
       };
       const settingsManager = SettingsManager.create(sandbox, agentDir);
+      // Sandbox skills (baseline snapshot + candidate) live in <sandbox>/skills; project trust is
+      // off so no .pi/ resources are read from the sandbox or the real workspace.
+      const sandboxSkillsDir = path.join(sandbox, "skills");
+      const isolatedSkillPaths = [sandboxSkillsDir, scenarioSkillDir].filter(
+        (p): p is string => typeof p === "string" && p.length > 0 && existsSync(p),
+      );
       const resourceLoader = new DefaultResourceLoader({
         cwd: sandbox,
         agentDir,
         settingsManager,
         extensionFactories: [isolatedFactory],
-        ...(scenarioSkillDir ? { additionalSkillPaths: [scenarioSkillDir] } : {}),
+        ...(isolatedSkillPaths.length > 0 ? { additionalSkillPaths: isolatedSkillPaths } : {}),
         skillsOverride: (base) => ({
           skills: base.skills.filter((s) => {
             if (disabledSkills.has(s.name)) return false;
@@ -2376,7 +2383,7 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
           diagnostics: base.diagnostics,
         }),
       });
-      await resourceLoader.reload({ resolveProjectTrust: async () => true });
+      await resourceLoader.reload({ resolveProjectTrust: async () => false });
       const sessionManager = SessionManager.create(sandbox, isolateSessionsDir);
       const created = await createAgentSession({
         cwd: sandbox,
