@@ -8,6 +8,15 @@
         "e2e/demo.mjs"
       ],
       "port": 3000
+    },
+    {
+      "name": "reprise-lab-dev",
+      "runtimeExecutable": "sh",
+      "runtimeArgs": [
+        "-c",
+        "PORT=3000 exec pnpm dev"
+      ],
+      "port": 5173
     }
   ]
 }
