@@ -2,19 +2,31 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { Alert, Button, Chip } from "@heroui/react";
 import { History, Minimize2, PanelLeft } from "lucide-react";
-import type { ContentBlock, PermissionDecision, RuntimeConfig, SlashCommandInfo } from "@reprise-lab/protocol";
+import type { ContentBlock, PermissionDecision, RuntimeConfig, Scenario, SlashCommandInfo } from "@reprise-lab/protocol";
 import { api } from "../api";
 import { Composer } from "../components/Composer";
 import { ContextMeter } from "../components/ContextMeter";
 import { Timeline } from "../components/Timeline";
 import { AlertBox, LoadingState, SelectField } from "../components/ui";
 import { zh } from "../i18n/zh";
+import { getSelectedScenarioId, SCENARIO_PREF_EVENT } from "../scenarioPref";
 import { useSessionStore } from "../state/sessionStore";
 import { deriveSessionTitle } from "../state/reducer";
 import { wsClient } from "../ws";
 
+// First message typed on the /new draft page, delivered once the freshly created session is subscribed.
+let pendingPrompt: { sessionId: string; text: string; ts: number } | null = null;
+
+function takePendingPrompt(sessionId: string): string | null {
+  if (!pendingPrompt || pendingPrompt.sessionId !== sessionId) return null;
+  const { text, ts } = pendingPrompt;
+  pendingPrompt = null;
+  return Date.now() - ts > 30_000 ? null : text;
+}
+
 export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; onToggleSidebar: () => void }) {
   const { id: sessionId } = useParams<{ id: string }>();
+  const isDraft = !sessionId;
   const navigate = useNavigate();
   const info = useSessionStore((s) => s.info);
   const liveTitle = useSessionStore((s) => deriveSessionTitle(s));
@@ -27,8 +39,49 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
   const [syncError, setSyncError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
+  const [draftModel, setDraftModel] = useState<string | null>(null);
+  const [draftScenario, setDraftScenario] = useState<Scenario | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const nearBottomRef = useRef(true);
+
+  // Draft (/new): reflect the scenario currently preselected in the sidebar; reset on entering a real session.
+  useEffect(() => {
+    if (!isDraft) {
+      setDraftModel(null);
+      return;
+    }
+    let cancelled = false;
+    const load = () => {
+      const sid = getSelectedScenarioId();
+      if (!sid) {
+        setDraftScenario(null);
+        return;
+      }
+      api
+        .listScenarios()
+        .then((list) => {
+          if (!cancelled) setDraftScenario(list.find((s) => s.id === sid) ?? null);
+        })
+        .catch(() => {
+          if (!cancelled) setDraftScenario(null);
+        });
+    };
+    load();
+    window.addEventListener(SCENARIO_PREF_EVENT, load);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(SCENARIO_PREF_EVENT, load);
+    };
+  }, [isDraft]);
+
+  // Entering the draft page drops any state left over from the previously viewed session.
+  useEffect(() => {
+    if (sessionId) return;
+    useSessionStore.getState().reset();
+    setReady(false);
+    setSyncError(null);
+    setActionError(null);
+  }, [sessionId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -174,7 +227,9 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
   };
 
   const running = runStatus === "running";
-  const currentModel = info?.model ?? config.defaultModel ?? "";
+  const currentModel = isDraft
+    ? (draftModel ?? draftScenario?.model ?? config.defaultModel ?? "")
+    : (info?.model ?? config.defaultModel ?? "");
 
   const modelOptions = useMemo(() => {
     const opts = [...config.models];
@@ -201,6 +256,26 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
     await wsClient.command(sessionId, { type: "prompt", text });
   };
 
+  const sendDraft = async (text: string) => {
+    const scenarioId = getSelectedScenarioId() || undefined;
+    const info = await api.createSession({
+      ...(scenarioId ? { scenarioId } : {}),
+      ...(draftModel ? { model: draftModel } : {}),
+    });
+    pendingPrompt = { sessionId: info.id, text, ts: Date.now() };
+    navigate(`/sessions/${info.id}`, { replace: true });
+  };
+
+  // Deliver the draft's first message once the new session is synced and subscribed.
+  useEffect(() => {
+    if (!sessionId || !ready) return;
+    const pending = takePendingPrompt(sessionId);
+    if (!pending) return;
+    void send(pending).catch((err) => {
+      setActionError(err instanceof Error ? err.message : String(err));
+    });
+  }, [sessionId, ready]);
+
   const stop = async () => {
     if (!sessionId) return;
     await wsClient.command(sessionId, { type: "abort" });
@@ -212,10 +287,14 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
   };
 
   const switchModel = async (ref: string) => {
-    if (!sessionId) return;
     const idx = ref.indexOf("/");
     if (idx <= 0 || idx === ref.length - 1) return;
     setActionError(null);
+    if (isDraft) {
+      setDraftModel(ref);
+      return;
+    }
+    if (!sessionId) return;
     try {
       await wsClient.command(sessionId, {
         type: "setModel",
@@ -259,8 +338,12 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
     }
   };
 
-  const title = liveTitle ?? zh.untitledSession;
-  const controlsDisabled = connection !== "connected" || !ready || running || !!compacting;
+  const title = isDraft ? zh.newSession : (liveTitle ?? zh.untitledSession);
+  const scenarioBadge = isDraft ? (draftScenario?.id ?? null) : (info?.scenarioId ?? null);
+  const connected = connection === "connected";
+  const compactDisabled = isDraft || !connected || !ready || running || !!compacting;
+  const modelDisabled = !connected || (!isDraft && (!ready || running || !!compacting));
+  const composerDisabled = !connected || (!isDraft && (!ready || !!compacting));
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-background">
@@ -281,9 +364,9 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
             <div data-testid="session-title" className="truncate text-sm font-semibold text-foreground">
               {title}
             </div>
-            {info?.scenarioId && (
+            {scenarioBadge && (
               <Chip color="accent" variant="soft" size="sm" data-testid="session-scenario-badge">
-                {info.scenarioId}
+                {scenarioBadge}
               </Chip>
             )}
           </div>
@@ -307,6 +390,7 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
           size="sm"
           variant="ghost"
           data-testid="replay-link"
+          isDisabled={!sessionId}
           onPress={() => navigate(sessionId ? `/replay/${sessionId}` : "/")}
           className="gap-1.5"
         >
@@ -318,7 +402,7 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
           size="sm"
           variant="ghost"
           data-testid="compact-button"
-          isDisabled={controlsDisabled}
+          isDisabled={compactDisabled}
           onPress={() => void compactNow()}
           className="gap-1.5"
         >
@@ -329,14 +413,14 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
           testId="model-select"
           ariaLabel={zh.settingsModelSection}
           value={currentModel}
-          isDisabled={controlsDisabled}
+          isDisabled={modelDisabled}
           onChange={(ref) => void switchModel(ref)}
           options={
             modelOptions.length === 0
               ? [{ value: "", label: zh.settingsModelNone }]
               : modelOptions.map((m) => ({ value: `${m.provider}/${m.id}`, label: m.label }))
           }
-          className="w-40 [&_[data-slot=select-trigger]]:h-8 [&_[data-slot=select-trigger]]:px-2.5 [&_[data-slot=select-trigger]]:text-xs"
+          className="w-48 shrink-0 [&_[data-slot=select-trigger]]:h-8 [&_[data-slot=select-trigger]]:py-0 [&_[data-slot=select-trigger]]:px-2.5 [&_[data-slot=select-trigger]]:text-xs [&_[data-slot=select-value]]:min-w-0 [&_[data-slot=select-value]]:truncate [&_[data-slot=select-value]]:text-xs [&_[data-slot=select-value]]:whitespace-nowrap"
         />
       </header>
       {actionError && (
@@ -358,17 +442,23 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
         className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-4 py-5"
       >
         <div className="mx-auto flex max-w-3xl flex-col gap-4">
-          {syncError && <AlertBox status="danger">{zh.sessionLoadError}：{syncError}</AlertBox>}
-          {!ready && !syncError && <LoadingState label={zh.syncing} className="py-8" />}
-          {ready && <Timeline onRespondPermission={respondPermission} onRetry={retryLast} />}
+          {isDraft ? (
+            <div className="py-12 text-center text-sm text-muted">{zh.emptyTimeline}</div>
+          ) : (
+            <>
+              {syncError && <AlertBox status="danger">{zh.sessionLoadError}：{syncError}</AlertBox>}
+              {!ready && !syncError && <LoadingState label={zh.syncing} className="py-8" />}
+              {ready && <Timeline onRespondPermission={respondPermission} onRetry={retryLast} />}
+            </>
+          )}
         </div>
       </div>
 
       <Composer
-        running={running}
-        disabled={connection !== "connected" || !ready || !!compacting}
+        running={isDraft ? false : running}
+        disabled={composerDisabled}
         commands={commands}
-        onSend={send}
+        onSend={(text) => (isDraft ? sendDraft(text) : send(text))}
         onStop={stop}
       />
     </div>

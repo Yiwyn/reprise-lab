@@ -4,13 +4,10 @@ import { Button } from "@heroui/react";
 import { MessageSquarePlus, Sparkles } from "lucide-react";
 import { api } from "../api";
 import { zh } from "../i18n/zh";
-import { getSelectedScenarioId } from "../scenarioPref";
-import { AlertBox, LoadingState } from "../components/ui";
+import { LoadingState } from "../components/ui";
 
 export function HomePage() {
   const navigate = useNavigate();
-  const [creating, setCreating] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [checked, setChecked] = useState(false);
 
   useEffect(() => {
@@ -19,8 +16,10 @@ export function HomePage() {
       .listSessions()
       .then((list) => {
         if (cancelled) return;
-        if (list.length > 0) {
-          navigate(`/sessions/${list[0].id}`, { replace: true });
+        // Skip empty leftovers created through the API; only redirect to sessions with messages.
+        const latest = list.find((s) => s.entryCount > 0);
+        if (latest) {
+          navigate(`/sessions/${latest.id}`, { replace: true });
         } else {
           setChecked(true);
         }
@@ -33,21 +32,6 @@ export function HomePage() {
     };
   }, [navigate]);
 
-  const create = async () => {
-    if (creating) return;
-    setCreating(true);
-    setError(null);
-    try {
-      const scenarioId = getSelectedScenarioId() || undefined;
-      const info = await api.createSession(scenarioId ? { scenarioId } : {});
-      navigate(`/sessions/${info.id}`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setCreating(false);
-    }
-  };
-
   if (!checked) {
     return <LoadingState label={zh.loading} className="flex-1" />;
   }
@@ -59,15 +43,17 @@ export function HomePage() {
       </span>
       <h1 className="text-2xl font-semibold tracking-tight text-foreground">{zh.welcomeTitle}</h1>
       <p className="mt-2 max-w-md text-sm leading-relaxed text-muted">{zh.welcomeHint}</p>
-      <Button type="button" variant="primary" size="lg" data-testid="welcome-new-session" isDisabled={creating} onPress={() => void create()} className="mt-6 gap-2">
+      <Button
+        type="button"
+        variant="primary"
+        size="lg"
+        data-testid="welcome-new-session"
+        onPress={() => navigate("/new")}
+        className="mt-6 gap-2"
+      >
         <MessageSquarePlus size={17} />
-        {creating ? "…" : zh.startNewSession}
+        {zh.startNewSession}
       </Button>
-      {error && (
-        <div className="mt-4 w-full max-w-md text-left">
-          <AlertBox status="danger">{error}</AlertBox>
-        </div>
-      )}
     </div>
   );
 }

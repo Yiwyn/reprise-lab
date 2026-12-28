@@ -114,6 +114,15 @@ export function App() {
           <Routes>
             <Route path="/" element={<HomePage />} />
             <Route
+              path="/new"
+              element={
+                <ChatPage
+                  config={config}
+                  onToggleSidebar={() => setSidebarOpen((v) => !v)}
+                />
+              }
+            />
+            <Route
               path="/sessions/:id"
               element={
                 <ChatPage

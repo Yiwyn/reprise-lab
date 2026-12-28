@@ -27,7 +27,6 @@ export function Sidebar() {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [scenarios, setScenarios] = useState<Scenario[]>([]);
   const [selectedScenario, setSelectedScenario] = useState(getSelectedScenarioId);
-  const [creating, setCreating] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -41,11 +40,9 @@ export function Sidebar() {
       .listSessions()
       .then((list) => {
         if (cancelled) return;
-        // Keep an optimistically added, not-yet-persisted empty session visible until its first message.
-        setSessions((prev) => {
-          const keep = prev.filter((p) => p.id === activeId && p.entryCount === 0 && !list.some((s) => s.id === p.id));
-          return [...keep, ...list];
-        });
+        // Draft sessions live on /new and are only created on the first message. Hide empty
+        // sessions unless they are the one currently open, so abandoned new chats never pile up.
+        setSessions(list.filter((s) => s.entryCount > 0 || s.id === activeId));
       })
       .catch(() => {});
     return () => {
@@ -79,20 +76,9 @@ export function Sidebar() {
     return scenarios.find((s) => s.id === id)?.name ?? id;
   };
 
-  const newSession = async () => {
-    if (creating) return;
-    setCreating(true);
-    setError(null);
-    try {
-      const scenarioId = selectedScenario || undefined;
-      const info = await api.createSession(scenarioId ? { scenarioId } : {});
-      navigate(`/sessions/${info.id}`);
-      setSessions((prev) => [{ ...info, entryCount: 0 }, ...prev.filter((s) => s.id !== info.id)]);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setCreating(false);
-    }
+  const newSession = () => {
+    // Navigate to the draft page; the session is only persisted once the first message is sent.
+    navigate("/new");
   };
 
   const rename = async (s: SessionSummary) => {
@@ -155,12 +141,11 @@ export function Sidebar() {
           variant="primary"
           size="sm"
           data-testid="new-session-button"
-          isDisabled={creating}
-          onPress={() => void newSession()}
+          onPress={newSession}
           className="h-9 gap-1.5"
         >
           <MessageSquarePlus size={15} />
-          {creating ? "…" : zh.newSession}
+          {zh.newSession}
         </Button>
         <SelectField
           testId="scenario-select"
