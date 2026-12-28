@@ -41,6 +41,7 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
   const [ready, setReady] = useState(false);
   const [draftModel, setDraftModel] = useState<string | null>(null);
   const [draftScenario, setDraftScenario] = useState<Scenario | null>(null);
+  const [draftScenarioCount, setDraftScenarioCount] = useState<number | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const nearBottomRef = useRef(true);
 
@@ -51,19 +52,21 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
       return;
     }
     let cancelled = false;
+    let seq = 0;
     const load = () => {
+      const current = ++seq;
       const sid = getSelectedScenarioId();
-      if (!sid) {
-        setDraftScenario(null);
-        return;
-      }
       api
         .listScenarios()
         .then((list) => {
-          if (!cancelled) setDraftScenario(list.find((s) => s.id === sid) ?? null);
+          if (cancelled || current !== seq) return;
+          setDraftScenarioCount(list.length);
+          setDraftScenario(sid ? (list.find((s) => s.id === sid) ?? null) : null);
         })
         .catch(() => {
-          if (!cancelled) setDraftScenario(null);
+          if (cancelled || current !== seq) return;
+          setDraftScenarioCount(null);
+          setDraftScenario(null);
         });
     };
     load();
@@ -257,9 +260,13 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
   };
 
   const sendDraft = async (text: string) => {
-    const scenarioId = getSelectedScenarioId() || undefined;
+    const scenarioId = draftScenario?.id;
+    if (!scenarioId) {
+      setActionError(draftScenarioCount === 0 ? zh.scenarioRequiredNoScenarios : zh.scenarioRequiredDraft);
+      return;
+    }
     const info = await api.createSession({
-      ...(scenarioId ? { scenarioId } : {}),
+      scenarioId,
       ...(draftModel ? { model: draftModel } : {}),
     });
     pendingPrompt = { sessionId: info.id, text, ts: Date.now() };
@@ -341,9 +348,18 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
   const title = isDraft ? zh.newSession : (liveTitle ?? zh.untitledSession);
   const scenarioBadge = isDraft ? (draftScenario?.id ?? null) : (info?.scenarioId ?? null);
   const connected = connection === "connected";
+  const draftNeedsScenario = isDraft && !draftScenario;
+  const sessionNeedsScenario = !isDraft && ready && !info?.scenarioId;
+  const scenarioBlocked = draftNeedsScenario || sessionNeedsScenario;
+  const scenarioBlockedHint = draftNeedsScenario
+    ? draftScenarioCount === 0
+      ? zh.scenarioRequiredNoScenarios
+      : zh.scenarioRequiredDraft
+    : zh.scenarioRequiredSession;
   const compactDisabled = isDraft || !connected || !ready || running || !!compacting;
   const modelDisabled = !connected || (!isDraft && (!ready || running || !!compacting));
-  const composerDisabled = !connected || (!isDraft && (!ready || !!compacting));
+  const composerDisabled = !connected || (!isDraft && (!ready || !!compacting)) || scenarioBlocked;
+  const composerDisabledPlaceholder = !connected ? zh.connectionOffline : scenarioBlocked ? scenarioBlockedHint : undefined;
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-background">
@@ -443,11 +459,22 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
       >
         <div className="mx-auto flex max-w-3xl flex-col gap-4">
           {isDraft ? (
-            <div className="py-12 text-center text-sm text-muted">{zh.emptyTimeline}</div>
+            draftScenario ? (
+              <div className="py-12 text-center text-sm text-muted">{zh.emptyTimeline}</div>
+            ) : (
+              <div data-testid="scenario-required-notice" className="py-12 text-center text-sm text-muted">
+                {scenarioBlockedHint}
+              </div>
+            )
           ) : (
             <>
               {syncError && <AlertBox status="danger">{zh.sessionLoadError}：{syncError}</AlertBox>}
               {!ready && !syncError && <LoadingState label={zh.syncing} className="py-8" />}
+              {ready && !info?.scenarioId && (
+                <AlertBox status="warning" testId="session-scenario-required">
+                  {zh.scenarioRequiredSession}
+                </AlertBox>
+              )}
               {ready && <Timeline onRespondPermission={respondPermission} onRetry={retryLast} />}
             </>
           )}
@@ -457,6 +484,7 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
       <Composer
         running={isDraft ? false : running}
         disabled={composerDisabled}
+        disabledPlaceholder={composerDisabledPlaceholder}
         commands={commands}
         onSend={(text) => (isDraft ? sendDraft(text) : send(text))}
         onStop={stop}

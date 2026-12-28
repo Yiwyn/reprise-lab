@@ -244,7 +244,12 @@ export const zh = {
   mcpErrors: "配置错误",
   settingsTabScenarios: "场景",
   scenarioSelectLabel: "场景",
-  scenarioNone: "默认（无场景）",
+  scenarioSelectPlaceholder: "请选择场景",
+  scenarioChooseHint: "请先在左侧选择场景",
+  scenarioRequiredDraft: "请先在左侧选择场景后再开始对话",
+  scenarioRequiredNoScenarios: "暂无可用场景，请先在「设置 → 场景」中创建场景",
+  scenarioRequiredSession: "此会话未绑定场景，无法继续对话",
+  scenarioManageHint: "还没有场景，请先到「设置 → 场景」创建。",
   scenariosTitle: "场景",
   scenariosHint:
     "场景把一组配置打包复用：默认模型、可用 MCP 服务器、技能白名单、权限规则（追加 allow/deny，deny 优先）与场景规则（追加到系统提示词）。新建会话时选择场景生效；修改后新会话与空闲会话立即生效。场景专属技能可放在 $AGENT_HOME/scenarios/<id>/skills/。",

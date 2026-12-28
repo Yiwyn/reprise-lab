@@ -547,7 +547,7 @@ type ServerFrame =
 - 存储：`$AGENT_HOME/scenarios/<id>/scenario.json` + 场景专属技能目录 `$AGENT_HOME/scenarios/<id>/skills/<skill>/SKILL.md` + 场景提示词目录 `$AGENT_HOME/scenarios/<id>/prompts/<name>.md`（ADR-013）。
 - 字段语义：`model` 仅作为该场景新会话默认模型；`mcpServers` 为 `null` 时用全部 MCP 服务器，数组时只把列出的服务器工具绑定到会话（`[]` 为无 MCP）；`skills` 为白名单（`null` = 全部全局启用技能，场景目录技能同样受白名单约束，全局禁用始终生效）；`permissions.allow/deny` 与全局策略取并集（追加模式，deny 优先，按会话实时计算）；`systemPrompt` 与场景提示词片段（`prompts/*.md`，按名称排序）每次 agent loop 追加在全局活跃提示词之后（`systemPrompt` 在前、片段在后，ADR-013）。
 - 会话 API：`POST /api/sessions { scenarioId }`；`SessionInfo` / 列表 / 快照返回 `scenarioId`。
-- Web：`/settings/scenarios` 管理页（新建/编辑/删除）；侧栏新会话下方场景下拉（选择存 `localStorage`），会话行显示场景名；聊天页显示场景徽标。
+- Web：`/settings/scenarios` 管理页（新建/编辑/删除）；侧栏新会话下方场景下拉只列出场景（不再提供「无场景」选项，选择存 `localStorage`），会话行显示场景名；聊天页显示场景徽标。必须有场景才能对话：未选择场景时草稿页提示先选场景并禁用输入框，未绑定场景的旧会话只读并提示无法继续对话。
 - 限制：无场景专属 `AGENTS.md`/多文件规则；`mcpServers` 不校验存在性；场景删除不级联删除场景记忆（记忆保留原 `scenarioId`，可在 `/memory` 查看、改归属或删除）。场景绑定的评测见 §6.10；场景级记忆见 §9.5（ADR-016）。
 - 限制：客户端 `tools` 不生效（Agent 使用服务端工具自主执行，响应不返回 `tool_calls`）；`/v1/responses`、`/v1/embeddings`、`n>1`、采样参数透传未实现。
 - 异步 runs（ADR-008）：run 状态 `queued → in_progress → completed | failed | cancelled`，字段含 `conversation_id / model / input / output / usage / error / permission_mode / tool_calls / metadata?` 与 `created_at / started_at / completed_at / failed_at / cancelled_at`；持久化在 `$AGENT_HOME/api/runs/<runId>.json`，启动时把遗留的非终态 run 标记为 `failed`（`server_restarted`）。权限模式、输出拼接、usage 增量口径与 chat completions 一致；事件仅保留内存缓冲（每 run 最多 5000 条），重启后不可回放。同一会话同时只允许一个活跃 run（否则 409 `conversation_busy`）；未实现 OpenAI Assistants/Threads 完整对象模型、steps 与客户端工具回调。

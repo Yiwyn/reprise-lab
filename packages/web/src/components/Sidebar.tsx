@@ -30,6 +30,7 @@ export function Sidebar({ isAdmin = true }: { isAdmin?: boolean }) {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [sessionsVersion, setSessionsVersion] = useState(0);
   const [scenarios, setScenarios] = useState<Scenario[]>([]);
+  const [scenariosLoaded, setScenariosLoaded] = useState(false);
   const [selectedScenario, setSelectedScenario] = useState(getSelectedScenarioId);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -67,6 +68,7 @@ export function Sidebar({ isAdmin = true }: { isAdmin?: boolean }) {
       .then((list) => {
         if (cancelled) return;
         setScenarios(list);
+        setScenariosLoaded(true);
         setSelectedScenario((prev) => {
           if (prev && !list.some((s) => s.id === prev)) {
             setSelectedScenarioId("");
@@ -75,7 +77,9 @@ export function Sidebar({ isAdmin = true }: { isAdmin?: boolean }) {
           return prev;
         });
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setScenariosLoaded(true);
+      });
     return () => {
       cancelled = true;
     };
@@ -133,7 +137,7 @@ export function Sidebar({ isAdmin = true }: { isAdmin?: boolean }) {
       : connection === "reconnecting"
         ? "bg-warning"
         : "bg-muted";
-  const visibleSessions = filterSessionsByScenario(sessions, selectedScenario);
+  const visibleSessions = selectedScenario ? filterSessionsByScenario(sessions, selectedScenario) : [];
 
   return (
     <aside data-testid="sidebar" className="flex h-full w-64 shrink-0 flex-col border-r border-separator bg-surface">
@@ -159,22 +163,26 @@ export function Sidebar({ isAdmin = true }: { isAdmin?: boolean }) {
         <SelectField
           testId="scenario-select"
           ariaLabel={zh.scenarioSelectLabel}
+          placeholder={zh.scenarioSelectPlaceholder}
+          isDisabled={scenarios.length === 0}
           value={selectedScenario}
           onChange={(value) => {
             setSelectedScenario(value);
             setSelectedScenarioId(value);
           }}
-          options={[
-            { value: "", label: zh.scenarioNone },
-            ...scenarios.map((s) => ({ value: s.id, label: s.name })),
-          ]}
+          options={scenarios.map((s) => ({ value: s.id, label: s.name }))}
           className="mt-2 [&_[data-slot=select-trigger]]:h-8 [&_[data-slot=select-trigger]]:px-2.5 [&_[data-slot=select-trigger]]:text-xs"
         />
+        {scenariosLoaded && scenarios.length === 0 && (
+          <div data-testid="scenario-empty-hint" className="mt-1.5 px-1 text-[11px] leading-relaxed text-muted">
+            {zh.scenarioManageHint}
+          </div>
+        )}
         {error && <div className="mt-2 break-words rounded-lg bg-danger-soft px-2 py-1 text-xs text-danger-soft-foreground">{error}</div>}
       </div>
       <nav className="scrollbar-thin flex-1 overflow-y-auto px-2 pb-2">
         {visibleSessions.length === 0 && (
-          <div className="px-2.5 py-4 text-xs text-muted">{selectedScenario ? zh.noSessionsInScenario : zh.noSessions}</div>
+          <div className="px-2.5 py-4 text-xs text-muted">{selectedScenario ? zh.noSessionsInScenario : zh.scenarioChooseHint}</div>
         )}
         {visibleSessions.map((s) => {
           const active = s.id === activeId;

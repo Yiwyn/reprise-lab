@@ -8,12 +8,15 @@ import { AlertBox } from "./ui";
 export function Composer({
   running,
   disabled,
+  disabledPlaceholder,
   commands,
   onSend,
   onStop,
 }: {
   running: boolean;
   disabled: boolean;
+  /** Placeholder shown while the composer is disabled (defaults to the offline copy). */
+  disabledPlaceholder?: string;
   commands: SlashCommandInfo[];
   onSend: (text: string) => Promise<void>;
   onStop: () => Promise<void>;
@@ -155,7 +158,7 @@ export function Composer({
               setPaletteDismissed(false);
             }}
             onKeyDown={onKeyDown}
-            placeholder={disabled ? zh.connectionOffline : zh.inputPlaceholder}
+            placeholder={disabled ? (disabledPlaceholder ?? zh.connectionOffline) : zh.inputPlaceholder}
             className="max-h-[200px] min-h-[42px] flex-1 resize-none py-2.5 text-sm"
           />
           {running ? (

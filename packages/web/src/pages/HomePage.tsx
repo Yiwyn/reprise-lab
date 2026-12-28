@@ -19,8 +19,12 @@ export function HomePage() {
       .then((list) => {
         if (cancelled) return;
         // Skip empty leftovers created through the API; only redirect to sessions with messages
-        // that belong to the scenario currently selected in the sidebar.
-        const latest = filterSessionsByScenario(list, getSelectedScenarioId()).find((s) => s.entryCount > 0);
+        // that belong to the scenario currently selected in the sidebar. Legacy sessions without
+        // a scenario are never auto-opened since a scenario is required to chat.
+        const selectedScenario = getSelectedScenarioId();
+        const latest = selectedScenario
+          ? filterSessionsByScenario(list, selectedScenario).find((s) => s.entryCount > 0)
+          : undefined;
         if (latest) {
           navigate(`/sessions/${latest.id}`, { replace: true });
         } else {
