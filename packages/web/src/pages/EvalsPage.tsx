@@ -1,7 +1,29 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Button, Card, Chip, Input, Label, TextArea } from "@heroui/react";
 import { RefreshCw } from "lucide-react";
-import type { EvalCandidateKind, EvalCheck, EvalProposal, EvalProposalStatus, EvalRun, EvalRunStatus, EvalSuite, Scenario, SessionSummary } from "@reprise-lab/protocol";
+import type {
+    EvalAdvice,
+    EvalAdviceLayer,
+    EvalAdviceStatus,
+    EvalCandidateKind,
+    EvalCandidateTarget,
+    EvalCheck,
+    EvalContextMessage,
+    EvalDiagnosis,
+    EvalProposal,
+    EvalProposalStatus,
+    EvalRun,
+    EvalRunStatus,
+    EvalSuite,
+    EvalTask,
+    EvalTaskExpectation,
+    EvalTaskRootCause,
+    EvalTaskSplit,
+    EvolutionCandidate,
+    EvolutionRun,
+    Scenario,
+    SessionSummary,
+} from "@reprise-lab/protocol";
 import { api } from "../api";
 import { SettingsLayout } from "../components/SettingsLayout";
 import { AlertBox, CheckboxField, SelectField } from "../components/ui";
@@ -13,6 +35,10 @@ const EMPTY_IMPORT_FORM: ImportFormState = {
     name: "",
     checksText: "",
     includeAllTurns: false,
+    turnFrom: "",
+    turnTo: "",
+    problematic: false,
+    problemNote: "",
 };
 interface ImportFormState {
     scenarioId: string;
@@ -21,6 +47,10 @@ interface ImportFormState {
     name: string;
     checksText: string;
     includeAllTurns: boolean;
+    turnFrom: string;
+    turnTo: string;
+    problematic: boolean;
+    problemNote: string;
 }
 function sanitizeSuiteIdPart(value: string): string {
     return value.replace(/[^A-Za-z0-9._-]/g, "").slice(0, 40);
@@ -51,11 +81,117 @@ function checkLabel(check: EvalCheck): string {
             return `未调用工具 ${check.name}`;
     }
 }
+function candidateTargetLabel(target: EvalCandidateTarget | undefined, kind: EvalCandidateKind, scenarioId: string | null | undefined): string {
+    const resolved = target ?? (scenarioId ? (kind === "skill" ? "scenario_skill" : "scenario_prompt") : (kind === "skill" ? "global_skill" : "global_prompt"));
+    switch (resolved) {
+        case "scenario_skill":
+            return zh.evalsTargetScenarioSkill;
+        case "scenario_prompt":
+            return zh.evalsTargetScenarioPrompt;
+        case "scenario_system_prompt":
+            return zh.evalsTargetScenarioSystemPrompt;
+        case "global_skill":
+            return zh.evalsTargetGlobalSkill;
+        case "global_prompt":
+            return zh.evalsTargetGlobalPrompt;
+    }
+}
+function splitLabel(split: EvalTaskSplit): string {
+    switch (split) {
+        case "target":
+            return zh.evalsSplitTarget;
+        case "regression":
+            return zh.evalsSplitRegression;
+        case "holdout":
+            return zh.evalsSplitHoldout;
+    }
+}
+function rootCauseLabel(rootCause: EvalTaskRootCause): string {
+    switch (rootCause) {
+        case "skill":
+            return zh.evalsRootCauseSkill;
+        case "prompt":
+            return zh.evalsRootCausePrompt;
+        case "mcp":
+            return zh.evalsRootCauseMcp;
+        case "mixed":
+            return zh.evalsRootCauseMixed;
+        case "unactionable":
+            return zh.evalsRootCauseUnactionable;
+    }
+}
+function replaySourceLabel(source: "session_recorded" | "baseline"): string {
+    return source === "baseline" ? zh.evalsReplaySourceBaseline : zh.evalsReplaySourceRecorded;
+}
+function expectationsSummary(expectations: EvalTaskExpectation[] | undefined): string | null {
+    if (!expectations || expectations.length === 0)
+        return null;
+    return expectations.some((e) => !e.confirmed) ? zh.evalsExpectationsPending : zh.evalsExpectationsConfirmed;
+}
+function contextSummary(context: EvalContextMessage[] | undefined): string | null {
+    if (!context || context.length === 0)
+        return null;
+    return `${zh.evalsTaskContextPrefix} ${context.length} ${zh.evalsTaskContextSuffix}`;
+}
+function adviceLayerLabel(layer: EvalAdviceLayer): string {
+    switch (layer) {
+        case "scenario":
+            return zh.evalsAdviceLayerScenario;
+        case "server":
+            return zh.evalsAdviceLayerServer;
+        case "tool":
+            return zh.evalsAdviceLayerTool;
+        case "permission":
+            return zh.evalsAdviceLayerPermission;
+    }
+}
+function adviceStatusLabel(status: EvalAdviceStatus): string {
+    switch (status) {
+        case "accepted":
+            return zh.evalsAdviceStatusAccepted;
+        case "dismissed":
+            return zh.evalsAdviceStatusDismissed;
+        case "applied":
+            return zh.evalsAdviceStatusApplied;
+        default:
+            return zh.evalsAdviceStatusOpen;
+    }
+}
+function adviceStatusColor(status: EvalAdviceStatus): "success" | "danger" | "warning" | "default" | "accent" {
+    switch (status) {
+        case "accepted":
+            return "accent";
+        case "applied":
+            return "success";
+        case "dismissed":
+            return "default";
+        default:
+            return "warning";
+    }
+}
+function adviceCanApply(item: EvalAdvice): boolean {
+    if (item.layer !== "scenario" || item.status === "applied" || item.status === "dismissed")
+        return false;
+    const patch = item.configPatch;
+    if (!patch || typeof patch !== "object" || Array.isArray(patch))
+        return false;
+    const keys = Object.keys(patch as Record<string, unknown>);
+    return keys.length > 0 && keys.every((key) => key === "mcpServers" || key === "permissions");
+}
+function replayEntrySummary(entry: { tool: string; args?: unknown; result: string }): string {
+    const args = entry.args === undefined ? "" : ` ${JSON.stringify(entry.args)}`;
+    const result = entry.result.length > 100 ? `${entry.result.slice(0, 100)}…` : entry.result;
+    return `${entry.tool}${args} → ${result}`;
+}
+function replayKeyFor(suiteId: string, taskId: string): string {
+    return `${suiteId}:${taskId}`;
+}
 function runLabel(run: EvalRun): string {
     if (!run.candidate)
         return zh.evalsRunBaselineLabel;
     const kind = run.candidate.kind === "skill" ? zh.evalsRunSkillLabel : zh.evalsRunPromptLabel;
-    return `${kind}：${run.candidate.name}`;
+    const target = run.candidate.target ? `（${candidateTargetLabel(run.candidate.target, run.candidate.kind, run.scenarioId)}）` : "";
+    return `${kind}：${run.candidate.name}${target}`;
 }
 function runStatusLabel(status: EvalRunStatus): string {
     return status === "completed" ? zh.evalsRunStatusCompleted : status === "failed" ? zh.evalsRunStatusFailed : zh.evalsRunStatusRunning;
@@ -95,21 +231,63 @@ function proposalStatusColor(status: EvalProposalStatus): "success" | "danger" |
             return "warning";
     }
 }
+function evolutionStatusLabel(status: EvolutionRun["status"]): string {
+    switch (status) {
+        case "queued":
+            return zh.evalsEvolutionStatusQueued;
+        case "running":
+            return zh.evalsEvolutionStatusRunning;
+        case "completed":
+            return zh.evalsEvolutionStatusCompleted;
+        case "failed":
+            return zh.evalsEvolutionStatusFailed;
+        case "cancelled":
+            return zh.evalsEvolutionStatusCancelled;
+    }
+}
+function evolutionStatusColor(status: EvolutionRun["status"]): "success" | "danger" | "warning" | "default" {
+    if (status === "completed")
+        return "success";
+    if (status === "failed")
+        return "danger";
+    if (status === "running" || status === "queued")
+        return "warning";
+    return "default";
+}
+function evolutionOriginLabel(origin: EvolutionCandidate["origin"]): string {
+    switch (origin) {
+        case "seed":
+            return zh.evalsEvolutionOriginSeed;
+        case "analysis":
+            return zh.evalsEvolutionOriginAnalysis;
+        case "merge":
+            return zh.evalsEvolutionOriginMerge;
+        default:
+            return zh.evalsEvolutionOriginReflection;
+    }
+}
 
 interface ProposalFormState {
     kind: EvalCandidateKind;
+    target: string;
     name: string;
     suiteId: string;
     content: string;
     rationale: string;
 }
-const EMPTY_FORM: ProposalFormState = { kind: "skill", name: "", suiteId: "", content: "", rationale: "" };
+const EMPTY_FORM: ProposalFormState = { kind: "skill", target: "", name: "", suiteId: "", content: "", rationale: "" };
 export function EvalsPage({ onToggleSidebar }: {
     onToggleSidebar: () => void;
 }) {
     const [suites, setSuites] = useState<EvalSuite[] | null>(null);
     const [runs, setRuns] = useState<EvalRun[] | null>(null);
     const [proposals, setProposals] = useState<EvalProposal[] | null>(null);
+    const [advice, setAdvice] = useState<EvalAdvice[] | null>(null);
+    const [diagnoses, setDiagnoses] = useState<EvalDiagnosis[] | null>(null);
+    const [evolutions, setEvolutions] = useState<EvolutionRun[] | null>(null);
+    const [evolutionMaxGenerations, setEvolutionMaxGenerations] = useState("3");
+    const [evolutionMaxEvalRuns, setEvolutionMaxEvalRuns] = useState("12");
+    const [evolutionMcpMock, setEvolutionMcpMock] = useState(false);
     const [scenarios, setScenarios] = useState<Scenario[]>([]);
     const [sessions, setSessions] = useState<SessionSummary[]>([]);
     const [scenarioFilter, setScenarioFilter] = useState("");
@@ -122,18 +300,29 @@ export function EvalsPage({ onToggleSidebar }: {
     const [creating, setCreating] = useState(false);
     const [openSuite, setOpenSuite] = useState<string | null>(null);
     const [form, setForm] = useState<ProposalFormState>(EMPTY_FORM);
+    const [replayDraft, setReplayDraft] = useState<Record<string, string[]>>({});
+    const [mcpMockEval, setMcpMockEval] = useState(false);
+    const [analysisBusy, setAnalysisBusy] = useState(false);
+    const [analysisError, setAnalysisError] = useState<string | null>(null);
+    const [candidateSuiteByDiagnosis, setCandidateSuiteByDiagnosis] = useState<Record<string, string>>({});
     const load = useCallback(async (silent = false) => {
         try {
-            const [suiteList, runList, proposalList, scenarioList, sessionList] = await Promise.all([
+            const [suiteList, runList, proposalList, adviceList, diagnosisList, evolutionList, scenarioList, sessionList] = await Promise.all([
                 api.listEvalSuites(),
                 api.listEvalRuns(),
                 api.listEvalProposals(),
+                api.listEvalAdvice(),
+                api.listEvalDiagnoses(),
+                api.listEvalEvolutions(),
                 api.listScenarios(),
                 api.listSessions(),
             ]);
             setSuites(suiteList);
             setRuns(runList);
             setProposals(proposalList);
+            setAdvice(adviceList);
+            setDiagnoses(diagnosisList);
+            setEvolutions(evolutionList);
             setScenarios(scenarioList);
             setSessions(sessionList);
             setForm((prev) => (prev.suiteId || suiteList.length === 0 ? prev : { ...prev, suiteId: suiteList[0].id }));
@@ -192,7 +381,7 @@ export function EvalsPage({ onToggleSidebar }: {
         if (creating)
             return;
         const name = form.name.trim();
-        if (!name || !form.content.trim() || !form.suiteId) {
+        if (!form.content.trim() || !form.suiteId || (!name && form.target !== "scenario_system_prompt")) {
             setFormError(zh.evalsProposalNeedContent);
             return;
         }
@@ -201,13 +390,14 @@ export function EvalsPage({ onToggleSidebar }: {
         try {
             const created = await api.createEvalProposal({
                 kind: form.kind,
-                name,
+                ...(form.target ? { target: form.target as EvalCandidateTarget } : {}),
+                ...(name ? { name } : {}),
                 content: form.content,
                 suiteId: form.suiteId,
                 ...(form.rationale.trim() ? { rationale: form.rationale.trim() } : {}),
             });
             setProposals((prev) => [created, ...(prev ?? []).filter((p) => p.id !== created.id)]);
-            setForm({ ...EMPTY_FORM, kind: form.kind, suiteId: form.suiteId });
+            setForm({ ...EMPTY_FORM, kind: form.kind, suiteId: form.suiteId, target: form.target });
             await load(true);
         }
         catch (err) {
@@ -226,7 +416,7 @@ export function EvalsPage({ onToggleSidebar }: {
         setBusy(`prop:${proposal.id}:evaluate`);
         setError(null);
         try {
-            replaceProposal(await api.evaluateEvalProposal(proposal.id));
+            replaceProposal(await api.evaluateEvalProposal(proposal.id, mcpMockEval ? { mcpMock: true } : {}));
             await load(true);
         }
         catch (err) {
@@ -271,6 +461,186 @@ export function EvalsPage({ onToggleSidebar }: {
         }
     };
     const scenarioName = (id: string) => scenarios.find((s) => s.id === id)?.name ?? id;
+    const replaceSuite = (updated: EvalSuite) => {
+        setSuites((prev) => (prev ? prev.map((s) => (s.id === updated.id ? updated : s)) : prev));
+    };
+    const confirmExpectations = async (suiteId: string, taskId: string) => {
+        if (busy)
+            return;
+        setBusy(`task:${suiteId}:${taskId}:expectations`);
+        setError(null);
+        try {
+            replaceSuite(await api.confirmEvalTaskExpectations(suiteId, taskId, {}));
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const toggleReplayCall = (key: string, callId: string, allIds: string[]) => {
+        setReplayDraft((prev) => {
+            const current = prev[key] ?? allIds;
+            const next = current.includes(callId) ? current.filter((id) => id !== callId) : [...current, callId];
+            return { ...prev, [key]: next };
+        });
+    };
+    const confirmReplaySelection = async (suite: EvalSuite, task: EvalTask) => {
+        if (busy)
+            return;
+        const entries = task.mcpReplay ?? [];
+        const callIds = entries.map((entry) => entry.callId).filter((id): id is string => Boolean(id));
+        const allHaveCallId = entries.length > 0 && callIds.length === entries.length;
+        const key = replayKeyFor(suite.id, task.id);
+        const selected = allHaveCallId ? (replayDraft[key] ?? callIds) : undefined;
+        if (allHaveCallId && selected && selected.length === 0) {
+            setError(zh.evalsReplayPickerNeedOne);
+            return;
+        }
+        setBusy(`task:${suite.id}:${task.id}:replay`);
+        setError(null);
+        try {
+            await api.confirmRecordedMcpReplay(suite.id, task.id, allHaveCallId ? selected : undefined);
+            setReplayDraft((prev) => {
+                const next = { ...prev };
+                delete next[key];
+                return next;
+            });
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const replaceAdvice = (updated: EvalAdvice) => {
+        setAdvice((prev) => (prev ? prev.map((a) => (a.id === updated.id ? updated : a)) : prev));
+    };
+    const updateAdviceStatus = async (item: EvalAdvice, status: "accepted" | "dismissed") => {
+        if (busy)
+            return;
+        setBusy(`advice:${item.id}:${status}`);
+        setError(null);
+        try {
+            replaceAdvice(await api.updateEvalAdviceStatus(item.id, { status }));
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const applyAdvice = async (item: EvalAdvice) => {
+        if (busy)
+            return;
+        if (!window.confirm(zh.evalsAdviceApplyConfirm))
+            return;
+        setBusy(`advice:${item.id}:apply`);
+        setError(null);
+        try {
+            replaceAdvice(await api.applyEvalAdvice(item.id));
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const replaceEvolution = (updated: EvolutionRun) => {
+        setEvolutions((prev) => (prev ? prev.map((e) => (e.id === updated.id ? updated : e)) : prev));
+    };
+    const parseEvolutionBudget = (): { budget?: { maxGenerations: number; maxEvalRuns: number }; error?: string } => {
+        const maxGenerations = Number(evolutionMaxGenerations.trim());
+        const maxEvalRuns = Number(evolutionMaxEvalRuns.trim());
+        if (!Number.isInteger(maxGenerations) || maxGenerations < 0 || !Number.isInteger(maxEvalRuns) || maxEvalRuns < 1)
+            return { error: zh.evalsEvolutionBudgetInvalid };
+        return { budget: { maxGenerations, maxEvalRuns } };
+    };
+    const startEvolution = async (diagnosis: EvalDiagnosis, suiteId: string) => {
+        if (busy || !suiteId)
+            return;
+        const parsedBudget = parseEvolutionBudget();
+        if (parsedBudget.error) {
+            setError(parsedBudget.error);
+            return;
+        }
+        setBusy(`diagnosis:${diagnosis.id}:evolution`);
+        setError(null);
+        try {
+            const started = await api.startEvalEvolution({
+                suiteId,
+                analysisId: diagnosis.id,
+                ...(evolutionMcpMock ? { mcpMock: true } : {}),
+                ...(parsedBudget.budget ? { budget: parsedBudget.budget } : {}),
+            });
+            setEvolutions((prev) => [started.evolution, ...(prev ?? []).filter((e) => e.id !== started.evolution.id)]);
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const cancelEvolution = async (evolution: EvolutionRun) => {
+        if (busy)
+            return;
+        setBusy(`evolution:${evolution.id}:cancel`);
+        setError(null);
+        try {
+            replaceEvolution(await api.cancelEvalEvolution(evolution.id));
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const resumeEvolution = async (evolution: EvolutionRun) => {
+        if (busy)
+            return;
+        setBusy(`evolution:${evolution.id}:resume`);
+        setError(null);
+        try {
+            const resumed = await api.resumeEvalEvolution(evolution.id);
+            replaceEvolution(resumed.evolution);
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const materializeEvolutionCandidate = async (evolution: EvolutionRun, candidate: EvolutionCandidate) => {
+        if (busy)
+            return;
+        setBusy(`evolution:${evolution.id}:${candidate.id}:materialize`);
+        setError(null);
+        try {
+            const proposal = await api.materializeEvalEvolutionCandidate(evolution.id, candidate.id);
+            replaceProposal(proposal);
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
     const matchesScenarioFilter = (scenarioId: string | null | undefined): boolean => {
         if (!scenarioFilter)
             return true;
@@ -281,6 +651,9 @@ export function EvalsPage({ onToggleSidebar }: {
     const visibleSuites = (suites ?? []).filter((s) => matchesScenarioFilter(s.scenarioId));
     const visibleRuns = (runs ?? []).filter((r) => matchesScenarioFilter(r.scenarioId));
     const visibleProposals = (proposals ?? []).filter((p) => matchesScenarioFilter(p.scenarioId));
+    const visibleAdvice = (advice ?? []).filter((a) => matchesScenarioFilter(a.scenarioId));
+    const visibleDiagnoses = (diagnoses ?? []).filter((d) => matchesScenarioFilter(d.scenarioId));
+    const visibleEvolutions = (evolutions ?? []).filter((e) => matchesScenarioFilter(e.scenarioId));
     const importSessions = sessions.filter((s) => s.scenarioId === importForm.scenarioId);
     const changeImportScenario = (scenarioId: string) => {
         setImportError(null);
@@ -313,6 +686,18 @@ export function EvalsPage({ onToggleSidebar }: {
             .map((line) => line.trim())
             .filter(Boolean)
             .map((value) => ({ type: "contains" as const, value, caseSensitive: false }));
+        const turnFromRaw = importForm.turnFrom.trim();
+        const turnToRaw = importForm.turnTo.trim();
+        let turnRange: { from: number; to: number } | undefined;
+        if (turnFromRaw || turnToRaw) {
+            const from = Number(turnFromRaw);
+            const to = Number(turnToRaw);
+            if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < from) {
+                setImportError(zh.evalsImportTurnRangeInvalid);
+                return;
+            }
+            turnRange = { from, to };
+        }
         setImportBusy(true);
         setImportError(null);
         try {
@@ -322,6 +707,8 @@ export function EvalsPage({ onToggleSidebar }: {
                 name,
                 ...(checks.length > 0 ? { checks } : {}),
                 ...(importForm.includeAllTurns ? { includeAllTurns: true } : {}),
+                ...(turnRange ? { turnRange } : {}),
+                ...(importForm.problematic ? { split: "target" as const } : {}),
             });
             setImportForm((prev) => ({ ...prev, suiteId: "", name: "" }));
             await load(true);
@@ -331,6 +718,87 @@ export function EvalsPage({ onToggleSidebar }: {
         }
         finally {
             setImportBusy(false);
+        }
+    };
+    const parseImportTurnRange = (): { range?: { from: number; to: number }; error?: string } => {
+        const turnFromRaw = importForm.turnFrom.trim();
+        const turnToRaw = importForm.turnTo.trim();
+        if (!turnFromRaw && !turnToRaw)
+            return {};
+        const from = Number(turnFromRaw);
+        const to = Number(turnToRaw);
+        if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < from)
+            return { error: zh.evalsImportTurnRangeInvalid };
+        return { range: { from, to } };
+    };
+    const runAnalysis = async () => {
+        if (analysisBusy)
+            return;
+        const sessionId = importForm.sessionId.trim();
+        if (!sessionId) {
+            setAnalysisError(zh.evalsImportNeedFields);
+            return;
+        }
+        const parsedRange = parseImportTurnRange();
+        if (parsedRange.error) {
+            setAnalysisError(parsedRange.error);
+            return;
+        }
+        setAnalysisBusy(true);
+        setAnalysisError(null);
+        try {
+            await api.analyzeEvalSession({
+                sessionId,
+                ...(parsedRange.range ? { turnRange: parsedRange.range } : {}),
+                ...(importForm.problemNote.trim() ? { problemNote: importForm.problemNote.trim() } : {}),
+            });
+            await load(true);
+        }
+        catch (err) {
+            setAnalysisError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setAnalysisBusy(false);
+        }
+    };
+    const createSuiteFromDiagnosis = async (diagnosis: EvalDiagnosis) => {
+        if (busy)
+            return;
+        const short = diagnosis.id.replace(/^diag_/, "").replace(/[^A-Za-z0-9._-]/g, "");
+        const suiteId = `analysis-${short}`.slice(0, 60);
+        setBusy(`diagnosis:${diagnosis.id}:suite`);
+        setError(null);
+        try {
+            const suite = await api.createEvalSuiteFromDiagnosis(diagnosis.id, {
+                suiteId,
+                name: `链路诊断 ${diagnosis.id}`,
+            });
+            setCandidateSuiteByDiagnosis((prev) => ({ ...prev, [diagnosis.id]: suite.id }));
+            setOpenSuite(suite.id);
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const generateCandidate = async (diagnosis: EvalDiagnosis, suiteId: string) => {
+        if (busy || !suiteId)
+            return;
+        setBusy(`diagnosis:${diagnosis.id}:candidate`);
+        setError(null);
+        try {
+            const proposal = await api.generateEvalCandidate(diagnosis.id, { suiteId });
+            replaceProposal(proposal);
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
         }
     };
     return (
@@ -445,6 +913,35 @@ export function EvalsPage({ onToggleSidebar }: {
                   className="resize-y"
                 />
               </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="flex flex-col gap-1.5">
+                  <Label className="text-xs text-muted">{zh.evalsImportTurnFrom}</Label>
+                  <Input
+                    data-testid="eval-import-turn-from"
+                    type="number"
+                    min={1}
+                    variant="secondary"
+                    fullWidth
+                    value={importForm.turnFrom}
+                    onChange={(e) => setImportForm({ ...importForm, turnFrom: e.target.value })}
+                    placeholder={zh.evalsImportTurnRangePlaceholder}
+                  />
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  <Label className="text-xs text-muted">{zh.evalsImportTurnTo}</Label>
+                  <Input
+                    data-testid="eval-import-turn-to"
+                    type="number"
+                    min={1}
+                    variant="secondary"
+                    fullWidth
+                    value={importForm.turnTo}
+                    onChange={(e) => setImportForm({ ...importForm, turnTo: e.target.value })}
+                    placeholder={zh.evalsImportTurnRangePlaceholder}
+                  />
+                </div>
+              </div>
+              <div className="text-[11px] text-muted">{zh.evalsImportTurnRangeHint}</div>
               <CheckboxField
                 testId="eval-import-all-turns"
                 isSelected={importForm.includeAllTurns}
@@ -452,8 +949,29 @@ export function EvalsPage({ onToggleSidebar }: {
               >
                 <span className="text-xs text-foreground">{zh.evalsImportAllTurns}</span>
               </CheckboxField>
+              <CheckboxField
+                testId="eval-import-problematic"
+                isSelected={importForm.problematic}
+                onChange={(selected) => setImportForm({ ...importForm, problematic: selected })}
+              >
+                <span className="text-xs text-foreground">{zh.evalsImportProblematic}</span>
+              </CheckboxField>
+              <div className="flex flex-col gap-1.5">
+                <Label className="text-xs text-muted">{zh.evalsDiagnosisProblemNote}</Label>
+                <TextArea
+                  data-testid="eval-analysis-problem-note"
+                  variant="secondary"
+                  fullWidth
+                  value={importForm.problemNote}
+                  onChange={(e) => setImportForm({ ...importForm, problemNote: e.target.value })}
+                  placeholder={zh.evalsDiagnosisProblemNotePlaceholder}
+                  rows={2}
+                  className="resize-y"
+                />
+              </div>
               {importError && <AlertBox status="danger" testId="eval-import-error">{importError}</AlertBox>}
-              <div>
+              {analysisError && <AlertBox status="danger" testId="eval-analysis-error">{analysisError}</AlertBox>}
+              <div className="flex flex-wrap items-center gap-2">
                 <Button
                   type="submit"
                   size="sm"
@@ -463,10 +981,373 @@ export function EvalsPage({ onToggleSidebar }: {
                 >
                   {importBusy ? zh.evalsImportSubmitting : zh.evalsImportSubmit}
                 </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  data-testid="eval-analysis-start"
+                  isDisabled={analysisBusy || importBusy || !importForm.sessionId}
+                  onPress={() => void runAnalysis()}
+                >
+                  {analysisBusy ? zh.evalsDiagnosisStarting : zh.evalsDiagnosisStart}
+                </Button>
               </div>
             </form>
           )}
         </Card>
+
+        <section className="flex flex-col gap-2.5" data-testid="eval-diagnosis-section">
+          <div>
+            <h2 className="text-sm font-semibold text-foreground">{zh.evalsDiagnosisTitle}</h2>
+            <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsDiagnosisHint}</p>
+          </div>
+          {diagnoses && visibleDiagnoses.length === 0 && (
+            <div
+              data-testid="evals-diagnosis-empty"
+              className="rounded-2xl border border-dashed border-border bg-surface px-4 py-8 text-center text-sm text-muted"
+            >
+              {zh.evalsDiagnosisEmpty}
+            </div>
+          )}
+          {visibleDiagnoses.map((diagnosis) => {
+            const matchingSuites = (suites ?? []).filter((s) => s.scenarioId === diagnosis.scenarioId);
+            const chosen = candidateSuiteByDiagnosis[diagnosis.id];
+            const candidateSuiteId = chosen && matchingSuites.some((s) => s.id === chosen) ? chosen : (matchingSuites[0]?.id ?? "");
+            const draftCount = diagnosis.taskDrafts?.length ?? 0;
+            const pendingExpectations = (diagnosis.taskDrafts ?? []).some((t) => (t.expectations ?? []).some((e) => !e.confirmed));
+            const suiteBusy = busy === `diagnosis:${diagnosis.id}:suite`;
+            const candidateBusy = busy === `diagnosis:${diagnosis.id}:candidate`;
+            const evolutionBusy = busy === `diagnosis:${diagnosis.id}:evolution`;
+            return (
+              <Card key={diagnosis.id} data-testid="eval-diagnosis-card" data-diagnosis={diagnosis.id} className="gap-2 p-4">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-mono text-xs text-muted">{diagnosis.id}</span>
+                  <Chip color="accent" variant="soft" size="sm">{`${zh.evalsScenarioBadgePrefix}${scenarioName(diagnosis.scenarioId)}`}</Chip>
+                  {diagnosis.model && <Chip color="default" variant="soft" size="sm" className="font-mono">{diagnosis.model}</Chip>}
+                </div>
+                <div data-testid="diagnosis-summary" className="text-xs text-foreground">
+                  <span className="text-muted">{`${zh.evalsDiagnosisSummaryPrefix}：`}</span>
+                  {diagnosis.summary}
+                </div>
+                <div className="text-[11px] text-muted">
+                  {`${zh.evalsDiagnosisSourcePrefix}：${diagnosis.source.sessionId}`}
+                  {diagnosis.source.turnRange
+                    ? ` · ${zh.evalsDiagnosisTurnPrefix} ${diagnosis.source.turnRange.from}-${diagnosis.source.turnRange.to} ${zh.evalsDiagnosisTurnSuffix}`
+                    : ""}
+                  {diagnosis.source.problemNote ? ` · ${zh.evalsDiagnosisProblemPrefix}：${diagnosis.source.problemNote}` : ""}
+                </div>
+                <div>
+                  <div className="text-[11px] font-medium text-muted">{zh.evalsDiagnosisFindingsPrefix}</div>
+                  {diagnosis.findings.length === 0 ? (
+                    <div className="text-xs text-muted">{zh.evalsDiagnosisNoFindings}</div>
+                  ) : (
+                    <ul className="mt-1 flex flex-col gap-1.5">
+                      {diagnosis.findings.map((finding) => (
+                        <li key={finding.id} data-testid="diagnosis-finding" className="rounded-xl bg-surface-secondary px-2.5 py-1.5 text-xs">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Chip color={finding.category === "mcp" ? "warning" : finding.category === "unactionable" ? "default" : "accent"} variant="soft" size="sm">
+                              {rootCauseLabel(finding.category)}
+                            </Chip>
+                            <span className="text-muted">{`${zh.evalsDiagnosisTurnPrefix} ${finding.turnIndex} ${zh.evalsDiagnosisTurnSuffix}`}</span>
+                            <span className="text-[11px] text-muted">{`${Math.round(finding.confidence * 100)}%`}</span>
+                            {finding.expectation && (
+                              <Chip color="default" variant="soft" size="sm">
+                                {`${zh.evalsDiagnosisExpectationPrefix}：${finding.expectation}`}
+                              </Chip>
+                            )}
+                          </div>
+                          <div className="mt-1 text-foreground">{finding.rootCause}</div>
+                          {finding.suggestion && (
+                            <div className="mt-0.5 text-muted">{`${zh.evalsDiagnosisSuggestionPrefix}：${finding.suggestion}`}</div>
+                          )}
+                          {finding.evidence.length > 0 && (
+                            <ul className="mt-0.5 flex flex-col gap-0.5 text-[11px] text-muted">
+                              {finding.evidence.map((ev, i) => (
+                                <li key={i} className="break-words">
+                                  {`${zh.evalsDiagnosisEvidencePrefix}：${ev.excerpt}${ev.entryId ? `（${ev.entryId}）` : ""}`}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+                <div data-testid="diagnosis-task-drafts" className="text-[11px] text-muted">
+                  {draftCount > 0 ? (
+                    <>
+                      <span>{`${zh.evalsDiagnosisTaskDraftsPrefix}：${diagnosis.taskDrafts!.map((t) => t.id).join(", ")}`}</span>
+                      {pendingExpectations && <span className="ml-1">{zh.evalsDiagnosisTaskDraftsPending}</span>}
+                    </>
+                  ) : (
+                    <span>{zh.evalsDiagnosisNoTaskDrafts}</span>
+                  )}
+                  {diagnosis.adviceIds && diagnosis.adviceIds.length > 0 && (
+                    <span className="ml-2">{`${zh.evalsDiagnosisAdvicePrefix}：${diagnosis.adviceIds.length}`}</span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid="diagnosis-create-suite"
+                    isDisabled={busy !== null || draftCount === 0}
+                    onPress={() => void createSuiteFromDiagnosis(diagnosis)}
+                  >
+                    {suiteBusy ? zh.evalsDiagnosisCreatingSuite : zh.evalsDiagnosisCreateSuite}
+                  </Button>
+                  {matchingSuites.length > 0 && draftCount > 0 ? (
+                    <>
+                      <SelectField
+                        testId="diagnosis-candidate-suite"
+                        ariaLabel={zh.evalsDiagnosisCandidateSuite}
+                        value={candidateSuiteId}
+                        onChange={(value) => setCandidateSuiteByDiagnosis((prev) => ({ ...prev, [diagnosis.id]: value }))}
+                        options={matchingSuites.map((s) => ({ value: s.id, label: `${s.name}（${s.id}）` }))}
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="primary"
+                        data-testid="diagnosis-generate-candidate"
+                        isDisabled={busy !== null || !candidateSuiteId}
+                        onPress={() => void generateCandidate(diagnosis, candidateSuiteId)}
+                      >
+                        {candidateBusy ? zh.evalsDiagnosisGeneratingCandidate : zh.evalsDiagnosisGenerateCandidate}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        data-testid="diagnosis-start-evolution"
+                        isDisabled={busy !== null || !candidateSuiteId}
+                        onPress={() => void startEvolution(diagnosis, candidateSuiteId)}
+                      >
+                        {evolutionBusy ? zh.evalsEvolutionStarting : zh.evalsEvolutionStart}
+                      </Button>
+                    </>
+                  ) : (
+                    <span className="text-[11px] text-muted">{zh.evalsDiagnosisNeedSuite}</span>
+                  )}
+                </div>
+              </Card>
+            );
+          })}
+        </section>
+
+        <section className="flex flex-col gap-2.5" data-testid="eval-evolution-section">
+          <div>
+            <h2 className="text-sm font-semibold text-foreground">{zh.evalsEvolutionTitle}</h2>
+            <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsEvolutionHint}</p>
+          </div>
+          <Card data-testid="eval-evolution-config" className="gap-2 p-4">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="flex flex-col gap-1.5">
+                <Label className="text-xs text-muted">{zh.evalsEvolutionMaxGenerations}</Label>
+                <Input
+                  data-testid="evolution-max-generations"
+                  type="number"
+                  min={0}
+                  variant="secondary"
+                  fullWidth
+                  value={evolutionMaxGenerations}
+                  onChange={(e) => setEvolutionMaxGenerations(e.target.value)}
+                />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <Label className="text-xs text-muted">{zh.evalsEvolutionMaxEvalRuns}</Label>
+                <Input
+                  data-testid="evolution-max-eval-runs"
+                  type="number"
+                  min={1}
+                  variant="secondary"
+                  fullWidth
+                  value={evolutionMaxEvalRuns}
+                  onChange={(e) => setEvolutionMaxEvalRuns(e.target.value)}
+                />
+              </div>
+            </div>
+            <CheckboxField
+              testId="evolution-mcp-mock"
+              isSelected={evolutionMcpMock}
+              onChange={setEvolutionMcpMock}
+            >
+              <span className="text-xs text-foreground">{zh.evalsEvolutionMcpMock}</span>
+            </CheckboxField>
+            <div className="text-[11px] text-muted">{zh.evalsEvolutionConfigHint}</div>
+          </Card>
+          {evolutions && visibleEvolutions.length === 0 && (
+            <div
+              data-testid="evals-evolutions-empty"
+              className="rounded-2xl border border-dashed border-border bg-surface px-4 py-8 text-center text-sm text-muted"
+            >
+              {zh.evalsEvolutionEmpty}
+            </div>
+          )}
+          {visibleEvolutions.map((evolution) => {
+            const canCancel = evolution.status === "queued" || evolution.status === "running";
+            const canResume = (evolution.status === "failed" || evolution.status === "cancelled") && evolution.candidates.length > 0;
+            return (
+              <Card
+                key={evolution.id}
+                data-testid="eval-evolution-card"
+                data-evolution={evolution.id}
+                data-status={evolution.status}
+                className="gap-2 p-4"
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-mono text-xs text-muted">{evolution.id}</span>
+                  {evolution.scenarioId && (
+                    <Chip color="accent" variant="soft" size="sm">{`${zh.evalsScenarioBadgePrefix}${scenarioName(evolution.scenarioId)}`}</Chip>
+                  )}
+                  <Chip color="default" variant="soft" size="sm" className="font-mono">{evolution.suiteId}</Chip>
+                  <span data-testid="evolution-status">
+                    <Chip color={evolutionStatusColor(evolution.status)} variant="soft" size="sm">
+                      {evolutionStatusLabel(evolution.status)}
+                    </Chip>
+                  </span>
+                  <span data-testid="evolution-mcp-source">
+                    <Chip color={evolution.mcpMock ? "warning" : "default"} variant="soft" size="sm">
+                      {`${zh.evalsEvolutionMcpSourcePrefix}：${evolution.mcpMock ? zh.evalsEvolutionMcpBaseline : zh.evalsEvolutionMcpRecorded}`}
+                    </Chip>
+                  </span>
+                  <Chip color="default" variant="soft" size="sm">
+                    {`${zh.evalsEvolutionGenerationPrefix} ${evolution.generation}/${evolution.budget.maxGenerations}`}
+                  </Chip>
+                  {evolution.cost && (
+                    <span data-testid="evolution-cost" className="text-[11px] text-muted">
+                      {`${zh.evalsEvolutionCostPrefix}：评测 ${evolution.cost.evalRuns}/${evolution.budget.maxEvalRuns} · 反思 ${evolution.cost.reflectionCalls}`}
+                      {evolution.cost.wallClockMs !== undefined ? ` · ${evolution.cost.wallClockMs}ms` : ""}
+                    </span>
+                  )}
+                  {evolution.stopReason && (
+                    <span data-testid="evolution-stop-reason" className="text-[11px] text-muted">
+                      {`${zh.evalsEvolutionStopPrefix}：${evolution.stopReason}`}
+                    </span>
+                  )}
+                </div>
+                {evolution.error && <AlertBox status="danger" testId="evolution-error">{evolution.error}</AlertBox>}
+                {evolution.baselineRunId && (
+                  <div data-testid="evolution-baseline" className="break-all text-[11px] text-muted">
+                    {`${zh.evalsEvolutionBaselinePrefix}：${evolution.baselineRunId}`}
+                    {evolution.fixtureSetIds && Object.keys(evolution.fixtureSetIds).length > 0
+                      ? ` · MCP 夹具：${Object.entries(evolution.fixtureSetIds).map(([taskId, setId]) => `${taskId}=${setId}`).join(", ")}`
+                      : ""}
+                  </div>
+                )}
+                <div data-testid="evolution-frontier" className="break-all text-[11px] text-muted">
+                  {`${zh.evalsEvolutionFrontierPrefix}：${evolution.frontier.length > 0 ? evolution.frontier.join(", ") : "（空）"}`}
+                </div>
+                {evolution.bestCandidateId && (
+                  <div data-testid="evolution-best" className="break-all text-[11px] text-muted">
+                    {`${zh.evalsEvolutionBestPrefix}：${evolution.bestCandidateId}`}
+                  </div>
+                )}
+                <div>
+                  <div className="text-[11px] font-medium text-muted">{`${zh.evalsEvolutionCandidatesPrefix}（${evolution.candidates.length}）`}</div>
+                  <div className="mt-1 flex flex-col gap-1.5">
+                    {evolution.candidates.map((candidate) => {
+                      const materializeBusy = busy === `evolution:${evolution.id}:${candidate.id}:materialize`;
+                      return (
+                        <div
+                          key={candidate.id}
+                          data-testid="evolution-candidate"
+                          data-candidate={candidate.id}
+                          data-feasible={candidate.feasible ? "true" : "false"}
+                          className="rounded-xl bg-surface-secondary px-2.5 py-1.5 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono text-muted">{candidate.id}</span>
+                            <Chip color="default" variant="soft" size="sm">{evolutionOriginLabel(candidate.origin)}</Chip>
+                            <span className="text-[11px] text-muted">{`第 ${candidate.generation} 代`}</span>
+                            <Chip color="default" variant="soft" size="sm">
+                              {candidateTargetLabel(candidate.target, candidate.kind, evolution.scenarioId)}
+                            </Chip>
+                            {candidate.name && <span className="font-mono text-[11px] text-muted">{candidate.name}</span>}
+                            <span data-testid="evolution-candidate-score" className="text-[11px] text-muted">
+                              {`可编辑均分 ${candidate.editableScore?.toFixed(2) ?? "-"}`}
+                            </span>
+                            <Chip color={candidate.feasible ? "success" : "danger"} variant="soft" size="sm">
+                              {candidate.feasible ? zh.evalsEvolutionFeasible : zh.evalsEvolutionInfeasible}
+                            </Chip>
+                            {candidate.proposalId && (
+                              <span data-testid="evolution-candidate-proposal">
+                                <Chip color="accent" variant="soft" size="sm">{`${zh.evalsEvolutionMaterialized}：${candidate.proposalId}`}</Chip>
+                              </span>
+                            )}
+                          </div>
+                          {candidate.parents.length > 0 && (
+                            <div className="mt-0.5 break-all text-[11px] text-muted">
+                              {`${zh.evalsEvolutionParentsPrefix}：${candidate.parents.join(", ")}`}
+                            </div>
+                          )}
+                          <div data-testid="evolution-candidate-per-task" className="mt-0.5 break-words text-[11px] text-muted">
+                            {Object.entries(candidate.perTask).length > 0
+                              ? Object.entries(candidate.perTask).map(([taskId, score]) => `${taskId}:${score.toFixed(2)}`).join(" · ")
+                              : "（未评测）"}
+                          </div>
+                          {candidate.rationale && (
+                            <div className="mt-0.5 break-words text-[11px] text-muted">{candidate.rationale}</div>
+                          )}
+                          {candidate.error && (
+                            <div className="mt-0.5 break-words text-[11px] text-danger">{candidate.error}</div>
+                          )}
+                          {candidate.eliminatedBy && (
+                            <div className="mt-0.5 break-words text-[11px] text-muted">
+                              {`${zh.evalsEvolutionEliminatedPrefix}：${candidate.eliminatedBy}`}
+                            </div>
+                          )}
+                          {candidate.feasible && !candidate.error && !candidate.proposalId && (
+                            <div className="mt-1">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                data-testid="evolution-materialize"
+                                isDisabled={busy !== null}
+                                onPress={() => void materializeEvolutionCandidate(evolution, candidate)}
+                              >
+                                {materializeBusy ? zh.evalsEvolutionMaterializing : zh.evalsEvolutionMaterialize}
+                              </Button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {canCancel && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      data-testid="evolution-cancel"
+                      isDisabled={busy !== null}
+                      onPress={() => void cancelEvolution(evolution)}
+                    >
+                      {zh.evalsEvolutionCancel}
+                    </Button>
+                  )}
+                  {canResume && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      data-testid="evolution-resume"
+                      isDisabled={busy !== null}
+                      onPress={() => void resumeEvolution(evolution)}
+                    >
+                      {zh.evalsEvolutionResume}
+                    </Button>
+                  )}
+                </div>
+              </Card>
+            );
+          })}
+        </section>
 
         <section className="flex flex-col gap-2.5">
           <h2 className="text-sm font-semibold text-foreground">{zh.evalsSuitesTitle}</h2>
@@ -519,12 +1400,46 @@ export function EvalsPage({ onToggleSidebar }: {
               </div>
               {openSuite === suite.id && (
                 <ul className="flex flex-col gap-1.5">
-                  {suite.tasks.map((task) => (
+                  {suite.tasks.map((task) => {
+                    const replayEntries = task.mcpReplay ?? [];
+                    const replayCallIds = replayEntries.map((entry) => entry.callId).filter((id): id is string => Boolean(id));
+                    const replayAllHaveCallId = replayEntries.length > 0 && replayCallIds.length === replayEntries.length;
+                    const replayKey = replayKeyFor(suite.id, task.id);
+                    const replaySelected =
+                      replayDraft[replayKey] ??
+                      (task.mcpReplaySelection?.mode === "recorded" ? (task.mcpReplaySelection.includeCallIds ?? replayCallIds) : replayCallIds);
+                    const needsExpectationConfirm = Boolean(task.expectations?.some((e) => !e.confirmed));
+                    return (
                     <li key={task.id} data-testid="eval-suite-task" className="rounded-xl bg-surface-secondary px-3 py-2 text-xs">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-mono font-medium text-foreground">{task.id}</span>
                         {task.name && <span className="text-foreground">{task.name}</span>}
                         {task.skill && <span className="font-mono text-muted">{`/skill:${task.skill}`}</span>}
+                        {task.split && (
+                          <span data-testid="eval-task-split">
+                            <Chip color="accent" variant="soft" size="sm">{`${zh.evalsTaskSplitPrefix}${splitLabel(task.split)}`}</Chip>
+                          </span>
+                        )}
+                        {task.rootCause && (
+                          <span data-testid="eval-task-root-cause">
+                            <Chip color={task.rootCause === "mcp" ? "warning" : "default"} variant="soft" size="sm">
+                              {`${zh.evalsRootCausePrefix}${rootCauseLabel(task.rootCause)}`}
+                            </Chip>
+                          </span>
+                        )}
+                        {contextSummary(task.context) && (
+                          <span data-testid="eval-task-context" className="text-[11px] text-muted">{contextSummary(task.context)}</span>
+                        )}
+                        {expectationsSummary(task.expectations) && (
+                          <span data-testid="eval-task-expectations" className="text-[11px] text-muted">
+                            {expectationsSummary(task.expectations)}
+                          </span>
+                        )}
+                        {task.mcpReplaySelection && (
+                          <span data-testid="eval-task-replay-selection" className="text-[11px] text-muted">
+                            {`${task.mcpReplaySelection.mode === "baseline_mock" ? zh.evalsReplaySelectionBaseline : zh.evalsReplaySelectionRecorded} · ${task.mcpReplaySelection.confirmed ? zh.evalsReplaySelectionConfirmed : zh.evalsReplaySelectionUnconfirmed}`}
+                          </span>
+                        )}
                       </div>
                       <div className="mt-0.5 break-words text-muted">{task.prompt}</div>
                       <div className="mt-0.5 break-words text-[11px] text-muted">
@@ -535,8 +1450,61 @@ export function EvalsPage({ onToggleSidebar }: {
                           {`${zh.evalsReplaySummary}：${[...new Set(task.mcpReplay.map((r) => r.tool))].join("、")}（${task.mcpReplay.length} ${zh.evalsReplayCalls}）`}
                         </div>
                       )}
+                      {needsExpectationConfirm && (
+                        <div className="mt-1">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            data-testid="eval-task-confirm-expectations"
+                            isDisabled={busy !== null}
+                            onPress={() => void confirmExpectations(suite.id, task.id)}
+                          >
+                            {zh.evalsTaskConfirmExpectations}
+                          </Button>
+                        </div>
+                      )}
+                      {replayEntries.length > 0 && (
+                        <details data-testid="eval-replay-picker" className="mt-1">
+                          <summary className="cursor-pointer text-[11px] text-muted">{zh.evalsReplayPickerTitle}</summary>
+                          <div className="mt-1 flex flex-col gap-1">
+                            <div className="text-[11px] text-muted">{zh.evalsReplayPickerHint}</div>
+                            {replayAllHaveCallId ? (
+                              replayEntries.map((entry) => (
+                                <CheckboxField
+                                  key={entry.callId}
+                                  testId={`eval-replay-call-${entry.callId}`}
+                                  isSelected={replaySelected.includes(entry.callId!)}
+                                  onChange={() => toggleReplayCall(replayKey, entry.callId!, replayCallIds)}
+                                >
+                                  <span className="break-words text-[11px] text-foreground">{replayEntrySummary(entry)}</span>
+                                </CheckboxField>
+                              ))
+                            ) : (
+                              <div className="text-[11px] text-muted">{zh.evalsReplayPickerNoCallId}</div>
+                            )}
+                            <div>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                data-testid="eval-replay-confirm"
+                                isDisabled={busy !== null}
+                                onPress={() => void confirmReplaySelection(suite, task)}
+                              >
+                                {busy === `task:${suite.id}:${task.id}:replay`
+                                  ? zh.evalsReplayPickerConfirming
+                                  : replayAllHaveCallId
+                                    ? zh.evalsReplayPickerConfirm
+                                    : zh.evalsReplayPickerConfirmAll}
+                              </Button>
+                            </div>
+                          </div>
+                        </details>
+                      )}
                     </li>
-                  ))}
+                    );
+                  })}
                 </ul>
               )}
             </Card>
@@ -561,6 +1529,31 @@ export function EvalsPage({ onToggleSidebar }: {
                 {run.scenarioId && (
                   <span data-testid="eval-run-scenario">
                     <Chip color="accent" variant="soft" size="sm">{`${zh.evalsScenarioBadgePrefix}${scenarioName(run.scenarioId)}`}</Chip>
+                  </span>
+                )}
+                {run.mcpReplaySource && run.mcpReplaySource !== "none" && (
+                  <span data-testid="eval-run-replay-source">
+                    <Chip color="default" variant="soft" size="sm">{`${zh.evalsReplaySourcePrefix}${replaySourceLabel(run.mcpReplaySource)}`}</Chip>
+                  </span>
+                )}
+                {run.mcpMock && (
+                  <span data-testid="eval-run-mcp-mock">
+                    <Chip color="accent" variant="soft" size="sm">{zh.evalsRunMcpMock}</Chip>
+                  </span>
+                )}
+                {run.blockedByMcp && run.blockedByMcp.length > 0 && (
+                  <span data-testid="eval-run-blocked-mcp">
+                    <Chip color="warning" variant="soft" size="sm">{`${zh.evalsRunBlockedByMcpPrefix} ${run.blockedByMcp.length}`}</Chip>
+                  </span>
+                )}
+                {run.editableScore !== undefined && run.blockedByMcp && run.blockedByMcp.length > 0 && (
+                  <span data-testid="eval-run-editable-score">
+                    <Chip color="accent" variant="soft" size="sm">{`${zh.evalsRunEditableScore} ${run.editableScore.toFixed(2)}`}</Chip>
+                  </span>
+                )}
+                {run.replay && run.replay.calls > 0 && (
+                  <span data-testid="eval-run-replay-quality" className="text-[11px] text-muted">
+                    {`${zh.evalsRunReplayQuality}：${zh.evalsRunReplayExact} ${run.replay.exact} / ${zh.evalsRunReplayFallback} ${run.replay.fallback} / ${zh.evalsRunReplayMisses} ${run.replay.misses}`}
                   </span>
                 )}
                 <Chip color={runStatusColor(run.status)} variant="soft" size="sm">{runStatusLabel(run.status)}</Chip>
@@ -592,6 +1585,18 @@ export function EvalsPage({ onToggleSidebar }: {
                       <span className={res.passed ? "text-success-soft-foreground" : "text-danger"}>
                         {`${res.passed ? zh.evalsRunPassed : zh.evalsRunFailed} · ${res.score.toFixed(2)}`}
                       </span>
+                      {res.rootCause && (
+                        <span data-testid="eval-task-result-root-cause">
+                          <Chip color={res.rootCause === "mcp" ? "warning" : "default"} variant="soft" size="sm">
+                            {`${zh.evalsRootCausePrefix}${rootCauseLabel(res.rootCause)}`}
+                          </Chip>
+                        </span>
+                      )}
+                      {res.replay && res.replay.calls > 0 && (
+                        <span data-testid="eval-task-replay-quality" className="text-[11px] text-muted">
+                          {`${zh.evalsRunReplayQuality}：${zh.evalsRunReplayExact} ${res.replay.exact} / ${zh.evalsRunReplayFallback} ${res.replay.fallback} / ${zh.evalsRunReplayMisses} ${res.replay.misses}`}
+                        </span>
+                      )}
                     </div>
                     <ul className="mt-1 flex flex-col gap-0.5">
                       {res.checks.map((c, i) => (
@@ -623,19 +1628,42 @@ export function EvalsPage({ onToggleSidebar }: {
 
         <section className="flex flex-col gap-2.5">
           <h2 className="text-sm font-semibold text-foreground">{zh.evalsProposalsTitle}</h2>
+          <CheckboxField testId="eval-proposal-mcp-mock" isSelected={mcpMockEval} onChange={setMcpMockEval}>
+            <span className="text-xs text-foreground">{zh.evalsProposalMcpMock}</span>
+          </CheckboxField>
           <form data-testid="eval-proposal-form" onSubmit={(e) => void createProposal(e)}>
             <Card className="gap-3 p-5">
               <div className="text-xs font-medium text-muted">{zh.evalsProposalNew}</div>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
                 <SelectField
                   testId="eval-proposal-kind"
                   ariaLabel={zh.evalsProposalKindSkill}
                   value={form.kind}
-                  onChange={(value) => setForm({ ...form, kind: value as EvalCandidateKind })}
+                  onChange={(value) => setForm({ ...form, kind: value as EvalCandidateKind, target: "" })}
                   options={[
                     { value: "skill", label: zh.evalsProposalKindSkill },
                     { value: "prompt", label: zh.evalsProposalKindPrompt },
                   ]}
+                />
+                <SelectField
+                  testId="eval-proposal-target"
+                  ariaLabel={zh.evalsProposalTargetPrefix}
+                  value={form.target}
+                  onChange={(value) => setForm({ ...form, target: value })}
+                  options={
+                    form.kind === "skill"
+                      ? [
+                          { value: "", label: zh.evalsProposalTargetAuto },
+                          { value: "scenario_skill", label: zh.evalsTargetScenarioSkill },
+                          { value: "global_skill", label: zh.evalsTargetGlobalSkill },
+                        ]
+                      : [
+                          { value: "", label: zh.evalsProposalTargetAuto },
+                          { value: "scenario_prompt", label: zh.evalsTargetScenarioPrompt },
+                          { value: "scenario_system_prompt", label: zh.evalsTargetScenarioSystemPrompt },
+                          { value: "global_prompt", label: zh.evalsTargetGlobalPrompt },
+                        ]
+                  }
                 />
                 <Input
                   data-testid="eval-proposal-name"
@@ -643,7 +1671,7 @@ export function EvalsPage({ onToggleSidebar }: {
                   fullWidth
                   value={form.name}
                   onChange={(e) => setForm({ ...form, name: e.target.value })}
-                  placeholder={zh.evalsProposalName}
+                  placeholder={form.target === "scenario_system_prompt" ? zh.evalsProposalNameOptional : zh.evalsProposalName}
                 />
                 <SelectField
                   testId="eval-proposal-suite"
@@ -717,6 +1745,11 @@ export function EvalsPage({ onToggleSidebar }: {
                       <Chip color="default" variant="soft" size="sm">
                         {proposal.kind === "skill" ? zh.evalsProposalKindSkill : zh.evalsProposalKindPrompt}
                       </Chip>
+                      <span data-testid="eval-proposal-target">
+                        <Chip color="accent" variant="soft" size="sm">
+                          {`${zh.evalsProposalTargetPrefix}${candidateTargetLabel(proposal.target, proposal.kind, proposal.scenarioId)}`}
+                        </Chip>
+                      </span>
                       <span data-testid="proposal-status">
                         <Chip color={proposalStatusColor(proposal.status)} variant="soft" size="sm">
                           {proposalStatusLabel(proposal.status)}
@@ -730,9 +1763,19 @@ export function EvalsPage({ onToggleSidebar }: {
                       )}
                     </div>
                     {proposal.rationale && <div className="mt-1.5 text-xs text-muted">{proposal.rationale}</div>}
+                    {(proposal.origin?.analysisId || proposal.origin?.evolutionRunId) && (
+                      <div data-testid="proposal-origin-analysis" className="mt-1 break-all text-[11px] text-muted">
+                        {proposal.origin?.analysisId && `${zh.evalsProposalFromAnalysis}：${proposal.origin.analysisId}`}
+                        {proposal.origin?.analysisId && proposal.origin?.evolutionRunId ? " · " : ""}
+                        {proposal.origin?.evolutionRunId &&
+                          `${zh.evalsProposalFromEvolution}：${proposal.origin.evolutionRunId}${proposal.origin.candidateId ? `#${proposal.origin.candidateId}` : ""}`}
+                      </div>
+                    )}
                     {proposal.scenarioId && (
                       <div data-testid="eval-proposal-scenario-target" className="mt-1 text-[11px] text-muted">
-                        {zh.evalsProposalScenarioTarget}
+                        {(proposal.target ?? (proposal.kind === "skill" ? "scenario_skill" : "scenario_prompt")) === "scenario_system_prompt"
+                          ? zh.evalsProposalScenarioSystemPromptTarget
+                          : zh.evalsProposalScenarioTarget}
                       </div>
                     )}
                   </div>
@@ -794,6 +1837,96 @@ export function EvalsPage({ onToggleSidebar }: {
                 {proposal.status === "rejected" && proposal.rejectReason && (
                   <div className="text-xs text-muted">{`${zh.evalsProposalRejectedReason}：${proposal.rejectReason}`}</div>
                 )}
+              </Card>
+            );
+          })}
+        </section>
+
+        <section className="flex flex-col gap-2.5" data-testid="eval-advice-section">
+          <h2 className="text-sm font-semibold text-foreground">{zh.evalsAdviceTitle}</h2>
+          {advice && visibleAdvice.length === 0 && (
+            <div
+              data-testid="evals-advice-empty"
+              className="rounded-2xl border border-dashed border-border bg-surface px-4 py-8 text-center text-sm text-muted"
+            >
+              {zh.evalsAdviceEmpty}
+            </div>
+          )}
+          {visibleAdvice.map((item) => {
+            const canApply = adviceCanApply(item);
+            const locked = item.status === "applied";
+            return (
+              <Card key={item.id} data-testid="eval-advice-card" data-advice={item.id} data-status={item.status} className="gap-2 p-4">
+                <div className="flex flex-wrap items-start gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span data-testid="eval-advice-scenario">
+                        <Chip color="accent" variant="soft" size="sm">{`${zh.evalsScenarioBadgePrefix}${scenarioName(item.scenarioId)}`}</Chip>
+                      </span>
+                      <Chip color="default" variant="soft" size="sm">{adviceLayerLabel(item.layer)}</Chip>
+                      {item.server && <Chip color="default" variant="soft" size="sm" className="font-mono">{item.server}</Chip>}
+                      {item.tool && <Chip color="default" variant="soft" size="sm" className="font-mono">{item.tool}</Chip>}
+                      <Chip color="default" variant="soft" size="sm" className="font-mono">{item.category}</Chip>
+                      <span data-testid="advice-status">
+                        <Chip color={adviceStatusColor(item.status)} variant="soft" size="sm">{adviceStatusLabel(item.status)}</Chip>
+                      </span>
+                    </div>
+                    <div className="mt-1 text-xs text-foreground">
+                      <span className="text-muted">{`${zh.evalsAdviceFindingPrefix}：`}</span>
+                      {item.finding}
+                    </div>
+                    <div className="mt-0.5 text-xs text-foreground">
+                      <span className="text-muted">{`${zh.evalsAdviceSuggestionPrefix}：`}</span>
+                      {item.suggestion}
+                    </div>
+                    {item.evidence.length > 0 && (
+                      <ul className="mt-1 flex flex-col gap-0.5 text-[11px] text-muted">
+                        {item.evidence.map((ev, i) => (
+                          <li key={i} className="break-words">
+                            {`${zh.evalsAdviceEvidencePrefix}：${ev.excerpt}${ev.entryId ? `（${ev.entryId}）` : ""}`}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {!canApply && !locked && item.status !== "dismissed" && (
+                      <div className="mt-1 text-[11px] text-muted">{zh.evalsAdviceAdviceOnly}</div>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      data-testid="advice-accept"
+                      isDisabled={busy !== null || locked || item.status === "accepted"}
+                      onPress={() => void updateAdviceStatus(item, "accepted")}
+                    >
+                      {zh.evalsAdviceAccept}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      data-testid="advice-dismiss"
+                      isDisabled={busy !== null || locked || item.status === "dismissed"}
+                      onPress={() => void updateAdviceStatus(item, "dismissed")}
+                    >
+                      {zh.evalsAdviceDismiss}
+                    </Button>
+                    {canApply && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="primary"
+                        data-testid="advice-apply"
+                        isDisabled={busy !== null}
+                        onPress={() => void applyAdvice(item)}
+                      >
+                        {zh.evalsAdviceApply}
+                      </Button>
+                    )}
+                  </div>
+                </div>
               </Card>
             );
           })}

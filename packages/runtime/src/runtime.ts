@@ -3,20 +3,31 @@ import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type {
   ApiServerKeyUpdate,
+  CreateEvalAdviceInput,
+  CreateEvalDiagnosisInput,
   CreateEvalProposalInput,
   CreateEvalRunInput,
+  CreateEvalSuiteFromDiagnosisInput,
   CreateEvalSuiteFromSessionInput,
+  CreateEvolutionRunInput,
   CreateMcpServerInput,
   CreateMemoryInput,
   CreateSessionInput,
   CreateSkillInput,
+  EvalAdvice,
+  EvalCheck,
+  EvalDiagnosis,
+  EvalJob,
   EvalProposal,
   EvalRun,
   EvalSuite,
   EvalSuiteInput,
   EvaluateProposalInput,
+  EvolutionRun,
   ExportFormat,
+  GenerateEvalCandidateInput,
   ForkSessionInput,
+  McpFixtureSet,
   McpServerConfigInput,
   McpStatus,
   MemoryQuery,
@@ -45,6 +56,7 @@ import type {
   SkillDetail,
   SkillInfo,
   SlashCommandInfo,
+  UpdateEvalAdviceStatusInput,
   UpdateEvalProposalInput,
   UpdateMemoryInput,
   UpdateSessionInput,
@@ -181,7 +193,11 @@ export class Runtime implements AgentService {
     await sidecar.init();
     const memory = new MemoryStore({ agentHome: kernel.agentHome, workspaceId: kernel.workspaceId });
     memory.init();
-    const evalStore = new EvalStore({ agentHome: kernel.agentHome, workspace: kernel.workspace });
+    const evalStore = new EvalStore({
+      agentHome: kernel.agentHome,
+      workspace: kernel.workspace,
+      ...(options.evalMaxRuns !== undefined ? { maxRuns: options.evalMaxRuns } : {}),
+    });
     evalStore.init();
     const scenarios = new ScenarioStore({ agentHome: kernel.agentHome });
     scenarios.init();
@@ -1606,9 +1622,24 @@ export class Runtime implements AgentService {
     const scenario = this.scenarios.get(scenarioId);
     if (!scenario) throw new RuntimeError("NOT_FOUND", `场景不存在：${scenarioId}`);
     const entries = await readSessionEntriesFile(file);
+    const extendedImport =
+      input.turnRange !== undefined ||
+      input.timeRange !== undefined ||
+      input.autoChecks !== undefined ||
+      input.split !== undefined;
     const tasks = extractEvalTasksFromSession(entries, {
       ...(input.checks && input.checks.length > 0 ? { checks: input.checks } : {}),
       ...(input.includeAllTurns ? { includeAllTurns: true } : {}),
+      ...(extendedImport
+        ? {
+            sessionId: input.sessionId,
+            now: Date.now(),
+            ...(input.turnRange ? { turnRange: input.turnRange } : {}),
+            ...(input.timeRange ? { timeRange: input.timeRange } : {}),
+            ...(input.autoChecks ? { autoChecks: input.autoChecks } : {}),
+            ...(input.split ? { split: input.split } : {}),
+          }
+        : {}),
     });
     if (tasks.length === 0) {
       throw new RuntimeError("INVALID_COMMAND", "会话中没有可用的用户消息，无法生成评测任务");
@@ -1673,6 +1704,130 @@ export class Runtime implements AgentService {
 
   async rejectEvalProposal(id: string, input: RejectProposalInput = {}): Promise<EvalProposal> {
     return this.evals.rejectProposal(id, input);
+  }
+
+  // --- Evals v2 platform-side services (not exposed as public server API) ---
+
+  async analyzeEvalSession(input: CreateEvalDiagnosisInput): Promise<EvalDiagnosis> {
+    const file = await this.kernel.findSessionFile(input.sessionId);
+    if (!file) throw new RuntimeError("NOT_FOUND", `会话不存在：${input.sessionId}`);
+    const scenarioId = await this.kernel.readSessionScenarioId(file);
+    if (!scenarioId) throw new RuntimeError("INVALID_COMMAND", `会话未绑定场景，无法进行链路分析：${input.sessionId}`);
+    const scenario = this.scenarios.get(scenarioId);
+    if (!scenario) throw new RuntimeError("NOT_FOUND", `场景不存在：${scenarioId}`);
+    const entries = await readSessionEntriesFile(file);
+    return this.evals.analyzeSession({ input, scenario, entries, sessionId: input.sessionId });
+  }
+
+  async listEvalDiagnoses(): Promise<EvalDiagnosis[]> {
+    return this.evals.listDiagnoses();
+  }
+
+  async getEvalDiagnosis(id: string): Promise<EvalDiagnosis> {
+    return this.evals.getDiagnosis(id);
+  }
+
+  async createEvalSuiteFromDiagnosis(
+    diagnosisId: string,
+    input: CreateEvalSuiteFromDiagnosisInput,
+  ): Promise<EvalSuite> {
+    return this.evals.createSuiteFromDiagnosis(diagnosisId, input);
+  }
+
+  async generateEvalCandidate(diagnosisId: string, input: GenerateEvalCandidateInput): Promise<EvalProposal> {
+    return this.evals.generateCandidateFromDiagnosis(diagnosisId, input);
+  }
+
+  async startEvalEvolution(input: CreateEvolutionRunInput): Promise<{ job: EvalJob; evolution: EvolutionRun }> {
+    return this.evals.startEvolution(input);
+  }
+
+  async listEvalEvolutions(): Promise<EvolutionRun[]> {
+    return this.evals.listEvolutions();
+  }
+
+  async getEvalEvolution(id: string): Promise<EvolutionRun> {
+    return this.evals.getEvolution(id);
+  }
+
+  async cancelEvalEvolution(id: string): Promise<EvolutionRun> {
+    return this.evals.cancelEvolution(id);
+  }
+
+  async resumeEvalEvolution(id: string): Promise<{ job: EvalJob; evolution: EvolutionRun }> {
+    return this.evals.resumeEvolution(id);
+  }
+
+  async materializeEvalEvolutionCandidate(evolutionId: string, candidateId: string): Promise<EvalProposal> {
+    return this.evals.materializeEvolutionCandidate(evolutionId, candidateId);
+  }
+
+  async confirmEvalTaskExpectations(suiteId: string, taskId: string, input: { checks?: EvalCheck[] } = {}): Promise<EvalSuite> {
+    return this.evals.confirmTaskExpectations(suiteId, taskId, input);
+  }
+
+  async confirmRecordedMcpReplay(suiteId: string, taskId: string, includeCallIds?: string[]): Promise<McpFixtureSet> {
+    return this.evals.confirmRecordedMcpReplay(suiteId, taskId, includeCallIds);
+  }
+
+  async listMcpFixtureSets(): Promise<McpFixtureSet[]> {
+    return this.evals.listFixtureSets();
+  }
+
+  async getMcpFixtureSet(id: string): Promise<McpFixtureSet> {
+    return this.evals.getFixtureSet(id);
+  }
+
+  async captureBaselineMockFixtures(baselineRunId: string): Promise<McpFixtureSet[]> {
+    return this.evals.captureBaselineMockFixtures(baselineRunId);
+  }
+
+  async listEvalAdvice(scenarioId?: string): Promise<EvalAdvice[]> {
+    return this.evals.listAdvice(scenarioId);
+  }
+
+  async getEvalAdvice(id: string): Promise<EvalAdvice> {
+    return this.evals.getAdvice(id);
+  }
+
+  async createEvalAdvice(input: CreateEvalAdviceInput): Promise<EvalAdvice> {
+    return this.evals.createAdvice(input);
+  }
+
+  async updateEvalAdviceStatus(id: string, input: UpdateEvalAdviceStatusInput): Promise<EvalAdvice> {
+    return this.evals.updateAdviceStatus(id, input);
+  }
+
+  async applyEvalAdvice(id: string): Promise<EvalAdvice> {
+    return this.evals.applyAdvice(id);
+  }
+
+  async listEvalJobs(): Promise<EvalJob[]> {
+    return this.evals.listJobs();
+  }
+
+  async getEvalJob(id: string): Promise<EvalJob> {
+    return this.evals.getJob(id);
+  }
+
+  async cancelEvalJob(id: string): Promise<EvalJob> {
+    return this.evals.cancelJob(id);
+  }
+
+  async runEvalAsync(input: CreateEvalRunInput): Promise<EvalJob> {
+    return this.evals.runEvalAsync(input);
+  }
+
+  async evaluateEvalProposalAsync(id: string, input: EvaluateProposalInput = {}): Promise<EvalJob> {
+    return this.evals.evaluateProposalAsync(id, input);
+  }
+
+  async waitEvalJob(id: string): Promise<EvalJob> {
+    return this.evals.waitForJob(id);
+  }
+
+  async pruneEvalRuns(maxRuns?: number): Promise<string[]> {
+    return this.evals.pruneRuns(maxRuns);
   }
 
   async dispose(): Promise<void> {

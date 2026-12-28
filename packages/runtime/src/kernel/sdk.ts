@@ -152,6 +152,8 @@ export interface KernelIsolatedRunResult {
   error?: string;
   finalText: string;
   toolCalls: KernelIsolatedToolCall[];
+  /** Offline MCP replay quality counters (present when mcpReplay fixtures were used). */
+  replay?: { calls: number; exact: number; noArgs: number; fallback: number; misses: number };
 }
 
 export interface KernelSession {
@@ -2512,6 +2514,7 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
         runError = `评测任务超时（${timeoutMs}ms）`;
       }
       const result: KernelIsolatedRunResult = { stopReason, finalText, toolCalls };
+      if (replay) result.replay = replay.stats();
       if (runError) result.error = runError;
       return result;
     },

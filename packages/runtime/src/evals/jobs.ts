@@ -1,0 +1,142 @@
+// ---------------------------------------------------------------------------
+// Eval async jobs (Phase 1 foundation): persisted job records for long-running
+// platform-side work (eval runs / proposal evaluation). Jobs are executed one
+// at a time; cancellation marks the job cancelled and aborts its signal.
+// ---------------------------------------------------------------------------
+import crypto from "node:crypto";
+import type { EvalJob, EvalJobKind, EvalJobStatus } from "@reprise-lab/protocol";
+import { RuntimeError } from "../errors.js";
+import type { EvalStore } from "./store.js";
+
+function genJobId(): string {
+  return `job_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+}
+
+function isTerminal(status: EvalJobStatus): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+export interface EvalJobContext {
+  jobId: string;
+  signal: AbortSignal;
+  progress(done: number, total: number, message?: string): void;
+}
+
+export interface EvalJobResultRef {
+  kind: string;
+  id: string;
+}
+
+type JobRunner = (ctx: EvalJobContext) => Promise<EvalJobResultRef>;
+
+export class EvalJobManager {
+  private readonly store: EvalStore;
+  private readonly controllers = new Map<string, AbortController>();
+  private readonly cancelled = new Set<string>();
+  private readonly running = new Map<string, Promise<EvalJob>>();
+  private chain: Promise<unknown> = Promise.resolve();
+
+  constructor(store: EvalStore) {
+    this.store = store;
+    // Mark jobs left non-terminal by a previous process as failed.
+    for (const job of store.listJobs()) {
+      if (!isTerminal(job.status)) {
+        store.saveJob({ ...job, status: "failed", error: "上次进程中断，作业未完成", finishedAt: Date.now() });
+      }
+    }
+  }
+
+  list(): EvalJob[] {
+    return this.store.listJobs();
+  }
+
+  get(id: string): EvalJob {
+    const job = this.store.getJob(id);
+    if (!job) throw new RuntimeError("NOT_FOUND", `评测作业不存在：${id}`);
+    return job;
+  }
+
+  enqueue(kind: EvalJobKind, runner: JobRunner): EvalJob {
+    const job: EvalJob = { id: genJobId(), kind, status: "queued", createdAt: Date.now() };
+    this.store.saveJob(job);
+    const controller = new AbortController();
+    this.controllers.set(job.id, controller);
+    const task = this.chain.then(() => this.execute(job, runner, controller));
+    this.chain = task.catch(() => undefined);
+    this.running.set(job.id, task);
+    return job;
+  }
+
+  private save(job: EvalJob): EvalJob {
+    this.store.saveJob(job);
+    return job;
+  }
+
+  private async execute(job: EvalJob, runner: JobRunner, controller: AbortController): Promise<EvalJob> {
+    if (this.cancelled.has(job.id)) return this.get(job.id);
+    let current: EvalJob = { ...job, status: "running", startedAt: Date.now() };
+    this.save(current);
+    const ctx: EvalJobContext = {
+      jobId: job.id,
+      signal: controller.signal,
+      progress: (done, total, message) => {
+        if (this.cancelled.has(job.id)) return;
+        current = { ...current, progress: { done, total, ...(message ? { message } : {}) } };
+        this.save(current);
+      },
+    };
+    try {
+      const resultRef = await runner(ctx);
+      if (this.cancelled.has(job.id) || controller.signal.aborted) {
+        return this.finishCancelled(job.id);
+      }
+      current = { ...current, status: "completed", resultRef, finishedAt: Date.now() };
+      return this.save(current);
+    } catch (err) {
+      if (this.cancelled.has(job.id) || controller.signal.aborted) {
+        return this.finishCancelled(job.id);
+      }
+      current = {
+        ...current,
+        status: "failed",
+        error: err instanceof Error ? err.message : String(err),
+        finishedAt: Date.now(),
+      };
+      return this.save(current);
+    } finally {
+      this.controllers.delete(job.id);
+    }
+  }
+
+  private finishCancelled(id: string): EvalJob {
+    const existing = this.get(id);
+    if (existing.status === "cancelled") return existing;
+    const next: EvalJob = { ...existing, status: "cancelled", finishedAt: existing.finishedAt ?? Date.now() };
+    return this.save(next);
+  }
+
+  cancel(id: string): EvalJob {
+    const job = this.get(id);
+    if (isTerminal(job.status)) return job;
+    this.cancelled.add(id);
+    this.controllers.get(id)?.abort();
+    const next: EvalJob = { ...job, status: "cancelled", finishedAt: Date.now() };
+    return this.save(next);
+  }
+
+  /** Resolve once the job reaches a terminal state (or immediately when already terminal). */
+  async wait(id: string): Promise<EvalJob> {
+    const job = this.get(id);
+    if (isTerminal(job.status)) return job;
+    const running = this.running.get(id);
+    if (running) {
+      await running.catch(() => undefined);
+      return this.get(id);
+    }
+    // Queued but not yet registered as running (should not happen with enqueue); poll briefly.
+    for (let i = 0; i < 100 && !isTerminal(this.get(id).status); i++) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    }
+    return this.get(id);
+  }
+}

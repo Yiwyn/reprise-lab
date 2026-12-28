@@ -52,16 +52,65 @@ export {
   runWithRequestHeaders,
 } from "./mcp/forward.js";
 export type { McpForwardConfigResult, McpForwardRule } from "./mcp/forward.js";
-export { EvalCenter, isSafeRelativePath, validateSuiteInput } from "./evals/center.js";
-export type { EvalCenterKernel, EvalCenterOptions } from "./evals/center.js";
+export {
+  EvalCenter,
+  inferCandidateTarget,
+  isSafeRelativePath,
+  resolveCandidateTarget,
+  validateSuiteInput,
+} from "./evals/center.js";
+export type { EvalCenterKernel, EvalCenterOptions, ResolvedEvalCandidate } from "./evals/center.js";
 export { EvalStore, isSafeEvalId } from "./evals/store.js";
 export type { EvalStoreOptions } from "./evals/store.js";
 export { McpReplaySession } from "./evals/replay.js";
-export type { ReplayToolSpec } from "./evals/replay.js";
+export type { ReplayToolSpec, ReplayStats } from "./evals/replay.js";
 export { extractEvalTasksFromSession } from "./evals/from-session.js";
 export type { ExtractSessionTasksOptions } from "./evals/from-session.js";
 export { describeCheck, gradeTask } from "./evals/grader.js";
 export type { GradedTask } from "./evals/grader.js";
+export { EVAL_GATE_EPSILON, editableTasks, evaluateGate } from "./evals/gate.js";
+export type { EvalGateResult } from "./evals/gate.js";
+export { EvalAdviceManager } from "./evals/advice.js";
+export type { EvalAdviceManagerOptions } from "./evals/advice.js";
+export { EvalJobManager } from "./evals/jobs.js";
+export type { EvalJobContext, EvalJobResultRef } from "./evals/jobs.js";
+export {
+  EVAL_ANALYSIS_MARKER,
+  EVAL_REFLECT_MARKER,
+  buildAnalysisSystemPrompt,
+  buildAnalysisUserPrompt,
+  buildDiagnosisTaskDrafts,
+  buildReflectionSystemPrompt,
+  buildReflectionUserPrompt,
+  extractJsonObject,
+  formatTranscript,
+  parseAnalysisResponse,
+  parseReflectionResponse,
+  selectAnalysisEntryIds,
+} from "./evals/analyze.js";
+export type {
+  AnalysisLlmAdvice,
+  AnalysisPromptInput,
+  ParsedAnalysis,
+  ParsedAnalysisFinding,
+  ParsedCandidate,
+  ReflectionPromptInput,
+} from "./evals/analyze.js";
+export {
+  EVOLUTION_REFLECT_MARKER,
+  DEFAULT_EVOLUTION_BUDGET,
+  DEFAULT_EVOLUTION_OBJECTIVE,
+  buildEvolutionSystemPrompt,
+  buildEvolutionUserPrompt,
+  computeCandidateMetrics,
+  computeEditableScore,
+  computeParetoFrontier,
+  editableTaskIds,
+  pickBestCandidate,
+  resolveEvolutionBudget,
+  resolveEvolutionObjective,
+} from "./evals/evolution.js";
+export type { EvolutionPromptInput, ResolvedEvolutionChild } from "./evals/evolution.js";
 // Re-export protocol types so consumers only need @reprise-lab/runtime for the service surface.
 export type * from "@reprise-lab/protocol";
 export type { AgentService, RuntimeOptions, Subscription, SendResult, SessionExport } from "./types.js";

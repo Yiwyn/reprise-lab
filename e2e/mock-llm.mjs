@@ -21,6 +21,96 @@ function planResponse(payload) {
   if (systemText.includes("context summarization assistant") || messages.some((m) => m?.role === "user" && textOf(m.content).includes("<conversation>"))) {
     return { thinking: "Summarizing the conversation.", text: "MOCK-SUMMARY: condensed conversation state" };
   }
+  // Evals Phase 2: chain analysis and single-candidate reflection requests (detect before embedded transcript markers).
+  const rawLastUser = [...messages].reverse().find((m) => m?.role === "user" && !textOf(m.content).startsWith("MEMORY-INJECT:"));
+  const rawLastUserText = rawLastUser ? textOf(rawLastUser.content) : "";
+  if (rawLastUserText.includes("EVAL_ANALYSIS_REQUEST")) {
+    return {
+      thinking: "Analyzing the selected scenario conversation slice.",
+      text: JSON.stringify({
+        summary: "提示词缺少输出格式约束，另疑似 MCP 工具描述不清",
+        findings: [
+          {
+            turnIndex: 1,
+            category: "prompt",
+            rootCause: "回答未以 P2-GOOD 开头",
+            evidence: [{ entryId: "a1", excerpt: "P2-BASE: prompt not applied" }],
+            confidence: 0.9,
+            suggestion: "在场景提示词中要求以 P2-GOOD 开头",
+            expectation: "P2-GOOD",
+          },
+          {
+            turnIndex: 1,
+            category: "mcp",
+            rootCause: "疑似工具描述不清",
+            evidence: [{ entryId: "a1", excerpt: "P2-BASE: prompt not applied" }],
+            confidence: 0.6,
+            suggestion: "补充工具描述",
+            advice: {
+              layer: "tool",
+              tool: "mcp__crm__get_order",
+              category: "tool_description_unclear",
+              suggestion: "补充工具描述与参数说明",
+            },
+          },
+        ],
+      }),
+    };
+  }
+  if (rawLastUserText.includes("EVOLUTION_REFLECT_REQUEST")) {
+    const genMatch = /演化代数：(\d+)/.exec(rawLastUserText);
+    const gen = genMatch ? Number(genMatch[1]) : 1;
+    const merge = rawLastUserText.includes("合并（merge）");
+    const content = merge ? "P3_EVAL_GOOD P3_BREAK_REG merge-child" : `P3_EVAL_GOOD child-${gen}`;
+    return {
+      thinking: "GEPA evolution reflection: proposing one child candidate.",
+      text: JSON.stringify({
+        kind: "prompt",
+        target: "scenario_prompt",
+        name: `p3-child-${gen}`,
+        content,
+        rationale: merge ? "合并两个 Pareto 前沿父代" : `第 ${gen} 代反思变异`,
+      }),
+    };
+  }
+  if (rawLastUserText.includes("EVAL_REFLECT_REQUEST")) {
+    return {
+      thinking: "Proposing a single candidate fix from the diagnosis and baseline feedback.",
+      text: JSON.stringify({
+        kind: "prompt",
+        target: "scenario_prompt",
+        name: "p2-style",
+        content: "P2_EVAL_GOOD 请始终以 P2-EVAL-GOOD 开头回答。",
+        rationale: "根据链路诊断补充输出格式约束",
+      }),
+    };
+  }
+  if (rawLastUserText.includes("P2_EVAL_QUESTION")) {
+    const applied = systemText.includes("P2_EVAL_GOOD");
+    return {
+      thinking: "Phase 2 prompt evaluation question.",
+      text: applied ? "P2-GOOD: prompt applied" : "P2-BASE: prompt not applied",
+    };
+  }
+  if (rawLastUserText.includes("P3_EVAL_QUESTION")) {
+    const applied = systemText.includes("P3_EVAL_GOOD");
+    return {
+      thinking: "Phase 3 target evaluation question.",
+      text: applied ? "P3-GOOD: prompt applied" : "P3-BASE: prompt not applied",
+    };
+  }
+  if (rawLastUserText.includes("P3_REG_QUESTION")) {
+    return {
+      thinking: "Phase 3 regression evaluation question.",
+      text: systemText.includes("P3_BREAK_REG") ? "P3-REG-BAD: regression broken" : "P3-REG-OK: regression kept",
+    };
+  }
+  if (rawLastUserText.includes("P3_HOLD_QUESTION")) {
+    return { thinking: "Phase 3 holdout evaluation question.", text: "P3-HOLD-OK: holdout kept" };
+  }
+  if (rawLastUserText.includes("P3_MCP_QUESTION")) {
+    return { thinking: "Phase 3 MCP root-cause question.", text: "P3-MCP-BAD: blocked by mcp" };
+  }
   const promptEval = (userText) => {
     if (!userText.includes("PROMPT_EVAL_QUESTION")) return null;
     const applied = systemText.includes("PROMPT_EVAL_GOOD");

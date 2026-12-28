@@ -8,9 +8,14 @@ import fastifyStatic from "@fastify/static";
 import {
   ApiServerKeyUpdateSchema,
   ClientFrameSchema,
+  ConfirmEvalTaskExpectationsInputSchema,
+  ConfirmRecordedMcpReplayInputSchema,
+  CreateEvalDiagnosisInputSchema,
   CreateEvalProposalInputSchema,
   CreateEvalRunInputSchema,
+  CreateEvalSuiteFromDiagnosisInputSchema,
   CreateEvalSuiteFromSessionInputSchema,
+  CreateEvolutionRunInputSchema,
   CreateMcpServerInputSchema,
   CreateMemoryInputSchema,
   CreateSessionInputSchema,
@@ -18,6 +23,7 @@ import {
   EvalSuiteInputSchema,
   EvaluateProposalInputSchema,
   ExportFormatSchema,
+  GenerateEvalCandidateInputSchema,
   ForkSessionInputSchema,
   MAX_WS_PAYLOAD_BYTES,
   McpServerConfigInputSchema,
@@ -28,6 +34,7 @@ import {
   ModelUpdateInputSchema,
   RejectProposalInputSchema,
   ScenarioInputSchema,
+  UpdateEvalAdviceStatusInputSchema,
   UpdateEvalProposalInputSchema,
   UpdateMcpServerInputSchema,
   UpdateMemoryInputSchema,
@@ -783,6 +790,166 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
     try {
       return await runtime.rejectEvalProposal(id, parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // 平台端内部路由（evals v2）— 仅限 /evals 平台页面的交互操作使用，不属于对外 API 契约。
+  // 非交互的平台服务（夹具集列表/捕获、建议创建、异步作业等）只保留在 runtime 内部服务中，不暴露 HTTP 路由。
+  // -------------------------------------------------------------------------
+
+  app.patch("/api/evals/suites/:id/tasks/:taskId/expectations", async (request, reply) => {
+    const { id, taskId } = request.params as { id: string; taskId: string };
+    const parsed = parseJsonSafe(ConfirmEvalTaskExpectationsInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return await runtime.confirmEvalTaskExpectations(id, taskId, parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/suites/:id/tasks/:taskId/replay-selection", async (request, reply) => {
+    const { id, taskId } = request.params as { id: string; taskId: string };
+    const parsed = parseJsonSafe(ConfirmRecordedMcpReplayInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return await runtime.confirmRecordedMcpReplay(id, taskId, parsed.data.includeCallIds);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.get("/api/evals/advice", async (request, reply) => {
+    const query = request.query as { scenarioId?: string } | undefined;
+    const scenarioId = typeof query?.scenarioId === "string" && query.scenarioId.trim() ? query.scenarioId.trim() : undefined;
+    try {
+      return await runtime.listEvalAdvice(scenarioId);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.patch("/api/evals/advice/:adviceId", async (request, reply) => {
+    const { adviceId } = request.params as { adviceId: string };
+    const parsed = parseJsonSafe(UpdateEvalAdviceStatusInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return await runtime.updateEvalAdviceStatus(adviceId, parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/advice/:adviceId/apply", async (request, reply) => {
+    const { adviceId } = request.params as { adviceId: string };
+    try {
+      return await runtime.applyEvalAdvice(adviceId);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/analyses", async (request, reply) => {
+    const parsed = parseJsonSafe(CreateEvalDiagnosisInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return await runtime.analyzeEvalSession(parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.get("/api/evals/analyses", async (_request, reply) => {
+    try {
+      return await runtime.listEvalDiagnoses();
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.get("/api/evals/analyses/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      return await runtime.getEvalDiagnosis(id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/analyses/:id/suites", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = parseJsonSafe(CreateEvalSuiteFromDiagnosisInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return await runtime.createEvalSuiteFromDiagnosis(id, parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/analyses/:id/candidates", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = parseJsonSafe(GenerateEvalCandidateInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return await runtime.generateEvalCandidate(id, parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/evolutions", async (request, reply) => {
+    const parsed = parseJsonSafe(CreateEvolutionRunInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return await runtime.startEvalEvolution(parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.get("/api/evals/evolutions", async (_request, reply) => {
+    try {
+      return await runtime.listEvalEvolutions();
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.get("/api/evals/evolutions/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      return await runtime.getEvalEvolution(id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/evolutions/:id/cancel", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      return await runtime.cancelEvalEvolution(id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/evolutions/:id/resume", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      return await runtime.resumeEvalEvolution(id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/evolutions/:id/candidates/:candidateId/proposal", async (request, reply) => {
+    const { id, candidateId } = request.params as { id: string; candidateId: string };
+    try {
+      return await runtime.materializeEvalEvolutionCandidate(id, candidateId);
     } catch (err) {
       return sendError(reply, err);
     }

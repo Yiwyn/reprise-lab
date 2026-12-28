@@ -1,19 +1,30 @@
 import type {
   ApiServerKeyUpdate,
+  CreateEvalAdviceInput,
   CreateEvalProposalInput,
   CreateEvalRunInput,
+  CreateEvalDiagnosisInput,
+  CreateEvalSuiteFromDiagnosisInput,
   CreateEvalSuiteFromSessionInput,
+  CreateEvolutionRunInput,
   CreateMcpServerInput,
   CreateMemoryInput,
   CreateSessionInput,
   CreateSkillInput,
+  EvalAdvice,
+  EvalCheck,
+  EvalDiagnosis,
+  EvalJob,
   EvalProposal,
   EvalRun,
   EvalSuite,
   EvalSuiteInput,
   EvaluateProposalInput,
+  EvolutionRun,
+  GenerateEvalCandidateInput,
   ExportFormat,
   ForkSessionInput,
+  McpFixtureSet,
   McpServerConfigInput,
   McpStatus,
   MemoryQuery,
@@ -40,6 +51,7 @@ import type {
   SkillDetail,
   SkillInfo,
   SlashCommandInfo,
+  UpdateEvalAdviceStatusInput,
   UpdateEvalProposalInput,
   UpdateMemoryInput,
   UpdateSessionInput,
@@ -143,6 +155,35 @@ export interface AgentService {
   evaluateEvalProposal(id: string, input?: EvaluateProposalInput): Promise<EvalProposal>;
   approveEvalProposal(id: string): Promise<EvalProposal>;
   rejectEvalProposal(id: string, input?: RejectProposalInput): Promise<EvalProposal>;
+  // 评测底座 v2（平台端内部服务；不扩展对外 server · API）
+  analyzeEvalSession(input: CreateEvalDiagnosisInput): Promise<EvalDiagnosis>;
+  listEvalDiagnoses(): Promise<EvalDiagnosis[]>;
+  getEvalDiagnosis(id: string): Promise<EvalDiagnosis>;
+  createEvalSuiteFromDiagnosis(diagnosisId: string, input: CreateEvalSuiteFromDiagnosisInput): Promise<EvalSuite>;
+  generateEvalCandidate(diagnosisId: string, input: GenerateEvalCandidateInput): Promise<EvalProposal>;
+  startEvalEvolution(input: CreateEvolutionRunInput): Promise<{ job: EvalJob; evolution: EvolutionRun }>;
+  listEvalEvolutions(): Promise<EvolutionRun[]>;
+  getEvalEvolution(id: string): Promise<EvolutionRun>;
+  cancelEvalEvolution(id: string): Promise<EvolutionRun>;
+  resumeEvalEvolution(id: string): Promise<{ job: EvalJob; evolution: EvolutionRun }>;
+  materializeEvalEvolutionCandidate(evolutionId: string, candidateId: string): Promise<EvalProposal>;
+  confirmEvalTaskExpectations(suiteId: string, taskId: string, input?: { checks?: EvalCheck[] }): Promise<EvalSuite>;
+  confirmRecordedMcpReplay(suiteId: string, taskId: string, includeCallIds?: string[]): Promise<McpFixtureSet>;
+  listMcpFixtureSets(): Promise<McpFixtureSet[]>;
+  getMcpFixtureSet(id: string): Promise<McpFixtureSet>;
+  captureBaselineMockFixtures(baselineRunId: string): Promise<McpFixtureSet[]>;
+  listEvalAdvice(scenarioId?: string): Promise<EvalAdvice[]>;
+  getEvalAdvice(id: string): Promise<EvalAdvice>;
+  createEvalAdvice(input: CreateEvalAdviceInput): Promise<EvalAdvice>;
+  updateEvalAdviceStatus(id: string, input: UpdateEvalAdviceStatusInput): Promise<EvalAdvice>;
+  applyEvalAdvice(id: string): Promise<EvalAdvice>;
+  listEvalJobs(): Promise<EvalJob[]>;
+  getEvalJob(id: string): Promise<EvalJob>;
+  cancelEvalJob(id: string): Promise<EvalJob>;
+  runEvalAsync(input: CreateEvalRunInput): Promise<EvalJob>;
+  evaluateEvalProposalAsync(id: string, input?: EvaluateProposalInput): Promise<EvalJob>;
+  waitEvalJob(id: string): Promise<EvalJob>;
+  pruneEvalRuns(maxRuns?: number): Promise<string[]>;
   dispose(): Promise<void>;
 }
 
@@ -159,4 +200,6 @@ export interface RuntimeOptions {
   permissions?: PermissionPolicyOptions;
   deltaFlushMs?: number;
   ringSize?: number;
+  /** Max eval run records kept under $AGENT_HOME/evals/runs (default 200; oldest runs + artifacts pruned). */
+  evalMaxRuns?: number;
 }

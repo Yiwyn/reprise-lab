@@ -460,8 +460,53 @@ export const EvalMcpReplaySchema = z.object({
   result: z.string().max(200_000),
   isError: z.boolean().optional(),
   description: z.string().trim().max(500).optional(),
+  /** Recorded tool call id (from the source session), used for human selection of replayed entries. */
+  callId: z.string().trim().min(1).max(120).optional(),
 });
 export type EvalMcpReplay = z.infer<typeof EvalMcpReplaySchema>;
+
+export const EvalContextMessageSchema = z.object({
+  role: z.enum(["user", "assistant"]),
+  text: z.string().max(20_000),
+});
+export type EvalContextMessage = z.infer<typeof EvalContextMessageSchema>;
+
+export const EvalTaskSplitSchema = z.enum(["target", "regression", "holdout"]);
+export type EvalTaskSplit = z.infer<typeof EvalTaskSplitSchema>;
+
+export const EvalTaskRootCauseSchema = z.enum(["skill", "prompt", "mcp", "mixed", "unactionable"]);
+export type EvalTaskRootCause = z.infer<typeof EvalTaskRootCauseSchema>;
+
+export const EvalTaskExpectationSchema = z.object({
+  check: EvalCheckSchema,
+  source: z.enum(["user", "analysis", "import"]),
+  confirmed: z.boolean(),
+  confirmedAt: z.number().optional(),
+});
+export type EvalTaskExpectation = z.infer<typeof EvalTaskExpectationSchema>;
+
+export const EvalMcpReplayModeSchema = z.enum(["recorded", "baseline_mock"]);
+export type EvalMcpReplayMode = z.infer<typeof EvalMcpReplayModeSchema>;
+
+export const EvalMcpReplaySelectionSchema = z.object({
+  /** recorded = replay MCP content recorded in the source session; baseline_mock = use baseline run MCP returns. */
+  mode: EvalMcpReplayModeSchema,
+  /** Call ids selected by a human before replay; omitted = all recorded entries. */
+  includeCallIds: z.array(z.string().trim().min(1).max(120)).optional(),
+  confirmed: z.boolean(),
+  confirmedAt: z.number().optional(),
+});
+export type EvalMcpReplaySelection = z.infer<typeof EvalMcpReplaySelectionSchema>;
+
+export const EvalTaskSourceSchema = z.object({
+  sessionId: z.string(),
+  entryIds: z.array(z.string()).optional(),
+  turnRange: z.object({ from: z.number().int().min(1), to: z.number().int().min(1) }).optional(),
+  timeRange: z.object({ from: z.number(), to: z.number() }).optional(),
+  importedAt: z.number(),
+  analysisId: z.string().optional(),
+});
+export type EvalTaskSource = z.infer<typeof EvalTaskSourceSchema>;
 
 export const EvalTaskSchema = z.object({
   id: z.string().trim().min(1).max(60),
@@ -473,6 +518,17 @@ export const EvalTaskSchema = z.object({
   mcpReplay: z.array(EvalMcpReplaySchema).max(50).optional(),
   checks: z.array(EvalCheckSchema).min(1).max(50),
   timeoutMs: z.number().int().min(1000).max(600_000).optional(),
+  /** Prior conversation turns replayed as context before `prompt` (multi-turn segment tasks). */
+  context: z.array(EvalContextMessageSchema).max(200).optional(),
+  /** Provenance of the task (session slice, turn/time range). */
+  source: EvalTaskSourceSchema.optional(),
+  /** Case split: target = problematic cases, regression = keep-old guard, holdout = gate/confirm only. */
+  split: EvalTaskSplitSchema.optional(),
+  rootCause: EvalTaskRootCauseSchema.optional(),
+  /** Expected-check provenance and human confirmation state. */
+  expectations: z.array(EvalTaskExpectationSchema).max(50).optional(),
+  /** MCP replay selection confirmed before rerun. */
+  mcpReplaySelection: EvalMcpReplaySelectionSchema.optional(),
 });
 export type EvalTask = z.infer<typeof EvalTaskSchema>;
 
@@ -515,6 +571,14 @@ export const CreateEvalSuiteFromSessionInputSchema = z.object({
   checks: z.array(EvalCheckSchema).max(50).optional(),
   /** Create one task per user turn instead of only the last user turn. */
   includeAllTurns: z.boolean().optional(),
+  /** Only select user turns whose 1-based ordinal is within [from, to]; tasks carry prior context. */
+  turnRange: z.object({ from: z.number().int().min(1), to: z.number().int().min(1) }).optional(),
+  /** Only select user turns whose entry timestamp (ms) is within [from, to]; tasks carry prior context. */
+  timeRange: z.object({ from: z.number(), to: z.number() }).optional(),
+  /** Auto checks for imported tasks: "recorded_tools" (legacy) or "none". Defaults to "none" when split is "target". */
+  autoChecks: z.enum(["recorded_tools", "none"]).optional(),
+  /** Split label applied to imported tasks (target = problematic failure case, regression, holdout). */
+  split: EvalTaskSplitSchema.optional(),
 });
 export type CreateEvalSuiteFromSessionInput = z.infer<typeof CreateEvalSuiteFromSessionInputSchema>;
 
@@ -528,15 +592,60 @@ const EvalCandidateNameSchema = z
 export const EvalCandidateKindSchema = z.enum(["skill", "prompt"]);
 export type EvalCandidateKind = z.infer<typeof EvalCandidateKindSchema>;
 
-export const EvalCandidateSchema = z.object({
-  kind: EvalCandidateKindSchema,
-  name: EvalCandidateNameSchema,
-  content: z.string().min(1).max(100_000),
-});
+export const EvalCandidateTargetSchema = z.enum([
+  "scenario_skill",
+  "scenario_prompt",
+  "scenario_system_prompt",
+  "global_skill",
+  "global_prompt",
+]);
+export type EvalCandidateTarget = z.infer<typeof EvalCandidateTargetSchema>;
+
+const PROMPT_CANDIDATE_TARGETS: ReadonlySet<EvalCandidateTarget> = new Set([
+  "scenario_prompt",
+  "scenario_system_prompt",
+  "global_prompt",
+]);
+
+function refineCandidateShape(
+  value: { kind: EvalCandidateKind; target?: EvalCandidateTarget; name?: string },
+  ctx: z.RefinementCtx,
+): void {
+  if (value.target) {
+    const promptTarget = PROMPT_CANDIDATE_TARGETS.has(value.target);
+    if (promptTarget && value.kind !== "prompt") {
+      ctx.addIssue({ code: "custom", path: ["target"], message: "提示词目标只能用于 prompt 类型候选" });
+    }
+    if (!promptTarget && value.kind !== "skill") {
+      ctx.addIssue({ code: "custom", path: ["target"], message: "技能目标只能用于 skill 类型候选" });
+    }
+  }
+  if (value.target === "scenario_system_prompt") return;
+  if (!value.name) ctx.addIssue({ code: "custom", path: ["name"], message: "候选名称不能为空" });
+}
+
+export const EvalCandidateSchema = z
+  .object({
+    kind: EvalCandidateKindSchema,
+    /** Target slot; omitted = derived from the suite binding + kind (backward compatible with M5). */
+    target: EvalCandidateTargetSchema.optional(),
+    name: EvalCandidateNameSchema.optional(),
+    content: z.string().min(1).max(100_000),
+  })
+  .superRefine(refineCandidateShape);
 export type EvalCandidate = z.infer<typeof EvalCandidateSchema>;
 
 export const EvalRunStatusSchema = z.enum(["running", "completed", "failed"]);
 export type EvalRunStatus = z.infer<typeof EvalRunStatusSchema>;
+
+export const EvalReplayStatsSchema = z.object({
+  calls: z.number().int().nonnegative(),
+  exact: z.number().int().nonnegative(),
+  noArgs: z.number().int().nonnegative(),
+  fallback: z.number().int().nonnegative(),
+  misses: z.number().int().nonnegative(),
+});
+export type EvalReplayStats = z.infer<typeof EvalReplayStatsSchema>;
 
 export const EvalCheckResultSchema = z.object({
   type: z.string(),
@@ -556,11 +665,21 @@ export const EvalTaskResultSchema = z.object({
   toolCalls: z.array(z.string()).optional(),
   error: z.string().optional(),
   durationMs: z.number().optional(),
+  rootCause: EvalTaskRootCauseSchema.optional(),
+  /** Per-check score vector (e.g. "0:contains" → 1 | 0) for Pareto/compare display. */
+  vector: z.record(z.string(), z.number()).optional(),
+  /** Offline replay quality counters for this task (mismatch rate = (fallback + misses) / calls). */
+  replay: EvalReplayStatsSchema.optional(),
+  /** Reference to the full trajectory artifact under $AGENT_HOME/evals/ (e.g. artifacts/<runId>/<taskId>.json). */
+  traceRef: z.string().optional(),
+  /** MCP tool calls and returns captured during this task (used as baseline MCP mock fixtures). */
+  capturedMcpReplay: z.array(EvalMcpReplaySchema).optional(),
 });
 export type EvalTaskResult = z.infer<typeof EvalTaskResultSchema>;
 
 export const EvalRunCandidateRefSchema = z.object({
   kind: EvalCandidateKindSchema,
+  target: EvalCandidateTargetSchema.optional(),
   name: z.string(),
 });
 export type EvalRunCandidateRef = z.infer<typeof EvalRunCandidateRefSchema>;
@@ -579,28 +698,62 @@ export const EvalRunSchema = z.object({
   passed: z.boolean().optional(),
   error: z.string().optional(),
   results: z.array(EvalTaskResultSchema),
+  /** Per-task score vector (taskId → score) used for Pareto/no-regression gating. */
+  scoreVector: z.record(z.string(), z.number()).optional(),
+  /** Mean score over editable tasks (excludes tasks whose rootCause is "mcp"). */
+  editableScore: z.number().optional(),
+  /** Task ids blocked by MCP root cause (excluded from editable score and candidate gate). */
+  blockedByMcp: z.array(z.string()).optional(),
+  /** Aggregate offline replay stats across tasks. */
+  replay: EvalReplayStatsSchema.optional(),
+  /** Where MCP replay fixtures came from for this run. */
+  mcpReplaySource: z.enum(["none", "session_recorded", "baseline"]).optional(),
+  /** Fixture set per task id (taskId → fixtureSetId). */
+  fixtureSetIds: z.record(z.string(), z.string()).optional(),
+  /** Whether MCP mock (baseline MCP returns as replay) was requested for this run. */
+  mcpMock: z.boolean().optional(),
+  /** Aggregated MCP calls and returns captured during this run (baseline capture source). */
+  capturedMcpReplay: z.array(EvalMcpReplaySchema).optional(),
+  /** Evolution run that produced this candidate evaluation (Phase 3). */
+  evolutionRunId: z.string().optional(),
+  /** Evolution candidate id that produced this run (Phase 3). */
+  candidateId: z.string().optional(),
 });
 export type EvalRun = z.infer<typeof EvalRunSchema>;
 
 export const CreateEvalRunInputSchema = z.object({
   suiteId: z.string().trim().min(1).max(80),
   candidate: EvalCandidateSchema.optional(),
+  /** When true, run baseline first and replay its captured MCP returns for the candidate. */
+  mcpMock: z.boolean().optional(),
 });
 export type CreateEvalRunInput = z.infer<typeof CreateEvalRunInputSchema>;
 
 export const EvalProposalStatusSchema = z.enum(["draft", "passed", "failed", "promoted", "rejected"]);
 export type EvalProposalStatus = z.infer<typeof EvalProposalStatusSchema>;
 
-export const CreateEvalProposalInputSchema = z.object({
-  kind: EvalCandidateKindSchema,
-  name: EvalCandidateNameSchema,
-  content: z.string().min(1).max(100_000),
-  suiteId: z.string().trim().min(1).max(80),
-  rationale: z.string().trim().max(4000).optional(),
+export const EvalProposalOriginSchema = z.object({
+  analysisId: z.string().optional(),
+  evolutionRunId: z.string().optional(),
+  candidateId: z.string().optional(),
 });
+export type EvalProposalOrigin = z.infer<typeof EvalProposalOriginSchema>;
+
+export const CreateEvalProposalInputSchema = z
+  .object({
+    kind: EvalCandidateKindSchema,
+    target: EvalCandidateTargetSchema.optional(),
+    name: EvalCandidateNameSchema.optional(),
+    content: z.string().min(1).max(100_000),
+    suiteId: z.string().trim().min(1).max(80),
+    rationale: z.string().trim().max(4000).optional(),
+    origin: EvalProposalOriginSchema.optional(),
+  })
+  .superRefine(refineCandidateShape);
 export type CreateEvalProposalInput = z.infer<typeof CreateEvalProposalInputSchema>;
 
 export const UpdateEvalProposalInputSchema = z.object({
+  target: EvalCandidateTargetSchema.optional(),
   name: EvalCandidateNameSchema.optional(),
   content: z.string().min(1).max(100_000).optional(),
   suiteId: z.string().trim().min(1).max(80).optional(),
@@ -611,11 +764,13 @@ export type UpdateEvalProposalInput = z.infer<typeof UpdateEvalProposalInputSche
 export const EvalProposalSchema = z.object({
   id: z.string(),
   kind: EvalCandidateKindSchema,
+  target: EvalCandidateTargetSchema.optional(),
   name: z.string(),
   content: z.string(),
   rationale: z.string().optional(),
   suiteId: z.string(),
   scenarioId: z.string().regex(SCENARIO_ID_PATTERN).nullable().optional(),
+  origin: EvalProposalOriginSchema.optional(),
   status: EvalProposalStatusSchema,
   baselineRunId: z.string().optional(),
   evalRunId: z.string().optional(),
@@ -636,6 +791,8 @@ export type EvalProposal = z.infer<typeof EvalProposalSchema>;
 
 export const EvaluateProposalInputSchema = z.object({
   suiteId: z.string().trim().min(1).max(80).optional(),
+  /** When true, baseline is captured first and its MCP returns are replayed for the candidate. */
+  mcpMock: z.boolean().optional(),
 });
 export type EvaluateProposalInput = z.infer<typeof EvaluateProposalInputSchema>;
 
@@ -643,6 +800,340 @@ export const RejectProposalInputSchema = z.object({
   reason: z.string().trim().max(1000).optional(),
 });
 export type RejectProposalInput = z.infer<typeof RejectProposalInputSchema>;
+
+// ---------------------------------------------------------------------------
+// Evals v2 — MCP replay fixture sets, advice (MCP recommendations) and jobs
+// ---------------------------------------------------------------------------
+
+export const McpFixtureSetSourceSchema = z.enum(["session_recorded", "baseline"]);
+export type McpFixtureSetSource = z.infer<typeof McpFixtureSetSourceSchema>;
+
+export const McpFixtureSetSchema = z.object({
+  id: z.string(),
+  source: McpFixtureSetSourceSchema,
+  scenarioId: z.string().regex(SCENARIO_ID_PATTERN).nullable(),
+  sessionId: z.string().optional(),
+  taskId: z.string().optional(),
+  evolutionRunId: z.string().optional(),
+  createdAt: z.number(),
+  entries: z.array(EvalMcpReplaySchema),
+  selection: z.object({
+    includeCallIds: z.array(z.string()).optional(),
+    confirmed: z.boolean(),
+    confirmedAt: z.number().optional(),
+  }),
+});
+export type McpFixtureSet = z.infer<typeof McpFixtureSetSchema>;
+
+export const EvalAdviceLayerSchema = z.enum(["scenario", "server", "tool", "permission"]);
+export type EvalAdviceLayer = z.infer<typeof EvalAdviceLayerSchema>;
+
+export const EvalAdviceStatusSchema = z.enum(["open", "accepted", "dismissed", "applied"]);
+export type EvalAdviceStatus = z.infer<typeof EvalAdviceStatusSchema>;
+
+export const EvalAdviceSourceSchema = z.object({
+  sessionId: z.string().optional(),
+  entryIds: z.array(z.string()).optional(),
+  analysisId: z.string().optional(),
+  evolutionRunId: z.string().optional(),
+});
+export type EvalAdviceSource = z.infer<typeof EvalAdviceSourceSchema>;
+
+export const EvalAdviceEvidenceSchema = z.object({
+  sessionId: z.string(),
+  entryId: z.string().optional(),
+  excerpt: z.string().max(2000),
+});
+export type EvalAdviceEvidence = z.infer<typeof EvalAdviceEvidenceSchema>;
+
+export const EvalAdviceSchema = z.object({
+  id: z.string(),
+  scenarioId: z.string().regex(SCENARIO_ID_PATTERN),
+  source: EvalAdviceSourceSchema.optional(),
+  layer: EvalAdviceLayerSchema,
+  server: z.string().optional(),
+  tool: z.string().optional(),
+  category: z.string().trim().min(1).max(80),
+  finding: z.string().trim().min(1).max(4000),
+  suggestion: z.string().trim().min(1).max(4000),
+  /** Only whitelisted safe patches (scenario.mcpServers / scenario.permissions) may be auto-applied. */
+  configPatch: z.unknown().optional(),
+  evidence: z.array(EvalAdviceEvidenceSchema).max(100),
+  confidence: z.number().min(0).max(1).optional(),
+  status: EvalAdviceStatusSchema,
+  createdAt: z.number(),
+  updatedAt: z.number(),
+  appliedAt: z.number().optional(),
+});
+export type EvalAdvice = z.infer<typeof EvalAdviceSchema>;
+
+export const CreateEvalAdviceInputSchema = EvalAdviceSchema.omit({
+  id: true,
+  status: true,
+  createdAt: true,
+  updatedAt: true,
+  appliedAt: true,
+}).extend({
+  source: EvalAdviceSourceSchema.optional(),
+  evidence: z.array(EvalAdviceEvidenceSchema).max(100).optional(),
+});
+export type CreateEvalAdviceInput = z.infer<typeof CreateEvalAdviceInputSchema>;
+
+export const UpdateEvalAdviceStatusInputSchema = z.object({
+  status: z.enum(["open", "accepted", "dismissed"]),
+});
+export type UpdateEvalAdviceStatusInput = z.infer<typeof UpdateEvalAdviceStatusInputSchema>;
+
+export const EvalJobKindSchema = z.enum(["eval_run", "proposal_evaluate", "evolution_run"]);
+export type EvalJobKind = z.infer<typeof EvalJobKindSchema>;
+
+export const EvalJobStatusSchema = z.enum(["queued", "running", "completed", "failed", "cancelled"]);
+export type EvalJobStatus = z.infer<typeof EvalJobStatusSchema>;
+
+export const EvalJobProgressSchema = z.object({
+  done: z.number().int().nonnegative(),
+  total: z.number().int().nonnegative(),
+  message: z.string().optional(),
+});
+export type EvalJobProgress = z.infer<typeof EvalJobProgressSchema>;
+
+export const EvalJobSchema = z.object({
+  id: z.string(),
+  kind: EvalJobKindSchema,
+  status: EvalJobStatusSchema,
+  progress: EvalJobProgressSchema.optional(),
+  resultRef: z.object({ kind: z.string(), id: z.string() }).optional(),
+  error: z.string().optional(),
+  createdAt: z.number(),
+  startedAt: z.number().optional(),
+  finishedAt: z.number().optional(),
+});
+export type EvalJob = z.infer<typeof EvalJobSchema>;
+
+export const ConfirmEvalTaskExpectationsInputSchema = z.object({
+  /** Replace checks with human-confirmed expectations; omitted = confirm existing/import-derived expectations. */
+  checks: z.array(EvalCheckSchema).min(1).max(50).optional(),
+});
+export type ConfirmEvalTaskExpectationsInput = z.infer<typeof ConfirmEvalTaskExpectationsInputSchema>;
+
+export const ConfirmRecordedMcpReplayInputSchema = z.object({
+  /** Selected recorded call ids to include in replay; omitted = all recorded entries. */
+  includeCallIds: z.array(z.string().trim().min(1).max(120)).optional(),
+});
+export type ConfirmRecordedMcpReplayInput = z.infer<typeof ConfirmRecordedMcpReplayInputSchema>;
+
+// ---------------------------------------------------------------------------
+// Evals v2 — Phase 2: chain analysis (diagnosis) and single-candidate drafts
+// ---------------------------------------------------------------------------
+
+export const EvalDiagnosisFindingSchema = z.object({
+  id: z.string(),
+  /** 1-based user turn ordinal the finding refers to. */
+  turnIndex: z.number().int().min(1),
+  category: EvalTaskRootCauseSchema,
+  rootCause: z.string(),
+  evidence: z
+    .array(z.object({ entryId: z.string().optional(), excerpt: z.string().max(2000) }))
+    .max(50),
+  confidence: z.number().min(0).max(1),
+  suggestion: z.string().optional(),
+  /** Expected-output keyword draft (becomes an unconfirmed `contains` expectation on task drafts). */
+  expectation: z.string().optional(),
+});
+export type EvalDiagnosisFinding = z.infer<typeof EvalDiagnosisFindingSchema>;
+
+export const EvalDiagnosisSourceSchema = z.object({
+  sessionId: z.string(),
+  turnRange: z.object({ from: z.number().int().min(1), to: z.number().int().min(1) }).optional(),
+  timeRange: z.object({ from: z.number(), to: z.number() }).optional(),
+  entryIds: z.array(z.string()).optional(),
+  problemNote: z.string().max(4000).optional(),
+});
+export type EvalDiagnosisSource = z.infer<typeof EvalDiagnosisSourceSchema>;
+
+export const EvalDiagnosisSchema = z.object({
+  id: z.string(),
+  scenarioId: z.string().regex(SCENARIO_ID_PATTERN),
+  source: EvalDiagnosisSourceSchema,
+  model: z.string().optional(),
+  summary: z.string(),
+  findings: z.array(EvalDiagnosisFindingSchema),
+  /** Target tasks drafted from the selected turns (editable findings only; expectations may be unconfirmed). */
+  taskDrafts: z.array(EvalTaskSchema).optional(),
+  /** MCP advice records created from mcp/mixed findings. */
+  adviceIds: z.array(z.string()).optional(),
+  createdAt: z.number(),
+});
+export type EvalDiagnosis = z.infer<typeof EvalDiagnosisSchema>;
+
+export const CreateEvalDiagnosisInputSchema = z.object({
+  sessionId: z.string().trim().min(1).max(120),
+  turnRange: z.object({ from: z.number().int().min(1), to: z.number().int().min(1) }).optional(),
+  timeRange: z.object({ from: z.number(), to: z.number() }).optional(),
+  problemNote: z.string().trim().max(4000).optional(),
+  /** Optional user-supplied expected checks for the generated task drafts (confirmed user expectations). */
+  checks: z.array(EvalCheckSchema).max(50).optional(),
+});
+export type CreateEvalDiagnosisInput = z.infer<typeof CreateEvalDiagnosisInputSchema>;
+
+export const CreateEvalSuiteFromDiagnosisInputSchema = z.object({
+  suiteId: EvalSuiteIdSchema,
+  name: z.string().trim().min(1).max(120),
+  description: z.string().trim().max(1000).optional(),
+  passThreshold: z.number().min(0).max(1).optional(),
+});
+export type CreateEvalSuiteFromDiagnosisInput = z.infer<typeof CreateEvalSuiteFromDiagnosisInputSchema>;
+
+export const GenerateEvalCandidateInputSchema = z.object({
+  suiteId: z.string().trim().min(1).max(80),
+});
+export type GenerateEvalCandidateInput = z.infer<typeof GenerateEvalCandidateInputSchema>;
+
+// ---------------------------------------------------------------------------
+// Evals v2 — Phase 3: GEPA evolution runs
+// ---------------------------------------------------------------------------
+
+export const EvolutionObjectiveMetricSchema = z.enum(["task_score", "latency_ms", "tool_calls"]);
+export type EvolutionObjectiveMetric = z.infer<typeof EvolutionObjectiveMetricSchema>;
+
+export const EvolutionObjectiveSchema = z.object({
+  metrics: z.array(EvolutionObjectiveMetricSchema).min(1).max(3),
+  epsilon: z.number().min(0).max(1),
+});
+export type EvolutionObjective = z.infer<typeof EvolutionObjectiveSchema>;
+
+export const EvolutionBudgetSchema = z.object({
+  maxGenerations: z.number().int().min(0).max(50),
+  maxEvalRuns: z.number().int().min(1).max(500),
+  maxCandidates: z.number().int().min(1).max(100).optional(),
+  maxReflectionCalls: z.number().int().min(0).max(200).optional(),
+  wallClockMs: z.number().int().min(1000).max(3_600_000).optional(),
+});
+export type EvolutionBudget = z.infer<typeof EvolutionBudgetSchema>;
+
+export const EvolutionBudgetInputSchema = z.object({
+  maxGenerations: z.number().int().min(0).max(50).optional(),
+  maxEvalRuns: z.number().int().min(1).max(500).optional(),
+  maxCandidates: z.number().int().min(1).max(100).optional(),
+  maxReflectionCalls: z.number().int().min(0).max(200).optional(),
+  wallClockMs: z.number().int().min(1000).max(3_600_000).optional(),
+});
+export type EvolutionBudgetInput = z.infer<typeof EvolutionBudgetInputSchema>;
+
+export const EvolutionCandidateOriginSchema = z.enum(["seed", "analysis", "reflection", "merge"]);
+export type EvolutionCandidateOrigin = z.infer<typeof EvolutionCandidateOriginSchema>;
+
+export const EvolutionCandidateSchema = z.object({
+  id: z.string(),
+  parents: z.array(z.string()),
+  generation: z.number().int().min(0),
+  origin: EvolutionCandidateOriginSchema,
+  kind: EvalCandidateKindSchema,
+  target: EvalCandidateTargetSchema,
+  name: z.string().optional(),
+  content: z.string().min(1).max(100_000),
+  rationale: z.string().optional(),
+  /** Per-task score vector (taskId → score) from the candidate's latest evaluation. */
+  perTask: z.record(z.string(), z.number()),
+  /** Mean score over editable tasks (excludes rootCause "mcp"). */
+  editableScore: z.number().optional(),
+  /** Objective metrics for Pareto / audit (task_score higher is better; latency_ms/tool_calls lower is better). */
+  metrics: z.record(z.string(), z.number()).optional(),
+  feasible: z.boolean(),
+  error: z.string().optional(),
+  eliminatedBy: z.string().optional(),
+  runId: z.string().optional(),
+  proposalId: z.string().optional(),
+  replay: EvalReplayStatsSchema.optional(),
+  createdAt: z.number(),
+});
+export type EvolutionCandidate = z.infer<typeof EvolutionCandidateSchema>;
+
+export const EvolutionStatusSchema = z.enum(["queued", "running", "completed", "failed", "cancelled"]);
+export type EvolutionStatus = z.infer<typeof EvolutionStatusSchema>;
+
+export const EvolutionStopReasonSchema = z.enum([
+  "max_generations",
+  "eval_budget",
+  "reflection_budget",
+  "candidate_budget",
+  "wall_clock",
+  "plateau",
+  "cancelled",
+  "failed",
+  "completed",
+]);
+export type EvolutionStopReason = z.infer<typeof EvolutionStopReasonSchema>;
+
+export const EvolutionCostSchema = z.object({
+  evalRuns: z.number().int().nonnegative(),
+  reflectionCalls: z.number().int().nonnegative(),
+  judgeCalls: z.number().int().nonnegative().optional(),
+  tokens: z.number().int().nonnegative().optional(),
+  wallClockMs: z.number().int().nonnegative().optional(),
+});
+export type EvolutionCost = z.infer<typeof EvolutionCostSchema>;
+
+export const EvolutionRunSchema = z.object({
+  id: z.string(),
+  scenarioId: z.string().regex(SCENARIO_ID_PATTERN).nullable().optional(),
+  suiteId: z.string(),
+  analysisId: z.string().optional(),
+  mcpMock: z.boolean(),
+  baselineRunId: z.string().optional(),
+  /** Per-task baseline fixture set ids used for every candidate when mcpMock is on. */
+  fixtureSetIds: z.record(z.string(), z.string()).optional(),
+  status: EvolutionStatusSchema,
+  objective: EvolutionObjectiveSchema,
+  budget: EvolutionBudgetSchema,
+  generation: z.number().int().min(0),
+  candidates: z.array(EvolutionCandidateSchema),
+  frontier: z.array(z.string()),
+  bestCandidateId: z.string().optional(),
+  cost: EvolutionCostSchema.optional(),
+  stopReason: EvolutionStopReasonSchema.optional(),
+  jobId: z.string().optional(),
+  startedAt: z.number(),
+  finishedAt: z.number().optional(),
+  error: z.string().optional(),
+});
+export type EvolutionRun = z.infer<typeof EvolutionRunSchema>;
+
+export const EvolutionSeedCandidateSchema = z
+  .object({
+    kind: EvalCandidateKindSchema,
+    target: EvalCandidateTargetSchema.optional(),
+    name: EvalCandidateNameSchema.optional(),
+    content: z.string().min(1).max(100_000),
+    rationale: z.string().trim().max(4000).optional(),
+  })
+  .superRefine(refineCandidateShape);
+export type EvolutionSeedCandidate = z.infer<typeof EvolutionSeedCandidateSchema>;
+
+export const CreateEvolutionRunInputSchema = z
+  .object({
+    suiteId: z.string().trim().min(1).max(80),
+    analysisId: z.string().trim().min(1).max(120).optional(),
+    seeds: z.array(EvolutionSeedCandidateSchema).min(1).max(20).optional(),
+    mcpMock: z.boolean().optional(),
+    objective: z
+      .object({
+        metrics: z.array(EvolutionObjectiveMetricSchema).min(1).max(3).optional(),
+        epsilon: z.number().min(0).max(1).optional(),
+      })
+      .optional(),
+    budget: EvolutionBudgetInputSchema.optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (!value.analysisId && (!value.seeds || value.seeds.length === 0)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["seeds"],
+        message: "演化需要 analysisId 或至少一个种子候选（seeds）",
+      });
+    }
+  });
+export type CreateEvolutionRunInput = z.infer<typeof CreateEvolutionRunInputSchema>;
 
 // ---------------------------------------------------------------------------
 // OpenAI-compatible API (Hermes-style /v1/chat/completions, ADR-007)

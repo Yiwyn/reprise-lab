@@ -10,6 +10,8 @@ export interface GradedTask {
   score: number;
   passed: boolean;
   checks: EvalCheckResult[];
+  /** Per-check score vector keyed by "<index>:<type>" (1 = passed, 0 = failed). */
+  vector: Record<string, number>;
 }
 
 function truncateText(text: string, max: number): string {
@@ -88,5 +90,9 @@ export function gradeTask(task: EvalTask, trajectory: KernelIsolatedRunResult): 
   const passedCount = checks.filter((c) => c.passed).length;
   const passed = !failedRun && checks.length > 0 && passedCount === checks.length;
   const rawScore = failedRun || checks.length === 0 ? 0 : passedCount / checks.length;
-  return { score: Math.round(rawScore * 10000) / 10000, passed, checks };
+  const vector: Record<string, number> = {};
+  task.checks.forEach((check, index) => {
+    vector[`${index}:${check.type}`] = checks[index]?.passed ? 1 : 0;
+  });
+  return { score: Math.round(rawScore * 10000) / 10000, passed, checks, vector };
 }

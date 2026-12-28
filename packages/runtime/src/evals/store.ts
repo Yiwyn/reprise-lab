@@ -7,13 +7,17 @@
 import crypto from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { EvalProposal, EvalRun, EvalSuite } from "@reprise-lab/protocol";
+import type { EvalAdvice, EvalDiagnosis, EvalJob, EvalProposal, EvalRun, EvalSuite, EvolutionRun, McpFixtureSet } from "@reprise-lab/protocol";
 import { projectSkillsDirFor, workspaceIdFor } from "../skills/dirs.js";
 
 export interface EvalStoreOptions {
   agentHome: string;
   workspace: string;
+  /** Max run records kept under evals/runs (oldest are pruned together with their artifacts). Default 200. */
+  maxRuns?: number;
 }
+
+export const DEFAULT_MAX_EVAL_RUNS = 200;
 
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 
@@ -45,9 +49,16 @@ export class EvalStore {
   readonly runsDir: string;
   readonly proposalsDir: string;
   readonly sandboxDir: string;
+  readonly fixturesDir: string;
+  readonly adviceDir: string;
+  readonly jobsDir: string;
+  readonly analysesDir: string;
+  readonly evolutionsDir: string;
+  readonly artifactsDir: string;
   readonly promptsDir: string;
   readonly workspace: string;
   readonly skillsDir: string;
+  readonly maxRuns: number;
 
   constructor(options: EvalStoreOptions) {
     const agentHome = path.resolve(options.agentHome);
@@ -57,12 +68,35 @@ export class EvalStore {
     this.runsDir = path.join(this.root, "runs");
     this.proposalsDir = path.join(this.root, "proposals");
     this.sandboxDir = path.join(this.root, "sandbox");
+    this.fixturesDir = path.join(this.root, "fixtures");
+    this.adviceDir = path.join(this.root, "advice");
+    this.jobsDir = path.join(this.root, "jobs");
+    this.analysesDir = path.join(this.root, "analyses");
+    this.evolutionsDir = path.join(this.root, "evolutions");
+    this.artifactsDir = path.join(this.root, "artifacts");
     this.promptsDir = path.join(agentHome, "agent", "prompts");
     this.skillsDir = projectSkillsDirFor(agentHome, workspaceIdFor(this.workspace));
+    this.maxRuns =
+      typeof options.maxRuns === "number" && Number.isFinite(options.maxRuns) && options.maxRuns >= 1
+        ? Math.floor(options.maxRuns)
+        : DEFAULT_MAX_EVAL_RUNS;
   }
 
   init(): void {
-    for (const dir of [this.root, this.suitesDir, this.runsDir, this.proposalsDir, this.sandboxDir, this.promptsDir]) {
+    for (const dir of [
+      this.root,
+      this.suitesDir,
+      this.runsDir,
+      this.proposalsDir,
+      this.sandboxDir,
+      this.fixturesDir,
+      this.adviceDir,
+      this.jobsDir,
+      this.analysesDir,
+      this.evolutionsDir,
+      this.artifactsDir,
+      this.promptsDir,
+    ]) {
       mkdirSync(dir, { recursive: true });
     }
   }
@@ -110,6 +144,136 @@ export class EvalStore {
 
   saveRun(run: EvalRun): void {
     atomicWriteJson(path.join(this.runsDir, `${run.id}.json`), run);
+    this.pruneRuns();
+  }
+
+  /** Remove the oldest run records (and their trajectory artifacts) beyond `maxRuns`. Returns removed ids. */
+  pruneRuns(maxRuns: number = this.maxRuns): string[] {
+    const limit = Math.max(1, Math.floor(maxRuns));
+    const runs = this.listRuns();
+    if (runs.length <= limit) return [];
+    const removed: string[] = [];
+    for (const run of runs.slice(limit)) {
+      if (!isSafeEvalId(run.id)) continue;
+      rmSync(path.join(this.runsDir, `${run.id}.json`), { force: true });
+      this.removeArtifacts(run.id);
+      removed.push(run.id);
+    }
+    return removed;
+  }
+
+  deleteRun(id: string): boolean {
+    if (!isSafeEvalId(id)) return false;
+    const file = path.join(this.runsDir, `${id}.json`);
+    if (!existsSync(file)) return false;
+    rmSync(file, { force: true });
+    this.removeArtifacts(id);
+    return true;
+  }
+
+  /** Write a full trajectory artifact and return its path relative to the evals root. */
+  writeArtifact(runId: string, taskIndex: number, value: unknown): string {
+    if (!isSafeEvalId(runId)) throw new Error(`非法的评测运行 id：${runId}`);
+    const rel = `artifacts/${runId}/task-${taskIndex}.json`;
+    atomicWriteJson(path.join(this.artifactsDir, runId, `task-${taskIndex}.json`), value);
+    return rel;
+  }
+
+  readArtifact(ref: string): unknown | null {
+    if (typeof ref !== "string") return null;
+    const match = /^artifacts\/([A-Za-z0-9._-]+)\/task-(\d+)\.json$/.exec(ref);
+    if (!match || !isSafeEvalId(match[1]!)) return null;
+    return readJsonFile<unknown>(path.join(this.artifactsDir, match[1]!, `task-${match[2]}.json`));
+  }
+
+  removeArtifacts(runId: string): void {
+    if (!isSafeEvalId(runId)) return;
+    rmSync(path.join(this.artifactsDir, runId), { recursive: true, force: true });
+  }
+
+  // -------------------------------------------------------------------------
+  // MCP replay fixture sets
+  // -------------------------------------------------------------------------
+
+  listFixtureSets(): McpFixtureSet[] {
+    return this.readCollection<McpFixtureSet>(this.fixturesDir).sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  getFixtureSet(id: string): McpFixtureSet | null {
+    if (!isSafeEvalId(id)) return null;
+    return readJsonFile<McpFixtureSet>(path.join(this.fixturesDir, `${id}.json`));
+  }
+
+  saveFixtureSet(set: McpFixtureSet): void {
+    atomicWriteJson(path.join(this.fixturesDir, `${set.id}.json`), set);
+  }
+
+  // -------------------------------------------------------------------------
+  // Eval advice (MCP recommendations; never auto-applied for connection/credentials)
+  // -------------------------------------------------------------------------
+
+  listAdvice(): EvalAdvice[] {
+    return this.readCollection<EvalAdvice>(this.adviceDir).sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
+  }
+
+  getAdvice(id: string): EvalAdvice | null {
+    if (!isSafeEvalId(id)) return null;
+    return readJsonFile<EvalAdvice>(path.join(this.adviceDir, `${id}.json`));
+  }
+
+  saveAdvice(advice: EvalAdvice): void {
+    atomicWriteJson(path.join(this.adviceDir, `${advice.id}.json`), advice);
+  }
+
+  // -------------------------------------------------------------------------
+  // Chain analysis diagnoses (Phase 2)
+  // -------------------------------------------------------------------------
+
+  listDiagnoses(): EvalDiagnosis[] {
+    return this.readCollection<EvalDiagnosis>(this.analysesDir).sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  getDiagnosis(id: string): EvalDiagnosis | null {
+    if (!isSafeEvalId(id)) return null;
+    return readJsonFile<EvalDiagnosis>(path.join(this.analysesDir, `${id}.json`));
+  }
+
+  saveDiagnosis(diagnosis: EvalDiagnosis): void {
+    atomicWriteJson(path.join(this.analysesDir, `${diagnosis.id}.json`), diagnosis);
+  }
+
+  // -------------------------------------------------------------------------
+  // GEPA evolution runs (Phase 3)
+  // -------------------------------------------------------------------------
+
+  listEvolutions(): EvolutionRun[] {
+    return this.readCollection<EvolutionRun>(this.evolutionsDir).sort((a, b) => b.startedAt - a.startedAt);
+  }
+
+  getEvolution(id: string): EvolutionRun | null {
+    if (!isSafeEvalId(id)) return null;
+    return readJsonFile<EvolutionRun>(path.join(this.evolutionsDir, `${id}.json`));
+  }
+
+  saveEvolution(evolution: EvolutionRun): void {
+    atomicWriteJson(path.join(this.evolutionsDir, `${evolution.id}.json`), evolution);
+  }
+
+  // -------------------------------------------------------------------------
+  // Async jobs (platform-internal progress tracking)
+  // -------------------------------------------------------------------------
+
+  listJobs(): EvalJob[] {
+    return this.readCollection<EvalJob>(this.jobsDir).sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  getJob(id: string): EvalJob | null {
+    if (!isSafeEvalId(id)) return null;
+    return readJsonFile<EvalJob>(path.join(this.jobsDir, `${id}.json`));
+  }
+
+  saveJob(job: EvalJob): void {
+    atomicWriteJson(path.join(this.jobsDir, `${job.id}.json`), job);
   }
 
   listProposals(): EvalProposal[] {

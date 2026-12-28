@@ -2,19 +2,29 @@ import type {
   ApiServerKeyUpdate,
   ApiServerKeyUpdateResult,
   ApiServerSettings,
+  CreateEvalDiagnosisInput,
   CreateEvalProposalInput,
   CreateEvalRunInput,
+  CreateEvalSuiteFromDiagnosisInput,
   CreateEvalSuiteFromSessionInput,
+  CreateEvolutionRunInput,
   CreateMcpServerInput,
   CreateMemoryInput,
   CreateSessionInput,
   CreateSkillInput,
+  EvalAdvice,
   EvalCandidateKind,
+  EvalCheck,
+  EvalDiagnosis,
+  EvalJob,
   EvalProposal,
   EvalRun,
   EvalSuite,
   EvalSuiteInput,
+  EvolutionRun,
   ExportFormat,
+  GenerateEvalCandidateInput,
+  McpFixtureSet,
   McpServerConfigInput,
   McpStatus,
   MemoryQuery,
@@ -39,6 +49,7 @@ import type {
   SkillDetail,
   SkillInfo,
   SlashCommandInfo,
+  UpdateEvalAdviceStatusInput,
   UpdateEvalProposalInput,
   UpdateMemoryInput,
   UpdateSettingsInput,
@@ -253,6 +264,58 @@ export const api = {
     apiFetch<EvalSuite>(`/api/evals/suites/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(input) }),
   deleteEvalSuite: (id: string) =>
     apiFetch<{ ok: true }>(`/api/evals/suites/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  // Platform-internal routes (evals v2; interaction-only, consumed by /evals, not part of the public API contract)
+  confirmEvalTaskExpectations: (suiteId: string, taskId: string, input: { checks?: EvalCheck[] } = {}) =>
+    apiFetch<EvalSuite>(`/api/evals/suites/${encodeURIComponent(suiteId)}/tasks/${encodeURIComponent(taskId)}/expectations`, {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    }),
+  confirmRecordedMcpReplay: (suiteId: string, taskId: string, includeCallIds?: string[]) =>
+    apiFetch<McpFixtureSet>(`/api/evals/suites/${encodeURIComponent(suiteId)}/tasks/${encodeURIComponent(taskId)}/replay-selection`, {
+      method: "POST",
+      body: JSON.stringify(includeCallIds ? { includeCallIds } : {}),
+    }),
+  listEvalAdvice: (scenarioId?: string) =>
+    apiFetch<EvalAdvice[]>(`/api/evals/advice${scenarioId ? `?scenarioId=${encodeURIComponent(scenarioId)}` : ""}`),
+  updateEvalAdviceStatus: (id: string, input: UpdateEvalAdviceStatusInput) =>
+    apiFetch<EvalAdvice>(`/api/evals/advice/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    }),
+  applyEvalAdvice: (id: string) =>
+    apiFetch<EvalAdvice>(`/api/evals/advice/${encodeURIComponent(id)}/apply`, { method: "POST" }),
+  analyzeEvalSession: (input: CreateEvalDiagnosisInput) =>
+    apiFetch<EvalDiagnosis>("/api/evals/analyses", { method: "POST", body: JSON.stringify(input) }),
+  listEvalDiagnoses: () => apiFetch<EvalDiagnosis[]>("/api/evals/analyses"),
+  getEvalDiagnosis: (id: string) => apiFetch<EvalDiagnosis>(`/api/evals/analyses/${encodeURIComponent(id)}`),
+  createEvalSuiteFromDiagnosis: (diagnosisId: string, input: CreateEvalSuiteFromDiagnosisInput) =>
+    apiFetch<EvalSuite>(`/api/evals/analyses/${encodeURIComponent(diagnosisId)}/suites`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  generateEvalCandidate: (diagnosisId: string, input: GenerateEvalCandidateInput) =>
+    apiFetch<EvalProposal>(`/api/evals/analyses/${encodeURIComponent(diagnosisId)}/candidates`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  startEvalEvolution: (input: CreateEvolutionRunInput) =>
+    apiFetch<{ job: EvalJob; evolution: EvolutionRun }>("/api/evals/evolutions", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  listEvalEvolutions: () => apiFetch<EvolutionRun[]>("/api/evals/evolutions"),
+  getEvalEvolution: (id: string) => apiFetch<EvolutionRun>(`/api/evals/evolutions/${encodeURIComponent(id)}`),
+  cancelEvalEvolution: (id: string) =>
+    apiFetch<EvolutionRun>(`/api/evals/evolutions/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
+  resumeEvalEvolution: (id: string) =>
+    apiFetch<{ job: EvalJob; evolution: EvolutionRun }>(`/api/evals/evolutions/${encodeURIComponent(id)}/resume`, {
+      method: "POST",
+    }),
+  materializeEvalEvolutionCandidate: (evolutionId: string, candidateId: string) =>
+    apiFetch<EvalProposal>(
+      `/api/evals/evolutions/${encodeURIComponent(evolutionId)}/candidates/${encodeURIComponent(candidateId)}/proposal`,
+      { method: "POST" },
+    ),
   listEvalRuns: () => apiFetch<EvalRun[]>("/api/evals/runs"),
   runEval: (input: CreateEvalRunInput) =>
     apiFetch<EvalRun>("/api/evals/runs", { method: "POST", body: JSON.stringify(input) }),
@@ -265,10 +328,13 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(input),
     }),
-  evaluateEvalProposal: (id: string, suiteId?: string) =>
+  evaluateEvalProposal: (id: string, options?: { suiteId?: string; mcpMock?: boolean }) =>
     apiFetch<EvalProposal>(`/api/evals/proposals/${encodeURIComponent(id)}/evaluate`, {
       method: "POST",
-      body: JSON.stringify(suiteId ? { suiteId } : {}),
+      body: JSON.stringify({
+        ...(options?.suiteId ? { suiteId: options.suiteId } : {}),
+        ...(options?.mcpMock ? { mcpMock: true } : {}),
+      }),
     }),
   approveEvalProposal: (id: string) =>
     apiFetch<EvalProposal>(`/api/evals/proposals/${encodeURIComponent(id)}/approve`, { method: "POST" }),

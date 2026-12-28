@@ -14,10 +14,15 @@ import {
   CreateSessionInputSchema,
   EvalCandidateSchema,
   EvalCheckSchema,
+  EvalAdviceSchema,
+  CreateEvalAdviceInputSchema,
+  EvalJobSchema,
   EvalProposalSchema,
   EvalRunSchema,
   EvalSuiteInputSchema,
   EvalTaskSchema,
+  McpFixtureSetSchema,
+  UpdateEvalAdviceStatusInputSchema,
   ExportFormatSchema,
   ForkSessionInputSchema,
   McpServerConfigInputSchema,
@@ -321,6 +326,161 @@ describe("protocol schemas", () => {
     };
     expect(parseJsonSafe(EvalRunSchema, run).ok).toBe(true);
     expect(parseJsonSafe(EvalRunSchema, { ...run, status: "queued" }).ok).toBe(false);
+  });
+
+  it("validates evals v2 schemas: target slots, task v2 fields, fixture sets, advice and jobs", () => {
+    // Candidate target slots (name optional only for scenario_system_prompt).
+    expect(parseJsonSafe(EvalCandidateSchema, { kind: "prompt", target: "scenario_system_prompt", content: "rule" }).ok).toBe(true);
+    expect(parseJsonSafe(EvalCandidateSchema, { kind: "prompt", target: "scenario_prompt", name: "style", content: "x" }).ok).toBe(true);
+    expect(parseJsonSafe(EvalCandidateSchema, { kind: "skill", target: "scenario_skill", name: "s", content: "x" }).ok).toBe(true);
+    expect(parseJsonSafe(EvalCandidateSchema, { kind: "skill", target: "scenario_system_prompt", content: "x" }).ok).toBe(false);
+    expect(parseJsonSafe(EvalCandidateSchema, { kind: "prompt", target: "global_skill", name: "s", content: "x" }).ok).toBe(false);
+    expect(parseJsonSafe(EvalCandidateSchema, { kind: "prompt", content: "x" }).ok).toBe(false);
+    expect(parseJsonSafe(EvalCandidateSchema, { kind: "prompt", target: "bogus", name: "s", content: "x" }).ok).toBe(false);
+
+    // Task v2 fields.
+    const replay = { tool: "mcp__crm__get_order", args: { id: "A-1" }, result: "已发货", callId: "c1" };
+    expect(parseJsonSafe(EvalMcpReplaySchema, replay).ok).toBe(true);
+    const task = {
+      id: "turn-2",
+      prompt: "查询订单",
+      context: [{ role: "user", text: "上一轮" }, { role: "assistant", text: "上一轮回答" }],
+      source: { sessionId: "s1", entryIds: ["u2"], turnRange: { from: 2, to: 2 }, importedAt: 1 },
+      split: "target",
+      rootCause: "mcp",
+      mcpReplay: [replay],
+      mcpReplaySelection: { mode: "baseline_mock", includeCallIds: ["c1"], confirmed: true, confirmedAt: 2 },
+      expectations: [{ check: { type: "contains", value: "x" }, source: "user", confirmed: true, confirmedAt: 3 }],
+      checks: [{ type: "contains", value: "x" }],
+    };
+    expect(parseJsonSafe(EvalTaskSchema, task).ok).toBe(true);
+    expect(parseJsonSafe(EvalTaskSchema, { ...task, split: "bogus" }).ok).toBe(false);
+    expect(parseJsonSafe(EvalTaskSchema, { ...task, rootCause: "model" }).ok).toBe(false);
+    expect(parseJsonSafe(EvalTaskSchema, { ...task, context: [{ role: "tool", text: "x" }] }).ok).toBe(false);
+    expect(parseJsonSafe(EvalTaskSchema, { ...task, mcpReplaySelection: { mode: "x", confirmed: true } }).ok).toBe(false);
+
+    // Import options.
+    const fromSession = {
+      sessionId: "s_abc",
+      suiteId: "rsi-crm",
+      name: "CRM 录制",
+      turnRange: { from: 2, to: 3 },
+      timeRange: { from: 1, to: 2 },
+      autoChecks: "none",
+      split: "target",
+    };
+    expect(parseJsonSafe(CreateEvalSuiteFromSessionInputSchema, fromSession).ok).toBe(true);
+    expect(parseJsonSafe(CreateEvalSuiteFromSessionInputSchema, { ...fromSession, turnRange: { from: 0, to: 1 } }).ok).toBe(false);
+    expect(parseJsonSafe(CreateEvalSuiteFromSessionInputSchema, { ...fromSession, autoChecks: "all" }).ok).toBe(false);
+
+    // Run/result v2 fields.
+    const run = {
+      id: "run_1",
+      suiteId: "g",
+      candidate: { kind: "prompt", target: "scenario_system_prompt", name: "system-prompt" },
+      status: "completed",
+      startedAt: 1,
+      results: [
+        {
+          taskId: "t1",
+          score: 0.5,
+          passed: false,
+          checks: [],
+          rootCause: "prompt",
+          vector: { "0:contains": 1, "1:contains": 0 },
+          replay: { calls: 1, exact: 1, noArgs: 0, fallback: 0, misses: 0 },
+          traceRef: "artifacts/run_1/task-0.json",
+          capturedMcpReplay: [replay],
+        },
+      ],
+      scoreVector: { t1: 0.5 },
+      editableScore: 0.5,
+      blockedByMcp: ["t2"],
+      replay: { calls: 1, exact: 1, noArgs: 0, fallback: 0, misses: 0 },
+      mcpReplaySource: "baseline",
+      fixtureSetIds: { t1: "fix_1" },
+      mcpMock: true,
+      capturedMcpReplay: [replay],
+    };
+    expect(parseJsonSafe(EvalRunSchema, run).ok).toBe(true);
+    expect(parseJsonSafe(EvalRunSchema, { ...run, mcpReplaySource: "live" }).ok).toBe(false);
+    expect(parseJsonSafe(EvalRunSchema, { ...run, replay: { calls: 1 } }).ok).toBe(false);
+    expect(parseJsonSafe(CreateEvalRunInputSchema, { suiteId: "g", mcpMock: true }).ok).toBe(true);
+
+    const proposal = {
+      id: "prop_1",
+      kind: "prompt",
+      target: "scenario_system_prompt",
+      name: "system-prompt",
+      content: "x",
+      suiteId: "g",
+      scenarioId: "crm",
+      origin: { evolutionRunId: "evo_1", candidateId: "c1" },
+      status: "draft",
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    expect(parseJsonSafe(EvalProposalSchema, proposal).ok).toBe(true);
+    expect(parseJsonSafe(EvalProposalSchema, { ...proposal, target: "nope" }).ok).toBe(false);
+
+    // Fixture sets.
+    const fixtureSet = {
+      id: "fix_1",
+      source: "baseline",
+      scenarioId: "crm",
+      sessionId: "s1",
+      taskId: "t1",
+      createdAt: 1,
+      entries: [replay],
+      selection: { includeCallIds: ["c1"], confirmed: true, confirmedAt: 2 },
+    };
+    expect(parseJsonSafe(McpFixtureSetSchema, fixtureSet).ok).toBe(true);
+    expect(parseJsonSafe(McpFixtureSetSchema, { ...fixtureSet, scenarioId: null }).ok).toBe(true);
+    expect(parseJsonSafe(McpFixtureSetSchema, { ...fixtureSet, source: "live" }).ok).toBe(false);
+    expect(parseJsonSafe(McpFixtureSetSchema, { ...fixtureSet, scenarioId: "bad id" }).ok).toBe(false);
+
+    // Advice and jobs.
+    const advice = {
+      id: "adv_1",
+      scenarioId: "crm",
+      layer: "scenario",
+      category: "disabled_server",
+      finding: "f",
+      suggestion: "s",
+      configPatch: { mcpServers: ["crm", "docs"] },
+      evidence: [{ sessionId: "s1", entryId: "a1", excerpt: "no tool" }],
+      status: "open",
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    expect(parseJsonSafe(EvalAdviceSchema, advice).ok).toBe(true);
+    expect(parseJsonSafe(EvalAdviceSchema, { ...advice, layer: "server" }).ok).toBe(true);
+    expect(parseJsonSafe(EvalAdviceSchema, { ...advice, layer: "model" }).ok).toBe(false);
+    expect(parseJsonSafe(EvalAdviceSchema, { ...advice, status: "applied", appliedAt: 3 }).ok).toBe(true);
+    expect(parseJsonSafe(CreateEvalAdviceInputSchema, {
+      scenarioId: "crm",
+      layer: "tool",
+      tool: "mcp__crm__get_order",
+      category: "tool_description_unclear",
+      finding: "f",
+      suggestion: "s",
+    }).ok).toBe(true);
+    expect(parseJsonSafe(UpdateEvalAdviceStatusInputSchema, { status: "accepted" }).ok).toBe(true);
+    expect(parseJsonSafe(UpdateEvalAdviceStatusInputSchema, { status: "applied" }).ok).toBe(false);
+
+    const job = {
+      id: "job_1",
+      kind: "eval_run",
+      status: "completed",
+      progress: { done: 1, total: 1, message: "done" },
+      resultRef: { kind: "eval_run", id: "run_1" },
+      createdAt: 1,
+      startedAt: 2,
+      finishedAt: 3,
+    };
+    expect(parseJsonSafe(EvalJobSchema, job).ok).toBe(true);
+    expect(parseJsonSafe(EvalJobSchema, { ...job, status: "paused" }).ok).toBe(false);
+    expect(parseJsonSafe(EvalJobSchema, { ...job, kind: "analysis" }).ok).toBe(false);
   });
 
   it("validates OpenAI-compatible chat completion requests", () => {
@@ -690,5 +850,130 @@ describe("protocol schemas", () => {
     };
     expect(parseJsonSafe(McpServerStatusSchema, status).ok).toBe(true);
     expect(parseJsonSafe(McpServerStatusSchema, { ...status, config: { ...status.config, scope: "other" } }).ok).toBe(false);
+  });
+});
+
+describe("evals v2 Phase 2 diagnosis schemas", () => {
+  it("validates diagnoses, analysis inputs and proposal origin", async () => {
+    const { EvalDiagnosisSchema, CreateEvalDiagnosisInputSchema, CreateEvalSuiteFromDiagnosisInputSchema, GenerateEvalCandidateInputSchema, CreateEvalProposalInputSchema } = await import("../src/index.js");
+    const diagnosis = {
+      id: "diag_abcdef012345",
+      scenarioId: "crm",
+      source: { sessionId: "s1", turnRange: { from: 1, to: 1 }, entryIds: ["u1", "a1"], problemNote: "没有按要求回答" },
+      model: "mock/mock-1",
+      summary: "提示词约束不足",
+      findings: [
+        {
+          id: "f1",
+          turnIndex: 1,
+          category: "prompt",
+          rootCause: "回答未以 PROMPT-GOOD 开头",
+          evidence: [{ entryId: "a1", excerpt: "PROMPT-BASE" }],
+          confidence: 0.9,
+          suggestion: "补充提示词约束",
+          expectation: "PROMPT-GOOD",
+        },
+      ],
+      taskDrafts: [
+        {
+          id: "turn-1",
+          prompt: "PROMPT_EVAL_QUESTION",
+          checks: [{ type: "contains", value: "PROMPT-GOOD", caseSensitive: false }],
+          split: "target",
+          expectations: [{ check: { type: "contains", value: "PROMPT-GOOD", caseSensitive: false }, source: "analysis", confirmed: false }],
+        },
+      ],
+      adviceIds: ["adv_123"],
+      createdAt: 1,
+    };
+    expect(parseJsonSafe(EvalDiagnosisSchema, diagnosis).ok).toBe(true);
+    expect(parseJsonSafe(EvalDiagnosisSchema, { ...diagnosis, findings: [{ ...diagnosis.findings[0], category: "other" }] }).ok).toBe(false);
+    expect(parseJsonSafe(EvalDiagnosisSchema, { ...diagnosis, scenarioId: "bad scenario" }).ok).toBe(false);
+
+    expect(parseJsonSafe(CreateEvalDiagnosisInputSchema, { sessionId: "s1", turnRange: { from: 1, to: 2 }, checks: [{ type: "contains", value: "OK" }] }).ok).toBe(true);
+    expect(parseJsonSafe(CreateEvalDiagnosisInputSchema, { sessionId: "" }).ok).toBe(false);
+    expect(parseJsonSafe(CreateEvalSuiteFromDiagnosisInputSchema, { suiteId: "diag-suite", name: "诊断任务集" }).ok).toBe(true);
+    expect(parseJsonSafe(CreateEvalSuiteFromDiagnosisInputSchema, { suiteId: "bad id", name: "x" }).ok).toBe(false);
+    expect(parseJsonSafe(GenerateEvalCandidateInputSchema, { suiteId: "diag-suite" }).ok).toBe(true);
+
+    const proposal = parseJsonSafe(CreateEvalProposalInputSchema, {
+      kind: "prompt",
+      name: "p2-style",
+      content: "PROMPT_EVAL_GOOD",
+      suiteId: "diag-suite",
+      origin: { analysisId: "diag_abcdef012345" },
+    });
+    expect(proposal.ok).toBe(true);
+  });
+});
+
+describe("evals v2 Phase 3 evolution schemas", () => {
+  it("validates evolution runs, candidates, budgets and create inputs", async () => {
+    const { EvolutionRunSchema, CreateEvolutionRunInputSchema, EvolutionCandidateSchema, EvalRunSchema, EvalJobKindSchema } = await import("../src/index.js");
+    const candidate = {
+      id: "cand_000000000001",
+      parents: [],
+      generation: 0,
+      origin: "seed",
+      kind: "prompt",
+      target: "scenario_prompt",
+      name: "evo-style",
+      content: "PROMPT",
+      rationale: "seed",
+      perTask: { target: 1, reg: 1 },
+      editableScore: 1,
+      metrics: { task_score: 1, latency_ms: 10 },
+      feasible: true,
+      createdAt: 1,
+    };
+    const evolution = {
+      id: "evo_000000000001",
+      scenarioId: "crm",
+      suiteId: "suite",
+      analysisId: "diag_000000000001",
+      mcpMock: false,
+      baselineRunId: "run_000000000001",
+      status: "completed",
+      objective: { metrics: ["task_score"], epsilon: 0.02 },
+      budget: { maxGenerations: 3, maxEvalRuns: 12 },
+      generation: 1,
+      candidates: [candidate],
+      frontier: [candidate.id],
+      bestCandidateId: candidate.id,
+      cost: { evalRuns: 2, reflectionCalls: 1, wallClockMs: 120 },
+      stopReason: "max_generations",
+      jobId: "job_000000000001",
+      startedAt: 1,
+      finishedAt: 2,
+    };
+    expect(parseJsonSafe(EvolutionRunSchema, evolution).ok).toBe(true);
+    expect(parseJsonSafe(EvolutionCandidateSchema, candidate).ok).toBe(true);
+    expect(parseJsonSafe(EvolutionRunSchema, { ...evolution, status: "paused" }).ok).toBe(false);
+    expect(parseJsonSafe(EvolutionRunSchema, { ...evolution, stopReason: "out_of_time" }).ok).toBe(false);
+    expect(parseJsonSafe(EvolutionRunSchema, { ...evolution, candidates: [{ ...candidate, content: "" }] }).ok).toBe(false);
+    expect(parseJsonSafe(EvolutionRunSchema, { ...evolution, objective: { metrics: ["task_score"], epsilon: 2 } }).ok).toBe(false);
+    expect(parseJsonSafe(EvolutionRunSchema, { ...evolution, budget: { maxGenerations: 1, maxEvalRuns: 0 } }).ok).toBe(false);
+
+    expect(parseJsonSafe(CreateEvolutionRunInputSchema, { suiteId: "suite", analysisId: "diag_x" }).ok).toBe(true);
+    expect(parseJsonSafe(CreateEvolutionRunInputSchema, { suiteId: "suite", seeds: [{ kind: "prompt", name: "p", content: "x" }] }).ok).toBe(true);
+    expect(parseJsonSafe(CreateEvolutionRunInputSchema, { suiteId: "suite" }).ok).toBe(false);
+    expect(parseJsonSafe(CreateEvolutionRunInputSchema, { suiteId: "suite", analysisId: "diag_x", budget: { maxGenerations: 0, maxEvalRuns: 1 } }).ok).toBe(true);
+    expect(parseJsonSafe(CreateEvolutionRunInputSchema, { suiteId: "suite", analysisId: "diag_x", budget: { maxEvalRuns: 0 } }).ok).toBe(false);
+    expect(
+      parseJsonSafe(CreateEvolutionRunInputSchema, { suiteId: "suite", seeds: [{ kind: "skill", content: "x" }] }).ok,
+    ).toBe(false);
+
+    const run = parseJsonSafe(EvalRunSchema, {
+      id: "run_x",
+      suiteId: "suite",
+      candidate: { kind: "prompt", target: "scenario_prompt", name: "evo-style" },
+      status: "completed",
+      startedAt: 1,
+      results: [],
+      evolutionRunId: "evo_000000000001",
+      candidateId: "cand_000000000001",
+    });
+    expect(run.ok).toBe(true);
+    expect(parseJsonSafe(EvalJobKindSchema, "evolution_run").ok).toBe(true);
   });
 });
