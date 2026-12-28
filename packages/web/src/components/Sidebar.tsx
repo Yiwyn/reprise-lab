@@ -9,6 +9,7 @@ import { zh } from "../i18n/zh";
 import { getSelectedScenarioId, setSelectedScenarioId } from "../scenarioPref";
 import { useSessionStore } from "../state/sessionStore";
 import { deriveSessionTitle } from "../state/reducer";
+import { filterSessionsByScenario } from "../state/sessionFilter";
 
 export function formatRelativeTime(ts: number): string {
   const diff = Date.now() - ts;
@@ -123,6 +124,7 @@ export function Sidebar() {
       : connection === "reconnecting"
         ? "bg-warning"
         : "bg-muted";
+  const visibleSessions = filterSessionsByScenario(sessions, selectedScenario);
 
   return (
     <aside data-testid="sidebar" className="flex h-full w-64 shrink-0 flex-col border-r border-separator bg-surface">
@@ -164,8 +166,10 @@ export function Sidebar() {
         {error && <div className="mt-2 break-words rounded-lg bg-danger-soft px-2 py-1 text-xs text-danger-soft-foreground">{error}</div>}
       </div>
       <nav className="scrollbar-thin flex-1 overflow-y-auto px-2 pb-2">
-        {sessions.length === 0 && <div className="px-2.5 py-4 text-xs text-muted">{zh.noSessions}</div>}
-        {sessions.map((s) => {
+        {visibleSessions.length === 0 && (
+          <div className="px-2.5 py-4 text-xs text-muted">{selectedScenario ? zh.noSessionsInScenario : zh.noSessions}</div>
+        )}
+        {visibleSessions.map((s) => {
           const active = s.id === activeId;
           return (
             <div

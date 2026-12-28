@@ -3,6 +3,7 @@ export const zh = {
   newSession: "新会话",
   untitledSession: "未命名会话",
   noSessions: "还没有会话",
+  noSessionsInScenario: "当前场景下还没有会话",
   loading: "加载中…",
   welcomeTitle: "开始一段新对话",
   welcomeHint: "新建一个会话，向 Agent 提问或交给它一个任务。",

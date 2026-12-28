@@ -5,6 +5,8 @@ import { MessageSquarePlus, Sparkles } from "lucide-react";
 import { api } from "../api";
 import { zh } from "../i18n/zh";
 import { LoadingState } from "../components/ui";
+import { getSelectedScenarioId } from "../scenarioPref";
+import { filterSessionsByScenario } from "../state/sessionFilter";
 
 export function HomePage() {
   const navigate = useNavigate();
@@ -16,8 +18,9 @@ export function HomePage() {
       .listSessions()
       .then((list) => {
         if (cancelled) return;
-        // Skip empty leftovers created through the API; only redirect to sessions with messages.
-        const latest = list.find((s) => s.entryCount > 0);
+        // Skip empty leftovers created through the API; only redirect to sessions with messages
+        // that belong to the scenario currently selected in the sidebar.
+        const latest = filterSessionsByScenario(list, getSelectedScenarioId()).find((s) => s.entryCount > 0);
         if (latest) {
           navigate(`/sessions/${latest.id}`, { replace: true });
         } else {
