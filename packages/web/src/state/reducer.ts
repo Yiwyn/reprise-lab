@@ -1,6 +1,7 @@
 import type {
   ContentBlock,
   PermissionRequest,
+  QueuedMessage,
   RunStatus,
   SessionEntryView,
   SessionEvent,
@@ -38,6 +39,7 @@ export interface SessionViewState {
   streaming: StreamingMessage | null;
   tools: Record<string, ToolView>;
   pendingPermissions: PermissionRequest[];
+  queuedMessages: QueuedMessage[];
   usage: UsageInfo | null;
   lastSeq: number;
   runStatus: "idle" | "running";
@@ -54,6 +56,7 @@ export const initialSessionState: SessionViewState = {
   streaming: null,
   tools: {},
   pendingPermissions: [],
+  queuedMessages: [],
   usage: null,
   lastSeq: 0,
   runStatus: "idle",
@@ -70,6 +73,7 @@ export function stateFromSnapshot(snapshot: SessionSnapshot, connection: Connect
     info: snapshot.info,
     entries: snapshot.entries,
     pendingPermissions: snapshot.pendingPermissions,
+    queuedMessages: snapshot.queuedMessages,
     usage: snapshot.usage ?? null,
     lastSeq: snapshot.lastSeq,
     runStatus: snapshot.runStatus === "idle" ? "idle" : "running",
@@ -139,6 +143,10 @@ export function applySessionEvent(state: SessionViewState, event: SessionEvent):
           blocks,
         },
       ];
+      break;
+    }
+    case "queue.updated": {
+      next.queuedMessages = event.payload.items;
       break;
     }
     case "run.started": {

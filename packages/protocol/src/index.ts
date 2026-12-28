@@ -1570,12 +1570,27 @@ export const SlashCommandInfoSchema = z.object({
 });
 export type SlashCommandInfo = z.infer<typeof SlashCommandInfoSchema>;
 
+export const QueuedMessageModeSchema = z.enum(["steer", "followUp"]);
+export type QueuedMessageMode = z.infer<typeof QueuedMessageModeSchema>;
+
+/** A user message that has been accepted into the active run's input queue but not yet delivered. */
+export const QueuedMessageSchema = z.object({
+  id: z.string(),
+  text: z.string(),
+  images: z.array(ImageAttachmentRefSchema).optional(),
+  /** "followUp" waits for the current run to end; "steer" is injected at the next turn boundary. */
+  mode: QueuedMessageModeSchema,
+  ts: z.number(),
+});
+export type QueuedMessage = z.infer<typeof QueuedMessageSchema>;
+
 export const SessionSnapshotSchema = z.object({
   info: SessionInfoSchema,
   entries: z.array(SessionEntryViewSchema),
   lastSeq: z.number().int().nonnegative(),
   runStatus: RunStatusSchema,
   pendingPermissions: z.array(PermissionRequestSchema),
+  queuedMessages: z.array(QueuedMessageSchema),
   usage: UsageInfoSchema.nullable(),
 });
 export type SessionSnapshot = z.infer<typeof SessionSnapshotSchema>;
@@ -1603,6 +1618,10 @@ export const SessionCommandSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("prompt"), ...PromptInputFields }).superRefine(refinePromptInput),
   z.object({ type: z.literal("steer"), ...PromptInputFields }).superRefine(refinePromptInput),
   z.object({ type: z.literal("followUp"), ...PromptInputFields }).superRefine(refinePromptInput),
+  /** Promote a queued message to steer the active run at the next turn boundary. */
+  z.object({ type: z.literal("queue.steer"), id: z.string().min(1) }),
+  /** Remove a queued (not yet steered) message. */
+  z.object({ type: z.literal("queue.remove"), id: z.string().min(1) }),
   z.object({ type: z.literal("abort") }),
   z.object({
     type: z.literal("permission.respond"),
@@ -1632,6 +1651,7 @@ export type EventMeta = z.infer<typeof EventMetaSchema>;
 
 export const SessionEventPayloadSchemas = {
   "user.message": z.object({ text: z.string(), images: z.array(ImageAttachmentRefSchema).optional() }),
+  "queue.updated": z.object({ items: z.array(QueuedMessageSchema) }),
   "run.started": z.object({ runId: z.string(), model: z.string().nullable() }),
   "message.delta": z.object({
     messageId: z.string(),

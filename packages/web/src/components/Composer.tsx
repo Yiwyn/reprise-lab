@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent } from "react";
 import { Button, TextArea } from "@heroui/react";
-import { AlertCircle, ImagePlus, Loader2, Send, Square, X } from "lucide-react";
+import { AlertCircle, CornerDownLeft, ImagePlus, ListPlus, Loader2, Plus, Square, X, Zap } from "lucide-react";
 import {
   IMAGE_MIME_TYPES,
   MAX_IMAGE_BYTES,
   MAX_IMAGES_PER_MESSAGE,
   type AttachmentInfo,
   type ImageAttachmentRef,
+  type QueuedMessage,
   type SlashCommandInfo,
 } from "@reprise-lab/protocol";
 import { api } from "../api";
@@ -48,21 +49,28 @@ export function Composer({
   disabled,
   disabledPlaceholder,
   commands,
+  queuedMessages,
   onSend,
   onStop,
+  onSteerQueued,
+  onRemoveQueued,
 }: {
   running: boolean;
   disabled: boolean;
   /** Placeholder shown while the composer is disabled (defaults to the offline copy). */
   disabledPlaceholder?: string;
   commands: SlashCommandInfo[];
+  queuedMessages: QueuedMessage[];
   onSend: (text: string, images: ImageAttachmentRef[]) => Promise<void>;
   onStop: () => Promise<void>;
+  onSteerQueued: (id: string) => Promise<void>;
+  onRemoveQueued: (id: string) => Promise<void>;
 }) {
   const [value, setValue] = useState("");
   const [images, setImages] = useState<PendingImage[]>([]);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [queueBusy, setQueueBusy] = useState<string | null>(null);
   const [paletteIndex, setPaletteIndex] = useState(0);
   const [paletteDismissed, setPaletteDismissed] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -112,7 +120,7 @@ export function Composer({
   }, [slashQuery]);
 
   const addFiles = async (incoming: File[]) => {
-    if (incoming.length === 0 || disabled || running || sending) return;
+    if (incoming.length === 0 || disabled || sending) return;
     setError(null);
     const available = MAX_IMAGES_PER_MESSAGE - imagesRef.current.length;
     if (available <= 0) {
@@ -184,7 +192,7 @@ export function Composer({
 
   const submitText = async (raw: string) => {
     const text = raw.trim();
-    if (sending || running || disabled || uploading || hasFailedImage) return;
+    if (sending || disabled || uploading || hasFailedImage) return;
     const attachments: ImageAttachmentRef[] = images
       .filter((img): img is PendingImage & { info: AttachmentInfo } => img.status === "ready" && !!img.info)
       .map((img) => ({
@@ -227,6 +235,19 @@ export function Composer({
     }
   };
 
+  const actOnQueue = async (id: string, action: () => Promise<void>) => {
+    if (queueBusy) return;
+    setError(null);
+    setQueueBusy(id);
+    try {
+      await action();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setQueueBusy(null);
+    }
+  };
+
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing) return;
     if (paletteOpen) {
@@ -259,7 +280,7 @@ export function Composer({
   };
 
   const onDragOver = (e: DragEvent<HTMLDivElement>) => {
-    if (disabled || running || sending) return;
+    if (disabled || sending) return;
     if (!Array.from(e.dataTransfer.types).includes("Files")) return;
     e.preventDefault();
     setDragging(true);
@@ -273,7 +294,7 @@ export function Composer({
   const onDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setDragging(false);
-    if (disabled || running || sending) return;
+    if (disabled || sending) return;
     const files = Array.from(e.dataTransfer.files ?? []);
     void addFiles(files);
   };
@@ -284,7 +305,7 @@ export function Composer({
   return (
     <div
       data-testid="composer"
-      className="relative border-t border-separator bg-surface px-4 py-3.5"
+      className="relative px-4 pb-9 pt-3.5"
       onDragOver={onDragOver}
       onDragLeave={onDragLeave}
       onDrop={onDrop}
@@ -323,6 +344,74 @@ export function Composer({
             ))}
           </div>
         )}
+        {queuedMessages.length > 0 && (
+          <div data-testid="queued-messages" className="flex flex-wrap items-center justify-end gap-2 pb-0.5">
+            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-separator bg-surface px-2.5 py-1 text-xs font-medium text-muted shadow-surface">
+              <ListPlus size={14} />
+              {zh.queueTitle}
+              <span className="tabular-nums">{queuedMessages.length}</span>
+            </span>
+            {queuedMessages.map((item, index) => {
+              const steering = item.mode === "steer";
+              const queueLocked = queueBusy !== null;
+              return (
+                <div
+                  key={item.id}
+                  data-testid={`queued-message-${item.id}`}
+                  className="flex min-w-0 max-w-full items-center gap-1.5 rounded-full border border-separator bg-surface py-1 pl-2.5 pr-1.5 text-[13px] shadow-surface"
+                >
+                  <span className="shrink-0 text-[11px] tabular-nums text-muted">{index + 1}</span>
+                  {item.images && item.images.length > 0 && (
+                    <span className="inline-flex shrink-0 items-center gap-1 text-muted" title={zh.imageAlt}>
+                      <ImagePlus size={13} />
+                      {item.images.length}
+                    </span>
+                  )}
+                  <span className="max-w-[280px] truncate text-foreground" title={item.text || zh.imageAlt}>
+                    {item.text || zh.imageAlt}
+                  </span>
+                  <span
+                    className={`inline-flex shrink-0 items-center gap-1 text-[11px] ${
+                      steering ? "text-accent-soft-foreground" : "text-muted"
+                    }`}
+                  >
+                    {steering && <Loader2 size={12} className="animate-spin" />}
+                    {steering ? zh.queueSteering : zh.queueQueued}
+                  </span>
+                  {!steering && (
+                    <>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        data-testid={`queue-steer-${item.id}`}
+                        isDisabled={queueLocked || !running}
+                        onPress={() => void actOnQueue(item.id, () => onSteerQueued(item.id))}
+                        className="h-6 shrink-0 gap-1 rounded-full px-2 text-xs font-normal text-accent"
+                      >
+                        <Zap size={13} />
+                        {zh.queueSteer}
+                      </Button>
+                      <Button
+                        type="button"
+                        isIconOnly
+                        size="sm"
+                        variant="ghost"
+                        aria-label={zh.queueRemove}
+                        data-testid={`queue-remove-${item.id}`}
+                        isDisabled={queueLocked}
+                        onPress={() => void actOnQueue(item.id, () => onRemoveQueued(item.id))}
+                        className="h-6 w-6 min-w-0 shrink-0 text-muted"
+                      >
+                        <X size={14} />
+                      </Button>
+                    </>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
         {images.length > 0 && (
           <div data-testid="composer-images" className="flex flex-wrap gap-2.5 pb-0.5">
             {images.map((image) => (
@@ -358,7 +447,7 @@ export function Composer({
             ))}
           </div>
         )}
-        <div className="flex items-end gap-2">
+        <div className="flex items-end gap-1 rounded-3xl border border-separator bg-surface p-1 shadow-surface transition-colors focus-within:border-accent">
           <input
             ref={fileInputRef}
             type="file"
@@ -378,11 +467,11 @@ export function Composer({
             variant="ghost"
             aria-label={zh.attachImage}
             data-testid="attach-image-button"
-            isDisabled={disabled || running || sending}
+            isDisabled={disabled || sending}
             onPress={() => fileInputRef.current?.click()}
-            className="h-10 w-10 shrink-0"
+            className="h-9 w-9 shrink-0 rounded-full text-muted"
           >
-            <ImagePlus size={16} />
+            <Plus size={18} />
           </Button>
           <TextArea
             ref={ref}
@@ -412,31 +501,40 @@ export function Composer({
               }
             }}
             onKeyDown={onKeyDown}
-            placeholder={disabled ? (disabledPlaceholder ?? zh.connectionOffline) : zh.inputPlaceholder}
-            className="max-h-[200px] min-h-[42px] flex-1 resize-none py-2.5 text-sm"
+            placeholder={
+              disabled
+                ? (disabledPlaceholder ?? zh.connectionOffline)
+                : running
+                  ? zh.inputPlaceholderRunning
+                  : zh.inputPlaceholder
+            }
+            className="composer-input max-h-[200px] min-h-9 flex-1 resize-none px-1.5 py-2 text-[15px]"
           />
-          {running ? (
+          {(value.trim().length > 0 || images.length > 0) && (
             <Button
               type="button"
-              variant="danger"
-              data-testid="stop-button"
-              onPress={() => void stop()}
-              className="h-10 shrink-0 gap-1.5"
-            >
-              <Square size={13} fill="currentColor" />
-              {zh.stop}
-            </Button>
-          ) : (
-            <Button
-              type="button"
-              variant="primary"
+              isIconOnly
+              variant="ghost"
+              aria-label={zh.send}
               data-testid="send-button"
               isDisabled={!canSend}
               onPress={() => void submitText(value)}
-              className="h-10 shrink-0 gap-1.5"
+              className="h-9 w-9 shrink-0 rounded-full text-foreground"
             >
-              <Send size={14} />
-              {zh.send}
+              <CornerDownLeft size={18} />
+            </Button>
+          )}
+          {running && (
+            <Button
+              type="button"
+              isIconOnly
+              variant="ghost"
+              aria-label={zh.stop}
+              data-testid="stop-button"
+              onPress={() => void stop()}
+              className="h-9 w-9 shrink-0 rounded-full text-danger"
+            >
+              <Square size={18} fill="currentColor" />
             </Button>
           )}
         </div>

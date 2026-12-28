@@ -116,9 +116,14 @@ export interface KernelMemoryHooks {
   coreMemories?(sessionId: string, limit?: number): Promise<MemoryRecord[]>;
 }
 
+/** `"handled"` means an extension input handler consumed the input; `"queued"` means it waits for delivery. */
+export type QueuedInputDisposition = "handled" | "queued";
+
 export interface KernelHooks {
   gate(sessionId: string, req: KernelGateRequest): Promise<KernelGateDecision>;
   emit(sessionId: string, draft: SessionEventInput): void;
+  /** Called when the SDK starts a user message: the initial prompt of a run or a delivered steering input. */
+  onUserMessage?(sessionId: string, text: string): void;
   memory?: KernelMemoryHooks;
 }
 
@@ -170,8 +175,10 @@ export interface KernelSession {
   /** Current model accepts image input (models.json `input` includes "image"). */
   readonly supportsImages: boolean;
   prompt(text: string, images?: KernelImageInput[]): Promise<void>;
-  steer(text: string, images?: KernelImageInput[]): Promise<unknown>;
-  followUp(text: string, images?: KernelImageInput[]): Promise<unknown>;
+  steer(text: string, images?: KernelImageInput[]): Promise<QueuedInputDisposition>;
+  followUp(text: string, images?: KernelImageInput[]): Promise<QueuedInputDisposition>;
+  /** Drop any queued steering / follow-up inputs in the SDK. */
+  clearQueue(): void;
   abort(): Promise<void>;
   setModel(ref: string): Promise<void>;
   setTitle(title: string): void;
@@ -352,6 +359,7 @@ interface MapState {
   lastError: string | null;
   getModelLabel: () => string | null;
   getUsage: () => UsageInfo | null;
+  onUserMessage?: (text: string) => void;
 }
 
 interface UsageCapableSession {
@@ -416,8 +424,9 @@ function mapSessionEvent(event: AgentSessionEvent, emit: (draft: SessionEventInp
       break;
     }
     case "message_start": {
-      const msg = event.message as { role?: string } | undefined;
+      const msg = event.message as { role?: string; content?: unknown } | undefined;
       if (msg?.role === "assistant") st.currentMessageId = `m_${++st.messageSeq}`;
+      else if (msg?.role === "user") st.onUserMessage?.(contentText(msg.content));
       break;
     }
     case "message_update": {
@@ -2219,6 +2228,7 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
         lastError: null,
         getModelLabel: () => (session.model ? `${session.model.provider}/${session.model.id}` : ref ?? null),
         getUsage: () => readUsage(session),
+        onUserMessage: (text) => hooks.onUserMessage?.(session.sessionId, text),
       };
       const emit = (draft: SessionEventInput) => hooks.emit(session.sessionId, draft);
       const unsubscribe = session.subscribe((event) => mapSessionEvent(event, emit, state));
@@ -2243,6 +2253,9 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
           session.steer(text, images && images.length > 0 ? toPiImages(images) : undefined),
         followUp: (text: string, images?: KernelImageInput[]) =>
           session.followUp(text, images && images.length > 0 ? toPiImages(images) : undefined),
+        clearQueue: () => {
+          session.clearQueue();
+        },
         abort: async () => {
           await session.abort();
         },

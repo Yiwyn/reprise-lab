@@ -13,6 +13,7 @@ const snapshot: SessionSnapshot = {
   lastSeq: 0,
   runStatus: "idle",
   pendingPermissions: [],
+  queuedMessages: [],
   usage: null,
 };
 
@@ -109,6 +110,28 @@ describe("session reducer", () => {
     expect(deriveSessionTitle(s)).toBe("first user message");
     s = stateFromSnapshot({ ...snapshot, info: { ...snapshot.info, title: "server title" } });
     expect(deriveSessionTitle(s)).toBe("server title");
+  });
+
+  it("tracks queued messages from snapshot and queue.updated events", () => {
+    seq = 0;
+    let s = stateFromSnapshot({
+      ...snapshot,
+      queuedMessages: [{ id: "q1", text: "later", mode: "followUp", ts: 1 }],
+    });
+    expect(s.queuedMessages).toEqual([{ id: "q1", text: "later", mode: "followUp", ts: 1 }]);
+    s = applySessionEvent(
+      s,
+      ev("queue.updated", {
+        items: [
+          { id: "q1", text: "later", mode: "steer", ts: 1 },
+          { id: "q2", text: "one more", mode: "followUp", ts: 2, images: [{ attachmentId: "a".repeat(64), mimeType: "image/png" }] },
+        ],
+      }),
+    );
+    expect(s.queuedMessages.map((q) => `${q.id}:${q.mode}`)).toEqual(["q1:steer", "q2:followUp"]);
+    expect(s.queuedMessages[1].images).toHaveLength(1);
+    s = applySessionEvent(s, ev("queue.updated", { items: [] }));
+    expect(s.queuedMessages).toEqual([]);
   });
 
   it("records errors and usage", () => {

@@ -46,6 +46,7 @@ import type {
   ModelProviderInput,
   ModelUpdateInput,
   PermissionRequest,
+  QueuedMessage,
   RejectProposalInput,
   RunStatus,
   RuntimeConfig,
@@ -100,6 +101,21 @@ import { renderSessionMarkdown } from "./sessions/export.js";
 import { readSessionEntriesFile, titleFromEntries } from "./sessions/entries.js";
 import type { AgentService, RuntimeOptions, SendResult, SessionExport, Subscription } from "./types.js";
 
+interface QueuedInput {
+  id: string;
+  text: string;
+  /** Attachment refs echoed back to clients in user.message events. */
+  images: ImageAttachmentRef[];
+  /** Resolved image payloads passed to the kernel when the input is delivered. */
+  kernelImages: KernelImageInput[];
+  mode: "steer" | "followUp";
+  ts: number;
+  /** Monotonic order in which steer inputs were handed to the SDK steering queue. */
+  steerSeq?: number;
+  /** True while kernel.steer() is still in flight (excluded from delivery matching). */
+  inflight?: boolean;
+}
+
 interface LiveSession {
   kernel: KernelSession;
   running: boolean;
@@ -110,6 +126,10 @@ interface LiveSession {
   scenarioId: string | null;
   /** Set when the bound scenario changed while the session was busy; the session is rebuilt once idle. */
   scenarioStale?: boolean;
+  /** Pending user inputs accepted while the session is running (steer + followUp). */
+  queue: QueuedInput[];
+  /** Monotonic counter assigning steer delivery order. */
+  steerSeq: number;
 }
 
 interface RuntimeSettings {
@@ -265,6 +285,7 @@ export class Runtime implements AgentService {
     return {
       gate: (sessionId, req) => this.handleGate(sessionId, req),
       emit: (sessionId, draft) => this.handleDraft(sessionId, draft),
+      onUserMessage: (sessionId, text) => this.handleKernelUserMessage(sessionId, text),
       memory: {
         write: async (sessionId, input) => this.writeMemoryFromTool(sessionId, input),
         search: async (sessionId, query, limit) =>
@@ -301,23 +322,44 @@ export class Runtime implements AgentService {
     let reflectionTexts: string[] = [];
     let reflectionScenarioId: string | null = null;
     let staleLive: LiveSession | null = null;
+    let nextQueued: QueuedInput | null = null;
     if (draft.type === "run.completed") {
       const live = this.live.get(sessionId);
       if (live) {
         live.running = false;
         const texts = live.userTexts;
         live.userTexts = [];
+        // Steering inputs still in the queue were never delivered into the run; drop them and
+        // clear the SDK-side queue so nothing leaks into the next run.
+        const leftoverSteer = live.queue.some((q) => q.mode === "steer");
+        if (leftoverSteer) {
+          live.queue = live.queue.filter((q) => q.mode !== "steer");
+          this.clearKernelQueue(live);
+          this.emitQueue(sessionId, live);
+        }
         if (draft.payload.stopReason === "completed") {
           reflectionTexts = texts;
           reflectionScenarioId = live.scenarioId;
-        }
-        if (live.scenarioStale) {
-          live.scenarioStale = false;
-          staleLive = live;
+          nextQueued = live.queue.find((q) => q.mode === "followUp") ?? null;
+          if (!nextQueued && live.scenarioStale) {
+            live.scenarioStale = false;
+            staleLive = live;
+          }
+        } else {
+          // Aborted / failed runs drop pending queue entries so nothing leaks into the next run.
+          if (live.queue.length > 0) {
+            live.queue = [];
+            this.emitQueue(sessionId, live);
+          }
+          if (live.scenarioStale) {
+            live.scenarioStale = false;
+            staleLive = live;
+          }
         }
       }
     }
     this.hub.emit(sessionId, draft);
+    if (nextQueued) this.startQueuedRun(sessionId, nextQueued.id);
     if (staleLive) {
       const stale = staleLive;
       setTimeout(() => {
@@ -325,6 +367,88 @@ export class Runtime implements AgentService {
       }, 0);
     }
     if (reflectionTexts.length > 0) this.scheduleReflection(sessionId, reflectionTexts, reflectionScenarioId);
+  }
+
+  private newQueueId(): string {
+    return `q_${crypto.randomBytes(6).toString("hex")}`;
+  }
+
+  private queueView(live: LiveSession): QueuedMessage[] {
+    return live.queue.map((q) => ({
+      id: q.id,
+      text: q.text,
+      mode: q.mode,
+      ts: q.ts,
+      ...(q.images.length > 0 ? { images: q.images } : {}),
+    }));
+  }
+
+  private emitQueue(sessionId: string, live: LiveSession): void {
+    this.hub.emit(sessionId, { type: "queue.updated", payload: { items: this.queueView(live) } });
+  }
+
+  private clearKernelQueue(live: LiveSession): void {
+    try {
+      live.kernel.clearQueue();
+    } catch {
+      // clearing an idle / disposed kernel queue is a no-op
+    }
+  }
+
+  /**
+   * The SDK emits `message_start` for every user message it puts into the transcript: the initial
+   * prompt of a run and each steering input it delivers at a turn boundary. A matching committed
+   * steer has now been delivered, so surface it as a user.message and include it in run reflection.
+   */
+  private handleKernelUserMessage(sessionId: string, text: string): void {
+    const live = this.live.get(sessionId);
+    if (!live) return;
+    const committed = live.queue
+      .filter((q) => q.mode === "steer" && !q.inflight)
+      .sort((a, b) => (a.steerSeq ?? 0) - (b.steerSeq ?? 0));
+    if (committed.length === 0) return;
+    // Prefer the text match so concurrent inflight commits resolve to the right entry.
+    const item = committed.find((q) => q.text === text) ?? committed[0];
+    live.queue = live.queue.filter((q) => q.id !== item.id);
+    live.userTexts.push(item.text);
+    this.hub.emit(sessionId, {
+      type: "user.message",
+      payload: { text: item.text, ...(item.images.length > 0 ? { images: item.images } : {}) },
+    });
+    this.emitQueue(sessionId, live);
+  }
+
+  /** Hand a queued input to the SDK steering queue. */
+  private async submitSteer(sessionId: string, live: LiveSession, item: QueuedInput): Promise<void> {
+    try {
+      const disposition = await live.kernel.steer(item.text, item.kernelImages);
+      if (disposition === "handled") {
+        // An extension consumed the input; no user message will be delivered.
+        live.queue = live.queue.filter((q) => q.id !== item.id);
+        this.emitQueue(sessionId, live);
+        return;
+      }
+      item.inflight = false;
+    } catch (err) {
+      throw new RuntimeError("KERNEL_ERROR", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Start the next queued follow-up input as its own run once the previous run completed. */
+  private startQueuedRun(sessionId: string, queueId: string): void {
+    const live = this.live.get(sessionId);
+    if (!live || live.running) return;
+    const idx = live.queue.findIndex((q) => q.id === queueId && q.mode === "followUp");
+    if (idx < 0) return;
+    const [item] = live.queue.splice(idx, 1);
+    live.running = true;
+    live.userTexts = [item.text];
+    this.hub.emit(sessionId, {
+      type: "user.message",
+      payload: { text: item.text, ...(item.images.length > 0 ? { images: item.images } : {}) },
+    });
+    this.emitQueue(sessionId, live);
+    void this.runPrompt(sessionId, live, item.text, item.kernelImages);
   }
 
   private scenarioKernelConfig(scenario: Scenario): KernelScenarioConfig {
@@ -464,6 +588,8 @@ export class Runtime implements AgentService {
         compacting: false,
         userTexts: [],
         scenarioId: scenario?.id ?? null,
+        queue: [],
+        steerSeq: 0,
       };
       this.applyScenarioOverlay(sessionId, scenario);
       this.live.set(sessionId, live);
@@ -506,6 +632,8 @@ export class Runtime implements AgentService {
       compacting: false,
       userTexts: [],
       scenarioId: scenario?.id ?? null,
+      queue: [],
+      steerSeq: 0,
     });
     this.applyScenarioOverlay(ks.id, scenario);
     const times = await this.fileTimes(ks.file);
@@ -578,6 +706,7 @@ export class Runtime implements AgentService {
       lastSeq: this.hub.lastSeq(sessionId),
       runStatus,
       pendingPermissions: pending,
+      queuedMessages: this.queueView(live),
       usage: live.kernel.getUsage(),
     };
   }
@@ -812,31 +941,101 @@ export class Runtime implements AgentService {
         void this.runPrompt(sessionId, live, text, kernelImages);
         return { accepted: true };
       }
-      case "steer":
-      case "followUp": {
+      case "steer": {
+        const { kernelImages, metas } = await this.resolveImages(command.images);
+        // Re-check after the await: the run may have finished while images were being resolved.
         if (!live.running) {
           throw new RuntimeError("INVALID_STATE", "会话当前空闲，无法插话或排队");
         }
         const text = command.text;
-        const { kernelImages, metas } = await this.resolveImages(command.images);
         if (!text.trim() && kernelImages.length === 0) {
           throw new RuntimeError("INVALID_COMMAND", "消息不能为空");
         }
         this.requireImageCapable(live, kernelImages.length);
-        live.userTexts.push(text);
-        this.hub.emit(sessionId, {
-          type: "user.message",
-          payload: { text, ...(metas.length > 0 ? { images: metas } : {}) },
-        });
+        const item: QueuedInput = {
+          id: this.newQueueId(),
+          text,
+          images: metas,
+          kernelImages,
+          mode: "steer",
+          ts: Date.now(),
+          steerSeq: ++live.steerSeq,
+          inflight: true,
+        };
+        live.queue.push(item);
+        this.emitQueue(sessionId, live);
         try {
-          if (command.type === "steer") await live.kernel.steer(text, kernelImages);
-          else await live.kernel.followUp(text, kernelImages);
+          await this.submitSteer(sessionId, live, item);
         } catch (err) {
-          throw new RuntimeError("KERNEL_ERROR", err instanceof Error ? err.message : String(err));
+          live.queue = live.queue.filter((q) => q.id !== item.id);
+          this.emitQueue(sessionId, live);
+          throw err;
         }
         return { accepted: true };
       }
+      case "followUp": {
+        const { kernelImages, metas } = await this.resolveImages(command.images);
+        if (!live.running) {
+          throw new RuntimeError("INVALID_STATE", "会话当前空闲，无法插话或排队");
+        }
+        const text = command.text;
+        if (!text.trim() && kernelImages.length === 0) {
+          throw new RuntimeError("INVALID_COMMAND", "消息不能为空");
+        }
+        this.requireImageCapable(live, kernelImages.length);
+        // Follow-ups wait in the runtime queue; they are delivered after the current run settles
+        // (or immediately promoted to steer via queue.steer).
+        live.queue.push({
+          id: this.newQueueId(),
+          text,
+          images: metas,
+          kernelImages,
+          mode: "followUp",
+          ts: Date.now(),
+        });
+        this.emitQueue(sessionId, live);
+        return { accepted: true };
+      }
+      case "queue.steer": {
+        if (!live.running) {
+          throw new RuntimeError("INVALID_STATE", "会话当前空闲，无法引导对话");
+        }
+        const item = live.queue.find((q) => q.id === command.id);
+        if (!item || item.mode === "steer") return { accepted: true };
+        this.requireImageCapable(live, item.kernelImages.length);
+        item.mode = "steer";
+        item.steerSeq = ++live.steerSeq;
+        item.inflight = true;
+        this.emitQueue(sessionId, live);
+        try {
+          await this.submitSteer(sessionId, live, item);
+        } catch (err) {
+          if (live.queue.some((q) => q.id === item.id)) {
+            item.mode = "followUp";
+            item.inflight = false;
+            delete item.steerSeq;
+            this.emitQueue(sessionId, live);
+          }
+          throw err;
+        }
+        return { accepted: true };
+      }
+      case "queue.remove": {
+        const idx = live.queue.findIndex((q) => q.id === command.id);
+        if (idx < 0) return { accepted: true };
+        if (live.queue[idx].mode === "steer") {
+          throw new RuntimeError("INVALID_STATE", "该消息正在引导当前对话，无法移除");
+        }
+        live.queue.splice(idx, 1);
+        this.emitQueue(sessionId, live);
+        return { accepted: true };
+      }
       case "abort": {
+        if (live.queue.length > 0) {
+          live.queue = [];
+          this.emitQueue(sessionId, live);
+        }
+        this.clearKernelQueue(live);
         this.broker.cancelSession(sessionId);
         try {
           await live.kernel.abort();
@@ -946,9 +1145,10 @@ export class Runtime implements AgentService {
       const message = err instanceof Error ? err.message : String(err);
       this.hub.emit(sessionId, { type: "error", payload: { code: "KERNEL_ERROR", message } });
       if (live.running) {
-        live.running = false;
         this.broker.cancelSession(sessionId);
-        this.hub.emit(sessionId, {
+        // Go through handleDraft so the same run.completed cleanup runs as for SDK-completed runs
+        // (drop the queue, reset scenario staleness, reset running state).
+        this.handleDraft(sessionId, {
           type: "run.completed",
           payload: { runId: "", stopReason: "error", error: { code: "KERNEL_ERROR", message } },
         });

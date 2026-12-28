@@ -190,3 +190,22 @@ button {
   background: var(--muted);
   animation: pulse-dot 1s ease-in-out infinite;
 }
+
+/* Composer input sits inside its own bordered pill container, so the textarea itself stays flat. */
+.composer-input,
+.composer-input:hover,
+.composer-input:focus,
+.composer-input:focus-visible {
+  border-color: transparent !important;
+  background-color: transparent !important;
+  box-shadow: none !important;
+  outline: none !important;
+  --textarea-bg: transparent;
+}
+
+/* 15px / 20px input typography, vertically centered inside the 36px input row. */
+.composer-input.textarea {
+  font-size: 0.9375rem;
+  line-height: 1.25rem;
+  padding: 0.5rem 0.375rem;
+}

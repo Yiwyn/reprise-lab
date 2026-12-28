@@ -447,10 +447,19 @@ try {
   await ws1.request("session.command", { sessionId, command: { type: "permission.respond", requestId: permReq3.payload.requestId, decision: "allow" } });
   const slowStart = await ws1.waitEvent((e) => e.type === "tool.started", { from: start5 });
   check("slow bash started", slowStart.payload.tool === "bash" && String(slowStart.payload.args?.command).includes("sleep 8"));
+  const queuedBeforeAbort = await ws1.request("session.command", { sessionId, command: { type: "followUp", text: "DROP-ON-ABORT" } });
   const abortStart = Date.now();
   const abortRes = await ws1.request("session.command", { sessionId, command: { type: "abort" } });
   const aborted = await ws1.waitEvent((e) => e.type === "run.completed", { from: start5, timeout: 8000 });
   check("abort stops the run quickly", abortRes.ok === true && aborted.payload.stopReason === "aborted" && Date.now() - abortStart < 5000, `stopReason=${aborted.payload.stopReason} elapsed=${Date.now() - abortStart}ms`);
+  const snapAfterAbort = await http(baseUrl, `/api/sessions/${sessionId}`);
+  check(
+    "abort clears pending queued inputs",
+    queuedBeforeAbort.ok === true &&
+      snapAfterAbort.json.queuedMessages?.length === 0 &&
+      !ws1.events.slice(start5).some((e) => e.type === "user.message" && e.payload.text === "DROP-ON-ABORT"),
+    JSON.stringify({ queued: snapAfterAbort.json.queuedMessages, events: ws1.events.slice(start5).map((e) => e.type) }),
+  );
 
   // after abort, session is usable again
   const start6 = ws1.nextSeq();
@@ -5242,6 +5251,85 @@ try {
       tool_calls: [],
     }),
   );
+  // ---------- input queue: followUp queue + steer promotion (R-03) ----------
+  const queueSessionId = (await http(baseUrl, "/api/sessions", { method: "POST", body: {} })).json.id;
+  const wsQueue = await openWs(wsUrl);
+  await wsQueue.request("session.subscribe", { sessionId: queueSessionId, afterSeq: 0 });
+  let qStart = wsQueue.nextSeq();
+  await wsQueue.request("session.command", { sessionId: queueSessionId, command: { type: "prompt", text: "CALL_BASH please" } });
+  const qPerm = await wsQueue.waitEvent((e) => e.type === "permission.requested", { from: qStart });
+  qStart = wsQueue.nextSeq();
+  const q1Res = await wsQueue.request("session.command", { sessionId: queueSessionId, command: { type: "followUp", text: "QUEUED-ONE" } });
+  const q2Res = await wsQueue.request("session.command", { sessionId: queueSessionId, command: { type: "followUp", text: "QUEUED-TWO" } });
+  const qSnap1 = await http(baseUrl, `/api/sessions/${queueSessionId}`);
+  check(
+    "running session accepts followUp into queuedMessages without emitting user.message yet",
+    q1Res.ok === true &&
+      q2Res.ok === true &&
+      qSnap1.json.queuedMessages?.length === 2 &&
+      qSnap1.json.queuedMessages.every((q) => q.mode === "followUp") &&
+      !wsQueue.events.slice(qStart).some((e) => e.type === "user.message"),
+    JSON.stringify(qSnap1.json.queuedMessages),
+  );
+  const qTwoId = qSnap1.json.queuedMessages[1].id;
+  const qPromoteStart = wsQueue.nextSeq();
+  const qPromoteRes = await wsQueue.request("session.command", { sessionId: queueSessionId, command: { type: "queue.steer", id: qTwoId } });
+  const qSnap2 = await http(baseUrl, `/api/sessions/${queueSessionId}`);
+  check(
+    "queue.steer promotes a queued message to steer without delivering before the turn boundary",
+    qPromoteRes.ok === true &&
+      qSnap2.json.queuedMessages.find((q) => q.id === qTwoId)?.mode === "steer" &&
+      qSnap2.json.queuedMessages.some((q) => q.text === "QUEUED-ONE" && q.mode === "followUp") &&
+      !wsQueue.events.slice(qPromoteStart).some((e) => e.type === "user.message"),
+    JSON.stringify(qSnap2.json.queuedMessages),
+  );
+  const qAllowStart = wsQueue.nextSeq();
+  await wsQueue.request("session.command", { sessionId: queueSessionId, command: { type: "permission.respond", requestId: qPerm.payload.requestId, decision: "allow" } });
+  for (let i = 0; i < 100; i++) {
+    const snap = await http(baseUrl, `/api/sessions/${queueSessionId}`);
+    if (snap.json.queuedMessages?.length === 0 && snap.json.runStatus === "idle" && wsQueue.events.slice(qAllowStart).filter((e) => e.type === "run.completed").length >= 2) break;
+    await sleep(50);
+  }
+  const qSlice = wsQueue.events.slice(qAllowStart);
+  const qUserMsgs = qSlice.filter((e) => e.type === "user.message").map((e) => e.payload.text);
+  const qAssistantTexts = qSlice
+    .filter((e) => e.type === "message.completed")
+    .map((e) => e.payload.blocks.filter((b) => b.type === "text").map((b) => b.text).join(""));
+  const qFinalSnap = await http(baseUrl, `/api/sessions/${queueSessionId}`);
+  const qUserEntries = qFinalSnap.json.entries.filter((e) => e.author === "user").map((e) => e.blocks.map((b) => b.text ?? "").join(""));
+  check(
+    "steered message is delivered before the queued follow-up and both persist in delivery order",
+    JSON.stringify(qUserMsgs) === JSON.stringify(["QUEUED-TWO", "QUEUED-ONE"]) &&
+      qAssistantTexts.some((t) => t.includes("MOCK-REPLY: QUEUED-TWO")) &&
+      qAssistantTexts.some((t) => t.includes("MOCK-REPLY: QUEUED-ONE")) &&
+      JSON.stringify(qUserEntries.slice(-2)) === JSON.stringify(["QUEUED-TWO", "QUEUED-ONE"]) &&
+      qFinalSnap.json.queuedMessages.length === 0 &&
+      qFinalSnap.json.runStatus === "idle",
+    JSON.stringify({ qUserMsgs, qAssistantTexts, qUserEntries }),
+  );
+  qStart = wsQueue.nextSeq();
+  await wsQueue.request("session.command", { sessionId: queueSessionId, command: { type: "prompt", text: "CALL_BASH again" } });
+  const qPerm2 = await wsQueue.waitEvent((e) => e.type === "permission.requested", { from: qStart });
+  await wsQueue.request("session.command", { sessionId: queueSessionId, command: { type: "followUp", text: "REMOVE-ME" } });
+  const qSnap3 = await http(baseUrl, `/api/sessions/${queueSessionId}`);
+  const qRemoveRes = await wsQueue.request("session.command", {
+    sessionId: queueSessionId,
+    command: { type: "queue.remove", id: qSnap3.json.queuedMessages[0].id },
+  });
+  const qAllowRemoveStart = wsQueue.nextSeq();
+  await wsQueue.request("session.command", { sessionId: queueSessionId, command: { type: "permission.respond", requestId: qPerm2.payload.requestId, decision: "allow" } });
+  await wsQueue.waitEvent((e) => e.type === "run.completed", { from: qAllowRemoveStart });
+  await sleep(100);
+  const qSnap4 = await http(baseUrl, `/api/sessions/${queueSessionId}`);
+  check(
+    "queue.remove drops a queued message before delivery",
+    qRemoveRes.ok === true &&
+      qSnap4.json.queuedMessages.length === 0 &&
+      !wsQueue.events.slice(qStart).some((e) => e.type === "user.message" && e.payload.text === "REMOVE-ME"),
+    JSON.stringify(qSnap4.json.queuedMessages),
+  );
+  wsQueue.close();
+
   const authPort = await freePort();
   const authBase = `http://127.0.0.1:${authPort}`;
   const authProc = await spawnServer(authPort, { AGENT_TOKEN: "s3cret-token" });

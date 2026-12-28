@@ -50,6 +50,7 @@ import {
   UpdateMemoryInputSchema,
   SessionCommandSchema,
   SessionEventEnvelopeSchema,
+  SessionSnapshotSchema,
   SkillInfoSchema,
   UpdateMcpServerInputSchema,
   UpdateSessionInputSchema,
@@ -149,6 +150,37 @@ describe("protocol schemas", () => {
 
     expect(parseJsonSafe(AttachmentUploadSchema, { data: "iVBORw0KGgo=", mimeType: "image/png", name: "a.png" }).ok).toBe(true);
     expect(parseJsonSafe(AttachmentUploadSchema, { data: "" }).ok).toBe(false);
+  });
+
+  it("accepts queue commands and queue.updated events", () => {
+    expect(parseJsonSafe(SessionCommandSchema, { type: "queue.steer", id: "q_abc" }).ok).toBe(true);
+    expect(parseJsonSafe(SessionCommandSchema, { type: "queue.remove", id: "q_abc" }).ok).toBe(true);
+    expect(parseJsonSafe(SessionCommandSchema, { type: "queue.steer", id: "" }).ok).toBe(false);
+    expect(parseJsonSafe(SessionCommandSchema, { type: "queue.remove", id: "" }).ok).toBe(false);
+    expect(
+      parseJsonSafe(SessionEventEnvelopeSchema, {
+        seq: 1,
+        ts: Date.now(),
+        sessionId: "s1",
+        type: "queue.updated",
+        payload: {
+          items: [
+            { id: "q_1", text: "wait", mode: "followUp", ts: 1 },
+            { id: "q_2", text: "steer", mode: "steer", ts: 2, images: [{ attachmentId: "a".repeat(64), mimeType: "image/png" }] },
+          ],
+        },
+      }).ok,
+    ).toBe(true);
+    const snapBase = {
+      info: { id: "s1", title: null, createdAt: 1, updatedAt: 1, model: null },
+      entries: [],
+      lastSeq: 0,
+      runStatus: "idle",
+      pendingPermissions: [],
+      usage: null,
+    };
+    expect(parseJsonSafe(SessionSnapshotSchema, { ...snapBase, queuedMessages: [{ id: "q_1", text: "ok", mode: "steer", ts: 1 }] }).ok).toBe(true);
+    expect(parseJsonSafe(SessionSnapshotSchema, { ...snapBase, queuedMessages: [{ id: "q_1", text: "bad", mode: "later", ts: 1 }] }).ok).toBe(false);
   });
 
   it("accepts valid event envelopes", () => {

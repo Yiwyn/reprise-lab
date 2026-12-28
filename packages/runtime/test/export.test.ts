@@ -38,6 +38,7 @@ const snapshot: SessionSnapshot = {
   lastSeq: 0,
   runStatus: "idle",
   pendingPermissions: [],
+  queuedMessages: [],
   usage: null,
 };
 

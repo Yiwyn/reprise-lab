@@ -39,6 +39,7 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
   const liveTitle = useSessionStore((s) => deriveSessionTitle(s));
   const runStatus = useSessionStore((s) => s.runStatus);
   const pendingCount = useSessionStore((s) => s.pendingPermissions.length);
+  const queuedMessages = useSessionStore((s) => s.queuedMessages);
   const connection = useSessionStore((s) => s.connection);
   const usage = useSessionStore((s) => s.usage);
   const compacting = useSessionStore((s) => s.compacting);
@@ -50,6 +51,9 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
   const [draftScenario, setDraftScenario] = useState<Scenario | null>(null);
   const [draftScenarioCount, setDraftScenarioCount] = useState<number | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<HTMLDivElement | null>(null);
+  const [composerHeight, setComposerHeight] = useState(0);
   const nearBottomRef = useRef(true);
 
   // Draft (/new): reflect the scenario currently preselected in the sidebar; reset on entering a real session.
@@ -225,16 +229,55 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
       (s.lastError ? 1 : 0),
   );
 
-  useEffect(() => {
+  const pinToBottom = () => {
     const el = scrollRef.current;
-    if (el && nearBottomRef.current) el.scrollTop = el.scrollHeight;
-  }, [tick]);
+    if (el) el.scrollTop = el.scrollHeight;
+  };
+
+  // Follow streaming / timeline growth, and composer growth (queued rows, attachments, multiline
+  // input) so the floating composer never covers the latest content while pinned to the bottom.
+  useEffect(() => {
+    if (nearBottomRef.current) pinToBottom();
+  }, [tick, composerHeight]);
+
+  // Entering a conversation (or finishing its initial sync) always starts pinned to the bottom.
+  useEffect(() => {
+    if (!ready) return;
+    nearBottomRef.current = true;
+    pinToBottom();
+  }, [sessionId, ready]);
+
+  // Content height can change without a tick (images, code highlighting, permission cards);
+  // keep the view pinned to the bottom when the user was already there.
+  useEffect(() => {
+    const content = contentRef.current;
+    if (!content) return;
+    const observer =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => {
+            if (nearBottomRef.current) pinToBottom();
+          })
+        : null;
+    observer?.observe(content);
+    return () => observer?.disconnect();
+  }, []);
 
   const onScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
     nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
   };
+
+  // The composer floats over the timeline, so reserve its height at the bottom of the scroll area.
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    const update = () => setComposerHeight(el.getBoundingClientRect().height);
+    update();
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(update) : null;
+    observer?.observe(el);
+    return () => observer?.disconnect();
+  }, []);
 
   const running = runStatus === "running";
   const currentModel = isDraft
@@ -263,11 +306,28 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
         return;
       }
     }
-    await wsClient.command(sessionId, {
-      type: "prompt",
-      text,
-      ...(images.length > 0 ? { images } : {}),
-    });
+    const command = (type: "prompt" | "followUp") =>
+      wsClient.command(sessionId, { type, text, ...(images.length > 0 ? { images } : {}) });
+    const busy = useSessionStore.getState().runStatus === "running";
+    try {
+      await command(busy ? "followUp" : "prompt");
+    } catch (err) {
+      // The client's run state can lag the server's; retry once with the other mode.
+      const code = (err as { code?: unknown } | null)?.code;
+      if (!busy && code === "BUSY") await command("followUp");
+      else if (busy && code === "INVALID_STATE") await command("prompt");
+      else throw err;
+    }
+  };
+
+  const steerQueued = async (id: string) => {
+    if (!sessionId) return;
+    await wsClient.command(sessionId, { type: "queue.steer", id });
+  };
+
+  const removeQueued = async (id: string) => {
+    if (!sessionId) return;
+    await wsClient.command(sessionId, { type: "queue.remove", id });
   };
 
   const sendDraft = async (text: string, images: ImageAttachmentRef[] = []) => {
@@ -380,7 +440,7 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
   const composerDisabledPlaceholder = !connected ? zh.connectionOffline : scenarioBlocked ? scenarioBlockedHint : undefined;
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-background">
+    <div className="relative flex h-full min-h-0 flex-col bg-background">
       <header className="flex flex-wrap items-center gap-2 border-b border-separator bg-surface px-4 py-2.5 sm:gap-3">
         <Button
           type="button"
@@ -473,9 +533,10 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
         ref={scrollRef}
         onScroll={onScroll}
         data-testid="timeline"
-        className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-4 py-5"
+        className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-4 pt-5"
+        style={{ paddingBottom: composerHeight > 0 ? composerHeight + 16 : 134 }}
       >
-        <div className="mx-auto flex max-w-3xl flex-col gap-4">
+        <div ref={contentRef} className="mx-auto flex max-w-3xl flex-col gap-4">
           {isDraft ? (
             draftScenario ? (
               <div className="py-12 text-center text-sm text-muted">{zh.emptyTimeline}</div>
@@ -499,14 +560,19 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
         </div>
       </div>
 
-      <Composer
-        running={isDraft ? false : running}
-        disabled={composerDisabled}
-        disabledPlaceholder={composerDisabledPlaceholder}
-        commands={commands}
-        onSend={(text, images) => (isDraft ? sendDraft(text, images) : send(text, images))}
-        onStop={stop}
-      />
+      <div ref={composerRef} className="absolute inset-x-0 bottom-0 z-10">
+        <Composer
+          running={isDraft ? false : running}
+          disabled={composerDisabled}
+          disabledPlaceholder={composerDisabledPlaceholder}
+          commands={commands}
+          queuedMessages={isDraft ? [] : queuedMessages}
+          onSend={(text, images) => (isDraft ? sendDraft(text, images) : send(text, images))}
+          onStop={stop}
+          onSteerQueued={steerQueued}
+          onRemoveQueued={removeQueued}
+        />
+      </div>
     </div>
   );
 }
