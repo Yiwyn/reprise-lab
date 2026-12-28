@@ -276,6 +276,7 @@ interface ProposalFormState {
     rationale: string;
 }
 const EMPTY_FORM: ProposalFormState = { kind: "skill", target: "", name: "", suiteId: "", content: "", rationale: "" };
+type EvalWorkflowTab = "analyze" | "tasks" | "evolve" | "approve";
 export function EvalsPage({ onToggleSidebar }: {
     onToggleSidebar: () => void;
 }) {
@@ -291,6 +292,7 @@ export function EvalsPage({ onToggleSidebar }: {
     const [scenarios, setScenarios] = useState<Scenario[]>([]);
     const [sessions, setSessions] = useState<SessionSummary[]>([]);
     const [scenarioFilter, setScenarioFilter] = useState("");
+    const [activeTab, setActiveTab] = useState<EvalWorkflowTab>("analyze");
     const [importForm, setImportForm] = useState<ImportFormState>(EMPTY_IMPORT_FORM);
     const [importError, setImportError] = useState<string | null>(null);
     const [importBusy, setImportBusy] = useState(false);
@@ -583,6 +585,7 @@ export function EvalsPage({ onToggleSidebar }: {
             });
             setEvolutions((prev) => [started.evolution, ...(prev ?? []).filter((e) => e.id !== started.evolution.id)]);
             await load(true);
+            setActiveTab("evolve");
         }
         catch (err) {
             setError(err instanceof Error ? err.message : String(err));
@@ -633,6 +636,7 @@ export function EvalsPage({ onToggleSidebar }: {
             const proposal = await api.materializeEvalEvolutionCandidate(evolution.id, candidate.id);
             replaceProposal(proposal);
             await load(true);
+            setActiveTab("approve");
         }
         catch (err) {
             setError(err instanceof Error ? err.message : String(err));
@@ -654,6 +658,45 @@ export function EvalsPage({ onToggleSidebar }: {
     const visibleAdvice = (advice ?? []).filter((a) => matchesScenarioFilter(a.scenarioId));
     const visibleDiagnoses = (diagnoses ?? []).filter((d) => matchesScenarioFilter(d.scenarioId));
     const visibleEvolutions = (evolutions ?? []).filter((e) => matchesScenarioFilter(e.scenarioId));
+    const pendingProposals = visibleProposals.filter((p) => p.status === "draft" || p.status === "passed").length;
+    const openAdvice = visibleAdvice.filter((a) => a.status === "open").length;
+    const runningEvolutions = visibleEvolutions.filter((e) => e.status === "running" || e.status === "queued").length;
+    const workflowSteps: Array<{
+        id: EvalWorkflowTab;
+        index: number;
+        title: string;
+        desc: string;
+        hint: string;
+    }> = [
+        {
+            id: "analyze",
+            index: 1,
+            title: zh.evalsStepAnalyze,
+            desc: zh.evalsStepAnalyzeDesc,
+            hint: `${visibleDiagnoses.length} ${zh.evalsStepCountDiagnoses}`,
+        },
+        {
+            id: "tasks",
+            index: 2,
+            title: zh.evalsStepTasks,
+            desc: zh.evalsStepTasksDesc,
+            hint: `${visibleSuites.length} ${zh.evalsStepCountSuites}`,
+        },
+        {
+            id: "evolve",
+            index: 3,
+            title: zh.evalsStepEvolve,
+            desc: zh.evalsStepEvolveDesc,
+            hint: `${visibleEvolutions.length} ${zh.evalsStepCountEvolutions}${runningEvolutions > 0 ? ` · ${runningEvolutions} ${zh.evalsStepCountRunning}` : ""}`,
+        },
+        {
+            id: "approve",
+            index: 4,
+            title: zh.evalsStepApprove,
+            desc: zh.evalsStepApproveDesc,
+            hint: `${pendingProposals} ${zh.evalsStepCountPendingApprovals}${openAdvice > 0 ? ` · ${openAdvice} ${zh.evalsStepCountOpenAdvice}` : ""}`,
+        },
+    ];
     const importSessions = sessions.filter((s) => s.scenarioId === importForm.scenarioId);
     const changeImportScenario = (scenarioId: string) => {
         setImportError(null);
@@ -670,8 +713,8 @@ export function EvalsPage({ onToggleSidebar }: {
             ...suggestImportFields(prev.scenarioId, sessionId, scenarios, sessions),
         }));
     };
-    const runImport = async (event: FormEvent) => {
-        event.preventDefault();
+    const runImport = async (event?: FormEvent) => {
+        event?.preventDefault();
         if (importBusy)
             return;
         const sessionId = importForm.sessionId.trim();
@@ -776,6 +819,7 @@ export function EvalsPage({ onToggleSidebar }: {
             setCandidateSuiteByDiagnosis((prev) => ({ ...prev, [diagnosis.id]: suite.id }));
             setOpenSuite(suite.id);
             await load(true);
+            setActiveTab("tasks");
         }
         catch (err) {
             setError(err instanceof Error ? err.message : String(err));
@@ -793,6 +837,7 @@ export function EvalsPage({ onToggleSidebar }: {
             const proposal = await api.generateEvalCandidate(diagnosis.id, { suiteId });
             replaceProposal(proposal);
             await load(true);
+            setActiveTab("approve");
         }
         catch (err) {
             setError(err instanceof Error ? err.message : String(err));
@@ -814,8 +859,44 @@ export function EvalsPage({ onToggleSidebar }: {
           </Button>
         }
       >
-        <p className="text-xs leading-relaxed text-muted">{zh.evalsHint}</p>
+        <div className="flex flex-col gap-1">
+          <p className="text-xs leading-relaxed text-muted">{zh.evalsWorkflowHint}</p>
+          <details className="text-[11px] text-muted">
+            <summary className="cursor-pointer select-none">{zh.evalsHintDetails}</summary>
+            <p className="mt-1 leading-relaxed">{zh.evalsHint}</p>
+          </details>
+        </div>
         {error && <AlertBox status="danger" testId="evals-error">{error}</AlertBox>}
+        <div className="flex flex-wrap gap-2" data-testid="eval-workflow-steps">
+          {workflowSteps.map((step) => {
+            const active = activeTab === step.id;
+            return (
+              <button
+                key={step.id}
+                type="button"
+                data-testid={`eval-step-${step.id}`}
+                aria-current={active ? "step" : undefined}
+                onClick={() => setActiveTab(step.id)}
+                className={`flex min-w-[180px] flex-1 basis-[180px] items-start gap-2.5 rounded-2xl border px-3 py-2.5 text-left transition ${
+                  active ? "border-accent bg-accent-soft" : "border-border bg-surface hover:bg-surface-secondary"
+                }`}
+              >
+                <span
+                  className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-semibold ${
+                    active ? "bg-accent text-accent-foreground" : "bg-surface-secondary text-muted"
+                  }`}
+                >
+                  {step.index}
+                </span>
+                <span className="min-w-0">
+                  <span className="block text-xs font-semibold text-foreground">{step.title}</span>
+                  <span className="mt-0.5 block text-[11px] leading-snug text-muted">{step.desc}</span>
+                  <span className="mt-1 block text-[11px] text-muted">{step.hint}</span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <Label htmlFor="evals-scenario-filter" className="text-xs text-muted">{zh.evalsImportScenario}</Label>
@@ -834,15 +915,27 @@ export function EvalsPage({ onToggleSidebar }: {
           />
         </div>
 
-        <Card data-testid="eval-import-section" className="gap-3 p-5">
+        {activeTab === "analyze" && (
+          <>
+        <Card data-testid="eval-import-section" className="gap-4 p-5">
           <div>
-            <h2 className="text-sm font-semibold text-foreground">{zh.evalsImportTitle}</h2>
-            <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsImportHint}</p>
+            <div className="flex items-center gap-2">
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-accent-soft text-xs font-semibold text-accent-soft-foreground">1</span>
+              <h2 className="text-sm font-semibold text-foreground">{zh.evalsAnalyzeTitle}</h2>
+            </div>
+            <p className="mt-1.5 text-xs leading-relaxed text-muted">{zh.evalsAnalyzeHint}</p>
           </div>
           {scenarios.length === 0 ? (
             <div data-testid="eval-import-no-scenarios" className="text-xs text-muted">{zh.evalsImportNoScenarios}</div>
           ) : (
-            <form data-testid="eval-import-form" onSubmit={(e) => void runImport(e)} className="flex flex-col gap-3">
+            <form
+              data-testid="eval-import-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void runAnalysis();
+              }}
+              className="flex flex-col gap-3"
+            >
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="flex flex-col gap-1.5">
                   <Label className="text-xs text-muted">{zh.evalsImportScenario}</Label>
@@ -877,44 +970,6 @@ export function EvalsPage({ onToggleSidebar }: {
               )}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="flex flex-col gap-1.5">
-                  <Label className="text-xs text-muted">{zh.evalsImportSuiteId}</Label>
-                  <Input
-                    data-testid="eval-import-suite-id"
-                    type="text"
-                    variant="secondary"
-                    fullWidth
-                    value={importForm.suiteId}
-                    onChange={(e) => setImportForm({ ...importForm, suiteId: e.target.value })}
-                    className="font-mono text-sm"
-                  />
-                </div>
-                <div className="flex flex-col gap-1.5">
-                  <Label className="text-xs text-muted">{zh.evalsImportName}</Label>
-                  <Input
-                    data-testid="eval-import-name"
-                    type="text"
-                    variant="secondary"
-                    fullWidth
-                    value={importForm.name}
-                    onChange={(e) => setImportForm({ ...importForm, name: e.target.value })}
-                  />
-                </div>
-              </div>
-              <div className="flex flex-col gap-1.5">
-                <Label className="text-xs text-muted">{zh.evalsImportChecks}</Label>
-                <TextArea
-                  data-testid="eval-import-checks"
-                  variant="secondary"
-                  fullWidth
-                  value={importForm.checksText}
-                  onChange={(e) => setImportForm({ ...importForm, checksText: e.target.value })}
-                  placeholder={zh.evalsImportChecksPlaceholder}
-                  rows={2}
-                  className="resize-y"
-                />
-              </div>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div className="flex flex-col gap-1.5">
                   <Label className="text-xs text-muted">{zh.evalsImportTurnFrom}</Label>
                   <Input
                     data-testid="eval-import-turn-from"
@@ -942,20 +997,6 @@ export function EvalsPage({ onToggleSidebar }: {
                 </div>
               </div>
               <div className="text-[11px] text-muted">{zh.evalsImportTurnRangeHint}</div>
-              <CheckboxField
-                testId="eval-import-all-turns"
-                isSelected={importForm.includeAllTurns}
-                onChange={(selected) => setImportForm({ ...importForm, includeAllTurns: selected })}
-              >
-                <span className="text-xs text-foreground">{zh.evalsImportAllTurns}</span>
-              </CheckboxField>
-              <CheckboxField
-                testId="eval-import-problematic"
-                isSelected={importForm.problematic}
-                onChange={(selected) => setImportForm({ ...importForm, problematic: selected })}
-              >
-                <span className="text-xs text-foreground">{zh.evalsImportProblematic}</span>
-              </CheckboxField>
               <div className="flex flex-col gap-1.5">
                 <Label className="text-xs text-muted">{zh.evalsDiagnosisProblemNote}</Label>
                 <TextArea
@@ -969,29 +1010,92 @@ export function EvalsPage({ onToggleSidebar }: {
                   className="resize-y"
                 />
               </div>
-              {importError && <AlertBox status="danger" testId="eval-import-error">{importError}</AlertBox>}
               {analysisError && <AlertBox status="danger" testId="eval-analysis-error">{analysisError}</AlertBox>}
               <div className="flex flex-wrap items-center gap-2">
                 <Button
                   type="submit"
                   size="sm"
                   variant="primary"
-                  data-testid="eval-import-submit"
-                  isDisabled={importBusy || importSessions.length === 0}
-                >
-                  {importBusy ? zh.evalsImportSubmitting : zh.evalsImportSubmit}
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
                   data-testid="eval-analysis-start"
                   isDisabled={analysisBusy || importBusy || !importForm.sessionId}
-                  onPress={() => void runAnalysis()}
                 >
                   {analysisBusy ? zh.evalsDiagnosisStarting : zh.evalsDiagnosisStart}
                 </Button>
+                <span className="text-[11px] text-muted">{zh.evalsAnalyzeButtonHint}</span>
               </div>
+              <details data-testid="eval-import-advanced" className="rounded-xl border border-border px-3 py-2">
+                <summary className="cursor-pointer select-none text-xs font-medium text-foreground">
+                  {zh.evalsImportAdvancedToggle}
+                </summary>
+                <div className="mt-3 flex flex-col gap-3">
+                  <div className="text-[11px] text-muted">{zh.evalsImportAdvancedHint}</div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="flex flex-col gap-1.5">
+                      <Label className="text-xs text-muted">{zh.evalsImportSuiteId}</Label>
+                      <Input
+                        data-testid="eval-import-suite-id"
+                        type="text"
+                        variant="secondary"
+                        fullWidth
+                        value={importForm.suiteId}
+                        onChange={(e) => setImportForm({ ...importForm, suiteId: e.target.value })}
+                        className="font-mono text-sm"
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1.5">
+                      <Label className="text-xs text-muted">{zh.evalsImportName}</Label>
+                      <Input
+                        data-testid="eval-import-name"
+                        type="text"
+                        variant="secondary"
+                        fullWidth
+                        value={importForm.name}
+                        onChange={(e) => setImportForm({ ...importForm, name: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <Label className="text-xs text-muted">{zh.evalsImportChecks}</Label>
+                    <TextArea
+                      data-testid="eval-import-checks"
+                      variant="secondary"
+                      fullWidth
+                      value={importForm.checksText}
+                      onChange={(e) => setImportForm({ ...importForm, checksText: e.target.value })}
+                      placeholder={zh.evalsImportChecksPlaceholder}
+                      rows={2}
+                      className="resize-y"
+                    />
+                  </div>
+                  <CheckboxField
+                    testId="eval-import-all-turns"
+                    isSelected={importForm.includeAllTurns}
+                    onChange={(selected) => setImportForm({ ...importForm, includeAllTurns: selected })}
+                  >
+                    <span className="text-xs text-foreground">{zh.evalsImportAllTurns}</span>
+                  </CheckboxField>
+                  <CheckboxField
+                    testId="eval-import-problematic"
+                    isSelected={importForm.problematic}
+                    onChange={(selected) => setImportForm({ ...importForm, problematic: selected })}
+                  >
+                    <span className="text-xs text-foreground">{zh.evalsImportProblematic}</span>
+                  </CheckboxField>
+                  {importError && <AlertBox status="danger" testId="eval-import-error">{importError}</AlertBox>}
+                  <div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      data-testid="eval-import-submit"
+                      isDisabled={importBusy || importSessions.length === 0}
+                      onPress={() => void runImport()}
+                    >
+                      {importBusy ? zh.evalsImportSubmitting : zh.evalsImportSubmit}
+                    </Button>
+                  </div>
+                </div>
+              </details>
             </form>
           )}
         </Card>
@@ -1136,11 +1240,188 @@ export function EvalsPage({ onToggleSidebar }: {
             );
           })}
         </section>
+          </>
+        )}
 
+        {activeTab === "tasks" && (
+          <>
+        <section className="flex flex-col gap-2.5" data-testid="eval-suites-section">
+          <div>
+            <h2 className="text-sm font-semibold text-foreground">{zh.evalsSuitesTitle}</h2>
+            <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsSuitesStepHint}</p>
+          </div>
+          {suites && visibleSuites.length === 0 && (
+            <div
+              data-testid="evals-suites-empty"
+              className="flex flex-col items-center gap-2 rounded-2xl border border-dashed border-border bg-surface px-4 py-8 text-center text-sm text-muted"
+            >
+              <span>{zh.evalsSuitesEmpty}</span>
+              <Button type="button" size="sm" variant="outline" data-testid="eval-empty-go-analyze" onPress={() => setActiveTab("analyze")}>
+                {zh.evalsGoToAnalyze}
+              </Button>
+            </div>
+          )}
+          {visibleSuites.map((suite) => (
+            <Card key={suite.id} data-testid="eval-suite-card" data-suite={suite.id} className="gap-3 p-4">
+              <div className="flex flex-wrap items-start gap-2">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="mr-1 text-sm font-semibold text-foreground">{suite.name}</span>
+                    <Chip color="default" variant="soft" size="sm" className="font-mono">{suite.id}</Chip>
+                    {suite.scenarioId && (
+                      <span data-testid="eval-suite-scenario">
+                        <Chip color="accent" variant="soft" size="sm">{`${zh.evalsScenarioBadgePrefix}${scenarioName(suite.scenarioId)}`}</Chip>
+                      </span>
+                    )}
+                    <Chip color="default" variant="soft" size="sm">{`${suite.tasks.length} 个任务`}</Chip>
+                    <Chip color="default" variant="soft" size="sm">{`${zh.evalsSuiteThreshold} ${suite.passThreshold}`}</Chip>
+                  </div>
+                  {suite.description && <div className="mt-1.5 text-xs text-muted">{suite.description}</div>}
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    data-testid="eval-suite-toggle"
+                    onPress={() => setOpenSuite(openSuite === suite.id ? null : suite.id)}
+                  >
+                    {openSuite === suite.id ? zh.evalsSuiteHideTasks : zh.evalsSuiteTasks}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="primary"
+                    data-testid="eval-run-baseline"
+                    isDisabled={busy !== null}
+                    onPress={() => void runBaseline(suite)}
+                  >
+                    {busy === `suite:${suite.id}` ? zh.evalsRunning : zh.evalsRunBaseline}
+                  </Button>
+                </div>
+              </div>
+              {openSuite === suite.id && (
+                <ul className="flex flex-col gap-1.5">
+                  {suite.tasks.map((task) => {
+                    const replayEntries = task.mcpReplay ?? [];
+                    const replayCallIds = replayEntries.map((entry) => entry.callId).filter((id): id is string => Boolean(id));
+                    const replayAllHaveCallId = replayEntries.length > 0 && replayCallIds.length === replayEntries.length;
+                    const replayKey = replayKeyFor(suite.id, task.id);
+                    const replaySelected =
+                      replayDraft[replayKey] ??
+                      (task.mcpReplaySelection?.mode === "recorded" ? (task.mcpReplaySelection.includeCallIds ?? replayCallIds) : replayCallIds);
+                    const needsExpectationConfirm = Boolean(task.expectations?.some((e) => !e.confirmed));
+                    return (
+                    <li key={task.id} data-testid="eval-suite-task" className="rounded-xl bg-surface-secondary px-3 py-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono font-medium text-foreground">{task.id}</span>
+                        {task.name && <span className="text-foreground">{task.name}</span>}
+                        {task.skill && <span className="font-mono text-muted">{`/skill:${task.skill}`}</span>}
+                        {task.split && (
+                          <span data-testid="eval-task-split">
+                            <Chip color="accent" variant="soft" size="sm">{`${zh.evalsTaskSplitPrefix}${splitLabel(task.split)}`}</Chip>
+                          </span>
+                        )}
+                        {task.rootCause && (
+                          <span data-testid="eval-task-root-cause">
+                            <Chip color={task.rootCause === "mcp" ? "warning" : "default"} variant="soft" size="sm">
+                              {`${zh.evalsRootCausePrefix}${rootCauseLabel(task.rootCause)}`}
+                            </Chip>
+                          </span>
+                        )}
+                        {contextSummary(task.context) && (
+                          <span data-testid="eval-task-context" className="text-[11px] text-muted">{contextSummary(task.context)}</span>
+                        )}
+                        {expectationsSummary(task.expectations) && (
+                          <span data-testid="eval-task-expectations" className="text-[11px] text-muted">
+                            {expectationsSummary(task.expectations)}
+                          </span>
+                        )}
+                        {task.mcpReplaySelection && (
+                          <span data-testid="eval-task-replay-selection" className="text-[11px] text-muted">
+                            {`${task.mcpReplaySelection.mode === "baseline_mock" ? zh.evalsReplaySelectionBaseline : zh.evalsReplaySelectionRecorded} · ${task.mcpReplaySelection.confirmed ? zh.evalsReplaySelectionConfirmed : zh.evalsReplaySelectionUnconfirmed}`}
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-0.5 break-words text-muted">{task.prompt}</div>
+                      <div className="mt-0.5 break-words text-[11px] text-muted">
+                        {task.checks.map((check) => checkLabel(check)).join("；")}
+                      </div>
+                      {task.mcpReplay && task.mcpReplay.length > 0 && (
+                        <div data-testid="eval-task-mcp-replay" className="mt-0.5 break-words text-[11px] text-muted">
+                          {`${zh.evalsReplaySummary}：${[...new Set(task.mcpReplay.map((r) => r.tool))].join("、")}（${task.mcpReplay.length} ${zh.evalsReplayCalls}）`}
+                        </div>
+                      )}
+                      {needsExpectationConfirm && (
+                        <div className="mt-1">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            data-testid="eval-task-confirm-expectations"
+                            isDisabled={busy !== null}
+                            onPress={() => void confirmExpectations(suite.id, task.id)}
+                          >
+                            {zh.evalsTaskConfirmExpectations}
+                          </Button>
+                        </div>
+                      )}
+                      {replayEntries.length > 0 && (
+                        <details data-testid="eval-replay-picker" className="mt-1">
+                          <summary className="cursor-pointer text-[11px] text-muted">{zh.evalsReplayPickerTitle}</summary>
+                          <div className="mt-1 flex flex-col gap-1">
+                            <div className="text-[11px] text-muted">{zh.evalsReplayPickerHint}</div>
+                            {replayAllHaveCallId ? (
+                              replayEntries.map((entry) => (
+                                <CheckboxField
+                                  key={entry.callId}
+                                  testId={`eval-replay-call-${entry.callId}`}
+                                  isSelected={replaySelected.includes(entry.callId!)}
+                                  onChange={() => toggleReplayCall(replayKey, entry.callId!, replayCallIds)}
+                                >
+                                  <span className="break-words text-[11px] text-foreground">{replayEntrySummary(entry)}</span>
+                                </CheckboxField>
+                              ))
+                            ) : (
+                              <div className="text-[11px] text-muted">{zh.evalsReplayPickerNoCallId}</div>
+                            )}
+                            <div>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                data-testid="eval-replay-confirm"
+                                isDisabled={busy !== null}
+                                onPress={() => void confirmReplaySelection(suite, task)}
+                              >
+                                {busy === `task:${suite.id}:${task.id}:replay`
+                                  ? zh.evalsReplayPickerConfirming
+                                  : replayAllHaveCallId
+                                    ? zh.evalsReplayPickerConfirm
+                                    : zh.evalsReplayPickerConfirmAll}
+                              </Button>
+                            </div>
+                          </div>
+                        </details>
+                      )}
+                    </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </Card>
+          ))}
+        </section>
+          </>
+        )}
+
+        {activeTab === "evolve" && (
+          <>
         <section className="flex flex-col gap-2.5" data-testid="eval-evolution-section">
           <div>
             <h2 className="text-sm font-semibold text-foreground">{zh.evalsEvolutionTitle}</h2>
             <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsEvolutionHint}</p>
+            <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsEvolutionNextHint}</p>
           </div>
           <Card data-testid="eval-evolution-config" className="gap-2 p-4">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -1181,9 +1462,12 @@ export function EvalsPage({ onToggleSidebar }: {
           {evolutions && visibleEvolutions.length === 0 && (
             <div
               data-testid="evals-evolutions-empty"
-              className="rounded-2xl border border-dashed border-border bg-surface px-4 py-8 text-center text-sm text-muted"
+              className="flex flex-col items-center gap-2 rounded-2xl border border-dashed border-border bg-surface px-4 py-8 text-center text-sm text-muted"
             >
-              {zh.evalsEvolutionEmpty}
+              <span>{zh.evalsEvolutionEmpty}</span>
+              <Button type="button" size="sm" variant="outline" data-testid="eval-evolution-go-analyze" onPress={() => setActiveTab("analyze")}>
+                {zh.evalsGoToAnalyze}
+              </Button>
             </div>
           )}
           {visibleEvolutions.map((evolution) => {
@@ -1349,170 +1633,11 @@ export function EvalsPage({ onToggleSidebar }: {
           })}
         </section>
 
-        <section className="flex flex-col gap-2.5">
-          <h2 className="text-sm font-semibold text-foreground">{zh.evalsSuitesTitle}</h2>
-          {suites && visibleSuites.length === 0 && (
-            <div
-              data-testid="evals-suites-empty"
-              className="rounded-2xl border border-dashed border-border bg-surface px-4 py-8 text-center text-sm text-muted"
-            >
-              {zh.evalsSuitesEmpty}
-            </div>
-          )}
-          {visibleSuites.map((suite) => (
-            <Card key={suite.id} data-testid="eval-suite-card" data-suite={suite.id} className="gap-3 p-4">
-              <div className="flex flex-wrap items-start gap-2">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="mr-1 text-sm font-semibold text-foreground">{suite.name}</span>
-                    <Chip color="default" variant="soft" size="sm" className="font-mono">{suite.id}</Chip>
-                    {suite.scenarioId && (
-                      <span data-testid="eval-suite-scenario">
-                        <Chip color="accent" variant="soft" size="sm">{`${zh.evalsScenarioBadgePrefix}${scenarioName(suite.scenarioId)}`}</Chip>
-                      </span>
-                    )}
-                    <Chip color="default" variant="soft" size="sm">{`${suite.tasks.length} 个任务`}</Chip>
-                    <Chip color="default" variant="soft" size="sm">{`${zh.evalsSuiteThreshold} ${suite.passThreshold}`}</Chip>
-                  </div>
-                  {suite.description && <div className="mt-1.5 text-xs text-muted">{suite.description}</div>}
-                </div>
-                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    data-testid="eval-suite-toggle"
-                    onPress={() => setOpenSuite(openSuite === suite.id ? null : suite.id)}
-                  >
-                    {openSuite === suite.id ? zh.evalsSuiteHideTasks : zh.evalsSuiteTasks}
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="primary"
-                    data-testid="eval-run-baseline"
-                    isDisabled={busy !== null}
-                    onPress={() => void runBaseline(suite)}
-                  >
-                    {busy === `suite:${suite.id}` ? zh.evalsRunning : zh.evalsRunBaseline}
-                  </Button>
-                </div>
-              </div>
-              {openSuite === suite.id && (
-                <ul className="flex flex-col gap-1.5">
-                  {suite.tasks.map((task) => {
-                    const replayEntries = task.mcpReplay ?? [];
-                    const replayCallIds = replayEntries.map((entry) => entry.callId).filter((id): id is string => Boolean(id));
-                    const replayAllHaveCallId = replayEntries.length > 0 && replayCallIds.length === replayEntries.length;
-                    const replayKey = replayKeyFor(suite.id, task.id);
-                    const replaySelected =
-                      replayDraft[replayKey] ??
-                      (task.mcpReplaySelection?.mode === "recorded" ? (task.mcpReplaySelection.includeCallIds ?? replayCallIds) : replayCallIds);
-                    const needsExpectationConfirm = Boolean(task.expectations?.some((e) => !e.confirmed));
-                    return (
-                    <li key={task.id} data-testid="eval-suite-task" className="rounded-xl bg-surface-secondary px-3 py-2 text-xs">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono font-medium text-foreground">{task.id}</span>
-                        {task.name && <span className="text-foreground">{task.name}</span>}
-                        {task.skill && <span className="font-mono text-muted">{`/skill:${task.skill}`}</span>}
-                        {task.split && (
-                          <span data-testid="eval-task-split">
-                            <Chip color="accent" variant="soft" size="sm">{`${zh.evalsTaskSplitPrefix}${splitLabel(task.split)}`}</Chip>
-                          </span>
-                        )}
-                        {task.rootCause && (
-                          <span data-testid="eval-task-root-cause">
-                            <Chip color={task.rootCause === "mcp" ? "warning" : "default"} variant="soft" size="sm">
-                              {`${zh.evalsRootCausePrefix}${rootCauseLabel(task.rootCause)}`}
-                            </Chip>
-                          </span>
-                        )}
-                        {contextSummary(task.context) && (
-                          <span data-testid="eval-task-context" className="text-[11px] text-muted">{contextSummary(task.context)}</span>
-                        )}
-                        {expectationsSummary(task.expectations) && (
-                          <span data-testid="eval-task-expectations" className="text-[11px] text-muted">
-                            {expectationsSummary(task.expectations)}
-                          </span>
-                        )}
-                        {task.mcpReplaySelection && (
-                          <span data-testid="eval-task-replay-selection" className="text-[11px] text-muted">
-                            {`${task.mcpReplaySelection.mode === "baseline_mock" ? zh.evalsReplaySelectionBaseline : zh.evalsReplaySelectionRecorded} · ${task.mcpReplaySelection.confirmed ? zh.evalsReplaySelectionConfirmed : zh.evalsReplaySelectionUnconfirmed}`}
-                          </span>
-                        )}
-                      </div>
-                      <div className="mt-0.5 break-words text-muted">{task.prompt}</div>
-                      <div className="mt-0.5 break-words text-[11px] text-muted">
-                        {task.checks.map((check) => checkLabel(check)).join("；")}
-                      </div>
-                      {task.mcpReplay && task.mcpReplay.length > 0 && (
-                        <div data-testid="eval-task-mcp-replay" className="mt-0.5 break-words text-[11px] text-muted">
-                          {`${zh.evalsReplaySummary}：${[...new Set(task.mcpReplay.map((r) => r.tool))].join("、")}（${task.mcpReplay.length} ${zh.evalsReplayCalls}）`}
-                        </div>
-                      )}
-                      {needsExpectationConfirm && (
-                        <div className="mt-1">
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            data-testid="eval-task-confirm-expectations"
-                            isDisabled={busy !== null}
-                            onPress={() => void confirmExpectations(suite.id, task.id)}
-                          >
-                            {zh.evalsTaskConfirmExpectations}
-                          </Button>
-                        </div>
-                      )}
-                      {replayEntries.length > 0 && (
-                        <details data-testid="eval-replay-picker" className="mt-1">
-                          <summary className="cursor-pointer text-[11px] text-muted">{zh.evalsReplayPickerTitle}</summary>
-                          <div className="mt-1 flex flex-col gap-1">
-                            <div className="text-[11px] text-muted">{zh.evalsReplayPickerHint}</div>
-                            {replayAllHaveCallId ? (
-                              replayEntries.map((entry) => (
-                                <CheckboxField
-                                  key={entry.callId}
-                                  testId={`eval-replay-call-${entry.callId}`}
-                                  isSelected={replaySelected.includes(entry.callId!)}
-                                  onChange={() => toggleReplayCall(replayKey, entry.callId!, replayCallIds)}
-                                >
-                                  <span className="break-words text-[11px] text-foreground">{replayEntrySummary(entry)}</span>
-                                </CheckboxField>
-                              ))
-                            ) : (
-                              <div className="text-[11px] text-muted">{zh.evalsReplayPickerNoCallId}</div>
-                            )}
-                            <div>
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="outline"
-                                data-testid="eval-replay-confirm"
-                                isDisabled={busy !== null}
-                                onPress={() => void confirmReplaySelection(suite, task)}
-                              >
-                                {busy === `task:${suite.id}:${task.id}:replay`
-                                  ? zh.evalsReplayPickerConfirming
-                                  : replayAllHaveCallId
-                                    ? zh.evalsReplayPickerConfirm
-                                    : zh.evalsReplayPickerConfirmAll}
-                              </Button>
-                            </div>
-                          </div>
-                        </details>
-                      )}
-                    </li>
-                    );
-                  })}
-                </ul>
-              )}
-            </Card>
-          ))}
-        </section>
-
-        <section className="flex flex-col gap-2.5">
-          <h2 className="text-sm font-semibold text-foreground">{zh.evalsRunsTitle}</h2>
+        <details className="rounded-2xl border border-border bg-surface px-4 py-3" data-testid="eval-runs-history">
+          <summary className="cursor-pointer select-none text-sm font-semibold text-foreground">
+            {`${zh.evalsRunsHistoryToggle}（${visibleRuns.length}）`}
+          </summary>
+          <div className="mt-2.5 flex flex-col gap-2.5">
           {runs && visibleRuns.length === 0 && (
             <div
               data-testid="evals-runs-empty"
@@ -1624,14 +1749,26 @@ export function EvalsPage({ onToggleSidebar }: {
               </div>
             </Card>
           ))}
-        </section>
+          </div>
+        </details>
+          </>
+        )}
 
-        <section className="flex flex-col gap-2.5">
-          <h2 className="text-sm font-semibold text-foreground">{zh.evalsProposalsTitle}</h2>
+        {activeTab === "approve" && (
+          <>
+        <section className="flex flex-col gap-2.5" data-testid="eval-proposals-section">
+          <div>
+            <h2 className="text-sm font-semibold text-foreground">{zh.evalsProposalsTitle}</h2>
+            <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsProposalsHint}</p>
+          </div>
           <CheckboxField testId="eval-proposal-mcp-mock" isSelected={mcpMockEval} onChange={setMcpMockEval}>
             <span className="text-xs text-foreground">{zh.evalsProposalMcpMock}</span>
           </CheckboxField>
-          <form data-testid="eval-proposal-form" onSubmit={(e) => void createProposal(e)}>
+          <details data-testid="eval-proposal-manual" className="rounded-2xl border border-border bg-surface p-4">
+            <summary className="cursor-pointer select-none text-xs font-medium text-foreground">
+              {zh.evalsProposalManualToggle}
+            </summary>
+            <form data-testid="eval-proposal-form" onSubmit={(e) => void createProposal(e)} className="mt-3">
             <Card className="gap-3 p-5">
               <div className="text-xs font-medium text-muted">{zh.evalsProposalNew}</div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -1719,13 +1856,17 @@ export function EvalsPage({ onToggleSidebar }: {
               </div>
             </Card>
           </form>
+          </details>
 
           {proposals && visibleProposals.length === 0 && (
             <div
               data-testid="evals-proposals-empty"
-              className="rounded-2xl border border-dashed border-border bg-surface px-4 py-8 text-center text-sm text-muted"
+              className="flex flex-col items-center gap-2 rounded-2xl border border-dashed border-border bg-surface px-4 py-8 text-center text-sm text-muted"
             >
-              {zh.evalsProposalsEmpty}
+              <span>{zh.evalsProposalsEmpty}</span>
+              <Button type="button" size="sm" variant="outline" data-testid="eval-proposals-go-evolve" onPress={() => setActiveTab("evolve")}>
+                {zh.evalsGoToEvolve}
+              </Button>
             </div>
           )}
           {visibleProposals.map((proposal) => {
@@ -1843,7 +1984,10 @@ export function EvalsPage({ onToggleSidebar }: {
         </section>
 
         <section className="flex flex-col gap-2.5" data-testid="eval-advice-section">
-          <h2 className="text-sm font-semibold text-foreground">{zh.evalsAdviceTitle}</h2>
+          <div>
+            <h2 className="text-sm font-semibold text-foreground">{zh.evalsAdviceTitle}</h2>
+            <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsAdviceHint}</p>
+          </div>
           {advice && visibleAdvice.length === 0 && (
             <div
               data-testid="evals-advice-empty"
@@ -1931,6 +2075,8 @@ export function EvalsPage({ onToggleSidebar }: {
             );
           })}
         </section>
+          </>
+        )}
       </SettingsLayout>
     );
 }
