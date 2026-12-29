@@ -773,6 +773,15 @@ describe("async eval jobs", () => {
     expect(center.getCycle(cycle.id).baselineRunId).toBeUndefined();
   });
 
+  it("rejects invalid targets synchronously instead of enqueueing failing jobs", () => {
+    const { center } = setup();
+    const before = center.listJobs().length;
+    expect(() => center.runEvalAsync({ suiteId: "missing-suite" })).toThrow(/任务集不存在/);
+    expect(() => center.evaluateProposalAsync("prop_missing")).toThrow(/提案不存在/);
+    expect(() => center.generateEvalCycleCandidateAsync("cyc_missing")).toThrow(/改进循环不存在/);
+    expect(center.listJobs()).toHaveLength(before);
+  });
+
   it("cancelling a proposal evaluation leaves the proposal un-evaluated", async () => {
     const { center, store } = setupAbortableKernel();
     const { cycle } = createCycleWithSuite(center, store, "job-cancel-prop", "取消提案任务集");

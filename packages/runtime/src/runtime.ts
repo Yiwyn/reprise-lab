@@ -1964,24 +1964,14 @@ export class Runtime implements AgentService {
     const scenario = this.scenarios.get(scenarioId);
     if (!scenario) throw new RuntimeError("NOT_FOUND", `场景不存在：${scenarioId}`);
     const entries = await this.readEntries(file);
-    const extendedImport =
-      options.turnRange !== undefined ||
-      options.timeRange !== undefined ||
-      options.autoChecks !== undefined ||
-      options.split !== undefined;
     const tasks = extractEvalTasksFromSession(entries, {
+      sessionId,
+      now: Date.now(),
       ...(options.checks && options.checks.length > 0 ? { checks: options.checks } : {}),
       ...(options.includeAllTurns ? { includeAllTurns: true } : {}),
-      ...(extendedImport
-        ? {
-            sessionId,
-            now: Date.now(),
-            ...(options.turnRange ? { turnRange: options.turnRange } : {}),
-            ...(options.timeRange ? { timeRange: options.timeRange } : {}),
-            ...(options.autoChecks ? { autoChecks: options.autoChecks } : {}),
-            ...(options.split ? { split: options.split } : {}),
-          }
-        : {}),
+      ...(options.turnRange ? { turnRange: options.turnRange } : {}),
+      ...(options.timeRange ? { timeRange: options.timeRange } : {}),
+      ...(options.split ? { split: options.split } : {}),
     });
     if (tasks.length === 0) {
       throw new RuntimeError("INVALID_COMMAND", "会话中没有可用的用户消息，无法生成评测任务");
@@ -2022,10 +2012,6 @@ export class Runtime implements AgentService {
     return this.evals.getRun(id);
   }
 
-  async runEval(input: CreateEvalRunInput): Promise<EvalRun> {
-    return this.evals.runEval(input);
-  }
-
   async listEvalProposals(): Promise<EvalProposal[]> {
     return this.evals.listProposals();
   }
@@ -2040,10 +2026,6 @@ export class Runtime implements AgentService {
 
   async updateEvalProposal(id: string, input: UpdateEvalProposalInput): Promise<EvalProposal> {
     return this.evals.updateProposal(id, input);
-  }
-
-  async evaluateEvalProposal(id: string, input: EvaluateProposalInput = {}): Promise<EvalProposal> {
-    return this.evals.evaluateProposal(id, input);
   }
 
   async approveEvalProposal(id: string): Promise<EvalProposal> {
@@ -2126,7 +2108,7 @@ export class Runtime implements AgentService {
     this.evals.deleteCycle(id);
   }
 
-  async analyzeEvalCycle(
+  private async analyzeEvalCycle(
     cycleId: string,
     opts: { signal?: AbortSignal; onProgress?: (done: number, total: number, message?: string) => void } = {},
   ): Promise<EvalDiagnosis> {
@@ -2174,6 +2156,18 @@ export class Runtime implements AgentService {
     if (cycle.status === "archived" || cycle.status === "abandoned") {
       throw new RuntimeError("INVALID_STATE", "改进循环已归档或放弃，无法重新分析；请先重新打开");
     }
+    if (!this.scenarios.get(cycle.scenarioId)) {
+      throw new RuntimeError("NOT_FOUND", `场景不存在：${cycle.scenarioId}`);
+    }
+    const file = await this.kernel.findSessionFile(cycle.source.sessionId);
+    if (!file) throw new RuntimeError("NOT_FOUND", `会话不存在：${cycle.source.sessionId}`);
+    const sessionScenarioId = await this.kernel.readSessionScenarioId(file);
+    if (!sessionScenarioId) {
+      throw new RuntimeError("INVALID_COMMAND", `会话未绑定场景，无法进行链路分析：${cycle.source.sessionId}`);
+    }
+    if (sessionScenarioId !== cycle.scenarioId) {
+      throw new RuntimeError("INVALID_COMMAND", `会话所属场景与改进循环不一致：${sessionScenarioId}`);
+    }
     return this.evals.enqueueJob("cycle_analyze", async (ctx) => {
       ctx.progress(0, 1, "链路分析中");
       const diagnosis = await this.analyzeEvalCycle(cycleId, {
@@ -2203,7 +2197,6 @@ export class Runtime implements AgentService {
       ...(input.includeAllTurns ? { includeAllTurns: true } : {}),
       ...(turnRange ? { turnRange } : {}),
       ...(timeRange ? { timeRange } : {}),
-      ...(input.autoChecks ? { autoChecks: input.autoChecks } : {}),
       ...(input.split ? { split: input.split } : {}),
       ...(input.description ? { description: input.description } : {}),
     });
@@ -2224,13 +2217,6 @@ export class Runtime implements AgentService {
 
   async createEvalCycleProposal(cycleId: string, input: CreateEvalCycleProposalInput): Promise<EvalProposal> {
     return this.evals.createCycleProposal(cycleId, input);
-  }
-
-  async generateEvalCycleCandidate(
-    cycleId: string,
-    opts: { signal?: AbortSignal; onProgress?: (done: number, total: number, message?: string) => void } = {},
-  ): Promise<EvalProposal> {
-    return this.evals.generateCycleCandidate(cycleId, opts);
   }
 
   async generateEvalCycleCandidateAsync(cycleId: string): Promise<EvalJob> {

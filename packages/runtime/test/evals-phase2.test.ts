@@ -304,7 +304,8 @@ describe("chain analysis (Phase 2)", () => {
     expect(fenced.findings[0]!.advice).toBeUndefined();
     expect(fenced.findings[1]!.advice?.tool).toBe("mcp__crm__get_order");
     expect(parseReflectionResponse(REFLECT_JSON)).toMatchObject({ kind: "prompt", target: "scenario_prompt", name: "p2-style" });
-    expect(() => parseReflectionResponse(JSON.stringify({ kind: "prompt", target: "bad_target", content: "x" }))).toThrow(/target 无效/);
+    expect(() => parseReflectionResponse(JSON.stringify({ kind: "prompt", target: "bad_target", content: "x" }))).toThrow(/target/);
+    expect(() => parseReflectionResponse(JSON.stringify({ kind: "prompt", content: "x" }))).toThrow(/target/);
     expect(() => parseReflectionResponse(JSON.stringify({ kind: "mcp", content: "x" }))).toThrow(/kind 必须是/);
   });
 });

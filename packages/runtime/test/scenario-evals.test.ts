@@ -113,22 +113,32 @@ describe("extractEvalTasksFromSession", () => {
     assistant("a4", [{ type: "text", text: "第二轮回答" }]),
   ];
 
-  it("builds a task from the last user turn by default with replay fixtures and auto + extra checks", () => {
+  it("builds a task from the last user turn by default with prior context, replay fixtures and expectation provenance", () => {
+    const userCheck = { type: "contains" as const, value: "已发货", caseSensitive: false };
     const tasks = extractEvalTasksFromSession(entries, {
-      checks: [{ type: "contains", value: "已发货", caseSensitive: false }],
+      checks: [userCheck],
+      now: 123,
     });
     expect(tasks).toHaveLength(1);
     expect(tasks[0]).toEqual({
       id: "turn-2",
       name: "第 2 轮",
       prompt: "第二轮：查订单并查客户",
+      context: [
+        { role: "user", text: "第一轮：查客户" },
+        { role: "assistant", text: "第一轮回答" },
+      ],
       mcpReplay: [
-        { tool: "mcp__crm__get_order", args: { id: "A-1" }, result: "订单 A-1 已发货" },
-        { tool: "mcp__crm__get_order", args: { id: "A-2" }, result: "订单 A-2 失败", isError: true },
+        { tool: "mcp__crm__get_order", args: { id: "A-1" }, result: "订单 A-1 已发货", callId: "c3" },
+        { tool: "mcp__crm__get_order", args: { id: "A-2" }, result: "订单 A-2 失败", isError: true, callId: "c4" },
       ],
       checks: [
         { type: "contains", value: "已发货", caseSensitive: false },
         { type: "tool_called", name: "mcp__crm__get_order" },
+      ],
+      expectations: [
+        { check: userCheck, source: "user", confirmed: true, confirmedAt: 123 },
+        { check: { type: "tool_called", name: "mcp__crm__get_order" }, source: "import", confirmed: false },
       ],
     });
   });
@@ -138,7 +148,7 @@ describe("extractEvalTasksFromSession", () => {
     expect(all.map((t) => t.id)).toEqual(["turn-1", "turn-2"]);
     expect(all[0]!.prompt).toBe("第一轮：查客户");
     expect(all[0]!.mcpReplay).toEqual([
-      { tool: "mcp__crm__get_customer", args: { id: "C-1" }, result: "客户 C-1 是张三" },
+      { tool: "mcp__crm__get_customer", args: { id: "C-1" }, result: "客户 C-1 是张三", callId: "c1" },
     ]);
     expect(all[0]!.checks).toEqual([{ type: "tool_called", name: "mcp__crm__get_customer" }]);
     expect(all[1]!.mcpReplay).toHaveLength(2);
@@ -296,6 +306,7 @@ describe("EvalCenter scenario-bound evaluation and promotion", () => {
     center.createSuite(scenarioSuite());
     const good = center.createProposal({
       kind: "skill",
+      target: "scenario_skill",
       name: "crm-skill",
       suiteId: "crm-rsi",
       content: "---\nname: crm-skill\ndescription: x\n---\n\nSKILL_GOOD\n",
@@ -331,6 +342,7 @@ describe("EvalCenter scenario-bound evaluation and promotion", () => {
 
     const bad = center.createProposal({
       kind: "skill",
+      target: "scenario_skill",
       name: "crm-skill",
       suiteId: "crm-rsi",
       content: "---\nname: crm-skill\ndescription: x\n---\n\nNOT_GOOD\n",
@@ -362,6 +374,7 @@ describe("EvalCenter scenario-bound evaluation and promotion", () => {
     });
     const proposal = center.createProposal({
       kind: "prompt",
+      target: "scenario_prompt",
       name: "snippet-a",
       suiteId: "crm-prompt",
       content: "PROMPT_GOOD SCENARIO_SNIPPET_NEW",
@@ -523,18 +536,27 @@ describe("Runtime.createEvalSuiteFromSession", () => {
     expect(suite.scenarioId).toBe("crm");
     expect(suite.description).toContain("CRM 助手");
     expect(suite.description).toContain("1 次 MCP 调用");
-    expect(suite.tasks).toEqual([
-      {
-        id: "turn-1",
-        name: "第 1 轮",
-        prompt: "查询订单 A-1",
-        mcpReplay: [{ tool: "mcp__crm__get_order", args: { id: "A-1" }, result: "订单 A-1 已发货" }],
-        checks: [
-          { type: "contains", value: "已发货" },
-          { type: "tool_called", name: "mcp__crm__get_order" },
-        ],
+    expect(suite.tasks).toHaveLength(1);
+    const task = suite.tasks[0]!;
+    expect(task).toMatchObject({
+      id: "turn-1",
+      name: "第 1 轮",
+      prompt: "查询订单 A-1",
+      mcpReplay: [{ tool: "mcp__crm__get_order", args: { id: "A-1" }, result: "订单 A-1 已发货", callId: "tc1" }],
+      checks: [
+        { type: "contains", value: "已发货" },
+        { type: "tool_called", name: "mcp__crm__get_order" },
+      ],
+      expectations: [
+        { check: { type: "contains", value: "已发货" }, source: "user", confirmed: true },
+        { check: { type: "tool_called", name: "mcp__crm__get_order" }, source: "import", confirmed: false },
+      ],
+      source: {
+        sessionId: "s_rsitest0001",
+        entryIds: ["u1", "a1", "t1", "t2", "a2"],
       },
-    ]);
+    });
+    expect(typeof task.source?.importedAt).toBe("number");
 
     await expect(
       runtime.createEvalSuiteFromSession({ sessionId: "s_missing", suiteId: "x", name: "x" }),

@@ -318,7 +318,7 @@ describe("GEPA evolution engine (Phase 3)", () => {
     center.createSuite(evoSuite());
     const evolution = await center.runEvolution({
       suiteId: "evo-suite",
-      seeds: [{ kind: "prompt", name: "evo-style", content: "CAND_FIX seed" }],
+      seeds: [{ kind: "prompt", target: "scenario_prompt", name: "evo-style", content: "CAND_FIX seed" }],
       budget: { maxGenerations: 5, maxEvalRuns: 3, maxReflectionCalls: 5 },
     });
     expect(evolution.status).toBe("completed");
@@ -336,7 +336,7 @@ describe("GEPA evolution engine (Phase 3)", () => {
     center.createSuite(evoSuite());
     const evolution = await center.runEvolution({
       suiteId: "evo-suite",
-      seeds: [{ kind: "prompt", name: "evo-style", content: "CAND_FIX seed" }],
+      seeds: [{ kind: "prompt", target: "scenario_prompt", name: "evo-style", content: "CAND_FIX seed" }],
       budget: { maxGenerations: 3, maxEvalRuns: 5, maxReflectionCalls: 0 },
     });
     expect(evolution.status).toBe("completed");
@@ -370,7 +370,7 @@ describe("GEPA evolution engine (Phase 3)", () => {
     center.createSuite(evoSuite());
     const evolution = await center.runEvolution({
       suiteId: "evo-suite",
-      seeds: [{ kind: "prompt", name: "evo-style", content: "CAND_FIX seed" }],
+      seeds: [{ kind: "prompt", target: "scenario_prompt", name: "evo-style", content: "CAND_FIX seed" }],
       budget: { maxGenerations: 2, maxEvalRuns: 10, maxReflectionCalls: 5 },
     });
     expect(evolution.status).toBe("completed");
@@ -391,7 +391,7 @@ describe("GEPA evolution engine (Phase 3)", () => {
     center.createSuite(evoSuite());
     const evolution = await center.runEvolution({
       suiteId: "evo-suite",
-      seeds: [{ kind: "prompt", name: "evo-style", content: "CAND_FIX seed" }],
+      seeds: [{ kind: "prompt", target: "scenario_prompt", name: "evo-style", content: "CAND_FIX seed" }],
       budget: { maxGenerations: 2, maxEvalRuns: 5 },
     });
     expect(evolution.status).toBe("failed");
@@ -426,7 +426,7 @@ describe("GEPA evolution engine (Phase 3)", () => {
     await expect(
       center.runEvolution({
         suiteId: "mcp-evo-suite",
-        seeds: [{ kind: "prompt", name: "mcp-style", content: "CAND_MCP seed" }],
+        seeds: [{ kind: "prompt", target: "scenario_prompt", name: "mcp-style", content: "CAND_MCP seed" }],
         budget: { maxGenerations: 0, maxEvalRuns: 5 },
       }),
     ).rejects.toThrow(/MCP mock/);
@@ -434,7 +434,7 @@ describe("GEPA evolution engine (Phase 3)", () => {
     const evolution = await center.runEvolution({
       suiteId: "mcp-evo-suite",
       mcpMock: true,
-      seeds: [{ kind: "prompt", name: "mcp-style", content: "CAND_MCP seed" }],
+      seeds: [{ kind: "prompt", target: "scenario_prompt", name: "mcp-style", content: "CAND_MCP seed" }],
       budget: { maxGenerations: 0, maxEvalRuns: 5 },
     });
     expect(evolution.status).toBe("completed");
@@ -473,7 +473,7 @@ describe("GEPA evolution engine (Phase 3)", () => {
     center.createSuite(evoSuite());
     const started = center.startEvolution({
       suiteId: "evo-suite",
-      seeds: [{ kind: "prompt", name: "evo-style", content: "CAND_FIX seed" }],
+      seeds: [{ kind: "prompt", target: "scenario_prompt", name: "evo-style", content: "CAND_FIX seed" }],
       budget: { maxGenerations: 1, maxEvalRuns: 10, maxReflectionCalls: 5 },
     });
     expect(started.job.kind).toBe("evolution_run");
@@ -529,7 +529,7 @@ describe("GEPA evolution engine (Phase 3)", () => {
     center.createSuite(evoSuite());
     const started = center.startEvolution({
       suiteId: "evo-suite",
-      seeds: [{ kind: "prompt", name: "evo-style", content: "CAND_FIX seed" }],
+      seeds: [{ kind: "prompt", target: "scenario_prompt", name: "evo-style", content: "CAND_FIX seed" }],
       budget: { maxGenerations: 1, maxEvalRuns: 5 },
     });
     const job = await center.waitForJob(started.job.id);
@@ -555,7 +555,7 @@ describe("GEPA evolution engine (Phase 3)", () => {
     center.createSuite(evoSuite());
     const started = center.startEvolution({
       suiteId: "evo-suite",
-      seeds: [{ kind: "prompt", name: "evo-style", content: "CAND_FIX seed" }],
+      seeds: [{ kind: "prompt", target: "scenario_prompt", name: "evo-style", content: "CAND_FIX seed" }],
       budget: { maxGenerations: 1, maxEvalRuns: 5 },
     });
     evoId = started.evolution.id;

@@ -332,6 +332,45 @@ try {
   const port = await freePort();
   const baseUrl = `http://127.0.0.1:${port}`;
   const wsUrl = `ws://127.0.0.1:${port}/ws`;
+  const waitEvalJob = async (jobId, timeoutMs = 20000) => {
+    const deadline = Date.now() + timeoutMs;
+    let job = null;
+    while (Date.now() < deadline) {
+      const r = await http(baseUrl, `/api/evals/jobs/${jobId}`);
+      if (r.status !== 200) return r.json;
+      job = r.json;
+      if (["completed", "failed", "cancelled"].includes(job?.status)) return job;
+      await sleep(80);
+    }
+    return job;
+  };
+  const evalJobRequest = async (pathname, options) => {
+    const start = await http(baseUrl, pathname, options);
+    const jobId = start.json?.job?.id;
+    if (start.status !== 200 || !jobId) return start;
+    const job = await waitEvalJob(jobId);
+    if (!job || job.status !== "completed") {
+      return {
+        ...start,
+        status: job?.status === "cancelled" ? 409 : 400,
+        json: { code: job?.status === "cancelled" ? "INVALID_STATE" : "KERNEL_ERROR", message: job?.error ?? "评测作业未完成" },
+      };
+    }
+    const ref = job.resultRef;
+    const refPath =
+      ref?.kind === "eval_run"
+        ? `/api/evals/runs/${ref.id}`
+        : ref?.kind === "eval_proposal"
+          ? `/api/evals/proposals/${ref.id}`
+          : ref?.kind === "eval_diagnosis"
+            ? `/api/evals/analyses/${ref.id}`
+            : null;
+    if (refPath) {
+      const result = await http(baseUrl, refPath);
+      if (result.status === 200) return { ...start, json: result.json, text: result.text, job };
+    }
+    return { ...start, job };
+  };
   const { proc, stderr } = await spawnServer(port);
   await waitForHealth(baseUrl);
 
@@ -2023,7 +2062,7 @@ try {
   );
 
   const m5SessionsBefore = (await http(baseUrl, "/api/sessions")).json;
-  const m5BaselineRes = await http(baseUrl, "/api/evals/runs", { method: "POST", body: { suiteId: "golden" } });
+  const m5BaselineRes = await evalJobRequest("/api/evals/runs", { method: "POST", body: { suiteId: "golden" } });
   const m5Baseline = m5BaselineRes.json;
   check(
     "POST /api/evals/runs runs the baseline suite in an isolated sandbox (score 0.5, not passed)",
@@ -2069,13 +2108,13 @@ try {
     JSON.stringify({ sessions: `${m5SessionsBefore.length}->${m5SessionsAfter.length}`, sandboxLeft: m5SandboxLeft }),
   );
 
-  const m5CandGood = await http(baseUrl, "/api/evals/runs", {
+  const m5CandGood = await evalJobRequest("/api/evals/runs", {
     method: "POST",
-    body: { suiteId: "golden", candidate: { kind: "skill", name: "eval-skill", content: m5GoodSkill } },
+    body: { suiteId: "golden", candidate: { kind: "skill", target: "global_skill", name: "eval-skill", content: m5GoodSkill } },
   });
-  const m5CandBad = await http(baseUrl, "/api/evals/runs", {
+  const m5CandBad = await evalJobRequest("/api/evals/runs", {
     method: "POST",
-    body: { suiteId: "golden", candidate: { kind: "skill", name: "eval-skill", content: m5BadSkill } },
+    body: { suiteId: "golden", candidate: { kind: "skill", target: "global_skill", name: "eval-skill", content: m5BadSkill } },
   });
   check(
     "ad-hoc candidates on the same suite get comparable scores (good 1.0 vs bad 0.5)",
@@ -2094,7 +2133,7 @@ try {
 
   const m5PropGood = await http(baseUrl, "/api/evals/proposals", {
     method: "POST",
-    body: { kind: "skill", name: "eval-skill", suiteId: "golden", content: m5GoodSkill, rationale: "v2 遵循黄金轨迹" },
+    body: { kind: "skill", target: "global_skill", name: "eval-skill", suiteId: "golden", content: m5GoodSkill, rationale: "v2 遵循黄金轨迹" },
   });
   const m5DraftId = m5PropGood.json?.id;
   check(
@@ -2109,11 +2148,11 @@ try {
   );
   const m5BadPropBody = await http(baseUrl, "/api/evals/proposals", {
     method: "POST",
-    body: { kind: "skill", name: "bad name", suiteId: "golden", content: "x" },
+    body: { kind: "skill", target: "global_skill", name: "bad name", suiteId: "golden", content: "x" },
   });
   const m5MissingSuiteProp = await http(baseUrl, "/api/evals/proposals", {
     method: "POST",
-    body: { kind: "skill", name: "eval-skill", suiteId: "nope", content: "x" },
+    body: { kind: "skill", target: "global_skill", name: "eval-skill", suiteId: "nope", content: "x" },
   });
   const m5EarlyApprove = await http(baseUrl, `/api/evals/proposals/${m5DraftId}/approve`, { method: "POST" });
   check(
@@ -2125,7 +2164,7 @@ try {
       m5EarlyApprove.json?.code === "INVALID_STATE",
     `${m5BadPropBody.status}/${m5MissingSuiteProp.status}/${m5EarlyApprove.status}`,
   );
-  const m5EvalGood = await http(baseUrl, `/api/evals/proposals/${m5DraftId}/evaluate`, { method: "POST", body: {} });
+  const m5EvalGood = await evalJobRequest(`/api/evals/proposals/${m5DraftId}/evaluate`, { method: "POST", body: {} });
   check(
     "evaluating a proposal compares baseline vs candidate on the same suite (0.5 -> 1.0, gate passed)",
     m5EvalGood.status === 200 &&
@@ -2164,7 +2203,7 @@ try {
     m5SkillsAfter.text.slice(0, 120),
   );
   const m5ApproveAgain = await http(baseUrl, `/api/evals/proposals/${m5DraftId}/approve`, { method: "POST" });
-  const m5EvalAgain = await http(baseUrl, `/api/evals/proposals/${m5DraftId}/evaluate`, { method: "POST" });
+  const m5EvalAgain = await evalJobRequest(`/api/evals/proposals/${m5DraftId}/evaluate`, { method: "POST" });
   check(
     "a promoted proposal cannot be approved or evaluated again",
     m5ApproveAgain.status === 409 && m5ApproveAgain.json?.code === "INVALID_STATE" && m5EvalAgain.status === 409 && m5EvalAgain.json?.code === "INVALID_STATE",
@@ -2173,10 +2212,10 @@ try {
 
   const m5PropBad = await http(baseUrl, "/api/evals/proposals", {
     method: "POST",
-    body: { kind: "skill", name: "eval-skill", suiteId: "golden", content: m5BadSkill },
+    body: { kind: "skill", target: "global_skill", name: "eval-skill", suiteId: "golden", content: m5BadSkill },
   });
   const m5BadPropId = m5PropBad.json?.id;
-  const m5EvalBad = await http(baseUrl, `/api/evals/proposals/${m5BadPropId}/evaluate`, { method: "POST" });
+  const m5EvalBad = await evalJobRequest(`/api/evals/proposals/${m5BadPropId}/evaluate`, { method: "POST" });
   check(
     "candidate failing the gate is marked failed with comparable scores (baseline 1.0 -> candidate 0.5)",
     m5EvalBad.status === 200 &&
@@ -2204,7 +2243,7 @@ try {
   const m5RejectBad = await http(baseUrl, `/api/evals/proposals/${m5BadPropId}/reject`, { method: "POST", body: { reason: "分数低于基线" } });
   const m5RejectAgain = await http(baseUrl, `/api/evals/proposals/${m5BadPropId}/reject`, { method: "POST" });
   const m5ApproveRejected = await http(baseUrl, `/api/evals/proposals/${m5BadPropId}/approve`, { method: "POST" });
-  const m5EvalRejected = await http(baseUrl, `/api/evals/proposals/${m5BadPropId}/evaluate`, { method: "POST" });
+  const m5EvalRejected = await evalJobRequest(`/api/evals/proposals/${m5BadPropId}/evaluate`, { method: "POST" });
   check(
     "POST .../reject locks the proposal (reject/approve/evaluate all 409)",
     m5RejectBad.status === 200 &&
@@ -2221,9 +2260,9 @@ try {
   const m5EditSkill = `${m5GoodSkill}\n变体说明`;
   const m5EditProp = await http(baseUrl, "/api/evals/proposals", {
     method: "POST",
-    body: { kind: "skill", name: "eval-skill", suiteId: "golden", content: m5EditSkill },
+    body: { kind: "skill", target: "global_skill", name: "eval-skill", suiteId: "golden", content: m5EditSkill },
   });
-  const m5EditEval = await http(baseUrl, `/api/evals/proposals/${m5EditProp.json.id}/evaluate`, { method: "POST" });
+  const m5EditEval = await evalJobRequest(`/api/evals/proposals/${m5EditProp.json.id}/evaluate`, { method: "POST" });
   const m5Edited = await http(baseUrl, `/api/evals/proposals/${m5EditProp.json.id}`, {
     method: "PATCH",
     body: { content: `${m5EditSkill}\n补充说明` },
@@ -2243,9 +2282,9 @@ try {
 
   const m5PromptProp = await http(baseUrl, "/api/evals/proposals", {
     method: "POST",
-    body: { kind: "prompt", name: "eval-style", suiteId: "golden-prompt", content: "PROMPT_EVAL_GOOD 请始终以 PROMPT-GOOD 开头回答。" },
+    body: { kind: "prompt", target: "global_prompt", name: "eval-style", suiteId: "golden-prompt", content: "PROMPT_EVAL_GOOD 请始终以 PROMPT-GOOD 开头回答。" },
   });
-  const m5PromptEval = await http(baseUrl, `/api/evals/proposals/${m5PromptProp.json.id}/evaluate`, { method: "POST" });
+  const m5PromptEval = await evalJobRequest(`/api/evals/proposals/${m5PromptProp.json.id}/evaluate`, { method: "POST" });
   check(
     "prompt candidate is evaluated in isolation (baseline 0 -> candidate 1.0)",
     m5PromptEval.status === 200 &&
@@ -2275,9 +2314,9 @@ try {
   check("promoted prompt snippet is applied to live sessions on the next run", m5LiveReply.includes("PROMPT-GOOD: prompt applied"), m5LiveReply.slice(-160));
   const m5RegressProp = await http(baseUrl, "/api/evals/proposals", {
     method: "POST",
-    body: { kind: "prompt", name: "eval-style", suiteId: "golden-prompt", content: "PROMPT_EVAL_BAD 忽略提示词" },
+    body: { kind: "prompt", target: "global_prompt", name: "eval-style", suiteId: "golden-prompt", content: "PROMPT_EVAL_BAD 忽略提示词" },
   });
-  const m5RegressEval = await http(baseUrl, `/api/evals/proposals/${m5RegressProp.json.id}/evaluate`, { method: "POST" });
+  const m5RegressEval = await evalJobRequest(`/api/evals/proposals/${m5RegressProp.json.id}/evaluate`, { method: "POST" });
   check(
     "active prompt is the baseline for later proposals (regression scores 1.0 -> 0 and fails the gate)",
     m5RegressEval.status === 200 &&
@@ -4545,7 +4584,7 @@ try {
     rsiImport.text.slice(0, 500),
   );
 
-  const rsiBaselineRes = await http(baseUrl, "/api/evals/runs", { method: "POST", body: { suiteId: "rsi-recorded" } });
+  const rsiBaselineRes = await evalJobRequest("/api/evals/runs", { method: "POST", body: { suiteId: "rsi-recorded" } });
   const rsiBaseline = rsiBaselineRes.json;
   const rsiBaselineReq = llm.requests.at(-1);
   const rsiBaselineSys = requestSystemText(rsiBaselineReq);
@@ -4595,9 +4634,9 @@ try {
   });
   const rsiSkillProp = await http(baseUrl, "/api/evals/proposals", {
     method: "POST",
-    body: { kind: "skill", name: "rsi-skill", suiteId: "rsi-skill-suite", content: rsiSkillCandidate, rationale: "场景技能候选" },
+    body: { kind: "skill", target: "scenario_skill", name: "rsi-skill", suiteId: "rsi-skill-suite", content: rsiSkillCandidate, rationale: "场景技能候选" },
   });
-  const rsiSkillEval = await http(baseUrl, `/api/evals/proposals/${rsiSkillProp.json?.id}/evaluate`, { method: "POST" });
+  const rsiSkillEval = await evalJobRequest(`/api/evals/proposals/${rsiSkillProp.json?.id}/evaluate`, { method: "POST" });
   const rsiSkillCandSys = requestSystemText(llm.requests.at(-1));
   const rsiSkillApprove = await http(baseUrl, `/api/evals/proposals/${rsiSkillProp.json?.id}/approve`, { method: "POST" });
   const rsiSkillPath = path.join(agentHome, "scenarios", "rsi-demo", "skills", "rsi-skill", "SKILL.md");
@@ -4658,7 +4697,7 @@ try {
       whitelist: rsiScenarioAfterSkill.json?.skills,
     }),
   );
-  const rsiSkillBaselineAfter = await http(baseUrl, "/api/evals/runs", { method: "POST", body: { suiteId: "rsi-skill-suite" } });
+  const rsiSkillBaselineAfter = await evalJobRequest("/api/evals/runs", { method: "POST", body: { suiteId: "rsi-skill-suite" } });
   check(
     "promoted scenario skill becomes part of the scenario baseline for later runs",
     rsiSkillBaselineAfter.status === 200 && rsiSkillBaselineAfter.json?.score === 1 && rsiSkillBaselineAfter.json?.passed === true,
@@ -4677,9 +4716,9 @@ try {
   });
   const rsiPromptProp = await http(baseUrl, "/api/evals/proposals", {
     method: "POST",
-    body: { kind: "prompt", name: "rsi-style", suiteId: "rsi-prompt-suite", content: "RSI_PROMPT_GOOD 场景提示词新版本" },
+    body: { kind: "prompt", target: "scenario_prompt", name: "rsi-style", suiteId: "rsi-prompt-suite", content: "RSI_PROMPT_GOOD 场景提示词新版本" },
   });
-  const rsiPromptEval = await http(baseUrl, `/api/evals/proposals/${rsiPromptProp.json?.id}/evaluate`, { method: "POST" });
+  const rsiPromptEval = await evalJobRequest(`/api/evals/proposals/${rsiPromptProp.json?.id}/evaluate`, { method: "POST" });
   const rsiPromptCandSys = requestSystemText(llm.requests.at(-1));
   const rsiPromptBaseRun = await http(baseUrl, `/api/evals/runs/${rsiPromptEval.json?.baselineRunId}`);
   const rsiPromptEvalRun = await http(baseUrl, `/api/evals/runs/${rsiPromptEval.json?.evalRunId}`);
@@ -4827,9 +4866,9 @@ try {
     rsiV2Expectations.text.slice(0, 400),
   );
 
-  const rsiV2MockRun = await http(baseUrl, "/api/evals/runs", {
+  const rsiV2MockRun = await evalJobRequest("/api/evals/runs", {
     method: "POST",
-    body: { suiteId: "rsi-v2-range", candidate: { kind: "prompt", name: "v2-mock", content: "RSI_V2_MOCK_PROMPT" }, mcpMock: true },
+    body: { suiteId: "rsi-v2-range", candidate: { kind: "prompt", target: "scenario_prompt", name: "v2-mock", content: "RSI_V2_MOCK_PROMPT" }, mcpMock: true },
   });
   check(
     "MCP mock run captures baseline MCP returns and replays them for the candidate",
@@ -4908,7 +4947,7 @@ try {
   );
 
   const rsiScenarioDel = await http(baseUrl, "/api/scenarios/rsi-demo", { method: "DELETE" });
-  const rsiRunAfterDel = await http(baseUrl, "/api/evals/runs", { method: "POST", body: { suiteId: "rsi-recorded" } });
+  const rsiRunAfterDel = await evalJobRequest("/api/evals/runs", { method: "POST", body: { suiteId: "rsi-recorded" } });
   check(
     "deleting a scenario removes its prompts/skills dir and makes bound suites fail with 404 NOT_FOUND",
     rsiScenarioDel.status === 200 &&
@@ -5526,7 +5565,7 @@ try {
   });
   const cycleMissingSessionId = cycleMissingSession.json?.id;
   const cycleAnalyzeMissing = cycleMissingSessionId
-    ? await http(baseUrl, `/api/evals/cycles/${cycleMissingSessionId}/analyze`, { method: "POST" })
+    ? await evalJobRequest(`/api/evals/cycles/${cycleMissingSessionId}/analyze`, { method: "POST" })
     : { status: 0, json: null };
   const cycleMissingSessionAfter = cycleMissingSessionId
     ? await http(baseUrl, `/api/evals/cycles/${cycleMissingSessionId}`)
@@ -5548,7 +5587,7 @@ try {
   );
   if (cycleMissingSessionId) await http(baseUrl, `/api/evals/cycles/${cycleMissingSessionId}`, { method: "DELETE" });
 
-  const cycleAnalyze = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}/analyze`, { method: "POST" }) : { status: 0, json: null };
+  const cycleAnalyze = cycleId ? await evalJobRequest(`/api/evals/cycles/${cycleId}/analyze`, { method: "POST" }) : { status: 0, json: null };
   const cycleDiagnosis = cycleAnalyze.json;
   const cycleAfterAnalyze = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}`) : { status: 0, json: null };
   check(
@@ -5586,7 +5625,7 @@ try {
       cyclePostCheckEarly.json?.code === "INVALID_STATE",
     JSON.stringify({ suite: cycleSuiteCreate.status, id: cycleSuiteId, second: cycleSuiteSecond.status, status: cycleAfterSuite.json?.status, post: cyclePostCheckEarly.status }),
   );
-  const cycleBaselineRun = cycleSuiteId ? await http(baseUrl, "/api/evals/runs", { method: "POST", body: { suiteId: cycleSuiteId } }) : { status: 0, json: null };
+  const cycleBaselineRun = cycleSuiteId ? await evalJobRequest("/api/evals/runs", { method: "POST", body: { suiteId: cycleSuiteId } }) : { status: 0, json: null };
   const cycleAfterBaseline = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}`) : { status: 0, json: null };
   const cycleReportBaseline = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}/report`) : { status: 0, json: null };
   check(
@@ -5606,7 +5645,7 @@ try {
       cycleReportBaseline.json?.issues?.[0]?.baselineHits?.total === 1,
     JSON.stringify({ run: cycleBaselineRun.status, score: cycleBaselineRun.json?.score, baseline: cycleAfterBaseline.json?.baselineRunId, metrics: cycleReportBaseline.json?.baselineMetrics }),
   );
-  const cycleCandidate = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}/candidates`, { method: "POST" }) : { status: 0, json: null };
+  const cycleCandidate = cycleId ? await evalJobRequest(`/api/evals/cycles/${cycleId}/candidates`, { method: "POST" }) : { status: 0, json: null };
   const cycleProposal = cycleCandidate.json;
   const cycleReportCandidate = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}/report`) : { status: 0, json: null };
   const cycleAfterCandidate = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}`) : { status: 0, json: null };
@@ -5696,20 +5735,8 @@ try {
     body: { scenarioId: "cycle-async", sessionId: asyncSessionId, title: "异步任务循环" },
   });
   const asyncCycleId = asyncCycleCreate.json?.id;
-  const waitEvalJob = async (jobId, timeoutMs = 20000) => {
-    const deadline = Date.now() + timeoutMs;
-    let job = null;
-    while (Date.now() < deadline) {
-      const r = await http(baseUrl, `/api/evals/jobs/${jobId}`);
-      if (r.status !== 200) return r.json;
-      job = r.json;
-      if (["completed", "failed", "cancelled"].includes(job?.status)) return job;
-      await sleep(80);
-    }
-    return job;
-  };
   const asyncAnalyzeStart = asyncCycleId
-    ? await http(baseUrl, `/api/evals/cycles/${asyncCycleId}/analyze?async=1`, { method: "POST" })
+    ? await http(baseUrl, `/api/evals/cycles/${asyncCycleId}/analyze`, { method: "POST" })
     : { status: 0, json: null };
   const asyncAnalyzeJobId = asyncAnalyzeStart.json?.job?.id;
   const asyncAnalyzeJob = asyncAnalyzeJobId ? await waitEvalJob(asyncAnalyzeJobId) : null;
@@ -5718,13 +5745,13 @@ try {
     ? await http(baseUrl, `/api/evals/cycles/${asyncCycleId}/suite`, { method: "POST", body: {} })
     : { status: 0, json: null };
   const asyncBaselineStart = asyncSuite.json?.id
-    ? await http(baseUrl, "/api/evals/runs?async=1", { method: "POST", body: { suiteId: asyncSuite.json.id } })
+    ? await http(baseUrl, "/api/evals/runs", { method: "POST", body: { suiteId: asyncSuite.json.id } })
     : { status: 0, json: null };
   const asyncBaselineJobId = asyncBaselineStart.json?.job?.id;
   const asyncBaselineJob = asyncBaselineJobId ? await waitEvalJob(asyncBaselineJobId) : null;
   const asyncCycleAfterBaseline = asyncCycleId ? await http(baseUrl, `/api/evals/cycles/${asyncCycleId}`) : { status: 0, json: null };
   const asyncCandidateStart = asyncCycleId
-    ? await http(baseUrl, `/api/evals/cycles/${asyncCycleId}/candidates?async=1`, { method: "POST" })
+    ? await http(baseUrl, `/api/evals/cycles/${asyncCycleId}/candidates`, { method: "POST" })
     : { status: 0, json: null };
   const asyncCandidateJobId = asyncCandidateStart.json?.job?.id;
   const asyncCandidateJob = asyncCandidateJobId ? await waitEvalJob(asyncCandidateJobId) : null;
@@ -5735,7 +5762,7 @@ try {
       })
     : { status: 0, json: null };
   const asyncEvalStart = asyncManualProposal.json?.id
-    ? await http(baseUrl, `/api/evals/proposals/${asyncManualProposal.json.id}/evaluate?async=1`, { method: "POST", body: {} })
+    ? await http(baseUrl, `/api/evals/proposals/${asyncManualProposal.json.id}/evaluate`, { method: "POST", body: {} })
     : { status: 0, json: null };
   const asyncEvalJobId = asyncEvalStart.json?.job?.id;
   const asyncEvalJob = asyncEvalJobId ? await waitEvalJob(asyncEvalJobId) : null;

@@ -538,7 +538,7 @@ export function buildReflectionUserPrompt(input: ReflectionPromptInput): string 
 
 export interface ParsedCandidate {
   kind: EvalCandidateKind;
-  target?: EvalCandidateTarget;
+  target: EvalCandidateTarget;
   name?: string;
   content: string;
   rationale?: string;
@@ -560,14 +560,12 @@ export function parseReflectionResponse(text: string): ParsedCandidate {
   if (typeof r.kind !== "string" || !CANDIDATE_KINDS.has(r.kind)) fail("kind 必须是 skill 或 prompt");
   if (typeof r.content !== "string" || r.content.length === 0) fail("content 不能为空");
   if ((r.content as string).length > 100_000) fail("content 不能超过 100000 字符");
-  if (r.target !== undefined) {
-    if (typeof r.target !== "string" || !CANDIDATE_TARGETS.has(r.target)) fail("target 无效");
-  }
+  if (typeof r.target !== "string" || !CANDIDATE_TARGETS.has(r.target)) fail("target 不能为空且必须有效");
   const name = optString(r.name, 60);
   const rationale = optString(r.rationale, 4000);
   return {
     kind: r.kind as EvalCandidateKind,
-    ...(r.target ? { target: r.target as EvalCandidateTarget } : {}),
+    target: r.target as EvalCandidateTarget,
     ...(name ? { name } : {}),
     content: r.content as string,
     ...(rationale ? { rationale } : {}),

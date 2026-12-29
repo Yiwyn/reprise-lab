@@ -62,7 +62,6 @@ export {
 export type { McpForwardConfigResult, McpForwardRule } from "./mcp/forward.js";
 export {
   EvalCenter,
-  inferCandidateTarget,
   isSafeRelativePath,
   resolveCandidateTarget,
   validateSuiteInput,

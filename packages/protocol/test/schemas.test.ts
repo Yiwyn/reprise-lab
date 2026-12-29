@@ -329,24 +329,26 @@ describe("protocol schemas", () => {
     expect(parseJsonSafe(EvalSuiteInputSchema, { ...suite, tasks: [] }).ok).toBe(false);
     expect(parseJsonSafe(EvalSuiteInputSchema, { ...suite, passThreshold: 1.5 }).ok).toBe(false);
 
-    expect(parseJsonSafe(EvalCandidateSchema, { kind: "skill", name: "my-skill", content: "---\nname: my-skill\n---\nbody" }).ok).toBe(true);
-    expect(parseJsonSafe(EvalCandidateSchema, { kind: "prompt", name: "style", content: "always be concise" }).ok).toBe(true);
-    expect(parseJsonSafe(EvalCandidateSchema, { kind: "model", name: "x", content: "y" }).ok).toBe(false);
-    expect(parseJsonSafe(EvalCandidateSchema, { kind: "skill", name: "bad name", content: "y" }).ok).toBe(false);
+    expect(parseJsonSafe(EvalCandidateSchema, { kind: "skill", target: "global_skill", name: "my-skill", content: "---\nname: my-skill\n---\nbody" }).ok).toBe(true);
+    expect(parseJsonSafe(EvalCandidateSchema, { kind: "prompt", target: "global_prompt", name: "style", content: "always be concise" }).ok).toBe(true);
+    expect(parseJsonSafe(EvalCandidateSchema, { kind: "model", target: "global_prompt", name: "x", content: "y" }).ok).toBe(false);
+    expect(parseJsonSafe(EvalCandidateSchema, { kind: "skill", target: "global_skill", name: "bad name", content: "y" }).ok).toBe(false);
     expect(parseJsonSafe(CreateEvalRunInputSchema, { suiteId: "golden-1" }).ok).toBe(true);
-    expect(parseJsonSafe(CreateEvalRunInputSchema, { suiteId: "golden-1", candidate: { kind: "prompt", name: "p", content: "x" } }).ok).toBe(true);
+    expect(parseJsonSafe(CreateEvalRunInputSchema, { suiteId: "golden-1", candidate: { kind: "prompt", target: "global_prompt", name: "p", content: "x" } }).ok).toBe(true);
+    expect(parseJsonSafe(CreateEvalRunInputSchema, { suiteId: "golden-1", candidate: { kind: "prompt", name: "p", content: "x" } }).ok).toBe(false);
     expect(parseJsonSafe(CreateEvalRunInputSchema, {}).ok).toBe(false);
 
     expect(
-      parseJsonSafe(CreateEvalProposalInputSchema, { kind: "skill", name: "my-skill", content: "body", suiteId: "golden-1", rationale: "better" }).ok,
+      parseJsonSafe(CreateEvalProposalInputSchema, { kind: "skill", target: "global_skill", name: "my-skill", content: "body", suiteId: "golden-1", rationale: "better" }).ok,
     ).toBe(true);
-    expect(parseJsonSafe(CreateEvalProposalInputSchema, { kind: "skill", name: "my-skill", content: "", suiteId: "golden-1" }).ok).toBe(false);
+    expect(parseJsonSafe(CreateEvalProposalInputSchema, { kind: "skill", target: "global_skill", name: "my-skill", content: "", suiteId: "golden-1" }).ok).toBe(false);
     expect(parseJsonSafe(UpdateEvalProposalInputSchema, { content: "new" }).ok).toBe(true);
     expect(parseJsonSafe(UpdateEvalProposalInputSchema, { name: "..x" }).ok).toBe(false);
 
     const proposal = {
       id: "prop_1",
       kind: "skill",
+      target: "global_skill",
       name: "my-skill",
       content: "body",
       suiteId: "golden-1",
@@ -366,6 +368,7 @@ describe("protocol schemas", () => {
       candidate: null,
       status: "completed",
       startedAt: 1,
+      suiteUpdatedAt: 1,
       score: 1,
       passed: true,
       results: [
@@ -420,12 +423,10 @@ describe("protocol schemas", () => {
       name: "CRM 录制",
       turnRange: { from: 2, to: 3 },
       timeRange: { from: 1, to: 2 },
-      autoChecks: "none",
       split: "target",
     };
     expect(parseJsonSafe(CreateEvalSuiteFromSessionInputSchema, fromSession).ok).toBe(true);
     expect(parseJsonSafe(CreateEvalSuiteFromSessionInputSchema, { ...fromSession, turnRange: { from: 0, to: 1 } }).ok).toBe(false);
-    expect(parseJsonSafe(CreateEvalSuiteFromSessionInputSchema, { ...fromSession, autoChecks: "all" }).ok).toBe(false);
 
     // Run/result v2 fields.
     const run = {
@@ -434,6 +435,7 @@ describe("protocol schemas", () => {
       candidate: { kind: "prompt", target: "scenario_system_prompt", name: "system-prompt" },
       status: "completed",
       startedAt: 1,
+      suiteUpdatedAt: 1,
       results: [
         {
           taskId: "t1",
@@ -526,6 +528,7 @@ describe("protocol schemas", () => {
       id: "job_1",
       kind: "eval_run",
       status: "completed",
+      targetId: "golden-1",
       progress: { done: 1, total: 1, message: "done" },
       resultRef: { kind: "eval_run", id: "run_1" },
       createdAt: 1,
@@ -772,6 +775,7 @@ describe("protocol schemas", () => {
       candidate: null,
       status: "completed",
       startedAt: 1,
+      suiteUpdatedAt: 1,
       results: [],
     };
     expect(parseJsonSafe(EvalRunSchema, run).ok).toBe(true);
@@ -780,6 +784,7 @@ describe("protocol schemas", () => {
     const proposal = {
       id: "prop_1",
       kind: "skill",
+      target: "scenario_skill",
       name: "crm-skill",
       content: "x",
       suiteId: "rsi-crm",
@@ -952,6 +957,7 @@ describe("evals v2 Phase 2 diagnosis schemas", () => {
 
     const proposal = parseJsonSafe(CreateEvalProposalInputSchema, {
       kind: "prompt",
+      target: "scenario_prompt",
       name: "p2-style",
       content: "PROMPT_EVAL_GOOD",
       suiteId: "diag-suite",
@@ -1009,12 +1015,13 @@ describe("evals v2 Phase 3 evolution schemas", () => {
     expect(parseJsonSafe(EvolutionRunSchema, { ...evolution, budget: { maxGenerations: 1, maxEvalRuns: 0 } }).ok).toBe(false);
 
     expect(parseJsonSafe(CreateEvolutionRunInputSchema, { suiteId: "suite", analysisId: "diag_x" }).ok).toBe(true);
-    expect(parseJsonSafe(CreateEvolutionRunInputSchema, { suiteId: "suite", seeds: [{ kind: "prompt", name: "p", content: "x" }] }).ok).toBe(true);
+    expect(parseJsonSafe(CreateEvolutionRunInputSchema, { suiteId: "suite", seeds: [{ kind: "prompt", target: "global_prompt", name: "p", content: "x" }] }).ok).toBe(true);
+    expect(parseJsonSafe(CreateEvolutionRunInputSchema, { suiteId: "suite", seeds: [{ kind: "prompt", name: "p", content: "x" }] }).ok).toBe(false);
     expect(parseJsonSafe(CreateEvolutionRunInputSchema, { suiteId: "suite" }).ok).toBe(false);
     expect(parseJsonSafe(CreateEvolutionRunInputSchema, { suiteId: "suite", analysisId: "diag_x", budget: { maxGenerations: 0, maxEvalRuns: 1 } }).ok).toBe(true);
     expect(parseJsonSafe(CreateEvolutionRunInputSchema, { suiteId: "suite", analysisId: "diag_x", budget: { maxEvalRuns: 0 } }).ok).toBe(false);
     expect(
-      parseJsonSafe(CreateEvolutionRunInputSchema, { suiteId: "suite", seeds: [{ kind: "skill", content: "x" }] }).ok,
+      parseJsonSafe(CreateEvolutionRunInputSchema, { suiteId: "suite", seeds: [{ kind: "skill", target: "global_skill", content: "x" }] }).ok,
     ).toBe(false);
 
     const run = parseJsonSafe(EvalRunSchema, {
@@ -1023,6 +1030,7 @@ describe("evals v2 Phase 3 evolution schemas", () => {
       candidate: { kind: "prompt", target: "scenario_prompt", name: "evo-style" },
       status: "completed",
       startedAt: 1,
+      suiteUpdatedAt: 1,
       results: [],
       evolutionRunId: "evo_000000000001",
       candidateId: "cand_000000000001",

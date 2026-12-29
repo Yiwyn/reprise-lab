@@ -219,11 +219,6 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     return reply.code(status).send(payload);
   };
 
-  const wantsAsync = (request: FastifyRequest): boolean => {
-    const query = (request.query ?? {}) as { async?: string };
-    return query.async === "1" || query.async === "true";
-  };
-
   app.get("/api/health", async () => ({ ok: true }));
   app.get("/api/api-server", async () => apiServerSettings());
   app.put("/api/api-server", async (request, reply) => {
@@ -860,8 +855,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     const parsed = parseJsonSafe(CreateEvalRunInputSchema, request.body ?? {});
     if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
     try {
-      if (wantsAsync(request)) return { job: await runtime.runEvalAsync(parsed.data) };
-      return await runtime.runEval(parsed.data);
+      return { job: await runtime.runEvalAsync(parsed.data) };
     } catch (err) {
       return sendError(reply, err);
     }
@@ -919,8 +913,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     const parsed = parseJsonSafe(EvaluateProposalInputSchema, request.body ?? {});
     if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
     try {
-      if (wantsAsync(request)) return { job: await runtime.evaluateEvalProposalAsync(id, parsed.data) };
-      return await runtime.evaluateEvalProposal(id, parsed.data);
+      return { job: await runtime.evaluateEvalProposalAsync(id, parsed.data) };
     } catch (err) {
       return sendError(reply, err);
     }
@@ -1150,8 +1143,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   app.post("/api/evals/cycles/:id/analyze", async (request, reply) => {
     const { id } = request.params as { id: string };
     try {
-      if (wantsAsync(request)) return { job: await runtime.analyzeEvalCycleAsync(id) };
-      return await runtime.analyzeEvalCycle(id);
+      return { job: await runtime.analyzeEvalCycleAsync(id) };
     } catch (err) {
       return sendError(reply, err);
     }
@@ -1182,8 +1174,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   app.post("/api/evals/cycles/:id/candidates", async (request, reply) => {
     const { id } = request.params as { id: string };
     try {
-      if (wantsAsync(request)) return { job: await runtime.generateEvalCycleCandidateAsync(id) };
-      return await runtime.generateEvalCycleCandidate(id);
+      return { job: await runtime.generateEvalCycleCandidateAsync(id) };
     } catch (err) {
       return sendError(reply, err);
     }

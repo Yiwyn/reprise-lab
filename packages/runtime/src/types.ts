@@ -165,12 +165,10 @@ export interface AgentService {
   deleteEvalSuite(id: string): Promise<void>;
   listEvalRuns(): Promise<EvalRun[]>;
   getEvalRun(id: string): Promise<EvalRun>;
-  runEval(input: CreateEvalRunInput): Promise<EvalRun>;
   listEvalProposals(): Promise<EvalProposal[]>;
   getEvalProposal(id: string): Promise<EvalProposal>;
   createEvalProposal(input: CreateEvalProposalInput): Promise<EvalProposal>;
   updateEvalProposal(id: string, input: UpdateEvalProposalInput): Promise<EvalProposal>;
-  evaluateEvalProposal(id: string, input?: EvaluateProposalInput): Promise<EvalProposal>;
   approveEvalProposal(id: string): Promise<EvalProposal>;
   rejectEvalProposal(id: string, input?: RejectProposalInput): Promise<EvalProposal>;
   // 评测底座 v2（平台端内部服务；不扩展对外 server · API）
@@ -188,18 +186,10 @@ export interface AgentService {
   abandonEvalCycle(id: string): Promise<EvalCycle>;
   reopenEvalCycle(id: string): Promise<EvalCycle>;
   deleteEvalCycle(id: string): Promise<void>;
-  analyzeEvalCycle(
-    id: string,
-    opts?: { signal?: AbortSignal; onProgress?: (done: number, total: number, message?: string) => void },
-  ): Promise<EvalDiagnosis>;
   analyzeEvalCycleAsync(id: string): Promise<EvalJob>;
   createEvalCycleSuite(cycleId: string, input?: CreateEvalCycleSuiteInput): Promise<EvalSuite>;
   importEvalCycleSession(cycleId: string, input: ImportEvalCycleSessionInput): Promise<EvalSuite>;
   createEvalCycleProposal(cycleId: string, input: CreateEvalCycleProposalInput): Promise<EvalProposal>;
-  generateEvalCycleCandidate(
-    cycleId: string,
-    opts?: { signal?: AbortSignal; onProgress?: (done: number, total: number, message?: string) => void },
-  ): Promise<EvalProposal>;
   generateEvalCycleCandidateAsync(cycleId: string): Promise<EvalJob>;
   startEvalCycleEvolution(cycleId: string, input: StartEvalCycleEvolutionInput): Promise<{ job: EvalJob; evolution: EvolutionRun }>;
   getEvalCycleReport(id: string, options?: { baselineRunId?: string }): Promise<EvalCycleReport>;

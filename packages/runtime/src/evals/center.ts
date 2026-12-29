@@ -195,38 +195,26 @@ export interface ResolvedEvalCandidate {
   content: string;
 }
 
-export function inferCandidateTarget(
-  suite: Pick<EvalSuite, "scenarioId">,
-  kind: EvalCandidateKind,
-  target?: EvalCandidateTarget,
-): EvalCandidateTarget {
-  const bound = Boolean(suite.scenarioId);
-  if (target) {
-    const isScenarioTarget = target.startsWith("scenario_");
-    if (bound && !isScenarioTarget) {
-      throw new RuntimeError("INVALID_COMMAND", "场景任务集的候选只能使用场景目标（scenario_*）");
-    }
-    if (!bound && isScenarioTarget) {
-      throw new RuntimeError("INVALID_COMMAND", "全局任务集的候选不能使用场景目标（scenario_*）");
-    }
-    const isPromptTarget = PROMPT_CANDIDATE_TARGETS.has(target);
-    if (isPromptTarget && kind !== "prompt") {
-      throw new RuntimeError("INVALID_COMMAND", "提示词目标只能用于 prompt 类型候选");
-    }
-    if (!isPromptTarget && kind !== "skill") {
-      throw new RuntimeError("INVALID_COMMAND", "技能目标只能用于 skill 类型候选");
-    }
-    return target;
-  }
-  if (bound) return kind === "skill" ? "scenario_skill" : "scenario_prompt";
-  return kind === "skill" ? "global_skill" : "global_prompt";
-}
-
 export function resolveCandidateTarget(
   suite: Pick<EvalSuite, "scenarioId">,
-  candidate: Pick<EvalCandidate, "kind" | "content"> & { target?: EvalCandidateTarget; name?: string },
+  candidate: Pick<EvalCandidate, "kind" | "target" | "content"> & { name?: string },
 ): ResolvedEvalCandidate {
-  const target = inferCandidateTarget(suite, candidate.kind, candidate.target);
+  const target = candidate.target;
+  const bound = Boolean(suite.scenarioId);
+  const isScenarioTarget = target.startsWith("scenario_");
+  if (bound && !isScenarioTarget) {
+    throw new RuntimeError("INVALID_COMMAND", "场景任务集的候选只能使用场景目标（scenario_*）");
+  }
+  if (!bound && isScenarioTarget) {
+    throw new RuntimeError("INVALID_COMMAND", "全局任务集的候选不能使用场景目标（scenario_*）");
+  }
+  const isPromptTarget = PROMPT_CANDIDATE_TARGETS.has(target);
+  if (isPromptTarget && candidate.kind !== "prompt") {
+    throw new RuntimeError("INVALID_COMMAND", "提示词目标只能用于 prompt 类型候选");
+  }
+  if (!isPromptTarget && candidate.kind !== "skill") {
+    throw new RuntimeError("INVALID_COMMAND", "技能目标只能用于 skill 类型候选");
+  }
   const rawName = candidate.name?.trim() ?? "";
   if (target !== "scenario_system_prompt" && !rawName) {
     throw new RuntimeError("INVALID_COMMAND", "候选名称不能为空");
@@ -384,9 +372,7 @@ export class EvalCenter {
   /** A run is fresh for the suite when it was captured at the suite's current revision. */
   private isSuiteRevisionFresh(run: EvalRun | null | undefined, suite: EvalSuite): boolean {
     if (!run || run.candidate || run.status !== "completed" || run.suiteId !== suite.id) return false;
-    if (run.suiteUpdatedAt !== undefined) return run.suiteUpdatedAt === suite.updatedAt;
-    // Legacy runs (before suiteUpdatedAt snapshots) cannot be proven stale; keep them usable.
-    return true;
+    return run.suiteUpdatedAt === suite.updatedAt;
   }
 
   updateSuite(id: string, input: EvalSuiteInput): EvalSuite {
@@ -976,7 +962,7 @@ export class EvalCenter {
     this.assertSuiteCycleActive(suite.id, "创建候选");
     const resolved = resolveCandidateTarget(suite, {
       kind: input.kind,
-      ...(input.target ? { target: input.target } : {}),
+      target: input.target,
       ...(input.name !== undefined ? { name: input.name } : {}),
       content: input.content,
     });
@@ -1025,7 +1011,7 @@ export class EvalCenter {
     const requestedName = input.name ?? existing.name;
     const resolved = resolveCandidateTarget(suite, {
       kind: existing.kind,
-      ...(requestedTarget ? { target: requestedTarget } : {}),
+      target: requestedTarget,
       ...(requestedName !== undefined ? { name: requestedName } : {}),
       content,
     });
@@ -1052,7 +1038,7 @@ export class EvalCenter {
     next.updatedAt = this.now();
     this.store.saveProposal(next);
     // Editing invalidates any previous evaluation; recompute the owning cycle's status/timeline.
-    const cycleId = existing.cycleId ?? this.store.getSuite(existing.suiteId)?.cycleId;
+    const cycleId = existing.cycleId;
     if (cycleId && this.store.getCycle(cycleId)) {
       this.attachProposalToCycle(next, {
         kind: "proposal.updated",
@@ -1076,7 +1062,7 @@ export class EvalCenter {
     this.assertSuiteCycleActive(suiteId, "评测提案");
     const resolved = resolveCandidateTarget(suite, {
       kind: proposal.kind,
-      ...(proposal.target ? { target: proposal.target } : {}),
+      target: proposal.target,
       name: proposal.name,
       content: proposal.content,
     });
@@ -1256,11 +1242,11 @@ export class EvalCenter {
     }
     const resolved = resolveCandidateTarget(suite, {
       kind: proposal.kind,
-      ...(proposal.target ? { target: proposal.target } : {}),
+      target: proposal.target,
       name: proposal.name,
       content: proposal.content,
     });
-    const runTarget = run.candidate ? run.candidate.target ?? inferCandidateTarget(suite, run.candidate.kind) : undefined;
+    const runTarget = run.candidate ? run.candidate.target : undefined;
     if (
       !run.candidate ||
       run.candidate.kind !== resolved.kind ||
@@ -1480,7 +1466,6 @@ export class EvalCenter {
     const extractOptions = {
       sessionId,
       split: "target" as const,
-      autoChecks: "none" as const,
       ...(input.checks && input.checks.length > 0 ? { checks: input.checks } : {}),
       ...(input.turnRange
         ? { turnRange: input.turnRange }
@@ -1660,7 +1645,7 @@ export class EvalCenter {
       }
       const proposal = this.createProposal({
         kind: draft.kind,
-        ...(draft.target ? { target: draft.target } : {}),
+        target: draft.target,
         ...(draft.name !== undefined ? { name: draft.name } : {}),
         content: draft.content,
         suiteId: suite.id,
@@ -1904,7 +1889,7 @@ export class EvalCenter {
           });
           const resolved = resolveCandidateTarget(suite, {
             kind: candidate.kind,
-            ...(candidate.target ? { target: candidate.target } : {}),
+            target: candidate.target,
             ...(candidate.name !== undefined ? { name: candidate.name } : {}),
             content: candidate.content,
           });
@@ -2399,7 +2384,7 @@ export class EvalCenter {
     ].filter(Boolean);
     const proposal = this.createProposal({
       kind: candidate.kind,
-      ...(candidate.target ? { target: candidate.target } : {}),
+      target: candidate.target,
       ...(candidate.name !== undefined ? { name: candidate.name } : {}),
       content: candidate.content,
       suiteId: suite.id,
@@ -2519,9 +2504,7 @@ export class EvalCenter {
     const latestEventTs = cycle.events.length > 0 ? cycle.events[cycle.events.length - 1]!.ts : 0;
     const suite = cycle.suiteId ? this.store.getSuite(cycle.suiteId) : null;
     const baselineRun = cycle.baselineRunId ? this.store.getRun(cycle.baselineRunId) : null;
-    const baselineStale = Boolean(
-      suite && baselineRun && baselineRun.suiteUpdatedAt !== undefined && baselineRun.suiteUpdatedAt !== suite.updatedAt,
-    );
+    const baselineStale = Boolean(suite && baselineRun && baselineRun.suiteUpdatedAt !== suite.updatedAt);
     const summary: EvalCycle = { ...cycle, latestActivityAt: Math.max(cycle.updatedAt, latestEventTs) };
     if (baselineStale) summary.baselineStale = true;
     else delete summary.baselineStale;
@@ -2685,11 +2668,10 @@ export class EvalCenter {
     proposal: EvalProposal,
     event: { kind: string; actor: EvalCycleEventActor; message: string },
   ): void {
-    const cycleId = proposal.cycleId ?? this.store.getSuite(proposal.suiteId)?.cycleId;
+    const cycleId = proposal.cycleId;
     if (!cycleId) return;
     const cycle = this.store.getCycle(cycleId);
     if (!cycle) return;
-    if (proposal.cycleId !== cycleId) this.store.saveProposal({ ...proposal, cycleId });
     const proposalIds = cycle.proposalIds.includes(proposal.id) ? cycle.proposalIds : [...cycle.proposalIds, proposal.id];
     const patch: Partial<EvalCycle> = { proposalIds };
     if (event.kind === "proposal.promoted") {
@@ -2707,11 +2689,10 @@ export class EvalCenter {
     evolution: EvolutionRun,
     event: { kind: string; actor: EvalCycleEventActor; message: string },
   ): void {
-    const cycleId = evolution.cycleId ?? this.store.getSuite(evolution.suiteId)?.cycleId;
+    const cycleId = evolution.cycleId;
     if (!cycleId) return;
     const cycle = this.store.getCycle(cycleId);
     if (!cycle) return;
-    if (evolution.cycleId !== cycleId) this.store.saveEvolution({ ...evolution, cycleId });
     if (event.kind === "evolution.started" && cycle.evolutionIds.includes(evolution.id)) return;
     const evolutionIds = cycle.evolutionIds.includes(evolution.id)
       ? cycle.evolutionIds
@@ -3093,29 +3074,18 @@ export class EvalCenter {
     for (const proposal of proposals) {
       const evalRun = proposal.evalRunId ? this.store.getRun(proposal.evalRunId) : null;
       let checks: MechanicalCheckResult[] = proposal.mechanicalChecks ?? [];
-      let target: EvalCandidateTarget =
-        proposal.kind === "skill"
-          ? proposal.scenarioId
-            ? "scenario_skill"
-            : "global_skill"
-          : proposal.scenarioId
-            ? "scenario_prompt"
-            : "global_prompt";
-      if (proposal.target) target = proposal.target;
-      try {
+      const target = proposal.target;
+      if (checks.length === 0) {
         const resolved = resolveCandidateTarget(
           { scenarioId: proposal.scenarioId ?? suite?.scenarioId ?? null },
           {
             kind: proposal.kind,
-            ...(proposal.target ? { target: proposal.target } : {}),
+            target: proposal.target,
             name: proposal.name,
             content: proposal.content,
           },
         );
-        target = resolved.target;
-        if (checks.length === 0) checks = this.mechanicalChecksFor(resolved, scenario);
-      } catch {
-        // keep fallback target / stored checks
+        checks = this.mechanicalChecksFor(resolved, scenario);
       }
       let source: EvalReportCandidate["source"] = "manual";
       if (proposal.origin?.evolutionRunId && proposal.origin.candidateId) {
@@ -3133,23 +3103,8 @@ export class EvalCenter {
       else if (blockingFailed || proposal.status === "checks_failed") status = "checks_failed";
       else if (proposal.status === "passed") status = "feasible";
       else if (proposal.status === "failed") status = "infeasible";
-      let gateReasons: string[] | undefined =
+      const gateReasons: string[] | undefined =
         proposal.gateReasons && proposal.gateReasons.length > 0 ? proposal.gateReasons : undefined;
-      if (!gateReasons && proposal.status === "failed" && suite && evalRun && evalRun.status === "completed") {
-        const baseRun = proposal.baselineRunId
-          ? this.store.getRun(proposal.baselineRunId)
-          : cycle.baselineRunId
-            ? this.store.getRun(cycle.baselineRunId)
-            : null;
-        if (baseRun) {
-          try {
-            const gate = evaluateGate(baseRun, evalRun, suite);
-            if (gate.reasons.length > 0) gateReasons = gate.reasons;
-          } catch {
-            // legacy runs may predate score vectors; fall back to generic reason below
-          }
-        }
-      }
       const editableScore = evalRun?.editableScore ?? proposal.evalScore;
       entries.push({
         key: proposal.id,
@@ -3389,15 +3344,17 @@ export class EvalCenter {
   enqueueJob(
     kind: EvalJobKind,
     runner: (ctx: EvalJobContext) => Promise<EvalJobResultRef>,
-    meta: { cycleId?: string; targetId?: string } = {},
+    meta: { cycleId?: string; targetId: string },
   ): EvalJob {
     return this.jobs.enqueue(kind, runner, meta);
   }
 
   runEvalAsync(input: CreateEvalRunInput): EvalJob {
-    const suite = this.store.getSuite(input.suiteId);
+    const suite = this.requireSuite(input.suiteId);
+    if (suite.scenarioId) this.requireScenario(suite.scenarioId);
+    if (input.candidate) resolveCandidateTarget(suite, input.candidate);
     const cycleId = this.cycleForSuite(input.suiteId)?.id;
-    const taskCount = Math.max(1, suite?.tasks.length ?? 1);
+    const taskCount = Math.max(1, suite.tasks.length);
     return this.jobs.enqueue("eval_run", async (ctx) => {
       ctx.progress(0, taskCount, "准备评测");
       const run = await this.runEval(input, {
@@ -3417,8 +3374,20 @@ export class EvalCenter {
   }
 
   evaluateProposalAsync(id: string, input: EvaluateProposalInput = {}): EvalJob {
-    const proposal = this.store.getProposal(id);
-    const cycleId = proposal?.cycleId ?? (proposal ? this.cycleForSuite(input.suiteId ?? proposal.suiteId)?.id : undefined);
+    const proposal = this.requireProposal(id);
+    if (proposal.status === "promoted") throw new RuntimeError("INVALID_STATE", "已晋升的提案不能重复评测");
+    if (proposal.status === "rejected") throw new RuntimeError("INVALID_STATE", "已驳回的提案不能评测");
+    const suiteId = input.suiteId ?? proposal.suiteId;
+    const suite = this.requireSuite(suiteId);
+    this.assertSuiteCycleActive(suiteId, "评测提案");
+    if (suite.scenarioId) this.requireScenario(suite.scenarioId);
+    resolveCandidateTarget(suite, {
+      kind: proposal.kind,
+      target: proposal.target,
+      name: proposal.name,
+      content: proposal.content,
+    });
+    const cycleId = proposal.cycleId ?? this.cycleForSuite(suiteId)?.id;
     return this.jobs.enqueue("proposal_evaluate", async (ctx) => {
       ctx.progress(0, 1, "候选评测中");
       const result = await this.evaluateProposal(id, input, {

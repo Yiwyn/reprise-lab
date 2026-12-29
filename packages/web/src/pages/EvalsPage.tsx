@@ -340,7 +340,12 @@ interface ProposalFormState {
     content: string;
     rationale: string;
 }
-const EMPTY_FORM: ProposalFormState = { kind: "skill", target: "", name: "", content: "", rationale: "" };
+const EMPTY_FORM: ProposalFormState = { kind: "skill", target: "global_skill", name: "", content: "", rationale: "" };
+function allowedCandidateTargets(kind: EvalCandidateKind, scenarioBound: boolean): EvalCandidateTarget[] {
+    if (kind === "skill")
+        return [scenarioBound ? "scenario_skill" : "global_skill"];
+    return scenarioBound ? ["scenario_prompt", "scenario_system_prompt"] : ["global_prompt"];
+}
 type EvalsView = "cycles" | "runs" | "diagnoses" | "workspace";
 const STAGE_LABEL: Record<CycleStage, string> = {
     analyze: zh.evalsStepAnalyze,
@@ -1053,7 +1058,7 @@ export function EvalsPage({ onToggleSidebar }: {
             let analyzeError: string | null = null;
             if (newCycleForm.analyzeNow) {
                 try {
-                    const { job } = await api.analyzeEvalCycleAsync(created.id);
+                    const { job } = await api.analyzeEvalCycle(created.id);
                     upsertJob(job);
                 }
                 catch (err) {
@@ -1152,7 +1157,7 @@ export function EvalsPage({ onToggleSidebar }: {
         setError(null);
         setNotice(null);
         try {
-            const { job } = await api.analyzeEvalCycleAsync(cycle.id);
+            const { job } = await api.analyzeEvalCycle(cycle.id);
             upsertJob(job);
             await load(true);
         }
@@ -1248,7 +1253,7 @@ export function EvalsPage({ onToggleSidebar }: {
         setNotice(null);
         setNowTick(Date.now());
         try {
-            const { job } = await api.runEvalAsync({ suiteId: suite.id });
+            const { job } = await api.runEval({ suiteId: suite.id });
             upsertJob(job);
             await load(true);
         }
@@ -1405,9 +1410,13 @@ export function EvalsPage({ onToggleSidebar }: {
         setFormError(null);
         setError(null);
         try {
+            const allowedTargets = allowedCandidateTargets(form.kind, Boolean(cycle.scenarioId));
+            const proposalTarget = allowedTargets.includes(form.target as EvalCandidateTarget)
+                ? (form.target as EvalCandidateTarget)
+                : allowedTargets[0]!;
             const created = await api.createEvalCycleProposal(cycle.id, {
                 kind: form.kind,
-                ...(form.target ? { target: form.target as EvalCandidateTarget } : {}),
+                target: proposalTarget,
                 ...(name ? { name } : {}),
                 content: form.content,
                 ...(form.rationale.trim() ? { rationale: form.rationale.trim() } : {}),
@@ -1415,7 +1424,7 @@ export function EvalsPage({ onToggleSidebar }: {
             const finalProposal = created;
             if (createAndEvaluate) {
                 setFormError(null);
-                const { job } = await api.evaluateEvalProposalAsync(created.id, mcpMock ? { mcpMock: true } : {});
+                const { job } = await api.evaluateEvalProposal(created.id, mcpMock ? { mcpMock: true } : {});
                 upsertJob(job);
                 setNotice(zh.candidateCreatedEvaluating);
             }
@@ -1442,7 +1451,7 @@ export function EvalsPage({ onToggleSidebar }: {
         setError(null);
         setNotice(null);
         try {
-            const { job } = await api.evaluateEvalProposalAsync(proposal.id, mcpMock ? { mcpMock: true } : {});
+            const { job } = await api.evaluateEvalProposal(proposal.id, mcpMock ? { mcpMock: true } : {});
             upsertJob(job);
             await load(true);
         }
@@ -1540,7 +1549,7 @@ export function EvalsPage({ onToggleSidebar }: {
             const updated = await api.updateEvalProposal(proposal.id, input);
             replaceProposal(updated);
             if (evaluate) {
-                const { job } = await api.evaluateEvalProposalAsync(updated.id, mcpMock ? { mcpMock: true } : {});
+                const { job } = await api.evaluateEvalProposal(updated.id, mcpMock ? { mcpMock: true } : {});
                 upsertJob(job);
                 setNotice(zh.candidateEditEvaluating);
             }
@@ -1655,7 +1664,7 @@ export function EvalsPage({ onToggleSidebar }: {
         setError(null);
         setNotice(null);
         try {
-            const { job } = await api.generateEvalCycleCandidateAsync(cycle.id);
+            const { job } = await api.generateEvalCycleCandidate(cycle.id);
             upsertJob(job);
             await load(true);
             if (stage !== "approve")
@@ -1682,7 +1691,7 @@ export function EvalsPage({ onToggleSidebar }: {
             .slice(0, 20)
             .map((candidate) => ({
                 kind: candidate.kind,
-                ...(candidate.target ? { target: candidate.target } : {}),
+                target: candidate.target,
                 ...(candidate.name ? { name: candidate.name } : {}),
                 content: candidate.content,
                 ...(candidate.rationale ? { rationale: candidate.rationale } : {}),
@@ -3617,7 +3626,11 @@ export function EvalsPage({ onToggleSidebar }: {
                                                     testId="eval-proposal-kind"
                                                     ariaLabel={zh.evalsProposalKindSkill}
                                                     value={form.kind}
-                                                    onChange={(value) => setForm({ ...form, kind: value as EvalCandidateKind, target: "" })}
+                                                    onChange={(value) => {
+                                                        const kind = value as EvalCandidateKind;
+                                                        const targets = allowedCandidateTargets(kind, Boolean(cycle.scenarioId));
+                                                        setForm({ ...form, kind, target: targets[0]! });
+                                                    }}
                                                     options={[
                                                         { value: "skill", label: zh.evalsProposalKindSkill },
                                                         { value: "prompt", label: zh.evalsProposalKindPrompt },
@@ -3626,21 +3639,16 @@ export function EvalsPage({ onToggleSidebar }: {
                                                 <SelectField
                                                     testId="eval-proposal-target"
                                                     ariaLabel={zh.evalsProposalTargetPrefix}
-                                                    value={form.target}
+                                                    value={
+                                                        allowedCandidateTargets(form.kind, Boolean(cycle.scenarioId)).includes(form.target as EvalCandidateTarget)
+                                                            ? form.target
+                                                            : allowedCandidateTargets(form.kind, Boolean(cycle.scenarioId))[0]!
+                                                    }
                                                     onChange={(value) => setForm({ ...form, target: value })}
-                                                    options={[
-                                                        { value: "", label: zh.evalsProposalTargetAuto },
-                                                        ...(cycle.scenarioId
-                                                            ? form.kind === "skill"
-                                                                ? [{ value: "scenario_skill", label: targetOptionLabel("scenario_skill") }]
-                                                                : [
-                                                                    { value: "scenario_prompt", label: targetOptionLabel("scenario_prompt") },
-                                                                    { value: "scenario_system_prompt", label: targetOptionLabel("scenario_system_prompt") },
-                                                                ]
-                                                            : form.kind === "skill"
-                                                                ? [{ value: "global_skill", label: targetOptionLabel("global_skill") }]
-                                                                : [{ value: "global_prompt", label: targetOptionLabel("global_prompt") }]),
-                                                    ]}
+                                                    options={allowedCandidateTargets(form.kind, Boolean(cycle.scenarioId)).map((target) => ({
+                                                        value: target,
+                                                        label: targetOptionLabel(target),
+                                                    }))}
                                                 />
                                                 <Input
                                                     data-testid="eval-proposal-name"

@@ -15,6 +15,7 @@ function job(partial: Partial<EvalJob>): EvalJob {
     id: "job_1",
     kind: "eval_run",
     status: "running",
+    targetId: "suite_1",
     createdAt: 1,
     ...partial,
   };

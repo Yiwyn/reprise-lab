@@ -658,8 +658,6 @@ export const CreateEvalSuiteFromSessionInputSchema = z.object({
   turnRange: z.object({ from: z.number().int().min(1), to: z.number().int().min(1) }).optional(),
   /** Only select user turns whose entry timestamp (ms) is within [from, to]; tasks carry prior context. */
   timeRange: z.object({ from: z.number(), to: z.number() }).optional(),
-  /** Auto checks for imported tasks: "recorded_tools" (legacy) or "none". Defaults to "none" when split is "target". */
-  autoChecks: z.enum(["recorded_tools", "none"]).optional(),
   /** Split label applied to imported tasks (target = problematic failure case, regression, holdout). */
   split: EvalTaskSplitSchema.optional(),
 });
@@ -691,17 +689,15 @@ const PROMPT_CANDIDATE_TARGETS: ReadonlySet<EvalCandidateTarget> = new Set([
 ]);
 
 function refineCandidateShape(
-  value: { kind: EvalCandidateKind; target?: EvalCandidateTarget; name?: string },
+  value: { kind: EvalCandidateKind; target: EvalCandidateTarget; name?: string },
   ctx: z.RefinementCtx,
 ): void {
-  if (value.target) {
-    const promptTarget = PROMPT_CANDIDATE_TARGETS.has(value.target);
-    if (promptTarget && value.kind !== "prompt") {
-      ctx.addIssue({ code: "custom", path: ["target"], message: "提示词目标只能用于 prompt 类型候选" });
-    }
-    if (!promptTarget && value.kind !== "skill") {
-      ctx.addIssue({ code: "custom", path: ["target"], message: "技能目标只能用于 skill 类型候选" });
-    }
+  const promptTarget = PROMPT_CANDIDATE_TARGETS.has(value.target);
+  if (promptTarget && value.kind !== "prompt") {
+    ctx.addIssue({ code: "custom", path: ["target"], message: "提示词目标只能用于 prompt 类型候选" });
+  }
+  if (!promptTarget && value.kind !== "skill") {
+    ctx.addIssue({ code: "custom", path: ["target"], message: "技能目标只能用于 skill 类型候选" });
   }
   if (value.target === "scenario_system_prompt") return;
   if (!value.name) ctx.addIssue({ code: "custom", path: ["name"], message: "候选名称不能为空" });
@@ -710,8 +706,7 @@ function refineCandidateShape(
 export const EvalCandidateSchema = z
   .object({
     kind: EvalCandidateKindSchema,
-    /** Target slot; omitted = derived from the suite binding + kind (backward compatible with M5). */
-    target: EvalCandidateTargetSchema.optional(),
+    target: EvalCandidateTargetSchema,
     name: EvalCandidateNameSchema.optional(),
     content: z.string().min(1).max(100_000),
   })
@@ -781,7 +776,7 @@ export type EvalTaskResult = z.infer<typeof EvalTaskResultSchema>;
 
 export const EvalRunCandidateRefSchema = z.object({
   kind: EvalCandidateKindSchema,
-  target: EvalCandidateTargetSchema.optional(),
+  target: EvalCandidateTargetSchema,
   name: z.string(),
 });
 export type EvalRunCandidateRef = z.infer<typeof EvalRunCandidateRefSchema>;
@@ -821,7 +816,7 @@ export const EvalRunSchema = z.object({
   /** Evolution candidate id that produced this run (Phase 3). */
   candidateId: z.string().optional(),
   /** Suite `updatedAt` revision at the time this run started; used to detect stale baselines after task edits. */
-  suiteUpdatedAt: z.number().optional(),
+  suiteUpdatedAt: z.number(),
   /** Aggregated token usage across tasks (present when the model reports usage). */
   usage: z
     .object({
@@ -853,7 +848,7 @@ export type EvalProposalOrigin = z.infer<typeof EvalProposalOriginSchema>;
 export const CreateEvalProposalInputSchema = z
   .object({
     kind: EvalCandidateKindSchema,
-    target: EvalCandidateTargetSchema.optional(),
+    target: EvalCandidateTargetSchema,
     name: EvalCandidateNameSchema.optional(),
     content: z.string().min(1).max(100_000),
     suiteId: z.string().trim().min(1).max(80),
@@ -875,7 +870,7 @@ export type UpdateEvalProposalInput = z.infer<typeof UpdateEvalProposalInputSche
 export const EvalProposalSchema = z.object({
   id: z.string(),
   kind: EvalCandidateKindSchema,
-  target: EvalCandidateTargetSchema.optional(),
+  target: EvalCandidateTargetSchema,
   name: z.string(),
   content: z.string(),
   rationale: z.string().optional(),
@@ -1023,7 +1018,7 @@ export const EvalJobSchema = z.object({
   /** Owning improvement cycle (when the job belongs to a cycle) so the UI can scope progress and cancel. */
   cycleId: z.string().optional(),
   /** Target record the job works on (suite / proposal / evolution / cycle id), known before completion. */
-  targetId: z.string().optional(),
+  targetId: z.string(),
   progress: EvalJobProgressSchema.optional(),
   resultRef: z.object({ kind: z.string(), id: z.string() }).optional(),
   error: z.string().optional(),
@@ -1262,7 +1257,7 @@ export type EvolutionRun = z.infer<typeof EvolutionRunSchema>;
 export const EvolutionSeedCandidateSchema = z
   .object({
     kind: EvalCandidateKindSchema,
-    target: EvalCandidateTargetSchema.optional(),
+    target: EvalCandidateTargetSchema,
     name: EvalCandidateNameSchema.optional(),
     content: z.string().min(1).max(100_000),
     rationale: z.string().trim().max(4000).optional(),
@@ -1412,7 +1407,7 @@ export type ImportEvalCycleSessionInput = z.infer<typeof ImportEvalCycleSessionI
 export const CreateEvalCycleProposalInputSchema = z
   .object({
     kind: EvalCandidateKindSchema,
-    target: EvalCandidateTargetSchema.optional(),
+    target: EvalCandidateTargetSchema,
     name: EvalCandidateNameSchema.optional(),
     content: z.string().min(1).max(100_000),
     rationale: z.string().trim().max(4000).optional(),

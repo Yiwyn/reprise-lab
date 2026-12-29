@@ -254,6 +254,7 @@ describe("EvalCenter", () => {
 
     const good = center.createProposal({
       kind: "skill",
+      target: "global_skill",
       name: "eval-skill",
       suiteId: "golden",
       content: "---\nname: eval-skill\ndescription: v2\n---\n\nGOOD_SKILL\n",
@@ -287,6 +288,7 @@ describe("EvalCenter", () => {
     // A bad candidate scores below the baseline threshold and is rejected by the gate.
     const bad = center.createProposal({
       kind: "skill",
+      target: "global_skill",
       name: "eval-skill",
       suiteId: "golden",
       content: "---\nname: eval-skill\ndescription: v3\n---\n\nBASE_BAD\n",
@@ -312,6 +314,7 @@ describe("EvalCenter", () => {
     center.createSuite(skillSuite());
     const draft = center.createProposal({
       kind: "skill",
+      target: "global_skill",
       name: "eval-skill",
       suiteId: "golden",
       content: "---\nname: eval-skill\ndescription: v1\n---\n\nGOOD_SKILL\n",
@@ -338,6 +341,7 @@ describe("EvalCenter", () => {
 
     const proposal = center.createProposal({
       kind: "prompt",
+      target: "global_prompt",
       name: "style",
       suiteId: "golden-prompt",
       content: "PROMPT_GOOD 请以 PROMPT-GOOD 开头回答",
@@ -355,7 +359,7 @@ describe("EvalCenter", () => {
     expect(store.listActivePrompts().map((p) => p.name)).toContain("style");
 
     // Baseline now includes the active prompt; a candidate that breaks it fails the gate.
-    const regress = center.createProposal({ kind: "prompt", name: "style", suiteId: "golden-prompt", content: "PROMPT_BAD 请回答" });
+    const regress = center.createProposal({ kind: "prompt", target: "global_prompt", name: "style", suiteId: "golden-prompt", content: "PROMPT_BAD 请回答" });
     const regressEval = await center.evaluateProposal(regress.id);
     expect(regressEval.baselineScore).toBe(1);
     expect(regressEval.evalScore).toBe(0);
@@ -367,7 +371,7 @@ describe("EvalCenter", () => {
     expect(candidateCall!.promptAppend).not.toContain("PROMPT_GOOD");
 
     // A new prompt name combines with the active prompt and equal scores pass the gate.
-    const extra = center.createProposal({ kind: "prompt", name: "extra", suiteId: "golden-prompt", content: "额外要求" });
+    const extra = center.createProposal({ kind: "prompt", target: "global_prompt", name: "extra", suiteId: "golden-prompt", content: "额外要求" });
     const extraEval = await center.evaluateProposal(extra.id);
     expect(extraEval.baselineScore).toBe(1);
     expect(extraEval.evalScore).toBe(1);
@@ -405,7 +409,7 @@ describe("EvalCenter", () => {
     await expect(center.runEval({ suiteId: "golden" })).rejects.toMatchObject({ code: "NOT_FOUND" });
     expect(() => center.getRun("run_missing")).toThrow(/不存在/);
     expect(() => center.getProposal("prop_missing")).toThrow(/不存在/);
-    expect(() => center.createProposal({ kind: "skill", name: "x", suiteId: "missing", content: "c" })).toThrow(/不存在/);
+    expect(() => center.createProposal({ kind: "skill", target: "global_skill", name: "x", suiteId: "missing", content: "c" })).toThrow(/不存在/);
   });
 });
 
@@ -453,7 +457,7 @@ describe("skill candidates shadowing same-named user skills", () => {
       tasks: [{ id: "t", prompt: "p", checks: [{ type: "contains", value: "FIXED" }] }],
     });
     const candidateContent = "---\nname: user-skill\ndescription: d\n---\n\nCANDIDATE\n";
-    const proposal = center.createProposal({ kind: "skill", name: "user-skill", content: candidateContent, suiteId: "sc-suite" });
+    const proposal = center.createProposal({ kind: "skill", target: "scenario_skill", name: "user-skill", content: candidateContent, suiteId: "sc-suite" });
     expect(proposal.target).toBe("scenario_skill");
     const evaluated = await center.evaluateProposal(proposal.id);
     expect(evaluated.baselineScore).toBe(0);

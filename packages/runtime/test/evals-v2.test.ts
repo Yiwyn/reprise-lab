@@ -140,7 +140,6 @@ describe("extractEvalTasksFromSession — multi-turn selection (Phase 1)", () =>
     const withTools = extractEvalTasksFromSession(entries, {
       turnRange: { from: 2, to: 2 },
       split: "regression",
-      autoChecks: "recorded_tools",
       checks,
       now: 5,
     });
@@ -151,8 +150,8 @@ describe("extractEvalTasksFromSession — multi-turn selection (Phase 1)", () =>
     ]);
   });
 
-  it("falls back to a non-empty check when no checks and autoChecks none, and validates ranges", () => {
-    const none = extractEvalTasksFromSession(entries, { turnRange: { from: 2, to: 2 }, autoChecks: "none", now: 7 });
+  it("falls back to a non-empty check for target imports without checks, and validates ranges", () => {
+    const none = extractEvalTasksFromSession(entries, { turnRange: { from: 2, to: 2 }, split: "target", now: 7 });
     expect(none[0]!.checks).toEqual([{ type: "regex", pattern: "[\\s\\S]+" }]);
     expect(none[0]!.expectations?.[0]).toMatchObject({ source: "import", confirmed: true });
     expect(() => extractEvalTasksFromSession(entries, { turnRange: { from: 3, to: 2 } })).toThrow(/轮次范围/);
@@ -242,6 +241,7 @@ describe("evals v2 run vectors, artifacts, replay stats and MCP root-cause isola
     center.createSuite(suiteInput());
     const proposal = center.createProposal({
       kind: "prompt",
+      target: "global_prompt",
       name: "cand",
       suiteId: "v2",
       content: "CAND_GOOD",
@@ -308,6 +308,7 @@ describe("evaluateGate (per-task no-regression + target improvement)", () => {
     candidate: null,
     status: "completed",
     startedAt: 1,
+    suiteUpdatedAt: 1,
     results: Object.entries(scores).map(([taskId, score]) => ({ taskId, score, passed: score >= 1, checks: [] })),
     ...extra,
   });
@@ -549,7 +550,7 @@ describe("MCP replay fixture selection and MCP mock", () => {
 
     const candidateRun = await center.runEval({
       suiteId: "mcp-suite",
-      candidate: { kind: "prompt", name: "mock-p", content: "CAND_GOOD" },
+      candidate: { kind: "prompt", target: "scenario_prompt", name: "mock-p", content: "CAND_GOOD" },
       mcpMock: true,
     });
     expect(candidateRun.status).toBe("completed");
@@ -569,6 +570,7 @@ describe("MCP replay fixture selection and MCP mock", () => {
     // evaluateProposal with mcpMock uses baseline-captured MCP returns for the candidate run.
     const proposal = center.createProposal({
       kind: "prompt",
+      target: "scenario_prompt",
       name: "mock-p",
       suiteId: "mcp-suite",
       content: "CAND_GOOD",
@@ -614,7 +616,7 @@ describe("MCP replay fixture selection and MCP mock", () => {
     const before = calls.length;
     const failed = await center.runEval({
       suiteId: "mock-only",
-      candidate: { kind: "prompt", name: "p", content: "CAND_GOOD" },
+      candidate: { kind: "prompt", target: "scenario_prompt", name: "p", content: "CAND_GOOD" },
     });
     expect(failed.status).toBe("failed");
     expect(failed.error).toContain("MCP mock");
@@ -806,7 +808,7 @@ describe("EvalAdvice, expectations, jobs and retention", () => {
       ctx.progress(0, 2, "step 1");
       await new Promise<void>((resolve) => setTimeout(resolve, 40));
       return { kind: "eval_run", id: "run_done" };
-    });
+    }, { targetId: "suite_1" });
     const cancelled = manager.cancel(slow.id);
     expect(cancelled.status).toBe("cancelled");
     const waited = await manager.wait(slow.id);
@@ -814,7 +816,7 @@ describe("EvalAdvice, expectations, jobs and retention", () => {
 
     const failing = manager.enqueue("eval_run", async () => {
       throw new Error("boom");
-    });
+    }, { targetId: "suite_1" });
     const failed = await manager.wait(failing.id);
     expect(failed.status).toBe("failed");
     expect(failed.error).toBe("boom");
@@ -822,14 +824,14 @@ describe("EvalAdvice, expectations, jobs and retention", () => {
     const ok = manager.enqueue("proposal_evaluate", async (ctx) => {
       ctx.progress(1, 1, "done");
       return { kind: "eval_proposal", id: "prop_x" };
-    });
+    }, { targetId: "prop_x" });
     const done = await manager.wait(ok.id);
     expect(done.status).toBe("completed");
     expect(done.progress).toEqual({ done: 1, total: 1, message: "done" });
     expect(done.resultRef).toEqual({ kind: "eval_proposal", id: "prop_x" });
 
     // A job left "running" on disk is marked failed by a new manager (process restart).
-    store.saveJob({ id: "job_stale", kind: "eval_run", status: "running", createdAt: 1, startedAt: 2 });
+    store.saveJob({ id: "job_stale", kind: "eval_run", status: "running", targetId: "suite_1", createdAt: 1, startedAt: 2 });
     const recovered = new EvalJobManager(store);
     const stale = recovered.get("job_stale");
     expect(stale.status).toBe("failed");
@@ -845,6 +847,7 @@ describe("EvalAdvice, expectations, jobs and retention", () => {
       candidate: null,
       status: "completed",
       startedAt,
+      suiteUpdatedAt: 1,
       results: [],
     });
     store.saveRun(makeRun("run_a", 1));

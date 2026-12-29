@@ -725,7 +725,6 @@ export const zh = {
   evalsTargetScenarioSystemPrompt: "场景 systemPrompt",
   evalsTargetGlobalSkill: "全局技能",
   evalsTargetGlobalPrompt: "全局提示词",
-  evalsProposalTargetAuto: "自动（按任务集）",
   evalsProposalNameOptional: "名称（systemPrompt 可留空）",
   evalsProposalMcpMock: "评测时开启 MCP mock（用基线 MCP 返回回放）",
   evalsReplayPickerTitle: "录制到的 MCP 内容（回放前可人工选择）",
