@@ -511,6 +511,23 @@ export const EvalCheckSchema = z.discriminatedUnion("type", [
 ]);
 export type EvalCheck = z.infer<typeof EvalCheckSchema>;
 
+/**
+ * Auto-generated regex fallback checks that match any non-empty output (`[\s\S]+`, `.*`, `.+`).
+ * They add no real constraint; only kept as a schema placeholder when a task has no other checks.
+ */
+export function isPlaceholderEvalCheck(check: EvalCheck): boolean {
+  if (check.type !== "regex") return false;
+  const pattern = check.pattern.trim();
+  return pattern === "[\\s\\S]+" || pattern === ".*" || pattern === ".+";
+}
+
+/** Drop placeholder checks whenever at least one real check exists (keeps the fallback if it is the only check). */
+export function dropPlaceholderEvalChecks(checks: EvalCheck[]): EvalCheck[] {
+  if (!checks.some(isPlaceholderEvalCheck)) return checks;
+  const real = checks.filter((check) => !isPlaceholderEvalCheck(check));
+  return real.length > 0 ? real : checks;
+}
+
 export const EVAL_MCP_REPLAY_TOOL_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,79}$/;
 export const EvalMcpReplaySchema = z.object({
   /** Full MCP tool name as exposed to the model, e.g. "mcp__crm__get_order". */
@@ -803,6 +820,8 @@ export const EvalRunSchema = z.object({
   evolutionRunId: z.string().optional(),
   /** Evolution candidate id that produced this run (Phase 3). */
   candidateId: z.string().optional(),
+  /** Suite `updatedAt` revision at the time this run started; used to detect stale baselines after task edits. */
+  suiteUpdatedAt: z.number().optional(),
   /** Aggregated token usage across tasks (present when the model reports usage). */
   usage: z
     .object({
@@ -1353,6 +1372,8 @@ export const EvalCycleSchema = z.object({
   suiteId: z.string().optional(),
   baselineRunId: z.string().optional(),
   baselineScore: z.number().optional(),
+  /** True when the bound suite was edited after the locked baseline ran; the baseline must be re-run. */
+  baselineStale: z.boolean().optional(),
   evolutionIds: z.array(z.string()),
   proposalIds: z.array(z.string()),
   promotedProposalId: z.string().optional(),

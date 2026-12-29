@@ -29,16 +29,17 @@ export const DEFAULT_EVAL_NAV_GROUPS: EvalsNavGroup[] = [
   },
 ];
 
-export function cycleNavGroups(cycleId: string): EvalsNavGroup[] {
+export function cycleNavGroups(cycleId: string, stageHints?: Partial<Record<string, string>>): EvalsNavGroup[] {
   const base = `/evals/cycles/${encodeURIComponent(cycleId)}`;
+  const desc = (stage: "analyze" | "tasks" | "evolve" | "approve", fallback: string) => stageHints?.[stage] ?? fallback;
   return [
     {
       label: zh.evalsNavGroupFlow,
       items: [
-        { to: `${base}/analyze`, step: "1", label: zh.evalsStepAnalyze, desc: zh.evalsStepAnalyzeDesc, testId: "evals-nav-analyze", exact: true },
-        { to: `${base}/tasks`, step: "2", label: zh.evalsStepTasks, desc: zh.evalsStepTasksDesc, testId: "evals-nav-tasks", exact: true },
-        { to: `${base}/evolve`, step: "3", label: zh.evalsStepEvolve, desc: zh.evalsStepEvolveDesc, testId: "evals-nav-evolve", exact: true },
-        { to: `${base}/approve`, step: "4", label: zh.evalsStepApprove, desc: zh.evalsStepApproveDesc, testId: "evals-nav-approve", exact: true },
+        { to: `${base}/analyze`, step: "1", label: zh.evalsStepAnalyze, desc: desc("analyze", zh.evalsStepAnalyzeDesc), testId: "evals-nav-analyze", exact: true },
+        { to: `${base}/tasks`, step: "2", label: zh.evalsStepTasks, desc: desc("tasks", zh.evalsStepTasksDesc), testId: "evals-nav-tasks", exact: true },
+        { to: `${base}/evolve`, step: "3", label: zh.evalsStepEvolve, desc: desc("evolve", zh.evalsStepEvolveDesc), testId: "evals-nav-evolve", exact: true },
+        { to: `${base}/approve`, step: "4", label: zh.evalsStepApprove, desc: desc("approve", zh.evalsStepApproveDesc), testId: "evals-nav-approve", exact: true },
       ],
     },
     {
@@ -114,7 +115,7 @@ export function EvalsLayout({
         </div>
         {actions !== undefined && <div className="flex items-center gap-2">{actions}</div>}
         <Button type="button" size="sm" variant="ghost" data-testid="evals-back" onPress={() => navigate("/")}>
-          {zh.settingsBack}
+          {zh.settingsBackToChat}
         </Button>
       </header>
 

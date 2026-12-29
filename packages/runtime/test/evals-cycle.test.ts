@@ -8,6 +8,7 @@ import {
   EvalStore,
   ScenarioStore,
   blockingMechanicalFailures,
+  buildDiagnosisTaskDrafts,
   runMechanicalChecks,
   type EvalCenterKernel,
 } from "../src/index.js";
@@ -563,5 +564,119 @@ describe("explicit improvement cycles", () => {
     await center.approveProposal(proposal.id);
     center.deleteSuite("advice-suite");
     expect(() => center.startCyclePostCheck(cycle.id)).toThrow(/任务集不存在/);
+  });
+
+  it("drops the always-true regex fallback when a real analysis check is added", () => {
+    const [draft] = buildDiagnosisTaskDrafts(
+      [
+        {
+          id: "turn-1",
+          prompt: "P2_EVAL_QUESTION",
+          checks: [{ type: "regex", pattern: "[\\s\\S]+" }],
+          expectations: [{ check: { type: "regex", pattern: "[\\s\\S]+" }, source: "import", confirmed: true }],
+        },
+      ],
+      [{ turnIndex: 1, category: "prompt", rootCause: "缺格式约束", evidence: [], confidence: 0.9, expectation: "GOOD" }],
+      "diag_test",
+      "s_test",
+      1,
+    );
+    expect(draft!.checks).toEqual([{ type: "contains", value: "GOOD", caseSensitive: false }]);
+    expect(draft!.expectations).toHaveLength(1);
+    expect(draft!.expectations![0]).toMatchObject({ source: "analysis", confirmed: false });
+
+    // Without a real check, the placeholder stays as the only check (schema requires >= 1).
+    const [placeholderOnly] = buildDiagnosisTaskDrafts(
+      [{ id: "turn-1", prompt: "Q", checks: [{ type: "regex", pattern: "[\\s\\S]+" }] }],
+      [{ turnIndex: 1, category: "prompt", rootCause: "缺格式约束", evidence: [], confidence: 0.9 }],
+      "diag_test",
+      "s_test",
+      1,
+    );
+    expect(placeholderOnly!.checks).toEqual([{ type: "regex", pattern: "[\\s\\S]+" }]);
+  });
+
+  it("normalizes placeholder checks on confirmation and rejects suite edits on archived cycles", () => {
+    const { store, center } = setup();
+    const { cycle, suiteId } = createCycleWithSuite(center, store, "placeholder-suite", "占位检查任务集");
+    const updated = center.confirmTaskExpectations(suiteId, "target", {
+      checks: [{ type: "regex", pattern: "[\\s\\S]+" }, { type: "contains", value: "GOOD" }],
+    });
+    expect(updated.tasks[0]!.checks).toEqual([{ type: "contains", value: "GOOD" }]);
+    expect(updated.tasks[0]!.expectations?.every((e) => e.confirmed && e.source === "user")).toBe(true);
+    const withSplit = center.updateSuite(suiteId, {
+      id: suiteId,
+      name: "占位检查任务集",
+      scenarioId: "camp",
+      tasks: updated.tasks.map((t) => ({ ...t, split: "regression" as const })),
+    });
+    expect(withSplit.tasks[0]!.split).toBe("regression");
+    expect(() =>
+      center.updateSuite(suiteId, { id: suiteId, name: "x", scenarioId: "other", tasks: withSplit.tasks }),
+    ).toThrow(/不能更换绑定场景/);
+    center.archiveCycle(cycle.id);
+    expect(() =>
+      center.confirmTaskExpectations(suiteId, "target", { checks: [{ type: "contains", value: "GOOD" }] }),
+    ).toThrow(/无法修改任务集/);
+    expect(() =>
+      center.updateSuite(suiteId, { id: suiteId, name: "x", scenarioId: "camp", tasks: withSplit.tasks }),
+    ).toThrow(/无法修改任务集/);
+  });
+
+  it("reuses the locked cycle baseline when evaluating proposals and flags it stale after suite edits", async () => {
+    const { store, center } = setup();
+    const { cycle, suiteId } = createCycleWithSuite(center, store, "reuse-suite", "基线复用任务集");
+    const baseline = await center.runEval({ suiteId });
+    expect(center.getCycle(cycle.id).baselineStale).toBeUndefined();
+
+    const proposal = center.createCycleProposal(cycle.id, {
+      kind: "prompt",
+      target: "scenario_prompt",
+      name: "style",
+      content: "CAND_GOOD",
+    });
+    const runsBefore = store.listRuns().length;
+    const evaluated = await center.evaluateProposal(proposal.id);
+    expect(evaluated.status).toBe("passed");
+    expect(evaluated.baselineRunId).toBe(baseline.id);
+    expect(evaluated.baselineScore).toBe(baseline.score);
+    // Only the candidate run is added; the fresh locked baseline is reused.
+    expect(store.listRuns().length).toBe(runsBefore + 1);
+
+    // Editing task checks marks the locked baseline stale and forces a fresh baseline next time.
+    center.confirmTaskExpectations(suiteId, "target", {
+      checks: [{ type: "contains", value: "GOOD" }, { type: "contains", value: "OK" }],
+    });
+    expect(center.getCycle(cycle.id).baselineStale).toBe(true);
+    const proposal2 = center.createCycleProposal(cycle.id, {
+      kind: "prompt",
+      target: "scenario_prompt",
+      name: "style2",
+      content: "CAND_GOOD",
+    });
+    const runsBeforeStale = store.listRuns().length;
+    const evaluated2 = await center.evaluateProposal(proposal2.id);
+    expect(evaluated2.baselineRunId).not.toBe(baseline.id);
+    expect(store.listRuns().length).toBe(runsBeforeStale + 2);
+    const refreshed = center.getCycle(cycle.id);
+    expect(refreshed.baselineRunId).toBe(evaluated2.baselineRunId);
+    expect(refreshed.baselineStale).toBeUndefined();
+  });
+
+  it("refreshes cycle status and timeline when a passed proposal is edited", async () => {
+    const { store, center } = setup();
+    const { cycle } = createCycleWithSuite(center, store, "edit-suite", "编辑提案任务集");
+    const proposal = center.createCycleProposal(cycle.id, {
+      kind: "prompt",
+      target: "scenario_prompt",
+      name: "style",
+      content: "CAND_GOOD",
+    });
+    await center.evaluateProposal(proposal.id);
+    expect(center.getCycle(cycle.id).status).toBe("awaiting_approval");
+    const edited = center.updateProposal(proposal.id, { content: "CAND_GOOD edited" });
+    expect(edited.status).toBe("draft");
+    expect(center.getCycle(cycle.id).status).toBe("ready");
+    expect(center.getCycleReport(cycle.id).timeline.map((e) => e.kind)).toContain("proposal.updated");
   });
 });

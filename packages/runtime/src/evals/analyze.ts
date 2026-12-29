@@ -19,6 +19,7 @@ import type {
   Scenario,
   SessionEntryView,
 } from "@reprise-lab/protocol";
+import { dropPlaceholderEvalChecks } from "@reprise-lab/protocol";
 import { RuntimeError } from "../errors.js";
 
 export const EVAL_ANALYSIS_MARKER = "EVAL_ANALYSIS_REQUEST";
@@ -411,14 +412,19 @@ export function buildDiagnosisTaskDrafts(
       checks.push(check);
       expectations.push({ check, source: "analysis", confirmed: false });
     }
+    // A real check makes the auto-generated "match anything" regex fallback meaningless (and would
+    // hand out free baseline score), so drop it and its expectation whenever a real check exists.
+    const normalizedChecks = dropPlaceholderEvalChecks(checks);
+    const keptKeys = new Set(normalizedChecks.map(checkKey));
+    const normalizedExpectations = expectations.filter((expectation) => keptKeys.has(checkKey(expectation.check)));
     drafts.push({
       ...task,
       source: {
         ...(task.source ?? { sessionId, importedAt: now }),
         analysisId,
       },
-      checks,
-      ...(expectations.length > 0 ? { expectations } : {}),
+      checks: normalizedChecks,
+      ...(normalizedExpectations.length > 0 ? { expectations: normalizedExpectations } : {}),
     });
   }
   return drafts;

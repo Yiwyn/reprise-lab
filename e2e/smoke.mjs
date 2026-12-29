@@ -4992,6 +4992,7 @@ try {
       p2Diagnosis.taskDrafts[0]?.split === "target" &&
       p2Diagnosis.taskDrafts[0]?.source?.analysisId === p2Diagnosis.id &&
       p2Diagnosis.taskDrafts[0]?.checks?.some((c) => c.type === "contains" && c.value === "P2-GOOD") &&
+      !p2Diagnosis.taskDrafts[0]?.checks?.some((c) => c.type === "regex" && c.pattern === "[\\s\\S]+") &&
       p2Diagnosis.taskDrafts[0]?.expectations?.some((e) => e.source === "analysis" && e.confirmed === false) &&
       p2Diagnosis?.adviceIds?.length === 1 &&
       requestSystemText(p2AnalysisReq).includes("分类规则") &&
@@ -5064,7 +5065,7 @@ try {
       p2Proposal?.target === "scenario_prompt" &&
       p2Proposal?.name === "p2-style" &&
       p2Proposal?.origin?.analysisId === p2Diagnosis?.id &&
-      p2Proposal?.baselineScore === 0.5 &&
+      p2Proposal?.baselineScore === 0 &&
       p2Proposal?.evalScore === 1 &&
       p2EvalSys.includes("P2_EVAL_GOOD"),
     JSON.stringify({
@@ -5593,14 +5594,14 @@ try {
     "explicit baseline run attaches baselineRunId to the cycle and report exposes baseline metrics and issue hits",
     cycleBaselineRun.status === 200 &&
       cycleBaselineRun.json?.status === "completed" &&
-      cycleBaselineRun.json?.score === 0.5 &&
+      cycleBaselineRun.json?.score === 0 &&
       cycleBaselineRun.json?.passed === false &&
       cycleAfterBaseline.json?.baselineRunId === cycleBaselineRun.json?.id &&
-      cycleAfterBaseline.json?.baselineScore === 0.5 &&
+      cycleAfterBaseline.json?.baselineScore === 0 &&
       cycleReportBaseline.json?.baselineRun?.id === cycleBaselineRun.json?.id &&
       cycleReportBaseline.json?.baselineMetrics?.passRate === 0 &&
-      cycleReportBaseline.json?.baselineMetrics?.avgScore === 0.5 &&
-      cycleReportBaseline.json?.baselineMetrics?.editableScore === 0.5 &&
+      cycleReportBaseline.json?.baselineMetrics?.avgScore === 0 &&
+      cycleReportBaseline.json?.baselineMetrics?.editableScore === 0 &&
       cycleReportBaseline.json?.baselineMetrics?.fixtureKey === "recorded" &&
       cycleReportBaseline.json?.issues?.[0]?.baselineHits?.failed === 1 &&
       cycleReportBaseline.json?.issues?.[0]?.baselineHits?.total === 1,
@@ -5619,7 +5620,7 @@ try {
       cycleProposal?.origin?.analysisId === cycleDiagnosis?.id &&
       cycleProposal?.cycleId === cycleId &&
       typeof cycleProposal?.baselineRunId === "string" &&
-      cycleProposal?.baselineScore === 0.5 &&
+      cycleProposal?.baselineScore === 0 &&
       cycleProposal?.evalScore === 1 &&
       cycleAfterCandidate.json?.proposalIds?.includes(cycleProposal?.id) &&
       cycleAfterCandidate.json?.status === "awaiting_approval" &&
@@ -5672,7 +5673,7 @@ try {
       cycleReportPost?.postCheckRun?.passed === true &&
       cycleReportPost?.postCheckRun?.score === 1 &&
       cycleReportPost?.cycle?.baselineRunId === cycleBaselineRun.json?.id &&
-      cycleReportPost?.baselineMetrics?.avgScore === 0.5 &&
+      cycleReportPost?.baselineMetrics?.avgScore === 0 &&
       cycleReportPost?.timeline?.some((e) => e.kind === "post_check.run"),
     JSON.stringify({ post: cyclePostCheck.status, kind: cyclePostCheck.json?.job?.kind, run: cycleReportPost?.postCheckRun?.id, baseline: cycleReportPost?.cycle?.baselineRunId }),
   );

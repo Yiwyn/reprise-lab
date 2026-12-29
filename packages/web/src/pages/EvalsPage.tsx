@@ -15,6 +15,7 @@ import type {
     EvalDiagnosis,
     EvalProposal,
     EvalProposalStatus,
+    EvalReportCandidate,
     EvalRun,
     EvalRunStatus,
     EvalSuite,
@@ -28,24 +29,32 @@ import type {
     EvolutionStagePhase,
     Scenario,
     SessionSummary,
+    UpdateEvalProposalInput,
 } from "@reprise-lab/protocol";
+import { dropPlaceholderEvalChecks, isPlaceholderEvalCheck } from "@reprise-lab/protocol";
 import { api } from "../api";
 import { EvalsLayout, cycleNavGroups } from "../components/EvalsLayout";
 import {
+    ApproveConfirmDialog,
+    CandidateDetailDrawer,
+    CandidateWorkbench,
+    targetOptionLabel,
+    type CandidateHandlers,
+} from "../components/EvalCandidates";
+import {
     BaselineMetricsPanel,
-    CandidateDetailPanel,
-    CandidateMatrix,
     ComparisonTable,
     CycleTimeline,
     ParetoPanel,
     PostCheckPanel,
-    RecommendationCard,
     ReportIssuesPanel,
     cycleStatusColor,
     cycleStatusLabel,
+    fmtScore,
     type CycleStage,
 } from "../components/EvalReport";
 import { AlertBox, CheckboxField, SelectField } from "../components/ui";
+import { buildNextActionContext, getNextAction, type NextActionKind } from "../evals/nextAction";
 import { zh } from "../i18n/zh";
 const EMPTY_IMPORT_FORM: ImportFormState = {
     scenarioId: "",
@@ -349,18 +358,132 @@ function parseEvalsPath(pathname: string): { view: EvalsView; cycleId: string; s
     }
     return { view: "cycles", cycleId: "", stage: null };
 }
-function suggestedStage(cycle: EvalCycle): CycleStage {
-    if (cycle.status === "promoted" || cycle.status === "awaiting_approval")
-        return "approve";
-    if (cycle.status === "evolving")
-        return "evolve";
-    if (!cycle.suiteId)
-        return "analyze";
-    if (!cycle.baselineRunId)
-        return "tasks";
-    if (cycle.proposalIds.length > 0 || cycle.promotedProposalId)
-        return "approve";
-    return "evolve";
+
+const CHECK_TYPE_OPTIONS: EvalCheck["type"][] = [
+    "contains",
+    "not_contains",
+    "regex",
+    "tool_called",
+    "tool_not_called",
+];
+
+function checkTypeLabel(type: EvalCheck["type"]): string {
+    switch (type) {
+        case "contains":
+            return zh.taskCheckTypeContains;
+        case "not_contains":
+            return zh.taskCheckTypeNotContains;
+        case "regex":
+            return zh.taskCheckTypeRegex;
+        case "tool_called":
+            return zh.taskCheckTypeToolCalled;
+        case "tool_not_called":
+            return zh.taskCheckTypeToolNotCalled;
+    }
+}
+
+function checkTextValue(check: EvalCheck): string {
+    switch (check.type) {
+        case "contains":
+        case "not_contains":
+            return check.value;
+        case "regex":
+            return check.pattern;
+        default:
+            return check.name;
+    }
+}
+
+function checkFlagsValue(check: EvalCheck): string {
+    return check.type === "regex" ? (check.flags ?? "") : "";
+}
+
+function withCheckText(check: EvalCheck, text: string): EvalCheck {
+    switch (check.type) {
+        case "contains":
+        case "not_contains":
+            return { ...check, value: text };
+        case "regex":
+            return { ...check, pattern: text };
+        default:
+            return { ...check, name: text };
+    }
+}
+
+function withCheckFlags(check: EvalCheck, flags: string): EvalCheck {
+    if (check.type !== "regex")
+        return check;
+    const trimmed = flags.trim();
+    return trimmed ? { ...check, flags: trimmed } : { type: "regex", pattern: check.pattern };
+}
+
+function convertCheckType(check: EvalCheck, nextType: EvalCheck["type"]): EvalCheck {
+    const text = checkTextValue(check);
+    switch (nextType) {
+        case "contains":
+        case "not_contains":
+            return { type: nextType, value: text, caseSensitive: false };
+        case "regex":
+            return { type: "regex", pattern: text };
+        case "tool_called":
+        case "tool_not_called":
+            return { type: nextType, name: text };
+    }
+}
+
+function validateCheckDrafts(checks: EvalCheck[]): { checks?: EvalCheck[]; error?: string } {
+    const cleaned: EvalCheck[] = [];
+    for (const check of checks) {
+        if (check.type === "contains" || check.type === "not_contains") {
+            if (!check.value.trim())
+                return { error: zh.taskCheckEmptyValue };
+            cleaned.push({ ...check, value: check.value.trim() });
+        }
+        else if (check.type === "regex") {
+            if (!check.pattern.trim())
+                return { error: zh.taskCheckEmptyValue };
+            try {
+                new RegExp(check.pattern, check.flags);
+            }
+            catch {
+                return { error: zh.taskCheckInvalidRegex };
+            }
+            cleaned.push(check);
+        }
+        else {
+            if (!check.name.trim())
+                return { error: zh.taskCheckEmptyValue };
+            cleaned.push({ ...check, name: check.name.trim() });
+        }
+    }
+    return { checks: cleaned };
+}
+
+function describeTarget(target: EvalCandidateTarget, name: string, scenarioLabel: string): string {
+    switch (target) {
+        case "scenario_skill":
+            return `${scenarioLabel} · ${zh.evalsTargetScenarioSkill}「${name}」`;
+        case "scenario_prompt":
+            return `${scenarioLabel} · ${zh.evalsTargetScenarioPrompt}「${name}」`;
+        case "scenario_system_prompt":
+            return `${scenarioLabel} · ${zh.evalsTargetScenarioSystemPrompt}（整体替换）`;
+        case "global_skill":
+            return `${zh.evalsTargetGlobalSkill}「${name}」`;
+        case "global_prompt":
+            return `${zh.evalsTargetGlobalPrompt}「${name}」`;
+    }
+}
+
+interface PendingApprove {
+    kind: "proposal" | "evolution";
+    candidateKey: string;
+    label?: string;
+    name: string;
+    targetText: string;
+    scoreLine?: string;
+    proposal?: EvalProposal;
+    evolutionId?: string;
+    candidateId?: string;
 }
 interface NewCycleFormState {
     scenarioId: string;
@@ -504,7 +627,7 @@ export function EvalsPage({ onToggleSidebar }: {
     const [cycles, setCycles] = useState<EvalCycle[] | null>(null);
     const [evolutionMaxGenerations, setEvolutionMaxGenerations] = useState("3");
     const [evolutionMaxEvalRuns, setEvolutionMaxEvalRuns] = useState("12");
-    const [evolutionMcpMock, setEvolutionMcpMock] = useState(false);
+    const [mcpMock, setMcpMock] = useState(false);
     const [scenarios, setScenarios] = useState<Scenario[]>([]);
     const [sessions, setSessions] = useState<SessionSummary[]>([]);
     const [scenarioFilter, setScenarioFilter] = useState("");
@@ -524,8 +647,8 @@ export function EvalsPage({ onToggleSidebar }: {
     const [creating, setCreating] = useState(false);
     const [openSuite, setOpenSuite] = useState<string | null>(null);
     const [form, setForm] = useState<ProposalFormState>(EMPTY_FORM);
+    const [createAndEvaluate, setCreateAndEvaluate] = useState(true);
     const [replayDraft, setReplayDraft] = useState<Record<string, string[]>>({});
-    const [mcpMockEval, setMcpMockEval] = useState(false);
     const [analysisBusy, setAnalysisBusy] = useState(false);
     const [analysisError, setAnalysisError] = useState<string | null>(null);
     const [collapsedDiagnoses, setCollapsedDiagnoses] = useState<Record<string, boolean>>({});
@@ -534,7 +657,14 @@ export function EvalsPage({ onToggleSidebar }: {
     const [nowTick, setNowTick] = useState<number>(() => Date.now());
     const [report, setReport] = useState<EvalCycleReport | null>(null);
     const [reportTick, setReportTick] = useState(0);
-    const [selectedCandidateKey, setSelectedCandidateKey] = useState<string | null>(null);
+    const [detailKey, setDetailKey] = useState<string | null>(null);
+    const [pendingApprove, setPendingApprove] = useState<PendingApprove | null>(null);
+    const [notice, setNotice] = useState<string | null>(null);
+    const [importOpen, setImportOpen] = useState(false);
+    const [manualProposalOpen, setManualProposalOpen] = useState(false);
+    const [editingTaskKey, setEditingTaskKey] = useState<string | null>(null);
+    const [taskDraft, setTaskDraft] = useState<{ split: EvalTaskSplit | ""; rootCause: EvalTaskRootCause | ""; checks: EvalCheck[] } | null>(null);
+    const [taskEditError, setTaskEditError] = useState<string | null>(null);
     const [postCheckBusy, setPostCheckBusy] = useState(false);
     const [baselineOverride, setBaselineOverride] = useState<{ cycleId: string; runId: string } | null>(null);
     const [newCycleForm, setNewCycleForm] = useState<NewCycleFormState>(EMPTY_NEW_CYCLE_FORM);
@@ -554,7 +684,6 @@ export function EvalsPage({ onToggleSidebar }: {
         ? (cycles?.find((c) => c.id === cycleId) ?? (report && report.cycle.id === cycleId ? report.cycle : null))
         : null;
     const activeReport = isWorkspace && report && report.cycle.id === cycleId ? report : null;
-    const stage: CycleStage = route.stage ?? (cycle ? suggestedStage(cycle) : "analyze");
     const readOnly = cycle ? cycle.status === "archived" || cycle.status === "abandoned" : false;
     const cycleSuite = cycle?.suiteId
         ? (activeReport?.suite ?? (suites ?? []).find((s) => s.id === cycle.suiteId) ?? null)
@@ -571,6 +700,15 @@ export function EvalsPage({ onToggleSidebar }: {
             return true;
         return a.source?.analysisId === cycleDiagnosis.id;
     });
+    const cycleNextAction = cycle
+        ? getNextAction(cycle, buildNextActionContext(cycle, {
+            diagnoses: diagnoses ?? [],
+            suites: suites ?? [],
+            proposals: proposals ?? [],
+            evolutions: evolutions ?? [],
+        }))
+        : null;
+    const stage: CycleStage = route.stage ?? (cycleNextAction?.stage ?? "analyze");
 
     const load = useCallback(async (silent = false) => {
         try {
@@ -649,8 +787,15 @@ export function EvalsPage({ onToggleSidebar }: {
         return () => window.clearInterval(timer);
     }, [baselineSuiteId, evolutions, diagnoses]);
     useEffect(() => {
-        setSelectedCandidateKey(null);
+        setDetailKey(null);
+        setPendingApprove(null);
+        setNotice(null);
         setOpenSuite(null);
+        setEditingTaskKey(null);
+        setTaskDraft(null);
+        setTaskEditError(null);
+        setImportOpen(false);
+        setManualProposalOpen(false);
         setBaselineOverride(null);
         setRenamingCycle(false);
         setImportError(null);
@@ -672,15 +817,21 @@ export function EvalsPage({ onToggleSidebar }: {
     }, [cycle?.id, cycle?.title, renamingCycle]);
     useEffect(() => {
         if (isWorkspace && route.stage === null && cycle) {
-            navigate(`/evals/cycles/${encodeURIComponent(cycle.id)}/${suggestedStage(cycle)}`, { replace: true });
+            const nextStage = cycleNextAction?.stage ?? "analyze";
+            navigate(`/evals/cycles/${encodeURIComponent(cycle.id)}/${nextStage}`, { replace: true });
         }
-    }, [isWorkspace, route.stage, cycle, navigate]);
+    }, [isWorkspace, route.stage, cycle, cycleNextAction, navigate]);
 
     // --- basic helpers ---
     const scenarioName = (id: string) => scenarios.find((s) => s.id === id)?.name ?? id;
     const goStage = (next: CycleStage) => {
         if (cycleId)
             navigate(`/evals/cycles/${encodeURIComponent(cycleId)}/${next}`);
+    };
+    const scrollToTestId = (testId: string) => {
+        window.setTimeout(() => {
+            document.querySelector(`[data-testid="${testId}"]`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+        }, 120);
     };
     const patchCycleLocal = (updated: EvalCycle) => {
         setCycles((prev) => (prev ? prev.map((c) => (c.id === updated.id ? updated : c)) : [updated]));
@@ -813,7 +964,7 @@ export function EvalsPage({ onToggleSidebar }: {
 
     // --- analysis / suite / baseline ---
     const runCycleAnalysis = async () => {
-        if (!cycle || analysisBusy || readOnly)
+        if (!cycle || analysisBusy || readOnly || cycle.status === "analyzing")
             return;
         setAnalysisBusy(true);
         setAnalysisError(null);
@@ -898,6 +1049,8 @@ export function EvalsPage({ onToggleSidebar }: {
                 problematic: false,
             }));
             await load(true);
+            setOpenSuite(created.id);
+            setImportOpen(false);
             goStage("tasks");
         }
         catch (err) {
@@ -914,6 +1067,7 @@ export function EvalsPage({ onToggleSidebar }: {
         setBaselineStartedAt(Date.now());
         setNowTick(Date.now());
         setError(null);
+        setNotice(null);
         try {
             const run = await api.runEval({ suiteId: suite.id });
             setRuns((prev) => [run, ...(prev ?? []).filter((r) => r.id !== run.id)]);
@@ -938,6 +1092,82 @@ export function EvalsPage({ onToggleSidebar }: {
         }
         catch (err) {
             setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const startTaskEdit = (task: EvalTask) => {
+        if (busy || readOnly)
+            return;
+        const key = task.id;
+        if (editingTaskKey === key) {
+            setEditingTaskKey(null);
+            setTaskDraft(null);
+            setTaskEditError(null);
+            return;
+        }
+        setEditingTaskKey(key);
+        setTaskEditError(null);
+        setTaskDraft({
+            split: task.split ?? "",
+            rootCause: task.rootCause ?? "",
+            checks: task.checks.map((check) => ({ ...check })),
+        });
+    };
+    const saveTaskEdit = async (suite: EvalSuite, task: EvalTask) => {
+        if (!taskDraft || busy || readOnly)
+            return;
+        if (taskDraft.checks.length === 0) {
+            setTaskEditError(zh.taskCheckNeedOne);
+            return;
+        }
+        const validated = validateCheckDrafts(taskDraft.checks);
+        if (validated.error || !validated.checks) {
+            setTaskEditError(validated.error ?? zh.taskCheckEmptyValue);
+            return;
+        }
+        const nextChecks = dropPlaceholderEvalChecks(validated.checks);
+        const nextSplit = taskDraft.split || undefined;
+        const nextRootCause = taskDraft.rootCause || undefined;
+        const fieldsChanged = nextSplit !== task.split || nextRootCause !== task.rootCause;
+        const checksChanged = JSON.stringify(nextChecks) !== JSON.stringify(task.checks);
+        if (!fieldsChanged && !checksChanged) {
+            setEditingTaskKey(null);
+            setTaskDraft(null);
+            setTaskEditError(null);
+            return;
+        }
+        setBusy(`task:${suite.id}:${task.id}:edit`);
+        setTaskEditError(null);
+        setError(null);
+        try {
+            let latest = suite;
+            if (fieldsChanged) {
+                latest = await api.updateEvalSuite(suite.id, {
+                    id: suite.id,
+                    name: suite.name,
+                    ...(suite.description ? { description: suite.description } : {}),
+                    passThreshold: suite.passThreshold,
+                    scenarioId: suite.scenarioId ?? null,
+                    tasks: suite.tasks.map((item) => item.id === task.id ? { ...item, split: nextSplit, rootCause: nextRootCause } : item),
+                });
+                replaceSuite(latest);
+            }
+            // Re-confirm checks through the expectations endpoint so edited checks become user-confirmed.
+            const confirmed = await api.confirmEvalTaskExpectations(suite.id, task.id, { checks: nextChecks });
+            replaceSuite(confirmed);
+            setEditingTaskKey(null);
+            setTaskDraft(null);
+            setTaskEditError(null);
+            setNotice(zh.cycleNoticeSaved);
+            await load(true);
+        }
+        catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            setTaskEditError(message);
+            setError(message);
+            await load(true);
         }
         finally {
             setBusy(null);
@@ -997,6 +1227,7 @@ export function EvalsPage({ onToggleSidebar }: {
         }
         setCreating(true);
         setFormError(null);
+        setError(null);
         try {
             const created = await api.createEvalCycleProposal(cycle.id, {
                 kind: form.kind,
@@ -1005,12 +1236,24 @@ export function EvalsPage({ onToggleSidebar }: {
                 content: form.content,
                 ...(form.rationale.trim() ? { rationale: form.rationale.trim() } : {}),
             });
-            setProposals((prev) => [created, ...(prev ?? []).filter((p) => p.id !== created.id)]);
+            let finalProposal = created;
+            if (createAndEvaluate) {
+                setFormError(null);
+                finalProposal = await api.evaluateEvalProposal(created.id, mcpMock ? { mcpMock: true } : {});
+                setNotice(zh.candidateCreatedEvaluated);
+            }
+            else {
+                setNotice(zh.candidateCreated);
+            }
+            setProposals((prev) => [finalProposal, ...(prev ?? []).filter((p) => p.id !== finalProposal.id && p.id !== created.id)]);
             setForm({ ...EMPTY_FORM, kind: form.kind, target: form.target });
+            setManualProposalOpen(false);
             await load(true);
+            scrollToTestId("candidate-workbench");
         }
         catch (err) {
             setFormError(err instanceof Error ? err.message : String(err));
+            await load(true);
         }
         finally {
             setCreating(false);
@@ -1021,8 +1264,9 @@ export function EvalsPage({ onToggleSidebar }: {
             return;
         setBusy(`prop:${proposal.id}:evaluate`);
         setError(null);
+        setNotice(null);
         try {
-            replaceProposal(await api.evaluateEvalProposal(proposal.id, mcpMockEval ? { mcpMock: true } : {}));
+            replaceProposal(await api.evaluateEvalProposal(proposal.id, mcpMock ? { mcpMock: true } : {}));
             await load(true);
         }
         catch (err) {
@@ -1033,17 +1277,129 @@ export function EvalsPage({ onToggleSidebar }: {
             setBusy(null);
         }
     };
-    const approveProposal = async (proposal: EvalProposal) => {
-        if (busy)
+    const openApproveProposal = (proposal: EvalProposal, candidate?: EvalReportCandidate) => {
+        if (!cycle || readOnly)
             return;
-        setBusy(`prop:${proposal.id}:approve`);
+        const target = candidate?.target ?? proposal.target ?? (cycle.scenarioId
+            ? (proposal.kind === "skill" ? "scenario_skill" : "scenario_prompt")
+            : (proposal.kind === "skill" ? "global_skill" : "global_prompt"));
+        const displayName = proposal.name || candidate?.name || target;
+        setPendingApprove({
+            kind: "proposal",
+            candidateKey: candidate?.key ?? proposal.id,
+            label: candidate?.label,
+            name: displayName,
+            targetText: describeTarget(target, displayName, scenarioName(cycle.scenarioId)),
+            scoreLine: `${zh.evalsProposalBaseline} ${fmtScore(proposal.baselineScore)} → ${zh.evalsProposalCandidate} ${fmtScore(proposal.evalScore ?? candidate?.evalScore)}`,
+            proposal,
+        });
+    };
+    const openApproveEvolution = (candidate: EvalReportCandidate) => {
+        if (!cycle || readOnly || !candidate.evolutionId)
+            return;
+        const displayName = candidate.name || candidate.id;
+        setPendingApprove({
+            kind: "evolution",
+            candidateKey: candidate.key,
+            label: candidate.label,
+            name: displayName,
+            targetText: describeTarget(candidate.target, displayName, scenarioName(cycle.scenarioId)),
+            scoreLine: `${zh.evalsProposalBaseline} ${fmtScore(candidate.baselineScore)} → ${zh.evalsProposalCandidate} ${fmtScore(candidate.editableScore ?? candidate.evalScore)}`,
+            evolutionId: candidate.evolutionId,
+            candidateId: candidate.id,
+        });
+    };
+    const confirmApprove = async () => {
+        if (!pendingApprove || busy)
+            return;
         setError(null);
+        if (pendingApprove.kind === "proposal" && pendingApprove.proposal) {
+            const proposal = pendingApprove.proposal;
+            setBusy(`prop:${proposal.id}:approve`);
+            try {
+                const approved = await api.approveEvalProposal(proposal.id);
+                replaceProposal(approved);
+                setPendingApprove(null);
+                setNotice(zh.cycleNoticeApproved.replace("{name}", proposal.name));
+                await load(true);
+            }
+            catch (err) {
+                setPendingApprove(null);
+                setError(err instanceof Error ? err.message : String(err));
+                await load(true);
+            }
+            finally {
+                setBusy(null);
+            }
+            return;
+        }
+        if (pendingApprove.kind === "evolution" && pendingApprove.evolutionId && pendingApprove.candidateId) {
+            const { evolutionId, candidateId } = pendingApprove;
+            setBusy(`evolution:${evolutionId}:${candidateId}:approve`);
+            try {
+                // 一键批准：先把演化候选转为提案，再走统一门禁与晋升
+                const materialized = await api.materializeEvalEvolutionCandidate(evolutionId, candidateId);
+                replaceProposal(materialized);
+                const approved = await api.approveEvalProposal(materialized.id);
+                replaceProposal(approved);
+                setPendingApprove(null);
+                setNotice(zh.cycleNoticeApproved.replace("{name}", materialized.name));
+                await load(true);
+            }
+            catch (err) {
+                setPendingApprove(null);
+                setError(err instanceof Error ? err.message : String(err));
+                await load(true);
+            }
+            finally {
+                setBusy(null);
+            }
+        }
+    };
+    const saveProposalEdit = async (proposal: EvalProposal, input: UpdateEvalProposalInput, evaluate: boolean): Promise<boolean> => {
+        if (busy)
+            return false;
+        setBusy(`prop:${proposal.id}:edit`);
+        setError(null);
+        setNotice(null);
         try {
-            replaceProposal(await api.approveEvalProposal(proposal.id));
+            const updated = await api.updateEvalProposal(proposal.id, input);
+            replaceProposal(updated);
+            if (evaluate) {
+                const evaluated = await api.evaluateEvalProposal(updated.id, mcpMock ? { mcpMock: true } : {});
+                replaceProposal(evaluated);
+                setNotice(zh.candidateEditEvaluated);
+            }
+            else {
+                setNotice(zh.candidateEditSaved);
+            }
+            await load(true);
+            return true;
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+            await load(true);
+            return false;
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const materializeCandidate = async (candidate: EvalReportCandidate) => {
+        if (busy || readOnly || !candidate.evolutionId)
+            return;
+        setBusy(`evolution:${candidate.evolutionId}:${candidate.id}:materialize`);
+        setError(null);
+        setNotice(null);
+        try {
+            const proposal = await api.materializeEvalEvolutionCandidate(candidate.evolutionId, candidate.id);
+            replaceProposal(proposal);
+            setNotice(zh.cycleNoticeSaved);
             await load(true);
         }
         catch (err) {
             setError(err instanceof Error ? err.message : String(err));
+            await load(true);
         }
         finally {
             setBusy(null);
@@ -1092,10 +1448,11 @@ export function EvalsPage({ onToggleSidebar }: {
         }
         setBusy(busyKey);
         setError(null);
+        setNotice(null);
         try {
             const started = await api.startEvalCycleEvolution(cycle.id, {
                 ...(seeds && seeds.length > 0 ? { seeds } : {}),
-                ...(evolutionMcpMock ? { mcpMock: true } : {}),
+                ...(mcpMock ? { mcpMock: true } : {}),
                 ...(parsedBudget.budget ? { budget: parsedBudget.budget } : {}),
             });
             setEvolutions((prev) => [started.evolution, ...(prev ?? []).filter((e) => e.id !== started.evolution.id)]);
@@ -1121,11 +1478,14 @@ export function EvalsPage({ onToggleSidebar }: {
         }
         setBusy("cycle:candidate");
         setError(null);
+        setNotice(null);
         try {
             const proposal = await api.generateEvalCycleCandidate(cycle.id);
             replaceProposal(proposal);
+            setNotice(zh.candidateGeneratedEvaluated);
             await load(true);
-            goStage("approve");
+            if (stage !== "approve")
+                goStage("evolve");
         }
         catch (err) {
             setError(err instanceof Error ? err.message : String(err));
@@ -1184,24 +1544,6 @@ export function EvalsPage({ onToggleSidebar }: {
             const resumed = await api.resumeEvalEvolution(evolution.id);
             replaceEvolution(resumed.evolution);
             await load(true);
-        }
-        catch (err) {
-            setError(err instanceof Error ? err.message : String(err));
-        }
-        finally {
-            setBusy(null);
-        }
-    };
-    const materializeEvolutionCandidate = async (evolution: EvolutionRun, candidate: EvolutionCandidate) => {
-        if (busy)
-            return;
-        setBusy(`evolution:${evolution.id}:${candidate.id}:materialize`);
-        setError(null);
-        try {
-            const proposal = await api.materializeEvalEvolutionCandidate(evolution.id, candidate.id);
-            replaceProposal(proposal);
-            await load(true);
-            goStage("approve");
         }
         catch (err) {
             setError(err instanceof Error ? err.message : String(err));
@@ -1307,6 +1649,108 @@ export function EvalsPage({ onToggleSidebar }: {
         }
     };
 
+    const executeNextAction = (kind: NextActionKind, targetStage?: CycleStage) => {
+        if (!cycle)
+            return;
+        const target = targetStage ?? cycleNextAction?.stage ?? "analyze";
+        switch (kind) {
+            case "run-analysis":
+                goStage("analyze");
+                if (!readOnly)
+                    void runCycleAnalysis();
+                break;
+            case "create-suite":
+                if (readOnly)
+                    goStage("tasks");
+                else
+                    void createSuiteFromCycleDiagnosis();
+                break;
+            case "confirm-tasks":
+                goStage("tasks");
+                if (cycle.suiteId)
+                    setOpenSuite(cycle.suiteId);
+                scrollToTestId("eval-suites-section");
+                break;
+            case "run-baseline":
+                goStage("tasks");
+                if (cycleSuite && !readOnly)
+                    void runBaseline(cycleSuite);
+                break;
+            case "generate-candidate":
+                goStage(target === "approve" ? "approve" : "evolve");
+                if (!readOnly)
+                    void generateCycleCandidate();
+                break;
+            case "review-candidates":
+                goStage(target);
+                scrollToTestId("candidate-workbench");
+                break;
+            case "post-check":
+                goStage("approve");
+                if (!readOnly)
+                    void runCyclePostCheck();
+                break;
+            case "view-advice":
+                goStage("analyze");
+                scrollToTestId("cycle-advice-section");
+                break;
+            case "import-session":
+                goStage("analyze");
+                setImportOpen(true);
+                scrollToTestId("cycle-import-section");
+                break;
+            case "open-evolve":
+                goStage("evolve");
+                scrollToTestId("eval-evolution-section");
+                break;
+            case "manual-proposal":
+                goStage("approve");
+                setManualProposalOpen(true);
+                scrollToTestId("eval-proposal-manual");
+                break;
+            case "none":
+                break;
+        }
+    };
+    const candidateHandlers: CandidateHandlers = {
+        busy,
+        readOnly,
+        onOpenDetail: (key) => setDetailKey(key),
+        onEvaluateProposal: (proposal) => void evaluateProposal(proposal),
+        onRejectProposal: (proposal) => void rejectProposal(proposal),
+        onApproveProposal: (_candidate, proposal) => openApproveProposal(proposal, _candidate),
+        onApproveEvolution: (candidate) => openApproveEvolution(candidate),
+        onMaterializeCandidate: (candidate) => void materializeCandidate(candidate),
+        onSaveProposal: saveProposalEdit,
+    };
+    const stageHints: Partial<Record<CycleStage, string>> = !cycle ? {} : {
+        analyze: !cycle.diagnosisId
+            ? "未分析"
+            : `${cycleDiagnosis?.findings.length ?? 0} 个根因发现${cycleAdvice.length > 0 ? ` · ${cycleAdvice.length} 条 MCP 建议` : ""}`,
+        tasks: !cycle.suiteId
+            ? "未建任务集"
+            : !cycleSuite
+                ? "任务集缺失"
+                : cycle.baselineStale
+                    ? "基线已过期，需重跑"
+                    : cycle.baselineRunId
+                        ? `基线 ${fmtScore(cycle.baselineScore)}`
+                        : `${cycleSuite.tasks.length} 题 · 未跑基线`,
+        evolve: cycleEvolutions.some((e) => e.status === "queued" || e.status === "running")
+            ? "演化进行中"
+            : (activeReport?.candidates.length ?? 0) > 0
+                ? `${activeReport?.candidates.length} 个候选`
+                : "尚未生成候选",
+        approve: cycle.promotedProposalId
+            ? (cycle.postPromotionRunId ? "已上线并复测" : "已上线 · 待复测")
+            : (cycleProposals.some((p) => p.status === "passed")
+                || cycleEvolutions.some((e) => e.candidates.some((c) => c.feasible && !c.error && !c.proposalId)))
+                ? "有候选可上线"
+                : (activeReport?.candidates.length ?? 0) > 0
+                    ? "候选待处理"
+                    : "暂无候选",
+    };
+
     // --- shared render helpers ---
     const renderDiagnosisBody = (diagnosis: EvalDiagnosis) => {
         const draftCount = diagnosis.taskDrafts?.length ?? 0;
@@ -1389,7 +1833,11 @@ export function EvalsPage({ onToggleSidebar }: {
     };
     const renderImportSection = () => (
         <Card data-testid="cycle-import-section" className="gap-3 p-4">
-            <details data-testid="eval-import-advanced">
+            <details
+                data-testid="eval-import-advanced"
+                open={importOpen}
+                onToggle={(e) => setImportOpen((e.target as HTMLDetailsElement).open)}
+            >
                 <summary className="cursor-pointer select-none text-sm font-medium text-foreground">
                     {zh.cycleImportToggle}
                 </summary>
@@ -1504,48 +1952,247 @@ export function EvalsPage({ onToggleSidebar }: {
                 const replaySelected = replayDraft[replayKey]
                     ?? (task.mcpReplaySelection?.mode === "recorded" ? (task.mcpReplaySelection.includeCallIds ?? replayCallIds) : replayCallIds);
                 const needsExpectationConfirm = Boolean(task.expectations?.some((e) => !e.confirmed));
+                const hasOnlyPlaceholder = task.checks.every((check) => isPlaceholderEvalCheck(check));
+                const editing = editingTaskKey === task.id && taskDraft !== null;
+                const saving = busy === `task:${suite.id}:${task.id}:edit`;
+                const context = task.context ?? [];
                 return (
-                    <li key={task.id} data-testid="eval-suite-task" className="rounded-xl bg-surface-secondary px-3 py-2 text-xs">
-                        <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-mono font-medium text-foreground">{task.id}</span>
-                            {task.name && <span className="text-foreground">{task.name}</span>}
-                            {task.skill && <span className="font-mono text-muted">{`/skill:${task.skill}`}</span>}
-                            {task.split && (
-                                <span data-testid="eval-task-split">
-                                    <Chip color="accent" variant="soft" size="sm">{`${zh.evalsTaskSplitPrefix}${splitLabel(task.split)}`}</Chip>
-                                </span>
-                            )}
-                            {task.rootCause && (
-                                <span data-testid="eval-task-root-cause">
-                                    <Chip color={task.rootCause === "mcp" ? "warning" : "default"} variant="soft" size="sm">
-                                        {`${zh.evalsRootCausePrefix}${rootCauseLabel(task.rootCause)}`}
-                                    </Chip>
-                                </span>
-                            )}
-                            {contextSummary(task.context) && (
-                                <span data-testid="eval-task-context" className="text-[11px] text-muted">{contextSummary(task.context)}</span>
-                            )}
-                            {expectationsSummary(task.expectations) && (
-                                <span data-testid="eval-task-expectations" className="text-[11px] text-muted">
-                                    {expectationsSummary(task.expectations)}
-                                </span>
-                            )}
-                            {task.mcpReplaySelection && (
-                                <span data-testid="eval-task-replay-selection" className="text-[11px] text-muted">
-                                    {`${task.mcpReplaySelection.mode === "baseline_mock" ? zh.evalsReplaySelectionBaseline : zh.evalsReplaySelectionRecorded} · ${task.mcpReplaySelection.confirmed ? zh.evalsReplaySelectionConfirmed : zh.evalsReplaySelectionUnconfirmed}`}
-                                </span>
+                    <li key={task.id} data-testid="eval-suite-task" data-task-id={task.id} className="rounded-xl bg-surface-secondary px-3 py-2 text-xs">
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-mono font-medium text-foreground">{task.id}</span>
+                                    {task.name && <span className="text-foreground">{task.name}</span>}
+                                    {task.skill && <span className="font-mono text-muted">{`/skill:${task.skill}`}</span>}
+                                    {task.split && (
+                                        <span data-testid="eval-task-split">
+                                            <Chip color="accent" variant="soft" size="sm">{`${zh.evalsTaskSplitPrefix}${splitLabel(task.split)}`}</Chip>
+                                        </span>
+                                    )}
+                                    {task.rootCause && (
+                                        <span data-testid="eval-task-root-cause">
+                                            <Chip color={task.rootCause === "mcp" ? "warning" : "default"} variant="soft" size="sm">
+                                                {`${zh.evalsRootCausePrefix}${rootCauseLabel(task.rootCause)}`}
+                                            </Chip>
+                                        </span>
+                                    )}
+                                    {contextSummary(task.context) && (
+                                        <span data-testid="eval-task-context" className="text-[11px] text-muted">{contextSummary(task.context)}</span>
+                                    )}
+                                    {expectationsSummary(task.expectations) && (
+                                        <span data-testid="eval-task-expectations" className="text-[11px] text-muted">
+                                            {expectationsSummary(task.expectations)}
+                                        </span>
+                                    )}
+                                    {task.mcpReplaySelection && (
+                                        <span data-testid="eval-task-replay-selection" className="text-[11px] text-muted">
+                                            {`${task.mcpReplaySelection.mode === "baseline_mock" ? zh.evalsReplaySelectionBaseline : zh.evalsReplaySelectionRecorded} · ${task.mcpReplaySelection.confirmed ? zh.evalsReplaySelectionConfirmed : zh.evalsReplaySelectionUnconfirmed}`}
+                                        </span>
+                                    )}
+                                </div>
+                                <div className="mt-0.5 break-words text-muted">{task.prompt}</div>
+                                <div data-testid="eval-task-checks" className="mt-0.5 flex flex-wrap items-center gap-1 break-words text-[11px] text-muted">
+                                    {task.checks.map((check, index) => (
+                                        <span key={index} className={isPlaceholderEvalCheck(check) ? "text-warning-soft-foreground" : ""}>
+                                            {`${index > 0 ? "；" : ""}${checkLabel(check)}`}
+                                        </span>
+                                    ))}
+                                    {hasOnlyPlaceholder && (
+                                        <span data-testid="eval-task-placeholder-warning">
+                                            <Chip color="warning" variant="soft" size="sm">{zh.taskCheckPlaceholder}</Chip>
+                                        </span>
+                                    )}
+                                </div>
+                                {hasOnlyPlaceholder && (
+                                    <div className="mt-0.5 text-[11px] text-warning-soft-foreground">{zh.taskCheckPlaceholderHint}</div>
+                                )}
+                            </div>
+                            {!readOnly && !editing && (
+                                <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    data-testid="eval-task-edit"
+                                    isDisabled={busy !== null}
+                                    onPress={() => startTaskEdit(task)}
+                                >
+                                    {zh.taskEdit}
+                                </Button>
                             )}
                         </div>
-                        <div className="mt-0.5 break-words text-muted">{task.prompt}</div>
-                        <div className="mt-0.5 break-words text-[11px] text-muted">
-                            {task.checks.map((check) => checkLabel(check)).join("；")}
-                        </div>
+                        {context.length > 0 && (
+                            <details data-testid="eval-task-context-details" className="mt-1 text-[11px] text-muted">
+                                <summary className="cursor-pointer select-none">{zh.taskContextToggle.replace("{n}", String(context.length))}</summary>
+                                <ul className="mt-1 flex flex-col gap-0.5 rounded-lg bg-surface p-2">
+                                    {context.map((msg, index) => (
+                                        <li key={index} className="break-words">
+                                            <span className="font-medium text-foreground">{msg.role === "user" ? "用户" : "助手"}：</span>
+                                            {msg.text}
+                                        </li>
+                                    ))}
+                                </ul>
+                            </details>
+                        )}
+                        {editing && taskDraft && (
+                            <div data-testid="eval-task-editor" className="mt-2 flex flex-col gap-2 rounded-xl border border-accent/40 bg-surface p-3">
+                                <div className="text-[11px] font-semibold text-foreground">{zh.taskEditTitle}</div>
+                                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                                    <div className="flex flex-col gap-1">
+                                        <Label className="text-[11px] text-muted">{zh.taskSplitLabel}</Label>
+                                        <select
+                                            data-testid="eval-task-edit-split"
+                                            value={taskDraft.split}
+                                            onChange={(e) => setTaskDraft({ ...taskDraft, split: e.target.value as EvalTaskSplit | "" })}
+                                            className="h-8 rounded-lg border border-border bg-surface px-2 text-xs text-foreground outline-none focus:border-accent"
+                                        >
+                                            <option value="">{zh.taskSplitUnset}</option>
+                                            <option value="target">{zh.evalsSplitTarget}</option>
+                                            <option value="regression">{zh.evalsSplitRegression}</option>
+                                            <option value="holdout">{zh.evalsSplitHoldout}</option>
+                                        </select>
+                                    </div>
+                                    <div className="flex flex-col gap-1">
+                                        <Label className="text-[11px] text-muted">{zh.taskRootCauseLabel}</Label>
+                                        <select
+                                            data-testid="eval-task-edit-root-cause"
+                                            value={taskDraft.rootCause}
+                                            onChange={(e) => setTaskDraft({ ...taskDraft, rootCause: e.target.value as EvalTaskRootCause | "" })}
+                                            className="h-8 rounded-lg border border-border bg-surface px-2 text-xs text-foreground outline-none focus:border-accent"
+                                        >
+                                            <option value="">{zh.taskRootCauseUnset}</option>
+                                            <option value="skill">{zh.evalsRootCauseSkill}</option>
+                                            <option value="prompt">{zh.evalsRootCausePrompt}</option>
+                                            <option value="mcp">{zh.evalsRootCauseMcp}</option>
+                                            <option value="mixed">{zh.evalsRootCauseMixed}</option>
+                                            <option value="unactionable">{zh.evalsRootCauseUnactionable}</option>
+                                        </select>
+                                    </div>
+                                </div>
+                                <div className="flex flex-col gap-1.5">
+                                    <div className="text-[11px] font-medium text-muted">{zh.taskChecksLabel}</div>
+                                    {taskDraft.checks.map((check, index) => (
+                                        <div
+                                            key={index}
+                                            data-testid="eval-task-check-row"
+                                            className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border bg-surface px-2 py-1.5"
+                                        >
+                                            <select
+                                                aria-label={zh.taskChecksLabel}
+                                                data-testid={`eval-task-check-type-${index}`}
+                                                value={check.type}
+                                                onChange={(e) => {
+                                                    const next = [...taskDraft.checks];
+                                                    next[index] = convertCheckType(check, e.target.value as EvalCheck["type"]);
+                                                    setTaskDraft({ ...taskDraft, checks: next });
+                                                }}
+                                                className="h-7 rounded-lg border border-border bg-surface px-1.5 text-[11px] text-foreground outline-none focus:border-accent"
+                                            >
+                                                {CHECK_TYPE_OPTIONS.map((type) => (
+                                                    <option key={type} value={type}>{checkTypeLabel(type)}</option>
+                                                ))}
+                                            </select>
+                                            <Input
+                                                data-testid={`eval-task-check-value-${index}`}
+                                                type="text"
+                                                variant="secondary"
+                                                fullWidth
+                                                value={checkTextValue(check)}
+                                                onChange={(e) => {
+                                                    const next = [...taskDraft.checks];
+                                                    next[index] = withCheckText(check, e.target.value);
+                                                    setTaskDraft({ ...taskDraft, checks: next });
+                                                }}
+                                                placeholder={
+                                                    check.type === "regex"
+                                                        ? zh.taskCheckPatternLabel
+                                                        : check.type === "tool_called" || check.type === "tool_not_called"
+                                                            ? zh.taskCheckToolNameLabel
+                                                            : zh.taskCheckValueLabel
+                                                }
+                                                className="min-w-[160px] flex-1 text-xs"
+                                            />
+                                            {check.type === "regex" && (
+                                                <Input
+                                                    data-testid={`eval-task-check-flags-${index}`}
+                                                    type="text"
+                                                    variant="secondary"
+                                                    value={checkFlagsValue(check)}
+                                                    onChange={(e) => {
+                                                        const next = [...taskDraft.checks];
+                                                        next[index] = withCheckFlags(check, e.target.value);
+                                                        setTaskDraft({ ...taskDraft, checks: next });
+                                                    }}
+                                                    placeholder={zh.taskCheckFlagsLabel}
+                                                    className="w-20 text-xs"
+                                                />
+                                            )}
+                                            {isPlaceholderEvalCheck(check) && (
+                                                <Chip color="warning" variant="soft" size="sm">{zh.taskCheckPlaceholder}</Chip>
+                                            )}
+                                            <Button
+                                                type="button"
+                                                size="sm"
+                                                variant="ghost"
+                                                data-testid={`eval-task-check-remove-${index}`}
+                                                isDisabled={saving || taskDraft.checks.length <= 1}
+                                                onPress={() => setTaskDraft({ ...taskDraft, checks: taskDraft.checks.filter((_, i) => i !== index) })}
+                                                className="text-danger"
+                                            >
+                                                {zh.taskRemoveCheck}
+                                            </Button>
+                                        </div>
+                                    ))}
+                                    <div>
+                                        <Button
+                                            type="button"
+                                            size="sm"
+                                            variant="outline"
+                                            data-testid="eval-task-check-add"
+                                            isDisabled={saving || taskDraft.checks.length >= 50}
+                                            onPress={() => setTaskDraft({
+                                                ...taskDraft,
+                                                checks: [...taskDraft.checks, { type: "contains", value: "", caseSensitive: false }],
+                                            })}
+                                        >
+                                            {zh.taskAddCheck}
+                                        </Button>
+                                    </div>
+                                </div>
+                                {taskEditError && <AlertBox status="danger" testId="eval-task-edit-error">{taskEditError}</AlertBox>}
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="primary"
+                                        data-testid="eval-task-edit-save"
+                                        isDisabled={saving || busy !== null}
+                                        onPress={() => void saveTaskEdit(suite, task)}
+                                    >
+                                        {saving ? zh.taskEditSaving : zh.taskEditSave}
+                                    </Button>
+                                    <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="ghost"
+                                        data-testid="eval-task-edit-cancel"
+                                        isDisabled={saving}
+                                        onPress={() => {
+                                            setEditingTaskKey(null);
+                                            setTaskDraft(null);
+                                            setTaskEditError(null);
+                                        }}
+                                    >
+                                        {zh.taskEditCancel}
+                                    </Button>
+                                </div>
+                            </div>
+                        )}
                         {task.mcpReplay && task.mcpReplay.length > 0 && (
                             <div data-testid="eval-task-mcp-replay" className="mt-0.5 break-words text-[11px] text-muted">
                                 {`${zh.evalsReplaySummary}：${[...new Set(task.mcpReplay.map((r) => r.tool))].join("、")}（${task.mcpReplay.length} ${zh.evalsReplayCalls}）`}
                             </div>
                         )}
-                        {needsExpectationConfirm && (
+                        {needsExpectationConfirm && !hasOnlyPlaceholder && (
                             <div className="mt-1">
                                 <Button
                                     type="button"
@@ -1748,105 +2395,67 @@ export function EvalsPage({ onToggleSidebar }: {
                         </div>
                     );
                 })()}
-                {evolution.baselineRunId && (
-                    <div data-testid="evolution-baseline" className="break-all text-[11px] text-muted">
-                        {`${zh.evalsEvolutionBaselinePrefix}：${evolution.baselineRunId}`}
-                        {evolution.fixtureSetIds && Object.keys(evolution.fixtureSetIds).length > 0
-                            ? ` · MCP 夹具：${Object.entries(evolution.fixtureSetIds).map(([taskId, setId]) => `${taskId}=${setId}`).join(", ")}`
-                            : ""}
-                    </div>
-                )}
-                <div data-testid="evolution-frontier" className="break-all text-[11px] text-muted">
-                    {`${zh.evalsEvolutionFrontierPrefix}：${evolution.frontier.length > 0 ? evolution.frontier.join(", ") : "（空）"}`}
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
+                    <span>
+                        {`${zh.evalsEvolutionCandidatesPrefix} ${evolution.candidates.length} 个（${zh.evalsEvolutionFeasible} ${evolution.candidates.filter((c) => c.feasible).length} 个）`}
+                    </span>
+                    {evolution.status === "completed" && evolution.candidates.some((c) => c.feasible) && (
+                        <span>{`· 可在下方「${zh.candidateWorkbenchTitle}」查看详情并批准上线`}</span>
+                    )}
                 </div>
-                {evolution.bestCandidateId && (
-                    <div data-testid="evolution-best" className="break-all text-[11px] text-muted">
-                        {`${zh.evalsEvolutionBestPrefix}：${evolution.bestCandidateId}`}
-                    </div>
-                )}
-                <div>
-                    <div className="text-[11px] font-medium text-muted">{`${zh.evalsEvolutionCandidatesPrefix}（${evolution.candidates.length}）`}</div>
-                    <div className="mt-1 flex flex-col gap-1.5">
-                        {evolution.candidates.map((candidate) => {
-                            const materializeBusy = busy === `evolution:${evolution.id}:${candidate.id}:materialize`;
-                            return (
+                <details data-testid="evolution-details" className="rounded-xl bg-surface-secondary px-3 py-2 text-[11px] text-muted">
+                    <summary className="cursor-pointer select-none">演化明细（基线 / 夹具 / Pareto 前沿 / 候选池）</summary>
+                    <div className="mt-2 flex flex-col gap-1.5">
+                        {evolution.baselineRunId && (
+                            <div data-testid="evolution-baseline" className="break-all">
+                                {`${zh.evalsEvolutionBaselinePrefix}：${evolution.baselineRunId}`}
+                                {evolution.fixtureSetIds && Object.keys(evolution.fixtureSetIds).length > 0
+                                    ? ` · MCP 夹具：${Object.entries(evolution.fixtureSetIds).map(([taskId, setId]) => `${taskId}=${setId}`).join(", ")}`
+                                    : ""}
+                            </div>
+                        )}
+                        <div data-testid="evolution-frontier" className="break-all">
+                            {`${zh.evalsEvolutionFrontierPrefix}：${evolution.frontier.length > 0 ? evolution.frontier.join(", ") : "（空）"}`}
+                        </div>
+                        {evolution.bestCandidateId && (
+                            <div data-testid="evolution-best" className="break-all">
+                                {`${zh.evalsEvolutionBestPrefix}：${evolution.bestCandidateId}`}
+                            </div>
+                        )}
+                        <div className="flex flex-col gap-1">
+                            {evolution.candidates.map((candidate) => (
                                 <div
                                     key={candidate.id}
                                     data-testid="evolution-candidate"
                                     data-candidate={candidate.id}
                                     data-feasible={candidate.feasible ? "true" : "false"}
-                                    className="rounded-xl bg-surface-secondary px-2.5 py-1.5 text-xs"
+                                    className="rounded-lg bg-surface px-2 py-1"
                                 >
                                     <div className="flex flex-wrap items-center gap-1.5">
-                                        <span className="font-mono text-muted">{candidate.id}</span>
-                                        <Chip color="default" variant="soft" size="sm">{evolutionOriginLabel(candidate.origin)}</Chip>
-                                        <span className="text-[11px] text-muted">{`第 ${candidate.generation} 代`}</span>
-                                        <Chip color="default" variant="soft" size="sm">
-                                            {candidateTargetLabel(candidate.target, candidate.kind, evolution.scenarioId)}
+                                        <span className="font-mono">{candidate.id}</span>
+                                        <span>{evolutionOriginLabel(candidate.origin)}</span>
+                                        <span>{`第 ${candidate.generation} 代`}</span>
+                                        <span>{candidateTargetLabel(candidate.target, candidate.kind, evolution.scenarioId)}</span>
+                                        {candidate.name && <span className="font-mono">{candidate.name}</span>}
+                                        <span data-testid="evolution-candidate-score">{`可编辑均分 ${candidate.editableScore?.toFixed(2) ?? "-"}`}</span>
+                                        <Chip color={candidate.feasible ? "success" : "danger"} variant="soft" size="sm">
+                                            {candidate.feasible ? zh.evalsEvolutionFeasible : zh.evalsEvolutionInfeasible}
                                         </Chip>
-                                        {candidate.name && <span className="font-mono text-[11px] text-muted">{candidate.name}</span>}
-                                        <span data-testid="evolution-candidate-score" className="text-[11px] text-muted">
-                                            {`可编辑均分 ${candidate.editableScore?.toFixed(2) ?? "-"}`}
-                                        </span>
-                                        {candidate.evaluating ? (
-                                            <Chip color="accent" variant="soft" size="sm">{zh.evalsEvolutionEvaluating}</Chip>
-                                        ) : (
-                                            <Chip color={candidate.feasible ? "success" : "danger"} variant="soft" size="sm">
-                                                {candidate.feasible ? zh.evalsEvolutionFeasible : zh.evalsEvolutionInfeasible}
-                                            </Chip>
-                                        )}
                                         {candidate.proposalId && (
                                             <span data-testid="evolution-candidate-proposal">
-                                                <Chip color="accent" variant="soft" size="sm">{`${zh.evalsEvolutionMaterialized}：${candidate.proposalId}`}</Chip>
+                                                <Chip color="accent" variant="soft" size="sm">{zh.evalsEvolutionMaterialized}</Chip>
                                             </span>
                                         )}
                                     </div>
-                                    {candidate.parents.length > 0 && (
-                                        <div className="mt-0.5 break-all text-[11px] text-muted">
-                                            {`${zh.evalsEvolutionParentsPrefix}：${candidate.parents.join(", ")}`}
-                                        </div>
-                                    )}
-                                    <div data-testid="evolution-candidate-per-task" className="mt-0.5 break-words text-[11px] text-muted">
-                                        {Object.entries(candidate.perTask).length > 0
-                                            ? Object.entries(candidate.perTask).map(([taskId, score]) => `${taskId}:${score.toFixed(2)}`).join(" · ")
-                                            : candidate.evaluating ? zh.evalsEvolutionEvaluating : "（未评测）"}
-                                    </div>
-                                    <details data-testid="evolution-candidate-content" className="mt-1">
-                                        <summary className="cursor-pointer text-[11px] text-muted">{zh.evalsEvolutionCandidateContent}</summary>
-                                        <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-surface p-2 text-[11px] text-foreground">
-                                            {candidate.content}
-                                        </pre>
-                                    </details>
-                                    {candidate.rationale && (
-                                        <div className="mt-0.5 break-words text-[11px] text-muted">{candidate.rationale}</div>
-                                    )}
-                                    {candidate.error && (
-                                        <div className="mt-0.5 break-words text-[11px] text-danger">{candidate.error}</div>
-                                    )}
+                                    {candidate.error && <div className="break-words text-danger">{candidate.error}</div>}
                                     {candidate.eliminatedBy && (
-                                        <div className="mt-0.5 break-words text-[11px] text-muted">
-                                            {`${zh.evalsEvolutionEliminatedPrefix}：${candidate.eliminatedBy}`}
-                                        </div>
-                                    )}
-                                    {candidate.feasible && !candidate.error && !candidate.proposalId && (
-                                        <div className="mt-1">
-                                            <Button
-                                                type="button"
-                                                size="sm"
-                                                variant="outline"
-                                                data-testid="evolution-materialize"
-                                                isDisabled={busy !== null || readOnly}
-                                                onPress={() => void materializeEvolutionCandidate(evolution, candidate)}
-                                            >
-                                                {materializeBusy ? zh.evalsEvolutionMaterializing : zh.evalsEvolutionMaterialize}
-                                            </Button>
-                                        </div>
+                                        <div className="break-words">{`${zh.evalsEvolutionEliminatedPrefix}：${candidate.eliminatedBy}`}</div>
                                     )}
                                 </div>
-                            );
-                        })}
+                            ))}
+                        </div>
                     </div>
-                </div>
+                </details>
                 <div className="flex flex-wrap items-center gap-2">
                     {canCancel && (
                         <Button
@@ -1873,211 +2482,6 @@ export function EvalsPage({ onToggleSidebar }: {
                         </Button>
                     )}
                 </div>
-            </Card>
-        );
-    };
-    const renderProposalCard = (proposal: EvalProposal) => {
-        const locked = proposal.status === "promoted" || proposal.status === "rejected";
-        return (
-            <Card
-                key={proposal.id}
-                data-testid="eval-proposal-card"
-                data-proposal={proposal.id}
-                data-status={proposal.status}
-                className="gap-3 p-4"
-            >
-                <div className="flex flex-wrap items-start gap-2">
-                    <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="mr-1 text-sm font-semibold text-foreground">{proposal.name}</span>
-                            <Chip color="default" variant="soft" size="sm">
-                                {proposal.kind === "skill" ? zh.evalsProposalKindSkill : zh.evalsProposalKindPrompt}
-                            </Chip>
-                            <span data-testid="eval-proposal-target">
-                                <Chip color="accent" variant="soft" size="sm">
-                                    {`${zh.evalsProposalTargetPrefix}${candidateTargetLabel(proposal.target, proposal.kind, proposal.scenarioId)}`}
-                                </Chip>
-                            </span>
-                            <span data-testid="proposal-status">
-                                <Chip color={proposalStatusColor(proposal.status)} variant="soft" size="sm">
-                                    {proposalStatusLabel(proposal.status)}
-                                </Chip>
-                            </span>
-                            <Chip color="default" variant="soft" size="sm" className="font-mono">{proposal.suiteId}</Chip>
-                            {proposal.scenarioId && (
-                                <span data-testid="eval-proposal-scenario">
-                                    <Chip color="accent" variant="soft" size="sm">{`${zh.evalsScenarioBadgePrefix}${scenarioName(proposal.scenarioId)}`}</Chip>
-                                </span>
-                            )}
-                        </div>
-                        {proposal.rationale && <div className="mt-1.5 text-xs text-muted">{proposal.rationale}</div>}
-                        {(proposal.origin?.analysisId || proposal.origin?.evolutionRunId) && (
-                            <div data-testid="proposal-origin-analysis" className="mt-1 break-all text-[11px] text-muted">
-                                {proposal.origin?.analysisId && `${zh.evalsProposalFromAnalysis}：${proposal.origin.analysisId}`}
-                                {proposal.origin?.analysisId && proposal.origin?.evolutionRunId ? " · " : ""}
-                                {proposal.origin?.evolutionRunId
-                                    && `${zh.evalsProposalFromEvolution}：${proposal.origin.evolutionRunId}${proposal.origin.candidateId ? `#${proposal.origin.candidateId}` : ""}`}
-                            </div>
-                        )}
-                        {proposal.scenarioId && (
-                            <div data-testid="eval-proposal-scenario-target" className="mt-1 text-[11px] text-muted">
-                                {(proposal.target ?? (proposal.kind === "skill" ? "scenario_skill" : "scenario_prompt")) === "scenario_system_prompt"
-                                    ? zh.evalsProposalScenarioSystemPromptTarget
-                                    : zh.evalsProposalScenarioTarget}
-                            </div>
-                        )}
-                    </div>
-                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                        <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            data-testid="proposal-evaluate"
-                            isDisabled={busy !== null || locked || readOnly}
-                            onPress={() => void evaluateProposal(proposal)}
-                        >
-                            {busy === `prop:${proposal.id}:evaluate` ? zh.evalsProposalEvaluating : zh.evalsProposalEvaluate}
-                        </Button>
-                        <Button
-                            type="button"
-                            size="sm"
-                            variant="primary"
-                            data-testid="proposal-approve"
-                            isDisabled={busy !== null || proposal.status !== "passed" || readOnly}
-                            onPress={() => void approveProposal(proposal)}
-                        >
-                            {busy === `prop:${proposal.id}:approve` ? zh.evalsProposalApproving : zh.evalsProposalApprove}
-                        </Button>
-                        <Button
-                            type="button"
-                            size="sm"
-                            variant="danger-soft"
-                            data-testid="proposal-reject"
-                            isDisabled={busy !== null || locked || readOnly}
-                            onPress={() => void rejectProposal(proposal)}
-                        >
-                            {zh.evalsProposalReject}
-                        </Button>
-                    </div>
-                </div>
-                <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-xl bg-surface-secondary p-3 font-mono text-[11px] text-foreground">
-                    {proposal.content}
-                </pre>
-                {(proposal.baselineScore !== undefined || proposal.evalScore !== undefined) && (
-                    <div data-testid="proposal-eval-summary" className="flex flex-wrap items-center gap-2 text-xs text-muted">
-                        <span>{`${zh.evalsProposalBaseline} ${proposal.baselineScore?.toFixed(2) ?? "-"}`}</span>
-                        <span>→</span>
-                        <span>{`${zh.evalsProposalCandidate} ${proposal.evalScore?.toFixed(2) ?? "-"}`}</span>
-                        <Chip color={proposal.gatePassed ? "success" : "danger"} variant="soft" size="sm">
-                            {`${zh.evalsProposalGate}：${proposal.gatePassed ? zh.evalsProposalGatePassed : zh.evalsProposalGateFailed}`}
-                        </Chip>
-                    </div>
-                )}
-                {proposal.mechanicalChecks && proposal.mechanicalChecks.length > 0 && (
-                    <div data-testid="proposal-mechanical-checks" className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
-                        {proposal.mechanicalChecks.map((check) => (
-                            <Chip key={check.id} color={check.passed ? "success" : "danger"} variant="soft" size="sm">
-                                {`${check.passed ? "✓" : "✗"} ${check.label}`}
-                            </Chip>
-                        ))}
-                    </div>
-                )}
-                {(() => {
-                    const baseRun = proposal.baselineRunId ? (runs ?? []).find((r) => r.id === proposal.baselineRunId) : undefined;
-                    const candRun = proposal.evalRunId ? (runs ?? []).find((r) => r.id === proposal.evalRunId) : undefined;
-                    if (!baseRun && !candRun)
-                        return null;
-                    const taskIds = [...new Set([...(baseRun?.results ?? []), ...(candRun?.results ?? [])].map((r) => r.taskId))];
-                    const runSeconds = (run: EvalRun | undefined) =>
-                        run?.finishedAt && run.startedAt ? Math.max(0, Math.round((run.finishedAt - run.startedAt) / 1000)) : null;
-                    return (
-                        <details data-testid="proposal-comparison" className="mt-2 rounded-xl bg-surface-secondary px-3 py-2">
-                            <summary className="cursor-pointer select-none text-[11px] font-medium text-muted">{zh.evalsProposalComparisonToggle}</summary>
-                            <div className="mt-1.5 overflow-x-auto">
-                                <table className="w-full text-left text-[11px]">
-                                    <thead className="text-muted">
-                                        <tr>
-                                            <th className="py-1 pr-3 font-medium">任务</th>
-                                            <th className="py-1 pr-3 font-medium">基线</th>
-                                            <th className="py-1 pr-3 font-medium">候选</th>
-                                            <th className="py-1 font-medium">变化</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody>
-                                        {taskIds.map((taskId) => {
-                                            const b = baseRun?.results.find((r) => r.taskId === taskId);
-                                            const c = candRun?.results.find((r) => r.taskId === taskId);
-                                            const delta = b && c ? (c.score > b.score ? "提升" : c.score < b.score ? "退化" : "持平") : "-";
-                                            return (
-                                                <tr key={taskId} className="border-t border-border align-top">
-                                                    <td className="py-1 pr-3 font-mono text-foreground">{taskId}</td>
-                                                    <td className={b?.passed ? "py-1 pr-3 text-success-soft-foreground" : "py-1 pr-3 text-danger"}>
-                                                        {b ? `${b.passed ? "✓" : "✗"} ${b.score.toFixed(2)}` : "-"}
-                                                    </td>
-                                                    <td className={c?.passed ? "py-1 pr-3 text-success-soft-foreground" : "py-1 pr-3 text-danger"}>
-                                                        {c ? `${c.passed ? "✓" : "✗"} ${c.score.toFixed(2)}` : "-"}
-                                                    </td>
-                                                    <td className={delta === "提升" ? "py-1 text-success-soft-foreground" : delta === "退化" ? "py-1 text-danger" : "py-1 text-muted"}>{delta}</td>
-                                                </tr>
-                                            );
-                                        })}
-                                    </tbody>
-                                </table>
-                            </div>
-                            <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted">
-                                {baseRun && (
-                                    <span>
-                                        {`${zh.evalsProposalBaseline} ${baseRun.id}：${zh.evalsRunScore} ${baseRun.score?.toFixed(2) ?? "-"} · 耗时 ${runSeconds(baseRun) ?? "-"}s · 工具调用 ${baseRun.results.reduce((sum, r) => sum + (r.toolCalls?.length ?? 0), 0)}`}
-                                    </span>
-                                )}
-                                {candRun && (
-                                    <span>
-                                        {`${zh.evalsProposalCandidate} ${candRun.id}：${zh.evalsRunScore} ${candRun.score?.toFixed(2) ?? "-"} · 耗时 ${runSeconds(candRun) ?? "-"}s · 工具调用 ${candRun.results.reduce((sum, r) => sum + (r.toolCalls?.length ?? 0), 0)}`}
-                                    </span>
-                                )}
-                            </div>
-                            {candRun?.results.map((res) => (
-                                <div key={res.taskId} className="mt-1 text-[11px]">
-                                    <span className="font-mono text-foreground">{res.taskId}</span>
-                                    <ul className="ml-2 mt-0.5 flex flex-col gap-0.5">
-                                        {res.checks.map((c, i) => (
-                                            <li key={i} className={c.passed ? "text-muted" : "text-danger"}>
-                                                {`${c.passed ? "✓" : "✗"} ${c.description}${c.detail ? ` — ${c.detail}` : ""}`}
-                                            </li>
-                                        ))}
-                                    </ul>
-                                </div>
-                            ))}
-                        </details>
-                    );
-                })()}
-                {proposal.status === "checks_failed" && proposal.mechanicalChecks && (
-                    <div data-testid="proposal-checks-failed-hint" className="text-[11px] text-danger">
-                        {zh.proposalChecksFailedBlockedHint}
-                    </div>
-                )}
-                {proposal.status === "promoted" && proposal.promotedPath && (
-                    <div data-testid="proposal-promoted" className="break-all text-xs text-muted">
-                        <span>{`${zh.evalsProposalPromotedTo} ${proposal.promotedPath}`}</span>
-                        {proposal.gitCommit && (
-                            <span className="ml-2 font-mono">{`${zh.evalsProposalGitCommit} ${proposal.gitCommit.slice(0, 10)}`}</span>
-                        )}
-                        {proposal.gitError && <div className="text-danger">{proposal.gitError}</div>}
-                    </div>
-                )}
-                {proposal.status === "rejected" && proposal.rejectReason && (
-                    <div className="text-xs text-muted">{`${zh.evalsProposalRejectedReason}：${proposal.rejectReason}`}</div>
-                )}
-                {proposal.status === "rejected" && (
-                    <div data-testid="proposal-rejected-hint" className="text-[11px] text-muted">
-                        {zh.cycleRejectedLockedHint}
-                    </div>
-                )}
-                {proposal.status === "promoted" && proposal.target?.startsWith("scenario_") && (
-                    <div data-testid="proposal-promoted-scope-note" className="text-[11px] text-muted">
-                        {zh.evalsProposalScenarioPromotedNote}
-                    </div>
-                )}
             </Card>
         );
     };
@@ -2127,7 +2531,7 @@ export function EvalsPage({ onToggleSidebar }: {
                             size="sm"
                             variant="outline"
                             data-testid="advice-accept"
-                            isDisabled={busy !== null || locked || item.status === "accepted"}
+                            isDisabled={busy !== null || readOnly || locked || item.status === "accepted"}
                             onPress={() => void updateAdviceStatus(item, "accepted")}
                         >
                             {zh.evalsAdviceAccept}
@@ -2137,7 +2541,7 @@ export function EvalsPage({ onToggleSidebar }: {
                             size="sm"
                             variant="ghost"
                             data-testid="advice-dismiss"
-                            isDisabled={busy !== null || locked || item.status === "dismissed"}
+                            isDisabled={busy !== null || readOnly || locked || item.status === "dismissed"}
                             onPress={() => void updateAdviceStatus(item, "dismissed")}
                         >
                             {zh.evalsAdviceDismiss}
@@ -2148,7 +2552,7 @@ export function EvalsPage({ onToggleSidebar }: {
                                 size="sm"
                                 variant="primary"
                                 data-testid="advice-apply"
-                                isDisabled={busy !== null}
+                                isDisabled={busy !== null || readOnly}
                                 onPress={() => void applyAdvice(item)}
                             >
                                 {zh.evalsAdviceApply}
@@ -2175,7 +2579,13 @@ export function EvalsPage({ onToggleSidebar }: {
             label: `${run.id} · ${run.score?.toFixed(2) ?? "-"} · ${new Date(run.startedAt).toLocaleString()}`,
         }));
     const renderCycleCard = (item: EvalCycle, history: boolean) => {
-        const nextStage = suggestedStage(item);
+        const next = getNextAction(item, buildNextActionContext(item, {
+            diagnoses: diagnoses ?? [],
+            suites: suites ?? [],
+            proposals: proposals ?? [],
+            evolutions: evolutions ?? [],
+        }));
+        const nextStage = next.stage;
         const open = () => navigate(`/evals/cycles/${encodeURIComponent(item.id)}/${nextStage}`);
         return (
             <Card key={item.id} data-testid="eval-cycle-card" data-cycle={item.id} data-status={item.status} className="gap-2 p-4">
@@ -2193,7 +2603,7 @@ export function EvalsPage({ onToggleSidebar }: {
                         <div className="mt-1 flex flex-wrap gap-x-4 gap-y-0.5 text-[11px] text-muted">
                             <span>{`${zh.cycleSourcePrefix}：${item.source.sessionTitle ? `${item.source.sessionTitle} · ` : ""}${item.source.sessionId}`}</span>
                             <span>{`${zh.cycleBaselineScore}：${item.baselineScore !== undefined ? item.baselineScore.toFixed(2) : "—"}`}</span>
-                            <span>{`${zh.cycleSuggestedStagePrefix}：${STAGE_LABEL[nextStage]}`}</span>
+                            <span data-testid="cycle-card-next-action">{`${zh.cycleSuggestedStagePrefix}：${next.label}`}</span>
                             {item.suiteId && <span className="font-mono">{item.suiteId}</span>}
                             <span>{`${zh.cycleUpdatedAt} ${new Date(item.updatedAt).toLocaleString()}`}</span>
                         </div>
@@ -2285,7 +2695,7 @@ export function EvalsPage({ onToggleSidebar }: {
             onToggleSidebar={onToggleSidebar}
             actions={layoutActions}
             {...(isWorkspace
-                ? { navGroups: cycleNavGroups(cycleId), breadcrumb: [cycle?.title ?? cycleId, STAGE_LABEL[stage]] }
+                ? { navGroups: cycleNavGroups(cycleId, stageHints), breadcrumb: [cycle?.title ?? cycleId, STAGE_LABEL[stage]] }
                 : { breadcrumb: view === "runs" ? zh.evalsNavRuns : view === "diagnoses" ? zh.evalsDiagnosesManageTitle : zh.evalsCyclesTitle })}
         >
             {error && <AlertBox status="danger" testId="evals-error">{error}</AlertBox>}
@@ -2303,17 +2713,6 @@ export function EvalsPage({ onToggleSidebar }: {
 
             {isWorkspace && cycle && (
                 <>
-                    <div className="flex items-center">
-                        <Button
-                            type="button"
-                            size="sm"
-                            variant="ghost"
-                            data-testid="cycle-back-list"
-                            onPress={() => navigate("/evals")}
-                        >
-                            {zh.cycleBack}
-                        </Button>
-                    </div>
                     <Card data-testid="cycle-header" className="gap-3 p-4">
                         <div className="flex flex-wrap items-start gap-2">
                             <div className="min-w-0 flex-1">
@@ -2366,23 +2765,10 @@ export function EvalsPage({ onToggleSidebar }: {
                                 <div className="mt-1 flex flex-wrap gap-x-4 gap-y-0.5 text-[11px] text-muted">
                                     <span>{`${zh.cycleSourcePrefix}：${cycle.source.sessionTitle ? `${cycle.source.sessionTitle} · ` : ""}${cycle.source.sessionId}`}</span>
                                     <span>{`${zh.cycleBaselineScore}：${cycle.baselineScore !== undefined ? cycle.baselineScore.toFixed(2) : "—"}`}</span>
-                                    <span>{`${zh.cycleSuggestedStagePrefix}：${STAGE_LABEL[suggestedStage(cycle)]}`}</span>
                                     <span>{`${zh.cycleUpdatedAt} ${new Date(cycle.updatedAt).toLocaleString()}`}</span>
                                 </div>
                             </div>
                             <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                                {cycleSuite && !readOnly && (
-                                    <Button
-                                        type="button"
-                                        size="sm"
-                                        variant="outline"
-                                        data-testid="cycle-run-baseline"
-                                        isDisabled={baselineSuiteId !== null}
-                                        onPress={() => void runBaseline(cycleSuite)}
-                                    >
-                                        {baselineSuiteId === cycleSuite.id ? zh.evalsRunning : zh.evalsRunBaseline}
-                                    </Button>
-                                )}
                                 {!renamingCycle && !readOnly && (
                                     <Button
                                         type="button"
@@ -2398,7 +2784,7 @@ export function EvalsPage({ onToggleSidebar }: {
                                         {zh.cycleRename}
                                     </Button>
                                 )}
-                                {readOnly ? (
+                                {readOnly && (
                                     <Button
                                         type="button"
                                         size="sm"
@@ -2409,23 +2795,29 @@ export function EvalsPage({ onToggleSidebar }: {
                                     >
                                         {zh.cycleReopen}
                                     </Button>
-                                ) : (
-                                    <>
-                                        <Button
-                                            type="button"
-                                            size="sm"
-                                            variant="outline"
-                                            data-testid="cycle-archive"
-                                            isDisabled={busy !== null}
-                                            onPress={() => void cycleAction("archive", cycle)}
-                                        >
-                                            {zh.cycleArchive}
-                                        </Button>
-                                        {cycle.status !== "promoted" && (
+                                )}
+                                <details data-testid="cycle-manage-menu" className="relative">
+                                    <summary className="cursor-pointer list-none rounded-full border border-border px-3 py-1 text-xs font-medium text-foreground transition hover:bg-surface-secondary">
+                                        {zh.cycleManageMenu}
+                                    </summary>
+                                    <div className="absolute right-0 z-30 mt-1 flex w-36 flex-col gap-1 rounded-xl border border-border bg-surface p-1.5 shadow-lg">
+                                        {!readOnly && (
                                             <Button
                                                 type="button"
                                                 size="sm"
-                                                variant="outline"
+                                                variant="ghost"
+                                                data-testid="cycle-archive"
+                                                isDisabled={busy !== null}
+                                                onPress={() => void cycleAction("archive", cycle)}
+                                            >
+                                                {zh.cycleArchive}
+                                            </Button>
+                                        )}
+                                        {!readOnly && cycle.status !== "promoted" && (
+                                            <Button
+                                                type="button"
+                                                size="sm"
+                                                variant="ghost"
                                                 data-testid="cycle-abandon"
                                                 isDisabled={busy !== null}
                                                 onPress={() => void cycleAction("abandon", cycle)}
@@ -2433,18 +2825,19 @@ export function EvalsPage({ onToggleSidebar }: {
                                                 {zh.cycleAbandon}
                                             </Button>
                                         )}
-                                    </>
-                                )}
-                                <Button
-                                    type="button"
-                                    size="sm"
-                                    variant="danger-soft"
-                                    data-testid="cycle-delete"
-                                    isDisabled={busy !== null}
-                                    onPress={() => void deleteCycleAction(cycle)}
-                                >
-                                    {zh.cycleDelete}
-                                </Button>
+                                        <Button
+                                            type="button"
+                                            size="sm"
+                                            variant="ghost"
+                                            data-testid="cycle-delete"
+                                            isDisabled={busy !== null}
+                                            onPress={() => void deleteCycleAction(cycle)}
+                                            className="text-danger"
+                                        >
+                                            {zh.cycleDelete}
+                                        </Button>
+                                    </div>
+                                </details>
                             </div>
                         </div>
                         {readOnly && (
@@ -2454,26 +2847,76 @@ export function EvalsPage({ onToggleSidebar }: {
                         )}
                     </Card>
 
-                    {stage === "analyze" && (
-                        <>
-                            <Card data-testid="cycle-analysis-card" className="gap-3 p-4">
-                                <div className="flex flex-wrap items-start gap-2">
-                                    <div className="min-w-0 flex-1">
-                                        <h2 className="text-sm font-semibold text-foreground">{zh.cycleAnalysisTitle}</h2>
-                                        <p className="mt-1 text-xs leading-relaxed text-muted">{zh.cycleAnalysisHint}</p>
-                                    </div>
+                    {!readOnly && cycleNextAction && (
+                        <Card
+                            data-testid="cycle-action-bar"
+                            className="sticky top-0 z-20 gap-2 border border-accent/40 bg-surface p-3 shadow-sm"
+                        >
+                            <div className="flex flex-wrap items-center gap-3">
+                                <div className="min-w-0 flex-1">
+                                    <div className="text-[11px] font-medium text-muted">{zh.cycleActionBarLabel}</div>
+                                    <div className="mt-0.5 text-xs leading-relaxed text-foreground">{cycleNextAction.hint}</div>
+                                </div>
+                                <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+                                    {cycleNextAction.secondary.map((option) => (
+                                        <Button
+                                            key={`${option.kind}-${option.label}`}
+                                            type="button"
+                                            size="sm"
+                                            variant="ghost"
+                                            data-testid={`cycle-secondary-action-${option.kind}`}
+                                            isDisabled={busy !== null || (option.kind === "run-baseline" && baselineSuiteId !== null)}
+                                            onPress={() => executeNextAction(option.kind, option.stage ?? cycleNextAction.stage)}
+                                        >
+                                            {option.label}
+                                        </Button>
+                                    ))}
                                     <Button
                                         type="button"
                                         size="sm"
                                         variant="primary"
-                                        data-testid="cycle-analysis-start"
-                                        isDisabled={analysisBusy || readOnly}
-                                        onPress={() => void runCycleAnalysis()}
+                                        data-testid="cycle-primary-action"
+                                        isDisabled={cycleNextAction.kind === "none"
+                                            || busy !== null
+                                            || (cycleNextAction.kind === "run-baseline" && baselineSuiteId !== null)
+                                            || (cycleNextAction.kind === "run-analysis" && (analysisBusy || cycle.status === "analyzing"))
+                                            || (cycleNextAction.kind === "post-check" && postCheckBusy)}
+                                        onPress={() => executeNextAction(cycleNextAction.kind, cycleNextAction.stage)}
                                     >
-                                        {analysisBusy ? zh.evalsDiagnosisStarting : cycle.diagnosisId ? zh.cycleAnalysisRestart : zh.evalsDiagnosisStart}
+                                        {cycleNextAction.kind === "run-analysis" && (analysisBusy || cycle.status === "analyzing")
+                                            ? zh.evalsDiagnosisStarting
+                                            : cycleNextAction.kind === "run-baseline" && baselineSuiteId !== null
+                                                ? zh.evalsRunning
+                                                : cycleNextAction.label}
                                     </Button>
                                 </div>
-                                {analysisBusy && (
+                            </div>
+                        </Card>
+                    )}
+                    {notice && <AlertBox status="success" testId="cycle-notice">{notice}</AlertBox>}
+
+                    {stage === "analyze" && (
+                        <>
+                            <Card data-testid="cycle-analysis-card" className="gap-2 p-4">
+                                <div className="flex flex-wrap items-start justify-between gap-2">
+                                    <div className="min-w-0 flex-1">
+                                        <h2 className="text-sm font-semibold text-foreground">{zh.cycleAnalysisTitle}</h2>
+                                        <p className="mt-1 text-xs leading-relaxed text-muted">{zh.cycleAnalysisHint}</p>
+                                    </div>
+                                    {cycle.diagnosisId && (
+                                        <Button
+                                            type="button"
+                                            size="sm"
+                                            variant="outline"
+                                            data-testid="cycle-analysis-start"
+                                            isDisabled={analysisBusy || readOnly || cycle.status === "analyzing"}
+                                            onPress={() => void runCycleAnalysis()}
+                                        >
+                                            {analysisBusy || cycle.status === "analyzing" ? zh.evalsDiagnosisStarting : zh.cycleAnalysisRestart}
+                                        </Button>
+                                    )}
+                                </div>
+                                {(analysisBusy || cycle.status === "analyzing") && (
                                     <div data-testid="cycle-analysis-running" className="rounded-xl bg-accent-soft px-3 py-2 text-xs text-accent-soft-foreground">
                                         {zh.cycleAnalysisRunning}
                                     </div>
@@ -2491,8 +2934,8 @@ export function EvalsPage({ onToggleSidebar }: {
                                         </span>
                                     </div>
                                     {renderDiagnosisBody(cycleDiagnosis)}
-                                    <div className="flex flex-wrap items-center gap-2">
-                                        {cycle.suiteId ? (
+                                    {cycle.suiteId && (
+                                        <div className="flex flex-wrap items-center gap-2">
                                             <Button
                                                 type="button"
                                                 size="sm"
@@ -2502,19 +2945,8 @@ export function EvalsPage({ onToggleSidebar }: {
                                             >
                                                 {zh.cycleGoTasks}
                                             </Button>
-                                        ) : (
-                                            <Button
-                                                type="button"
-                                                size="sm"
-                                                variant="outline"
-                                                data-testid="diagnosis-create-suite"
-                                                isDisabled={busy !== null || readOnly || (cycleDiagnosis.taskDrafts?.length ?? 0) === 0}
-                                                onPress={() => void createSuiteFromCycleDiagnosis()}
-                                            >
-                                                {busy === `cycle:suite:${cycle.id}` ? zh.cycleCreateSuiteBusy : zh.evalsDiagnosisCreateSuite}
-                                            </Button>
-                                        )}
-                                    </div>
+                                        </div>
+                                    )}
                                 </Card>
                             ) : (
                                 <Card data-testid="cycle-diagnosis-empty" className="gap-2 p-4">
@@ -2523,31 +2955,17 @@ export function EvalsPage({ onToggleSidebar }: {
                                 </Card>
                             )}
 
-                            {!cycle.suiteId && renderImportSection()}
-
-                            {activeReport && <ReportIssuesPanel report={activeReport} />}
-
-                            <Card data-testid="cycle-next-step" className="gap-3 border border-accent/30 p-4">
-                                <div>
-                                    <h3 className="text-sm font-semibold text-foreground">{zh.cycleNextStepTitle}</h3>
-                                    <p className="mt-1 text-xs leading-relaxed text-muted">
-                                        {cycle.suiteId ? zh.cycleNextAnalyzeReadyHint : zh.cycleNextAnalyzeNoSuiteHint}
-                                    </p>
-                                </div>
-                                {cycle.suiteId && (
+                            {cycleDiagnosis && cycleAdvice.length > 0 && (
+                                <section id="cycle-advice-section" data-testid="cycle-advice-section" className="flex flex-col gap-2.5">
                                     <div>
-                                        <Button
-                                            type="button"
-                                            size="sm"
-                                            variant="primary"
-                                            data-testid="cycle-next-tasks"
-                                            onPress={() => goStage("tasks")}
-                                        >
-                                            {zh.cycleNextGoTasks}
-                                        </Button>
+                                        <h2 className="text-sm font-semibold text-foreground">{zh.cycleAdviceTitle}</h2>
+                                        <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsAdviceHint}</p>
                                     </div>
-                                )}
-                            </Card>
+                                    {cycleAdvice.map(renderAdviceCard)}
+                                </section>
+                            )}
+
+                            {!cycle.suiteId && renderImportSection()}
                         </>
                     )}
 
@@ -2603,7 +3021,7 @@ export function EvalsPage({ onToggleSidebar }: {
                                                             <Button
                                                                 type="button"
                                                                 size="sm"
-                                                                variant="primary"
+                                                                variant="outline"
                                                                 data-testid="eval-run-baseline"
                                                                 isDisabled={anyBaselineRunning || readOnly}
                                                                 onPress={() => void runBaseline(suite)}
@@ -2612,6 +3030,14 @@ export function EvalsPage({ onToggleSidebar }: {
                                                             </Button>
                                                         </div>
                                                     </div>
+                                                    {cycle.baselineStale && (
+                                                        <div
+                                                            data-testid="eval-suite-stale"
+                                                            className="rounded-xl border border-warning/40 bg-warning-soft px-3 py-2 text-xs text-warning-soft-foreground"
+                                                        >
+                                                            {zh.baselineStaleBanner}
+                                                        </div>
+                                                    )}
                                                     {suiteBaselineRunning && (
                                                         <div data-testid="eval-suite-baseline-running" className="rounded-xl bg-accent-soft px-3 py-2 text-xs text-accent-soft-foreground">
                                                             {`${zh.evalsBaselineRunningHint}（${baselineElapsed}s）`}
@@ -2673,87 +3099,10 @@ export function EvalsPage({ onToggleSidebar }: {
                                                 baselineOptions={baselineOptions}
                                                 selectedBaselineRunId={baselineOverride?.cycleId === cycleId ? baselineOverride.runId : ""}
                                                 onSelectBaselineRunId={(runId) => setBaselineOverride(runId ? { cycleId, runId } : null)}
+                                                baselineStale={cycle.baselineStale}
                                             />
-                                            <RecommendationCard
-                                                report={activeReport}
-                                                onSelect={(key) => {
-                                                    setSelectedCandidateKey(key);
-                                                    goStage("approve");
-                                                }}
-                                            />
+                                            {activeReport.baselineRun && <ReportIssuesPanel report={activeReport} />}
                                         </>
-                                    )}
-                                    {!cycle.baselineRunId ? (
-                                        <Card data-testid="cycle-next-step" className="gap-3 border border-accent/30 p-4">
-                                            <div>
-                                                <h3 className="text-sm font-semibold text-foreground">{zh.cycleNextStepTitle}</h3>
-                                                <p className="mt-1 text-xs leading-relaxed text-muted">{zh.cycleNextBaselineHint}</p>
-                                            </div>
-                                            <div>
-                                                <Button
-                                                    type="button"
-                                                    size="sm"
-                                                    variant="primary"
-                                                    data-testid="cycle-next-run-baseline"
-                                                    isDisabled={readOnly || baselineSuiteId !== null}
-                                                    onPress={() => void runBaseline(cycleSuite)}
-                                                >
-                                                    {baselineSuiteId === cycleSuite.id ? zh.evalsRunning : zh.cycleNextRunBaseline}
-                                                </Button>
-                                            </div>
-                                        </Card>
-                                    ) : cycle.proposalIds.length === 0 ? (
-                                        <Card data-testid="cycle-next-step" className="gap-3 border border-accent/30 p-4">
-                                            <div>
-                                                <h3 className="text-sm font-semibold text-foreground">
-                                                    {cycle.evolutionIds.length > 0 ? zh.cycleNextTasksEvolveMoreHint : zh.cycleNextTasksEvolveTitle}
-                                                </h3>
-                                                <p className="mt-1 text-xs leading-relaxed text-muted">{zh.cycleNextTasksEvolveHint}</p>
-                                            </div>
-                                            <div className="flex flex-wrap items-center gap-2">
-                                                <Button
-                                                    type="button"
-                                                    size="sm"
-                                                    variant="primary"
-                                                    data-testid="cycle-next-evolve"
-                                                    onPress={() => goStage("evolve")}
-                                                >
-                                                    {zh.cycleNextGoEvolve}
-                                                </Button>
-                                                {cycle.diagnosisId && cycle.evolutionIds.length === 0 && (
-                                                    <Button
-                                                        type="button"
-                                                        size="sm"
-                                                        variant="outline"
-                                                        data-testid="cycle-next-candidate"
-                                                        isDisabled={busy !== null || readOnly}
-                                                        onPress={() => void generateCycleCandidate()}
-                                                    >
-                                                        {busy === "cycle:candidate"
-                                                            ? zh.evalsDiagnosisGeneratingCandidate
-                                                            : zh.evalsDiagnosisGenerateCandidate}
-                                                    </Button>
-                                                )}
-                                            </div>
-                                        </Card>
-                                    ) : (
-                                        <Card data-testid="cycle-next-step" className="gap-3 border border-accent/30 p-4">
-                                            <div>
-                                                <h3 className="text-sm font-semibold text-foreground">{zh.cycleNextStepTitle}</h3>
-                                                <p className="mt-1 text-xs leading-relaxed text-muted">{zh.cycleNextTasksApproveHint}</p>
-                                            </div>
-                                            <div>
-                                                <Button
-                                                    type="button"
-                                                    size="sm"
-                                                    variant="primary"
-                                                    data-testid="cycle-next-approve"
-                                                    onPress={() => goStage("approve")}
-                                                >
-                                                    {zh.cycleNextGoApprove}
-                                                </Button>
-                                            </div>
-                                        </Card>
                                     )}
                                 </>
                             )}
@@ -2798,21 +3147,44 @@ export function EvalsPage({ onToggleSidebar }: {
                                             <h3 className="text-xs font-semibold text-foreground">{zh.evalsEvolutionStartTitle}</h3>
                                             <p className="mt-1 text-[11px] leading-relaxed text-muted">{zh.cycleEvolutionStartHint}</p>
                                         </div>
-                                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
-                                            <Chip color="default" variant="soft" size="sm" className="font-mono">{cycle.diagnosisId}</Chip>
-                                            <Chip color="default" variant="soft" size="sm" className="font-mono">{cycle.suiteId}</Chip>
+                                        <div data-testid="eval-evolution-config" className="flex flex-col gap-2 rounded-xl border border-border bg-surface-secondary p-3">
+                                            <div className="text-[11px] font-medium text-muted">演化参数</div>
+                                            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                                                <div className="flex flex-col gap-1.5">
+                                                    <Label className="text-xs text-muted">{zh.evalsEvolutionMaxGenerations}</Label>
+                                                    <Input
+                                                        data-testid="evolution-max-generations"
+                                                        type="number"
+                                                        min={0}
+                                                        variant="secondary"
+                                                        fullWidth
+                                                        value={evolutionMaxGenerations}
+                                                        onChange={(e) => setEvolutionMaxGenerations(e.target.value)}
+                                                    />
+                                                </div>
+                                                <div className="flex flex-col gap-1.5">
+                                                    <Label className="text-xs text-muted">{zh.evalsEvolutionMaxEvalRuns}</Label>
+                                                    <Input
+                                                        data-testid="evolution-max-eval-runs"
+                                                        type="number"
+                                                        min={1}
+                                                        variant="secondary"
+                                                        fullWidth
+                                                        value={evolutionMaxEvalRuns}
+                                                        onChange={(e) => setEvolutionMaxEvalRuns(e.target.value)}
+                                                    />
+                                                </div>
+                                            </div>
+                                            <CheckboxField
+                                                testId="evolution-mcp-mock"
+                                                isSelected={mcpMock}
+                                                onChange={setMcpMock}
+                                            >
+                                                <span className="text-xs text-foreground">{zh.evalsEvolutionMcpMock}</span>
+                                            </CheckboxField>
+                                            <div className="text-[11px] text-muted">{zh.evalsEvolutionConfigHint}</div>
                                         </div>
                                         <div className="flex flex-wrap items-center gap-2">
-                                            <Button
-                                                type="button"
-                                                size="sm"
-                                                variant="primary"
-                                                data-testid="evolution-start"
-                                                isDisabled={busy !== null || readOnly}
-                                                onPress={() => void startCycleEvolutionInternal(undefined, "evolve:start")}
-                                            >
-                                                {busy === "evolve:start" ? zh.evalsEvolutionStarting : zh.evalsEvolutionStart}
-                                            </Button>
                                             <Button
                                                 type="button"
                                                 size="sm"
@@ -2823,7 +3195,16 @@ export function EvalsPage({ onToggleSidebar }: {
                                             >
                                                 {busy === "cycle:candidate" ? zh.evalsDiagnosisGeneratingCandidate : zh.evalsEvolutionStartCandidate}
                                             </Button>
-                                            <span className="text-[11px] text-muted">{zh.evalsEvolutionStartBudgetHint}</span>
+                                            <Button
+                                                type="button"
+                                                size="sm"
+                                                variant="primary"
+                                                data-testid="evolution-start"
+                                                isDisabled={busy !== null || readOnly}
+                                                onPress={() => void startCycleEvolutionInternal(undefined, "evolve:start")}
+                                            >
+                                                {busy === "evolve:start" ? zh.evalsEvolutionStarting : zh.evalsEvolutionStart}
+                                            </Button>
                                         </div>
                                     </Card>
                                 )}
@@ -2836,42 +3217,6 @@ export function EvalsPage({ onToggleSidebar }: {
                                         </span>
                                     </div>
                                 )}
-                                <Card data-testid="eval-evolution-config" className="gap-2 p-4">
-                                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                                        <div className="flex flex-col gap-1.5">
-                                            <Label className="text-xs text-muted">{zh.evalsEvolutionMaxGenerations}</Label>
-                                            <Input
-                                                data-testid="evolution-max-generations"
-                                                type="number"
-                                                min={0}
-                                                variant="secondary"
-                                                fullWidth
-                                                value={evolutionMaxGenerations}
-                                                onChange={(e) => setEvolutionMaxGenerations(e.target.value)}
-                                            />
-                                        </div>
-                                        <div className="flex flex-col gap-1.5">
-                                            <Label className="text-xs text-muted">{zh.evalsEvolutionMaxEvalRuns}</Label>
-                                            <Input
-                                                data-testid="evolution-max-eval-runs"
-                                                type="number"
-                                                min={1}
-                                                variant="secondary"
-                                                fullWidth
-                                                value={evolutionMaxEvalRuns}
-                                                onChange={(e) => setEvolutionMaxEvalRuns(e.target.value)}
-                                            />
-                                        </div>
-                                    </div>
-                                    <CheckboxField
-                                        testId="evolution-mcp-mock"
-                                        isSelected={evolutionMcpMock}
-                                        onChange={setEvolutionMcpMock}
-                                    >
-                                        <span className="text-xs text-foreground">{zh.evalsEvolutionMcpMock}</span>
-                                    </CheckboxField>
-                                    <div className="text-[11px] text-muted">{zh.evalsEvolutionConfigHint}</div>
-                                </Card>
                                 {evolutions && cycleEvolutions.length === 0 && (
                                     <div
                                         data-testid="evals-evolutions-empty"
@@ -2884,43 +3229,35 @@ export function EvalsPage({ onToggleSidebar }: {
                             </section>
                             {activeReport && (
                                 <>
-                                    <CandidateMatrix report={activeReport} selectedKey={selectedCandidateKey} onSelect={setSelectedCandidateKey} />
-                                    <ParetoPanel
+                                    <CandidateWorkbench
                                         report={activeReport}
-                                        selectedKey={selectedCandidateKey}
-                                        onSelect={setSelectedCandidateKey}
-                                        onContinueEvolution={() => void continueFromFrontier(activeReport)}
-                                        continueBusy={busy === "evolution:continue"}
+                                        proposals={cycleProposals}
+                                        handlers={candidateHandlers}
+                                        mcpMock={mcpMock}
+                                        onToggleMcpMock={setMcpMock}
+                                        showMcpMockToggle
                                     />
-                                    <ComparisonTable report={activeReport} selectedKey={selectedCandidateKey} onSelect={setSelectedCandidateKey} />
-                                    <RecommendationCard report={activeReport} onSelect={setSelectedCandidateKey} />
+                                    <details data-testid="evolve-analysis-details" className="rounded-2xl border border-border bg-surface px-4 py-3">
+                                        <summary className="cursor-pointer select-none text-sm font-medium text-foreground">
+                                            {`对比分析：逐任务得分与 Pareto 前沿（${activeReport.candidates.length} 个候选）`}
+                                        </summary>
+                                        <div className="mt-3 flex flex-col gap-4">
+                                            <ParetoPanel
+                                                report={activeReport}
+                                                selectedKey={detailKey}
+                                                onSelect={setDetailKey}
+                                                onContinueEvolution={() => void continueFromFrontier(activeReport)}
+                                                continueBusy={busy === "evolution:continue"}
+                                            />
+                                            <ComparisonTable report={activeReport} selectedKey={detailKey} onSelect={setDetailKey} />
+                                        </div>
+                                    </details>
                                 </>
-                            )}
-                            {(cycle.evolutionIds.length > 0 || cycle.proposalIds.length > 0) && (
-                                <Card data-testid="cycle-next-step" className="gap-3 border border-accent/30 p-4">
-                                    <div>
-                                        <h3 className="text-sm font-semibold text-foreground">{zh.cycleNextStepTitle}</h3>
-                                        <p className="mt-1 text-xs leading-relaxed text-muted">
-                                            {cycle.proposalIds.length > 0 ? zh.cycleNextEvolveHint : zh.cycleNextEvolveNoProposalHint}
-                                        </p>
-                                    </div>
-                                    <div>
-                                        <Button
-                                            type="button"
-                                            size="sm"
-                                            variant="primary"
-                                            data-testid="cycle-next-approve"
-                                            onPress={() => goStage("approve")}
-                                        >
-                                            {zh.cycleNextGoApprove}
-                                        </Button>
-                                    </div>
-                                </Card>
                             )}
                             <div className="flex items-center justify-between gap-2 rounded-2xl border border-border bg-surface px-4 py-3">
                                 <span className="text-sm font-semibold text-foreground">{zh.evalsRunsTitle}</span>
                                 <Button type="button" size="sm" variant="outline" data-testid="eval-runs-history-link" onPress={() => navigate("/evals/runs")}>
-                                    {`${zh.evalsRunsHistoryToggle}（${(runs ?? []).length}）`}
+                                    {`${zh.evalsRunsHistoryToggle}（${(runs ?? []).filter((r) => r.suiteId === cycleSuite?.id).length}）`}
                                 </Button>
                             </div>
                         </>
@@ -2929,14 +3266,66 @@ export function EvalsPage({ onToggleSidebar }: {
                     {stage === "approve" && (
                         <>
                             <section className="flex flex-col gap-2.5" data-testid="eval-proposals-section">
-                                <div>
-                                    <h2 className="text-sm font-semibold text-foreground">{zh.evalsProposalsTitle}</h2>
-                                    <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsProposalsHint}</p>
-                                </div>
-                                <CheckboxField testId="eval-proposal-mcp-mock" isSelected={mcpMockEval} onChange={setMcpMockEval}>
-                                    <span className="text-xs text-foreground">{zh.evalsProposalMcpMock}</span>
-                                </CheckboxField>
-                                <details data-testid="eval-proposal-manual" className="rounded-2xl border border-border bg-surface p-4">
+                                {activeReport ? (
+                                    <CandidateWorkbench
+                                        report={activeReport}
+                                        proposals={cycleProposals}
+                                        handlers={candidateHandlers}
+                                        mcpMock={mcpMock}
+                                        onToggleMcpMock={setMcpMock}
+                                        showMcpMockToggle
+                                        emptyActions={
+                                            !readOnly ? (
+                                                <>
+                                                    {cycle.diagnosisId && cycle.suiteId && (
+                                                        <Button
+                                                            type="button"
+                                                            size="sm"
+                                                            variant="primary"
+                                                            data-testid="eval-proposals-generate"
+                                                            isDisabled={busy !== null}
+                                                            onPress={() => executeNextAction("generate-candidate", "evolve")}
+                                                        >
+                                                            {zh.nextActionGenerateCandidate}
+                                                        </Button>
+                                                    )}
+                                                    {cycle.suiteId && (
+                                                        <Button
+                                                            type="button"
+                                                            size="sm"
+                                                            variant="outline"
+                                                            data-testid="eval-proposals-go-evolve"
+                                                            onPress={() => goStage("evolve")}
+                                                        >
+                                                            {zh.candidateGoEvolve}
+                                                        </Button>
+                                                    )}
+                                                    <Button
+                                                        type="button"
+                                                        size="sm"
+                                                        variant="ghost"
+                                                        data-testid="eval-proposals-manual-empty"
+                                                        isDisabled={!cycle.suiteId}
+                                                        onPress={() => {
+                                                            setManualProposalOpen(true);
+                                                            scrollToTestId("eval-proposal-manual");
+                                                        }}
+                                                    >
+                                                        {zh.candidateGoManual}
+                                                    </Button>
+                                                </>
+                                            ) : undefined
+                                        }
+                                    />
+                                ) : (
+                                    <Card className="p-4 text-xs text-muted">{zh.loading}</Card>
+                                )}
+                                <details
+                                    data-testid="eval-proposal-manual"
+                                    open={manualProposalOpen}
+                                    onToggle={(e) => setManualProposalOpen((e.target as HTMLDetailsElement).open)}
+                                    className="rounded-2xl border border-border bg-surface p-4"
+                                >
                                     <summary className="cursor-pointer select-none text-xs font-medium text-foreground">
                                         {zh.cycleProposalManualTitle}
                                     </summary>
@@ -2962,20 +3351,19 @@ export function EvalsPage({ onToggleSidebar }: {
                                                     ariaLabel={zh.evalsProposalTargetPrefix}
                                                     value={form.target}
                                                     onChange={(value) => setForm({ ...form, target: value })}
-                                                    options={
-                                                        form.kind === "skill"
-                                                            ? [
-                                                                { value: "", label: zh.evalsProposalTargetAuto },
-                                                                { value: "scenario_skill", label: zh.evalsTargetScenarioSkill },
-                                                                { value: "global_skill", label: zh.evalsTargetGlobalSkill },
-                                                            ]
-                                                            : [
-                                                                { value: "", label: zh.evalsProposalTargetAuto },
-                                                                { value: "scenario_prompt", label: zh.evalsTargetScenarioPrompt },
-                                                                { value: "scenario_system_prompt", label: zh.evalsTargetScenarioSystemPrompt },
-                                                                { value: "global_prompt", label: zh.evalsTargetGlobalPrompt },
-                                                            ]
-                                                    }
+                                                    options={[
+                                                        { value: "", label: zh.evalsProposalTargetAuto },
+                                                        ...(cycle.scenarioId
+                                                            ? form.kind === "skill"
+                                                                ? [{ value: "scenario_skill", label: targetOptionLabel("scenario_skill") }]
+                                                                : [
+                                                                    { value: "scenario_prompt", label: targetOptionLabel("scenario_prompt") },
+                                                                    { value: "scenario_system_prompt", label: targetOptionLabel("scenario_system_prompt") },
+                                                                ]
+                                                            : form.kind === "skill"
+                                                                ? [{ value: "global_skill", label: targetOptionLabel("global_skill") }]
+                                                                : [{ value: "global_prompt", label: targetOptionLabel("global_prompt") }]),
+                                                    ]}
                                                 />
                                                 <Input
                                                     data-testid="eval-proposal-name"
@@ -3003,6 +3391,13 @@ export function EvalsPage({ onToggleSidebar }: {
                                                 onChange={(e) => setForm({ ...form, rationale: e.target.value })}
                                                 placeholder={zh.evalsProposalRationale}
                                             />
+                                            <CheckboxField
+                                                testId="eval-proposal-create-evaluate"
+                                                isSelected={createAndEvaluate}
+                                                onChange={setCreateAndEvaluate}
+                                            >
+                                                <span className="text-xs text-foreground">{zh.candidateCreateAndEvaluate}</span>
+                                            </CheckboxField>
                                             {formError && <AlertBox status="danger" testId="eval-proposal-form-error">{formError}</AlertBox>}
                                             <div>
                                                 <Button
@@ -3018,62 +3413,42 @@ export function EvalsPage({ onToggleSidebar }: {
                                         </Card>
                                     </form>
                                 </details>
-                                {proposals && cycleProposals.length === 0 && (
-                                    <div
-                                        data-testid="evals-proposals-empty"
-                                        className="flex flex-col items-center gap-2 rounded-2xl border border-dashed border-border bg-surface px-4 py-8 text-center text-sm text-muted"
-                                    >
-                                        <span>{zh.evalsProposalsEmpty}</span>
-                                        <Button type="button" size="sm" variant="outline" data-testid="eval-proposals-go-evolve" onPress={() => goStage("evolve")}>
-                                            {zh.evalsGoToEvolve}
-                                        </Button>
-                                    </div>
-                                )}
-                                {cycleProposals.map(renderProposalCard)}
-                                {cycleProposals.length > 0 && cycleProposals.every((p) => p.status === "rejected") && !readOnly && (
-                                    <Card data-testid="cycle-rejected-next-step" className="gap-3 border border-accent/30 p-4">
-                                        <div>
-                                            <h3 className="text-sm font-semibold text-foreground">{zh.cycleRejectedNextTitle}</h3>
-                                            <p className="mt-1 text-xs leading-relaxed text-muted">{zh.cycleRejectedHint}</p>
-                                        </div>
-                                        <div>
-                                            <Button
-                                                type="button"
-                                                size="sm"
-                                                variant="primary"
-                                                data-testid="cycle-rejected-go-evolve"
-                                                onPress={() => goStage("evolve")}
-                                            >
-                                                {zh.cycleRejectedGoEvolve}
-                                            </Button>
-                                        </div>
-                                    </Card>
-                                )}
                             </section>
-                            {activeReport && (
-                                <>
-                                    <RecommendationCard report={activeReport} onSelect={setSelectedCandidateKey} />
-                                    <CandidateDetailPanel report={activeReport} selectedKey={selectedCandidateKey} onSelect={setSelectedCandidateKey} />
-                                    <PostCheckPanel report={activeReport} busy={postCheckBusy} disabled={readOnly} onPostCheck={() => void runCyclePostCheck()} />
-                                    <CycleTimeline report={activeReport} />
-                                </>
+                            {activeReport && cycle.promotedProposalId && (
+                                <PostCheckPanel report={activeReport} busy={postCheckBusy} disabled={readOnly} onPostCheck={() => void runCyclePostCheck()} />
                             )}
-                            <section className="flex flex-col gap-2.5" data-testid="eval-advice-section">
-                                <div>
-                                    <h2 className="text-sm font-semibold text-foreground">{zh.cycleAdviceTitle}</h2>
-                                    <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsAdviceHint}</p>
-                                </div>
-                                {advice && cycleAdvice.length === 0 && (
-                                    <div
-                                        data-testid="evals-advice-empty"
-                                        className="rounded-2xl border border-dashed border-border bg-surface px-4 py-8 text-center text-sm text-muted"
-                                    >
-                                        {zh.cycleAdviceEmpty}
+                            {activeReport && (
+                                <details data-testid="cycle-timeline-details" className="rounded-2xl border border-border bg-surface p-4">
+                                    <summary className="cursor-pointer select-none text-sm font-medium text-foreground">
+                                        {`${zh.campaignReportTimelineTitle}（${activeReport.timeline.length}）`}
+                                    </summary>
+                                    <div className="mt-3">
+                                        <CycleTimeline report={activeReport} />
                                     </div>
-                                )}
-                                {cycleAdvice.map(renderAdviceCard)}
-                            </section>
+                                </details>
+                            )}
                         </>
+                    )}
+
+                    {detailKey && activeReport && (
+                        <CandidateDetailDrawer
+                            report={activeReport}
+                            selectedKey={detailKey}
+                            proposals={cycleProposals}
+                            handlers={candidateHandlers}
+                            onSelect={setDetailKey}
+                            onClose={() => setDetailKey(null)}
+                        />
+                    )}
+                    {pendingApprove && (
+                        <ApproveConfirmDialog
+                            title={zh.approveConfirmTitle.replace("{label}", pendingApprove.label ? `${pendingApprove.label}（${pendingApprove.name}）` : pendingApprove.name)}
+                            targetLine={pendingApprove.targetText}
+                            scoreLine={pendingApprove.scoreLine}
+                            busy={busy !== null}
+                            onConfirm={() => void confirmApprove()}
+                            onCancel={() => setPendingApprove(null)}
+                        />
                     )}
                 </>
             )}

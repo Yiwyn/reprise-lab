@@ -67,7 +67,7 @@ import type {
   UpdateEvalAdviceStatusInput,
   UpdateEvalProposalInput,
 } from "@reprise-lab/protocol";
-import { EVAL_MCP_REPLAY_TOOL_PATTERN, EVAL_NAME_PATTERN } from "@reprise-lab/protocol";
+import { EVAL_MCP_REPLAY_TOOL_PATTERN, EVAL_NAME_PATTERN, dropPlaceholderEvalChecks } from "@reprise-lab/protocol";
 import { RuntimeError } from "../errors.js";
 import type { KernelIsolatedRunInput, KernelIsolatedRunResult } from "../kernel/sdk.js";
 import type { ScenarioStore } from "../scenarios/store.js";
@@ -374,11 +374,29 @@ export class EvalCenter {
     return suite;
   }
 
+  /** Monotonic suite revision: every mutation changes updatedAt even within the same millisecond. */
+  private nextRevision(previous: number): number {
+    const now = this.now();
+    return now > previous ? now : previous + 1;
+  }
+
+  /** A run is fresh for the suite when it was captured at the suite's current revision. */
+  private isSuiteRevisionFresh(run: EvalRun | null | undefined, suite: EvalSuite): boolean {
+    if (!run || run.candidate || run.status !== "completed" || run.suiteId !== suite.id) return false;
+    if (run.suiteUpdatedAt !== undefined) return run.suiteUpdatedAt === suite.updatedAt;
+    // Legacy runs (before suiteUpdatedAt snapshots) cannot be proven stale; keep them usable.
+    return true;
+  }
+
   updateSuite(id: string, input: EvalSuiteInput): EvalSuite {
     if (input.id !== id) throw new RuntimeError("INVALID_COMMAND", "请求体 id 与路径不一致");
     const existing = this.requireSuite(id);
+    this.assertSuiteCycleActive(id, "修改任务集");
     validateSuiteInput(input);
     const scenarioId = input.scenarioId ?? null;
+    if (existing.cycleId && scenarioId !== (existing.scenarioId ?? null)) {
+      throw new RuntimeError("INVALID_COMMAND", "改进循环的任务集不能更换绑定场景");
+    }
     if (scenarioId) this.requireScenario(scenarioId);
     const suite: EvalSuite = {
       ...existing,
@@ -387,7 +405,7 @@ export class EvalCenter {
       description: input.description || undefined,
       passThreshold: input.passThreshold ?? 1,
       tasks: input.tasks,
-      updatedAt: this.now(),
+      updatedAt: this.nextRevision(existing.updatedAt),
     };
     if (!suite.description) delete suite.description;
     if (scenarioId) suite.scenarioId = scenarioId;
@@ -403,31 +421,34 @@ export class EvalCenter {
   /** Confirm (or replace) expected checks for one task; unconfirmed import-derived expectations become confirmed. */
   confirmTaskExpectations(suiteId: string, taskId: string, input: { checks?: EvalCheck[] } = {}): EvalSuite {
     const suite = this.requireSuite(suiteId);
+    this.assertSuiteCycleActive(suiteId, "修改任务集");
     const task = suite.tasks.find((t) => t.id === taskId);
     if (!task) throw new RuntimeError("NOT_FOUND", `任务不存在：${taskId}`);
     const now = this.now();
     let nextTask: EvalTask;
     if (input.checks) {
       if (input.checks.length === 0) throw new RuntimeError("INVALID_COMMAND", "至少保留一个检查项");
-      validateTaskChecks(taskId, input.checks);
-      const expectations: EvalTaskExpectation[] = input.checks.map((check) => ({
+      const checks = dropPlaceholderEvalChecks(input.checks);
+      validateTaskChecks(taskId, checks);
+      const expectations: EvalTaskExpectation[] = checks.map((check) => ({
         check,
         source: "user",
         confirmed: true,
         confirmedAt: now,
       }));
-      nextTask = { ...task, checks: input.checks, expectations };
+      nextTask = { ...task, checks, expectations };
     } else {
-      const expectations: EvalTaskExpectation[] = task.checks.map((check) => {
+      const checks = dropPlaceholderEvalChecks(task.checks);
+      const expectations: EvalTaskExpectation[] = checks.map((check) => {
         const existing = task.expectations?.find((e) => JSON.stringify(e.check) === JSON.stringify(check));
         return existing ? { ...existing, confirmed: true, confirmedAt: now } : { check, source: "import", confirmed: true, confirmedAt: now };
       });
-      nextTask = { ...task, expectations };
+      nextTask = { ...task, checks, expectations };
     }
     const updated: EvalSuite = {
       ...suite,
       tasks: suite.tasks.map((t) => (t.id === taskId ? nextTask : t)),
-      updatedAt: now,
+      updatedAt: this.nextRevision(suite.updatedAt),
     };
     this.store.saveSuite(updated);
     return updated;
@@ -636,6 +657,7 @@ export class EvalCenter {
       candidateContent: candidate ? candidate.content : null,
       status: "running",
       startedAt: this.now(),
+      suiteUpdatedAt: suite.updatedAt,
       results: [],
       ...(opts.mcpMock ? { mcpMock: true } : {}),
       ...(opts.evolutionRunId ? { evolutionRunId: opts.evolutionRunId } : {}),
@@ -881,7 +903,7 @@ export class EvalCenter {
             }
           : t,
       ),
-      updatedAt: now,
+      updatedAt: this.nextRevision(suite.updatedAt),
     };
     this.store.saveSuite(nextSuite);
     return set;
@@ -995,6 +1017,15 @@ export class EvalCenter {
     delete next.evaluatedAt;
     next.updatedAt = this.now();
     this.store.saveProposal(next);
+    // Editing invalidates any previous evaluation; recompute the owning cycle's status/timeline.
+    const cycleId = existing.cycleId ?? this.store.getSuite(existing.suiteId)?.cycleId;
+    if (cycleId && this.store.getCycle(cycleId)) {
+      this.attachProposalToCycle(next, {
+        kind: "proposal.updated",
+        actor: "user",
+        message: `编辑候选提案：${next.kind}/${next.name}（需重新评测）`,
+      });
+    }
     return next;
   }
 
@@ -1059,8 +1090,22 @@ export class EvalCenter {
         mcpMock: true,
       });
     } else {
-      baselineRun = await this.executeSuiteRun(suite, scenario, null, {});
-      this.recordBaselineRun(suite, baselineRun, "if-missing");
+      // Reuse the cycle's locked baseline when it was captured at the current suite revision so
+      // baseline, gate reasons, report deltas and approval all reference the exact same run.
+      const cycle = this.cycleForSuite(suite.id);
+      const lockedBaseline = cycle?.baselineRunId ? this.store.getRun(cycle.baselineRunId) : null;
+      const canReuseLocked = Boolean(
+        cycle &&
+          lockedBaseline &&
+          !lockedBaseline.mcpMock &&
+          this.isSuiteRevisionFresh(lockedBaseline, suite),
+      );
+      if (canReuseLocked && lockedBaseline) {
+        baselineRun = lockedBaseline;
+      } else {
+        baselineRun = await this.executeSuiteRun(suite, scenario, null, {});
+        this.recordBaselineRun(suite, baselineRun, cycle?.baselineRunId ? "update" : "if-missing");
+      }
       candidateRun = await this.executeSuiteRun(suite, scenario, resolved, {});
     }
     const baselineScore = baselineRun.score ?? 0;
@@ -2363,7 +2408,15 @@ export class EvalCenter {
 
   private cycleSummary(cycle: EvalCycle): EvalCycle {
     const latestEventTs = cycle.events.length > 0 ? cycle.events[cycle.events.length - 1]!.ts : 0;
-    return { ...cycle, latestActivityAt: Math.max(cycle.updatedAt, latestEventTs) };
+    const suite = cycle.suiteId ? this.store.getSuite(cycle.suiteId) : null;
+    const baselineRun = cycle.baselineRunId ? this.store.getRun(cycle.baselineRunId) : null;
+    const baselineStale = Boolean(
+      suite && baselineRun && baselineRun.suiteUpdatedAt !== undefined && baselineRun.suiteUpdatedAt !== suite.updatedAt,
+    );
+    const summary: EvalCycle = { ...cycle, latestActivityAt: Math.max(cycle.updatedAt, latestEventTs) };
+    if (baselineStale) summary.baselineStale = true;
+    else delete summary.baselineStale;
+    return summary;
   }
 
   listCycles(): EvalCycle[] {
@@ -3023,6 +3076,7 @@ export class EvalCenter {
         // keep stored target / checks
       }
       const metrics = this.runMetrics(run);
+      const evolutionBaseline = evolution.baselineRunId ? this.store.getRun(evolution.baselineRunId) : null;
       let status: EvalReportCandidate["status"] = "draft";
       if (candidate.evaluating) status = "evaluating";
       else if (candidate.proposalId) status = "feasible";
@@ -3047,11 +3101,13 @@ export class EvalCenter {
         ...(candidate.proposalId ? { proposalId: candidate.proposalId } : {}),
         ...(editableScore !== undefined ? { editableScore } : {}),
         ...(run?.score !== undefined ? { evalScore: run.score } : {}),
+        ...(evolutionBaseline?.score !== undefined ? { baselineScore: evolutionBaseline.score } : {}),
         ...(this.runPassRate(run) !== undefined ? { passRate: this.runPassRate(run)! } : {}),
         ...(Object.keys(candidate.perTask).length > 0 ? { perTask: candidate.perTask } : {}),
         gatePassed: candidate.feasible,
         ...(candidate.eliminatedBy ? { gateReasons: [candidate.eliminatedBy] } : {}),
         ...(candidate.runId ? { runId: candidate.runId } : {}),
+        ...(evolution.baselineRunId ? { baselineRunId: evolution.baselineRunId } : {}),
         ...metrics,
         mechanicalChecks: checks,
         ...(run ? { fixtureKey: this.fixtureKeyForRun(run) } : {}),
@@ -3070,12 +3126,15 @@ export class EvalCenter {
     baselineMetrics: EvalBaselineMetrics | null,
   ): EvalReportRecommendation {
     const scoreOf = (candidate: EvalReportCandidate): number => candidate.editableScore ?? candidate.evalScore ?? 0;
-    const feasible = candidates.filter(
+    const pooled = candidates.filter(
       (c) =>
         (c.status === "feasible" || c.status === "promoted") &&
         !c.error &&
         blockingMechanicalFailures(c.mechanicalChecks).length === 0,
     );
+    const available = pooled.filter((c) => c.status === "feasible");
+    // Prefer a new candidate still waiting for approval; fall back to the already promoted one.
+    const feasible = available.length > 0 ? available : pooled;
     feasible.sort(
       (a, b) =>
         scoreOf(b) - scoreOf(a) ||
@@ -3101,11 +3160,16 @@ export class EvalCenter {
         .map((c) => `${c.label}（${scoreOf(c).toFixed(2)}）`)
         .join("、");
       if (others) reasons.push(`其它可行候选：${others}`);
+      const promotedOnly = best.status === "promoted";
       return {
         candidateKey: best.key,
         label: best.label,
-        text: `推荐候选 ${best.label}：可编辑均分 ${scoreOf(best).toFixed(2)}（基线 ${baselineScore.toFixed(2)}）`,
-        reasons,
+        text: promotedOnly
+          ? `当前线上版本 ${best.label}：可编辑均分 ${scoreOf(best).toFixed(2)}（基线 ${baselineScore.toFixed(2)}）`
+          : `推荐候选 ${best.label}：可编辑均分 ${scoreOf(best).toFixed(2)}（基线 ${baselineScore.toFixed(2)}）`,
+        reasons: promotedOnly
+          ? ["暂无新的可上线候选", ...reasons.slice(1)]
+          : reasons,
       };
     }
     const failures = new Map<string, number>();

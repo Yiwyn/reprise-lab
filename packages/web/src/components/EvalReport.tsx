@@ -60,7 +60,7 @@ export function cycleStatusColor(status: EvalCycleStatus): ChipColor {
   }
 }
 
-function candidateStatusLabel(status: EvalReportCandidateStatus): string {
+export function candidateStatusLabel(status: EvalReportCandidateStatus): string {
   switch (status) {
     case "draft":
       return zh.campaignReportCandidateStatusDraft;
@@ -79,7 +79,7 @@ function candidateStatusLabel(status: EvalReportCandidateStatus): string {
   }
 }
 
-function candidateStatusColor(status: EvalReportCandidateStatus): ChipColor {
+export function candidateStatusColor(status: EvalReportCandidateStatus): ChipColor {
   switch (status) {
     case "feasible":
       return "success";
@@ -95,7 +95,7 @@ function candidateStatusColor(status: EvalReportCandidateStatus): ChipColor {
   }
 }
 
-function candidateSourceLabel(source: EvalReportCandidateSource): string {
+export function candidateSourceLabel(source: EvalReportCandidateSource): string {
   switch (source) {
     case "manual":
       return zh.campaignReportSourceManual;
@@ -129,19 +129,19 @@ const TARGET_LABELS: Record<string, string> = {
   global_prompt: "全局提示词",
 };
 
-function targetLabel(candidate: EvalReportCandidate): string {
+export function targetLabel(candidate: EvalReportCandidate): string {
   return TARGET_LABELS[candidate.target] ?? candidate.target;
 }
 
-function fmtScore(value: number | undefined | null): string {
+export function fmtScore(value: number | undefined | null): string {
   return value === undefined || value === null || Number.isNaN(value) ? "—" : value.toFixed(2);
 }
 
-function fmtDelta(value: number): string {
+export function fmtDelta(value: number): string {
   return `${value >= 0 ? "+" : ""}${value.toFixed(2)}`;
 }
 
-function deltaColor(value: number): string {
+export function deltaColor(value: number): string {
   if (value > 0.02) return "text-success";
   if (value < -0.02) return "text-danger";
   return "text-muted";
@@ -220,11 +220,13 @@ export function BaselineMetricsPanel({
   baselineOptions,
   selectedBaselineRunId,
   onSelectBaselineRunId,
+  baselineStale,
 }: {
   report: EvalCycleReport;
   baselineOptions?: Array<{ runId: string; label: string }>;
   selectedBaselineRunId?: string;
   onSelectBaselineRunId?: (runId: string) => void;
+  baselineStale?: boolean;
 }) {
   const metrics: EvalBaselineMetrics | null = report.baselineMetrics;
   const metricItems = metrics
@@ -269,6 +271,19 @@ export function BaselineMetricsPanel({
           </div>
         )}
       </div>
+      {baselineStale && (
+        <div
+          data-testid="report-baseline-stale"
+          className="rounded-xl border border-warning/40 bg-warning-soft px-3 py-2 text-xs text-warning-soft-foreground"
+        >
+          {zh.baselineStaleBanner}
+        </div>
+      )}
+      {selectedBaselineRunId && (
+        <div data-testid="report-baseline-override-note" className="text-[11px] text-muted">
+          {zh.baselineOverrideNote}
+        </div>
+      )}
       {!metrics || !report.baselineRun ? (
         <div
           data-testid="report-baseline-empty"
@@ -519,7 +534,9 @@ export function CandidateMatrix({
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
           {report.candidates.map((candidate) => {
             const score = candidate.editableScore ?? candidate.evalScore;
-            const delta = score !== undefined && baselineScore !== undefined ? score - baselineScore : undefined;
+            // Compare each candidate with the baseline it was actually gated against.
+            const candidateBaseline = candidate.baselineScore ?? baselineScore;
+            const delta = score !== undefined && candidateBaseline !== undefined ? score - candidateBaseline : undefined;
             const selected = selectedKey === candidate.key;
             return (
               <button
@@ -1372,6 +1389,89 @@ function lineDiff(before: string, after: string): DiffLine[] {
 
 const MAX_DIFF_LINES = 400;
 
+/** Shared candidate content body: content, mechanical checks, gate reasons, per-task scores and LCS diff. */
+export function CandidateDetailBody({ candidate }: { candidate: EvalReportCandidate }) {
+  const diffLines =
+    candidate.activeContent !== undefined && candidate.activeContent !== null
+      ? lineDiff(candidate.activeContent, candidate.content)
+      : null;
+  return (
+    <>
+      {candidate.rationale && <div className="text-[11px] text-muted">{candidate.rationale}</div>}
+      <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+        <div>
+          <div className="mb-1 text-[11px] font-medium text-muted">{zh.campaignReportCandidateContent}</div>
+          <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-border bg-surface-secondary p-2.5 font-mono text-[11px] text-foreground">
+            {candidate.content}
+          </pre>
+        </div>
+        <div className="flex flex-col gap-2">
+          <MechanicalChecks checks={candidate.mechanicalChecks} />
+          <div>
+            <div className="mb-1 text-[11px] font-medium text-muted">{zh.campaignReportGateReasons}</div>
+            {candidate.gateReasons && candidate.gateReasons.length > 0 ? (
+              <ul className="flex list-disc flex-col gap-0.5 pl-4 text-[11px] text-danger">
+                {candidate.gateReasons.map((reason, index) => (
+                  <li key={index}>{reason}</li>
+                ))}
+              </ul>
+            ) : (
+              <div className="text-[11px] text-muted">{zh.campaignReportNoGateReasons}</div>
+            )}
+          </div>
+          {candidate.perTask && Object.keys(candidate.perTask).length > 0 && (
+            <div>
+              <div className="mb-1 text-[11px] font-medium text-muted">{zh.campaignReportPerTaskTitle}</div>
+              <div className="flex flex-wrap gap-1">
+                {Object.entries(candidate.perTask).map(([taskId, score]) => (
+                  <span key={taskId} className="rounded-full border border-border px-2 py-0.5 font-mono text-[10px]">
+                    {`${taskId}: ${fmtScore(score)}`}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+          {candidate.error && <div className="break-words text-[11px] text-danger">{candidate.error}</div>}
+        </div>
+      </div>
+      {candidate.activeContent === null && (
+        <div data-testid="candidate-detail-diff-empty" className="text-[11px] text-muted">
+          {zh.campaignReportDiffNoActive}
+        </div>
+      )}
+      {diffLines && (
+        <div data-testid="candidate-detail-diff">
+          <div className="mb-1 text-[11px] font-medium text-muted">{zh.campaignReportDiffTitle}</div>
+          {diffLines.every((line) => line.kind === "same") ? (
+            <div className="text-[11px] text-muted">{zh.campaignReportDiffUnchanged}</div>
+          ) : (
+            <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-border bg-surface-secondary p-2.5 font-mono text-[11px]">
+              {diffLines.slice(0, MAX_DIFF_LINES).map((line, index) => (
+                <span
+                  key={index}
+                  data-diff={line.kind}
+                  className={`block ${
+                    line.kind === "add"
+                      ? "text-success"
+                      : line.kind === "del"
+                        ? "text-danger"
+                        : "text-muted"
+                  }`}
+                >
+                  {`${line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "} ${line.text}`}
+                </span>
+              ))}
+              {diffLines.length > MAX_DIFF_LINES && (
+                <span className="block text-muted">{`… ${diffLines.length - MAX_DIFF_LINES} ${zh.campaignReportDiffMoreLines}`}</span>
+              )}
+            </pre>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
 export function CandidateDetailPanel({
   report,
   selectedKey,
@@ -1385,10 +1485,6 @@ export function CandidateDetailPanel({
     report.candidates.find((c) => c.key === selectedKey) ??
     report.candidates.find((c) => c.key === report.recommendation.candidateKey) ??
     report.candidates[0];
-  const diffLines =
-    candidate && candidate.activeContent !== undefined && candidate.activeContent !== null
-      ? lineDiff(candidate.activeContent, candidate.content)
-      : null;
   return (
     <Card data-testid="report-candidate-detail" className="gap-3 p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1428,77 +1524,7 @@ export function CandidateDetailPanel({
               {`${zh.campaignReportEditableScore} ${fmtScore(candidate.editableScore ?? candidate.evalScore)}`}
             </span>
           </div>
-          {candidate.rationale && <div className="text-[11px] text-muted">{candidate.rationale}</div>}
-          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-            <div>
-              <div className="mb-1 text-[11px] font-medium text-muted">{zh.campaignReportCandidateContent}</div>
-              <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-border bg-surface-secondary p-2.5 font-mono text-[11px] text-foreground">
-                {candidate.content}
-              </pre>
-            </div>
-            <div className="flex flex-col gap-2">
-              <MechanicalChecks checks={candidate.mechanicalChecks} />
-              <div>
-                <div className="mb-1 text-[11px] font-medium text-muted">{zh.campaignReportGateReasons}</div>
-                {candidate.gateReasons && candidate.gateReasons.length > 0 ? (
-                  <ul className="flex list-disc flex-col gap-0.5 pl-4 text-[11px] text-danger">
-                    {candidate.gateReasons.map((reason, index) => (
-                      <li key={index}>{reason}</li>
-                    ))}
-                  </ul>
-                ) : (
-                  <div className="text-[11px] text-muted">{zh.campaignReportNoGateReasons}</div>
-                )}
-              </div>
-              {candidate.perTask && Object.keys(candidate.perTask).length > 0 && (
-                <div>
-                  <div className="mb-1 text-[11px] font-medium text-muted">{zh.campaignReportPerTaskTitle}</div>
-                  <div className="flex flex-wrap gap-1">
-                    {Object.entries(candidate.perTask).map(([taskId, score]) => (
-                      <span key={taskId} className="rounded-full border border-border px-2 py-0.5 font-mono text-[10px]">
-                        {`${taskId}: ${fmtScore(score)}`}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              )}
-              {candidate.error && <div className="break-words text-[11px] text-danger">{candidate.error}</div>}
-            </div>
-          </div>
-          {candidate.activeContent === null && (
-            <div data-testid="candidate-detail-diff-empty" className="text-[11px] text-muted">
-              {zh.campaignReportDiffNoActive}
-            </div>
-          )}
-          {diffLines && (
-            <div data-testid="candidate-detail-diff">
-              <div className="mb-1 text-[11px] font-medium text-muted">{zh.campaignReportDiffTitle}</div>
-              {diffLines.every((line) => line.kind === "same") ? (
-                <div className="text-[11px] text-muted">{zh.campaignReportDiffUnchanged}</div>
-              ) : (
-                <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-border bg-surface-secondary p-2.5 font-mono text-[11px]">
-                  {diffLines.slice(0, MAX_DIFF_LINES).map((line, index) => (
-                    <span
-                      key={index}
-                      data-diff={line.kind}
-                      className={`block ${
-                        line.kind === "add"
-                          ? "text-success"
-                          : line.kind === "del"
-                            ? "text-danger"
-                            : "text-muted"
-                      }`}
-                    >
-                      {`${line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "} ${line.text}`}
-                    </span>
-                  ))}
-                  {diffLines.length > MAX_DIFF_LINES && (
-                    <span className="block text-muted">{`… ${diffLines.length - MAX_DIFF_LINES} ${zh.campaignReportDiffMoreLines}`}</span>
-                  )}
-                </pre>
-              )}
-            </div>
-          )}
+          <CandidateDetailBody candidate={candidate} />
         </>
       )}
     </Card>
