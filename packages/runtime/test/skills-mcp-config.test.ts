@@ -125,6 +125,39 @@ describe("skills and MCP page-side management (ADR-018)", () => {
       await expect(rt.deleteSkill("my-skill")).rejects.toMatchObject({ code: "NOT_FOUND" });
     });
 
+    it("lists scenario skills separately with scenario metadata and reads their detail via scenarioId", async () => {
+      const rt = await open();
+      await rt.createSkill({ name: "shared-skill", description: "Global version", content: "# Global body", scope: "global" });
+      await rt.createScenario({ id: "scn-a", name: "场景 A", skills: ["shared-skill", "scn-only"] });
+      const scenarioSkillsDir = path.join(home, "scenarios", "scn-a", "skills");
+      mkdirSync(path.join(scenarioSkillsDir, "shared-skill"), { recursive: true });
+      writeFileSync(path.join(scenarioSkillsDir, "shared-skill", "SKILL.md"), skillMd("shared-skill", "Scenario override", "# Scenario body"));
+      mkdirSync(path.join(scenarioSkillsDir, "scn-only"), { recursive: true });
+      writeFileSync(path.join(scenarioSkillsDir, "scn-only", "SKILL.md"), skillMd("scn-only", "Scenario only"));
+
+      const list = await rt.getSkills();
+      expect(list.find((s) => s.name === "shared-skill" && s.source === "global")).toMatchObject({ description: "Global version" });
+      expect(list.find((s) => s.name === "shared-skill" && s.source === "scenario")).toMatchObject({
+        source: "scenario",
+        scenarioId: "scn-a",
+        scenarioName: "场景 A",
+        description: "Scenario override",
+        filePath: path.join(scenarioSkillsDir, "shared-skill", "SKILL.md"),
+      });
+      expect(list.find((s) => s.name === "scn-only")).toMatchObject({ source: "scenario", scenarioId: "scn-a" });
+
+      expect(await rt.getSkill("shared-skill")).toMatchObject({ source: "global", content: expect.stringContaining("# Global body") });
+      expect(await rt.getSkill("shared-skill", "scn-a")).toMatchObject({
+        source: "scenario",
+        scenarioId: "scn-a",
+        scenarioName: "场景 A",
+        description: "Scenario override",
+        content: expect.stringContaining("# Scenario body"),
+      });
+      await expect(rt.getSkill("nope", "scn-a")).rejects.toMatchObject({ code: "NOT_FOUND" });
+      await expect(rt.getSkill("shared-skill", "missing-scenario")).rejects.toMatchObject({ code: "NOT_FOUND" });
+    });
+
     it("stores project skills under $AGENT_HOME/workspaces/<workspaceId>/skills and ignores workspace .pi/skills", async () => {
       mkdirSync(path.join(workspace, ".pi", "skills", "legacy-skill"), { recursive: true });
       writeFileSync(path.join(workspace, ".pi", "skills", "legacy-skill", "SKILL.md"), skillMd("legacy-skill", "Legacy"));

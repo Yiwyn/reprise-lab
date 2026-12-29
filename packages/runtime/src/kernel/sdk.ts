@@ -18,6 +18,7 @@ import {
   type AgentSessionEvent,
   type ContextEventResult,
   type ExtensionAPI,
+  type Skill,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -90,6 +91,37 @@ export class KernelInputError extends Error {
   }
 }
 
+/**
+ * Overlay skills from higher-precedence directories (project / scenario / eval sandbox) onto the
+ * base skill list. The core loader keeps the first skill on name collisions (user-level skills come
+ * first), so a same-named skill from a more specific scope would otherwise be silently dropped.
+ * Later directories in `overlayDirs` take precedence.
+ */
+export function overlaySkills(
+  base: Skill[],
+  overlayDirs: Array<string | null | undefined>,
+  opts: { cwd: string; agentDir: string },
+): Skill[] {
+  const skills = [...base];
+  const visited = new Set<string>();
+  for (const dir of overlayDirs) {
+    if (!dir || visited.has(dir) || !existsSync(dir)) continue;
+    visited.add(dir);
+    let loaded: Skill[] = [];
+    try {
+      loaded = loadSkills({ cwd: opts.cwd, agentDir: opts.agentDir, skillPaths: [dir], includeDefaults: false }).skills;
+    } catch {
+      loaded = [];
+    }
+    for (const skill of loaded) {
+      const index = skills.findIndex((existing) => existing.name === skill.name);
+      if (index >= 0) skills[index] = skill;
+      else skills.push(skill);
+    }
+  }
+  return skills;
+}
+
 export interface KernelGateRequest {
   toolCallId: string;
   toolName: string;
@@ -139,6 +171,8 @@ export interface KernelIsolatedRunInput {
   promptAppend?: string;
   model?: string | null;
   timeoutMs?: number;
+  /** Optional cancellation signal; aborting calls session.abort() and resolves with stopReason "aborted". */
+  signal?: AbortSignal;
   /** Scenario skill whitelist for scenario-bound evals (ADR-013); null = all enabled skills. */
   scenarioSkills?: string[] | null;
   /** Scenario-specific skills directory scanned in addition to project/global skills. */
@@ -161,6 +195,8 @@ export interface KernelIsolatedRunResult {
   toolCalls: KernelIsolatedToolCall[];
   /** Offline MCP replay quality counters (present when mcpReplay fixtures were used). */
   replay?: { calls: number; exact: number; noArgs: number; fallback: number; misses: number };
+  /** Token usage reported by the model session for this isolated run. */
+  usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number; cost?: number };
 }
 
 /** Image input passed to the pi SDK (base64 data without a data-URL prefix). */
@@ -277,6 +313,8 @@ export interface Kernel {
   findArchivedSessionFile(id: string): Promise<string | undefined>;
   forkFromEntry(sourceFile: string, entryId: string): Promise<{ id: string; file: string }>;
   listSkills(extraSkillPaths?: string[]): SkillInfo[];
+  /** List skills from a single directory only (used for scenario skill directories, no global/project dedup). */
+  listSkillsInDir(dir: string): SkillInfo[];
   readSkill(name: string, extraSkillPaths?: string[]): SkillDetail | null;
   /** Scenario id persisted in a session JSONL (custom entry), or null for default sessions. */
   readSessionScenarioId(file: string): Promise<string | null>;
@@ -1814,6 +1852,21 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
       });
   }
 
+  function listSkillsInDir(dir: string): SkillInfo[] {
+    if (!dir || !existsSync(dir)) return [];
+    const { skills } = loadSkills({ cwd: workspace, agentDir, skillPaths: [dir], includeDefaults: false });
+    return skills
+      .map((s) => ({
+        name: s.name,
+        description: s.description ?? "",
+        source: "other" as const,
+        filePath: s.filePath,
+        enabled: !disabledSkills.has(s.name),
+        disableModelInvocation: Boolean(s.disableModelInvocation),
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
   function readSkill(name: string, extraSkillPaths: string[] = []): SkillDetail | null {
     const info = listSkills(extraSkillPaths).find((s) => s.name === name);
     if (!info) return null;
@@ -1833,14 +1886,20 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
   }
 
   /** Root directory owning a managed skill file. */
-  function managedSkillRoot(source: "project" | "global" | "other", filePath: string): string | null {
-    if (source === "other") return null;
+  function managedSkillRoot(source: SkillInfo["source"], filePath: string): string | null {
+    if (source !== "project" && source !== "global") return null;
     const root = skillScopeDir(source);
     return isWithinDir(root, filePath) ? root : null;
   }
 
-  function skillScopeLabel(source: "project" | "global" | "other"): string {
-    return source === "project" ? "项目级" : source === "global" ? "用户级" : "其他来源";
+  function skillScopeLabel(source: SkillInfo["source"]): string {
+    return source === "project"
+      ? "项目级"
+      : source === "global"
+        ? "用户级"
+        : source === "scenario"
+          ? "场景级"
+          : "其他来源";
   }
 
   function createSkill(input: CreateSkillInput): SkillDetail {
@@ -1870,7 +1929,7 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
   function updateSkillContent(name: string, content: string): SkillDetail {
     const info = listSkills().find((s) => s.name === name);
     if (!info) throw new KernelInputError(`技能不存在：${name}`, "not_found");
-    if (info.source === "other") throw new KernelInputError("只能编辑项目级或用户级的技能");
+    if (info.source !== "project" && info.source !== "global") throw new KernelInputError("只能编辑项目级或用户级的技能");
     const normalized = content.replace(/\r\n/g, "\n");
     let parsed: ReturnType<typeof parseSkillMarkdown>;
     try {
@@ -1894,7 +1953,7 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
   function deleteSkill(name: string): void {
     const info = listSkills().find((s) => s.name === name);
     if (!info) throw new KernelInputError(`技能不存在：${name}`, "not_found");
-    if (info.source === "other") throw new KernelInputError("只能删除项目级或用户级的技能");
+    if (info.source !== "project" && info.source !== "global") throw new KernelInputError("只能删除项目级或用户级的技能");
     const file = path.resolve(info.filePath);
     const root = managedSkillRoot(info.source, file);
     if (!root) throw new KernelInputError("技能路径不在可管理目录内");
@@ -2250,14 +2309,17 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
         settingsManager,
         extensionFactories: [gateFactory],
         ...(additionalSkillPaths.length > 0 ? { additionalSkillPaths } : {}),
-        skillsOverride: (base) => ({
-          skills: base.skills.filter((s) => {
-            if (disabledSkills.has(s.name)) return false;
-            if (scenarioSkills && !scenarioSkills.has(s.name)) return false;
-            return true;
-          }),
-          diagnostics: base.diagnostics,
-        }),
+        skillsOverride: (base) => {
+          const merged = overlaySkills(base.skills, [projectSkillsDir, scenarioSkillDir], { cwd: workspace, agentDir });
+          return {
+            skills: merged.filter((s) => {
+              if (disabledSkills.has(s.name)) return false;
+              if (scenarioSkills && !scenarioSkills.has(s.name)) return false;
+              return true;
+            }),
+            diagnostics: base.diagnostics,
+          };
+        },
       });
       // ADR-001 A6 / ADR-021: do not trust project-local .pi/ resources (skills, extensions,
       // prompts, SYSTEM.md, settings.json) — everything project-scoped lives in $AGENT_HOME.
@@ -2387,6 +2449,7 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
     readSessionScenarioId,
 
     listSkills,
+    listSkillsInDir,
     readSkill,
     setSkillEnabled(name: string, enabled: boolean): boolean {
       const exists = listSkills().some((s) => s.name === name);
@@ -2437,6 +2500,9 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
     },
 
     async runIsolated(input: KernelIsolatedRunInput): Promise<KernelIsolatedRunResult> {
+      if (input.signal?.aborted) {
+        return { stopReason: "aborted", error: "评测已取消", finalText: "", toolCalls: [] };
+      }
       const sandbox = path.resolve(input.workspace);
       const isolateSessionsDir = path.resolve(input.sessionsDir);
       mkdirSync(sandbox, { recursive: true });
@@ -2493,14 +2559,18 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
         settingsManager,
         extensionFactories: [isolatedFactory],
         ...(isolatedSkillPaths.length > 0 ? { additionalSkillPaths: isolatedSkillPaths } : {}),
-        skillsOverride: (base) => ({
-          skills: base.skills.filter((s) => {
-            if (disabledSkills.has(s.name)) return false;
-            if (scenarioSkills && !scenarioSkills.has(s.name)) return false;
-            return true;
-          }),
-          diagnostics: base.diagnostics,
-        }),
+        skillsOverride: (base) => {
+          // Candidate skills in <sandbox>/skills must shadow same-named user/scenario skills.
+          const merged = overlaySkills(base.skills, [scenarioSkillDir, sandboxSkillsDir], { cwd: sandbox, agentDir });
+          return {
+            skills: merged.filter((s) => {
+              if (disabledSkills.has(s.name)) return false;
+              if (scenarioSkills && !scenarioSkills.has(s.name)) return false;
+              return true;
+            }),
+            diagnostics: base.diagnostics,
+          };
+        },
       });
       await resourceLoader.reload({ resolveProjectTrust: async () => false });
       const sessionManager = SessionManager.create(sandbox, isolateSessionsDir);
@@ -2569,11 +2639,21 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
       };
       const unsubscribe = session.subscribe((event) => mapSessionEvent(event, (draft) => emit(session.sessionId, draft), state));
       await session.bindExtensions({});
-      const timeoutMs = input.timeoutMs ?? 60_000;
+      const timeoutMs = input.timeoutMs ?? 180_000;
       let timedOut = false;
+      let abortedBySignal = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      const onAbort = () => {
+        if (abortedBySignal) return;
+        abortedBySignal = true;
+        void session.abort().catch(() => {});
+      };
+      if (input.signal) {
+        if (input.signal.aborted) onAbort();
+        else input.signal.addEventListener("abort", onAbort, { once: true });
+      }
       const promptPromise = session.prompt(input.prompt).catch((err) => {
-        if (!timedOut) {
+        if (!timedOut && !abortedBySignal) {
           stopReason = "error";
           runError = err instanceof Error ? err.message : String(err);
         }
@@ -2584,10 +2664,21 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
           resolve();
         }, timeoutMs);
       });
+      const abortPromise = new Promise<void>((resolve) => {
+        if (!input.signal) return;
+        if (input.signal.aborted) {
+          resolve();
+          return;
+        }
+        input.signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      let usageInfo: ReturnType<typeof readUsage> = null;
       try {
-        await Promise.race([promptPromise, timeoutPromise]);
+        await Promise.race([promptPromise, timeoutPromise, abortPromise]);
         if (timedOut) {
           await session.abort().catch(() => {});
+          await Promise.race([promptPromise, new Promise<void>((resolve) => setTimeout(resolve, 2000))]);
+        } else if (abortedBySignal) {
           await Promise.race([promptPromise, new Promise<void>((resolve) => setTimeout(resolve, 2000))]);
         } else {
           for (let i = 0; i < 20 && !sawRunCompleted; i++) {
@@ -2596,7 +2687,9 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
         }
       } finally {
         if (timer) clearTimeout(timer);
+        input.signal?.removeEventListener("abort", onAbort);
         unsubscribe();
+        usageInfo = readUsage(session);
         try {
           session.dispose();
         } catch {
@@ -2606,9 +2699,20 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
       if (timedOut) {
         stopReason = "timeout";
         runError = `评测任务超时（${timeoutMs}ms）`;
+      } else if (abortedBySignal) {
+        stopReason = "aborted";
+        runError = "评测已取消";
       }
       const result: KernelIsolatedRunResult = { stopReason, finalText, toolCalls };
       if (replay) result.replay = replay.stats();
+      if (usageInfo) {
+        result.usage = {
+          ...(usageInfo.inputTokens !== undefined ? { inputTokens: usageInfo.inputTokens } : {}),
+          ...(usageInfo.outputTokens !== undefined ? { outputTokens: usageInfo.outputTokens } : {}),
+          ...(usageInfo.totalTokens !== undefined ? { totalTokens: usageInfo.totalTokens } : {}),
+          ...(usageInfo.cost !== undefined ? { cost: usageInfo.cost } : {}),
+        };
+      }
       if (runError) result.error = runError;
       return result;
     },

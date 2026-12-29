@@ -7,7 +7,7 @@
 import crypto from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { EvalAdvice, EvalDiagnosis, EvalJob, EvalProposal, EvalRun, EvalSuite, EvolutionRun, McpFixtureSet } from "@reprise-lab/protocol";
+import type { EvalAdvice, EvalCycle, EvalDiagnosis, EvalJob, EvalProposal, EvalRun, EvalSuite, EvolutionRun, McpFixtureSet } from "@reprise-lab/protocol";
 import { projectSkillsDirFor, workspaceIdFor } from "../skills/dirs.js";
 
 export interface EvalStoreOptions {
@@ -54,6 +54,7 @@ export class EvalStore {
   readonly jobsDir: string;
   readonly analysesDir: string;
   readonly evolutionsDir: string;
+  readonly cyclesDir: string;
   readonly artifactsDir: string;
   readonly promptsDir: string;
   readonly workspace: string;
@@ -73,6 +74,7 @@ export class EvalStore {
     this.jobsDir = path.join(this.root, "jobs");
     this.analysesDir = path.join(this.root, "analyses");
     this.evolutionsDir = path.join(this.root, "evolutions");
+    this.cyclesDir = path.join(this.root, "cycles");
     this.artifactsDir = path.join(this.root, "artifacts");
     this.promptsDir = path.join(agentHome, "agent", "prompts");
     this.skillsDir = projectSkillsDirFor(agentHome, workspaceIdFor(this.workspace));
@@ -94,6 +96,7 @@ export class EvalStore {
       this.jobsDir,
       this.analysesDir,
       this.evolutionsDir,
+      this.cyclesDir,
       this.artifactsDir,
       this.promptsDir,
     ]) {
@@ -242,6 +245,14 @@ export class EvalStore {
     atomicWriteJson(path.join(this.analysesDir, `${diagnosis.id}.json`), diagnosis);
   }
 
+  deleteDiagnosis(id: string): boolean {
+    if (!isSafeEvalId(id)) return false;
+    const file = path.join(this.analysesDir, `${id}.json`);
+    if (!existsSync(file)) return false;
+    rmSync(file, { force: true });
+    return true;
+  }
+
   // -------------------------------------------------------------------------
   // GEPA evolution runs (Phase 3)
   // -------------------------------------------------------------------------
@@ -257,6 +268,31 @@ export class EvalStore {
 
   saveEvolution(evolution: EvolutionRun): void {
     atomicWriteJson(path.join(this.evolutionsDir, `${evolution.id}.json`), evolution);
+  }
+
+  // -------------------------------------------------------------------------
+  // Eval cycles (explicit improvement-loop workflow objects)
+  // -------------------------------------------------------------------------
+
+  listCycles(): EvalCycle[] {
+    return this.readCollection<EvalCycle>(this.cyclesDir).sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
+  }
+
+  getCycle(id: string): EvalCycle | null {
+    if (!isSafeEvalId(id)) return null;
+    return readJsonFile<EvalCycle>(path.join(this.cyclesDir, `${id}.json`));
+  }
+
+  saveCycle(cycle: EvalCycle): void {
+    atomicWriteJson(path.join(this.cyclesDir, `${cycle.id}.json`), cycle);
+  }
+
+  deleteCycle(id: string): boolean {
+    if (!isSafeEvalId(id)) return false;
+    const file = path.join(this.cyclesDir, `${id}.json`);
+    if (!existsSync(file)) return false;
+    rmSync(file, { force: true });
+    return true;
   }
 
   // -------------------------------------------------------------------------

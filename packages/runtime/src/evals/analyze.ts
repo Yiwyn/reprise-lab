@@ -19,6 +19,7 @@ import type {
   Scenario,
   SessionEntryView,
 } from "@reprise-lab/protocol";
+import { dropPlaceholderEvalChecks } from "@reprise-lab/protocol";
 import { RuntimeError } from "../errors.js";
 
 export const EVAL_ANALYSIS_MARKER = "EVAL_ANALYSIS_REQUEST";
@@ -411,14 +412,19 @@ export function buildDiagnosisTaskDrafts(
       checks.push(check);
       expectations.push({ check, source: "analysis", confirmed: false });
     }
+    // A real check makes the auto-generated "match anything" regex fallback meaningless (and would
+    // hand out free baseline score), so drop it and its expectation whenever a real check exists.
+    const normalizedChecks = dropPlaceholderEvalChecks(checks);
+    const keptKeys = new Set(normalizedChecks.map(checkKey));
+    const normalizedExpectations = expectations.filter((expectation) => keptKeys.has(checkKey(expectation.check)));
     drafts.push({
       ...task,
       source: {
         ...(task.source ?? { sessionId, importedAt: now }),
         analysisId,
       },
-      checks,
-      ...(expectations.length > 0 ? { expectations } : {}),
+      checks: normalizedChecks,
+      ...(normalizedExpectations.length > 0 ? { expectations: normalizedExpectations } : {}),
     });
   }
   return drafts;
@@ -532,7 +538,7 @@ export function buildReflectionUserPrompt(input: ReflectionPromptInput): string 
 
 export interface ParsedCandidate {
   kind: EvalCandidateKind;
-  target?: EvalCandidateTarget;
+  target: EvalCandidateTarget;
   name?: string;
   content: string;
   rationale?: string;
@@ -554,14 +560,12 @@ export function parseReflectionResponse(text: string): ParsedCandidate {
   if (typeof r.kind !== "string" || !CANDIDATE_KINDS.has(r.kind)) fail("kind 必须是 skill 或 prompt");
   if (typeof r.content !== "string" || r.content.length === 0) fail("content 不能为空");
   if ((r.content as string).length > 100_000) fail("content 不能超过 100000 字符");
-  if (r.target !== undefined) {
-    if (typeof r.target !== "string" || !CANDIDATE_TARGETS.has(r.target)) fail("target 无效");
-  }
+  if (typeof r.target !== "string" || !CANDIDATE_TARGETS.has(r.target)) fail("target 不能为空且必须有效");
   const name = optString(r.name, 60);
   const rationale = optString(r.rationale, 4000);
   return {
     kind: r.kind as EvalCandidateKind,
-    ...(r.target ? { target: r.target as EvalCandidateTarget } : {}),
+    target: r.target as EvalCandidateTarget,
     ...(name ? { name } : {}),
     content: r.content as string,
     ...(rationale ? { rationale } : {}),

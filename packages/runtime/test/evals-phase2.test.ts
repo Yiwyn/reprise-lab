@@ -86,7 +86,7 @@ const REFLECT_JSON = JSON.stringify({
   rationale: "根据诊断补充输出格式约束",
 });
 
-function setup(options: { analysisText?: string; reflectText?: string; evalError?: boolean } = {}) {
+function setup(options: { analysisText?: string; reflectText?: string; evalError?: boolean; onRun?: (input: KernelIsolatedRunInput) => void } = {}) {
   const store = new EvalStore({ agentHome, workspace });
   store.init();
   const scenarios = new ScenarioStore({ agentHome });
@@ -102,6 +102,7 @@ function setup(options: { analysisText?: string; reflectText?: string; evalError
     defaultModel: "mock/mock-1",
     async runIsolated(input) {
       calls.push(input);
+      options.onRun?.(input);
       if ((input.prompt ?? "").includes("EVAL_ANALYSIS_REQUEST")) {
         if (options.evalError) return trajectory({ stopReason: "error", error: "boom" });
         return trajectory({ finalText: options.analysisText ?? ANALYSIS_JSON });
@@ -202,6 +203,13 @@ describe("chain analysis (Phase 2)", () => {
 
     expect(store.listDiagnoses().map((d) => d.id)).toEqual([diagnosis.id]);
     expect(center.getDiagnosis(diagnosis.id).summary).toBe(diagnosis.summary);
+
+    // Diagnosis management: deleting removes only the diagnosis record; related advice stays.
+    center.deleteDiagnosis(diagnosis.id);
+    expect(store.listDiagnoses()).toEqual([]);
+    expect(() => center.getDiagnosis(diagnosis.id)).toThrow(/诊断不存在/);
+    expect(() => center.deleteDiagnosis(diagnosis.id)).toThrow(/诊断不存在/);
+    expect(store.getAdvice(diagnosis.adviceIds![0]!)).not.toBeNull();
   });
 
   it("analyzes the whole session when no range is given and only drafts editable turns", async () => {
@@ -296,7 +304,8 @@ describe("chain analysis (Phase 2)", () => {
     expect(fenced.findings[0]!.advice).toBeUndefined();
     expect(fenced.findings[1]!.advice?.tool).toBe("mcp__crm__get_order");
     expect(parseReflectionResponse(REFLECT_JSON)).toMatchObject({ kind: "prompt", target: "scenario_prompt", name: "p2-style" });
-    expect(() => parseReflectionResponse(JSON.stringify({ kind: "prompt", target: "bad_target", content: "x" }))).toThrow(/target 无效/);
+    expect(() => parseReflectionResponse(JSON.stringify({ kind: "prompt", target: "bad_target", content: "x" }))).toThrow(/target/);
+    expect(() => parseReflectionResponse(JSON.stringify({ kind: "prompt", content: "x" }))).toThrow(/target/);
     expect(() => parseReflectionResponse(JSON.stringify({ kind: "mcp", content: "x" }))).toThrow(/kind 必须是/);
   });
 });
@@ -361,6 +370,32 @@ describe("diagnosis task suites and single-candidate reflection (Phase 2)", () =
     expect(refresh()).toBe(0); // scenario prompt snippets are read per agent loop (hot), no session refresh needed
     expect(scenarios.readPrompt("p2", "p2-style")).toContain("PROMPT_EVAL_GOOD");
     expect(readFileSync(scenarios.promptsDir("p2") + "/p2-style.md", "utf8")).toContain("PROMPT_EVAL_GOOD");
+  });
+
+  it("persists generation stage while single-candidate generation runs and clears it afterwards", async () => {
+    const stages: Array<string | undefined> = [];
+    let storeRef: EvalStore | null = null;
+    const s = setup({
+      onRun: (input) => {
+        const diag = storeRef?.listDiagnoses()[0];
+        stages.push(diag?.generationStage ? diag.generationStage.phase : undefined);
+      },
+    });
+    storeRef = s.store;
+    const scenario = s.scenarios.get("p2")!;
+    const diagnosis = await s.center.analyzeSession({
+      input: { sessionId: "s_p2", turnRange: { from: 1, to: 1 } },
+      scenario,
+      entries,
+      sessionId: "s_p2",
+    });
+    const suite = s.center.createSuiteFromDiagnosis(diagnosis.id, { suiteId: "p2-stage", name: "P2 阶段" });
+    const proposal = await s.center.generateCandidateFromDiagnosis(diagnosis.id, { suiteId: suite.id });
+    expect(proposal.status).toBe("passed");
+    expect(stages).toContain("baseline");
+    expect(stages).toContain("reflection");
+    expect(stages).toContain("evaluation");
+    expect(s.store.getDiagnosis(diagnosis.id)?.generationStage).toBeUndefined();
   });
 
   it("rejects mismatched suites and malformed reflection output", async () => {

@@ -8,7 +8,17 @@ import { AlertBox, CheckboxField, LoadingState, SelectField } from "../component
 import { zh } from "../i18n/zh";
 
 function sourceLabel(source: SkillInfo["source"]): string {
-  return source === "project" ? zh.skillSourceProject : source === "global" ? zh.skillSourceGlobal : zh.skillSourceOther;
+  return source === "project"
+    ? zh.skillSourceProject
+    : source === "global"
+      ? zh.skillSourceGlobal
+      : source === "scenario"
+        ? zh.skillSourceScenario
+        : zh.skillSourceOther;
+}
+
+function skillKey(skill: Pick<SkillInfo, "source" | "scenarioId" | "name">): string {
+  return skill.source === "scenario" ? `scenario:${skill.scenarioId ?? ""}:${skill.name}` : `skill:${skill.name}`;
 }
 
 function errorText(err: unknown): string {
@@ -86,7 +96,7 @@ export function SkillsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [openName, setOpenName] = useState<string | null>(null);
+  const [openKey, setOpenKey] = useState<string | null>(null);
   const [details, setDetails] = useState<Record<string, SkillDetail>>({});
   const [detailLoading, setDetailLoading] = useState<string | null>(null);
 
@@ -111,10 +121,10 @@ export function SkillsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
   const [saving, setSaving] = useState(false);
 
   // Inline edit
-  const [editingName, setEditingName] = useState<string | null>(null);
+  const [editingKey, setEditingKey] = useState<string | null>(null);
   const [editContent, setEditContent] = useState("");
   const [editError, setEditError] = useState<string | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -144,12 +154,13 @@ export function SkillsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
     }
   };
 
-  const loadDetail = async (name: string): Promise<SkillDetail | null> => {
-    if (details[name]) return details[name]!;
-    setDetailLoading(name);
+  const loadDetail = async (skill: SkillInfo): Promise<SkillDetail | null> => {
+    const key = skillKey(skill);
+    if (details[key]) return details[key]!;
+    setDetailLoading(key);
     try {
-      const detail = await api.getSkill(name);
-      setDetails((prev) => ({ ...prev, [name]: detail }));
+      const detail = await api.getSkill(skill.name, skill.source === "scenario" ? skill.scenarioId : undefined);
+      setDetails((prev) => ({ ...prev, [key]: detail }));
       return detail;
     } catch (err) {
       setError(errorText(err));
@@ -160,38 +171,42 @@ export function SkillsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
   };
 
   const toggleOpen = async (skill: SkillInfo) => {
-    if (openName === skill.name) {
-      setOpenName(null);
-      if (editingName === skill.name) setEditingName(null);
+    const key = skillKey(skill);
+    if (openKey === key) {
+      setOpenKey(null);
+      if (editingKey === key) setEditingKey(null);
       return;
     }
-    setOpenName(skill.name);
-    setEditingName(null);
-    setConfirmDelete(null);
-    await loadDetail(skill.name);
+    setOpenKey(key);
+    setEditingKey(null);
+    setConfirmDeleteKey(null);
+    await loadDetail(skill);
   };
 
   const startEdit = async (skill: SkillInfo) => {
+    if (skill.source === "scenario") return;
+    const key = skillKey(skill);
     setError(null);
     setNotice(null);
-    setConfirmDelete(null);
-    setOpenName(skill.name);
-    const detail = await loadDetail(skill.name);
+    setConfirmDeleteKey(null);
+    setOpenKey(key);
+    const detail = await loadDetail(skill);
     if (!detail) return;
-    setEditingName(skill.name);
+    setEditingKey(key);
     setEditContent(detail.content);
     setEditError(null);
   };
 
-  const saveEdit = async (name: string) => {
+  const saveEdit = async (skill: SkillInfo) => {
     if (saving) return;
+    const key = skillKey(skill);
     setSaving(true);
     setEditError(null);
     try {
-      const updated = await api.updateSkillContent(name, editContent);
-      setDetails((prev) => ({ ...prev, [name]: updated }));
-      setSkills((prev) => (prev ? prev.map((s) => (s.name === name ? { ...s, ...updated } : s)) : prev));
-      setEditingName(null);
+      const updated = await api.updateSkillContent(skill.name, editContent);
+      setDetails((prev) => ({ ...prev, [key]: updated }));
+      setSkills((prev) => (prev ? prev.map((s) => (s.name === skill.name && s.source !== "scenario" ? { ...s, ...updated } : s)) : prev));
+      setEditingKey(null);
       setNotice(zh.skillSaved);
     } catch (err) {
       setEditError(errorText(err));
@@ -200,22 +215,24 @@ export function SkillsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
     }
   };
 
-  const deleteSkill = async (name: string) => {
-    if (busy) return;
+  const deleteSkill = async (skill: SkillInfo) => {
+    if (busy || skill.source === "scenario") return;
+    const key = skillKey(skill);
+    const name = skill.name;
     setBusy(name);
     setError(null);
     setNotice(null);
     try {
       await api.deleteSkill(name);
-      setSkills((prev) => (prev ? prev.filter((s) => s.name !== name) : prev));
+      setSkills((prev) => (prev ? prev.filter((s) => !(s.name === name && s.source !== "scenario")) : prev));
       setDetails((prev) => {
         const next = { ...prev };
-        delete next[name];
+        delete next[key];
         return next;
       });
-      if (openName === name) setOpenName(null);
-      if (editingName === name) setEditingName(null);
-      setConfirmDelete(null);
+      if (openKey === key) setOpenKey(null);
+      if (editingKey === key) setEditingKey(null);
+      setConfirmDeleteKey(null);
       setNotice(`${zh.skillDeleted}：${name}`);
     } catch (err) {
       setError(errorText(err));
@@ -225,7 +242,7 @@ export function SkillsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
   };
 
   const setDetailFor = (detail: SkillDetail) => {
-    setDetails((prev) => ({ ...prev, [detail.name]: detail }));
+    setDetails((prev) => ({ ...prev, [skillKey(detail)]: detail }));
   };
 
   const submitCreate = async (event: FormEvent) => {
@@ -381,7 +398,7 @@ export function SkillsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
               setCreateError(null);
               setCreateForm({ name: "", description: "", scope: uploadScope, content: "" });
               setCreateOpen(true);
-              setEditingName(null);
+              setEditingKey(null);
             }}
             className="gap-1.5"
           >
@@ -391,8 +408,6 @@ export function SkillsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
         </>
       }
     >
-      <p className="text-xs leading-relaxed text-muted">{zh.skillsHint}</p>
-
       {/* Drag-and-drop upload (ADR-018) */}
       <Card className="gap-3 p-4">
         <div
@@ -606,14 +621,18 @@ export function SkillsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
         </div>
       )}
       {skills?.map((skill) => {
-        const open = openName === skill.name;
-        const editing = editingName === skill.name;
-        const detail = details[skill.name];
+        const key = skillKey(skill);
+        const open = openKey === key;
+        const editing = editingKey === key;
+        const detail = details[key];
+        const isScenario = skill.source === "scenario";
         return (
           <Card
-            key={skill.name}
+            key={key}
             data-testid="skill-card"
             data-skill={skill.name}
+            data-source={skill.source}
+            data-scenario={skill.scenarioId ?? ""}
             data-enabled={skill.enabled ? "true" : "false"}
             className="gap-3 p-4"
           >
@@ -621,9 +640,17 @@ export function SkillsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-mono text-sm font-semibold text-foreground">{skill.name}</span>
-                  <Chip color="default" variant="soft" size="sm">
-                    {sourceLabel(skill.source)}
-                  </Chip>
+                  {isScenario ? (
+                    <span data-testid="skill-scenario">
+                      <Chip color="accent" variant="soft" size="sm">
+                        {`${zh.skillScenarioPrefix}${skill.scenarioName ?? skill.scenarioId ?? ""}`}
+                      </Chip>
+                    </span>
+                  ) : (
+                    <Chip color="default" variant="soft" size="sm">
+                      {sourceLabel(skill.source)}
+                    </Chip>
+                  )}
                   <span data-testid="skill-status">
                     <Chip color={skill.enabled ? "accent" : "warning"} variant="soft" size="sm">
                       {skill.enabled ? zh.skillEnabled : zh.skillDisabled}
@@ -632,6 +659,11 @@ export function SkillsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
                 </div>
                 <div className="mt-1.5 break-words text-sm text-foreground">{skill.description || "（无描述）"}</div>
                 <div className="mt-1 break-all font-mono text-[11px] text-muted">{skill.filePath}</div>
+                {isScenario && (
+                  <div data-testid="skill-scenario-readonly" className="mt-1 text-[11px] text-muted">
+                    {zh.skillScenarioReadonly}
+                  </div>
+                )}
               </div>
               <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                 <Button
@@ -645,43 +677,47 @@ export function SkillsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
                   {open ? <EyeOff size={13} /> : <Eye size={13} />}
                   {open ? zh.skillHide : zh.skillView}
                 </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  data-testid="skill-edit"
-                  isDisabled={skill.source === "other" || busy === skill.name}
-                  onPress={() => void startEdit(skill)}
-                  className="gap-1"
-                >
-                  <Pencil size={13} />
-                  {zh.skillEdit}
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={skill.enabled ? "outline" : "primary"}
-                  data-testid="skill-toggle"
-                  isDisabled={busy === skill.name}
-                  onPress={() => void toggleEnabled(skill)}
-                >
-                  {skill.enabled ? zh.skillDisable : zh.skillEnable}
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  data-testid="skill-delete"
-                  isDisabled={skill.source === "other" || busy === skill.name}
-                  onPress={() => setConfirmDelete(confirmDelete === skill.name ? null : skill.name)}
-                  className="gap-1 text-danger"
-                >
-                  <Trash2 size={13} />
-                  {zh.skillDelete}
-                </Button>
+                {!isScenario && (
+                  <>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      data-testid="skill-edit"
+                      isDisabled={skill.source === "other" || busy === skill.name}
+                      onPress={() => void startEdit(skill)}
+                      className="gap-1"
+                    >
+                      <Pencil size={13} />
+                      {zh.skillEdit}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={skill.enabled ? "outline" : "primary"}
+                      data-testid="skill-toggle"
+                      isDisabled={busy === skill.name}
+                      onPress={() => void toggleEnabled(skill)}
+                    >
+                      {skill.enabled ? zh.skillDisable : zh.skillEnable}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      data-testid="skill-delete"
+                      isDisabled={skill.source === "other" || busy === skill.name}
+                      onPress={() => setConfirmDeleteKey(confirmDeleteKey === key ? null : key)}
+                      className="gap-1 text-danger"
+                    >
+                      <Trash2 size={13} />
+                      {zh.skillDelete}
+                    </Button>
+                  </>
+                )}
               </div>
             </div>
-            {confirmDelete === skill.name && (
+            {confirmDeleteKey === key && (
               <div className="flex flex-wrap items-center gap-2 rounded-xl border border-danger/30 bg-danger-soft px-3 py-2 text-sm">
                 <span className="text-foreground">
                   确认删除技能 <span className="font-mono font-semibold">{skill.name}</span>？将移除
@@ -693,7 +729,7 @@ export function SkillsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
                   variant="danger"
                   data-testid="skill-delete-confirm"
                   isDisabled={busy === skill.name}
-                  onPress={() => void deleteSkill(skill.name)}
+                  onPress={() => void deleteSkill(skill)}
                 >
                   {busy === skill.name ? zh.skillDeleting : zh.skillDeleteConfirm}
                 </Button>
@@ -702,7 +738,7 @@ export function SkillsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
                   size="sm"
                   variant="ghost"
                   data-testid="skill-delete-cancel"
-                  onPress={() => setConfirmDelete(null)}
+                  onPress={() => setConfirmDeleteKey(null)}
                 >
                   {zh.skillCancel}
                 </Button>
@@ -710,7 +746,7 @@ export function SkillsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
             )}
             {open && (
               <div>
-                {detailLoading === skill.name && !detail ? (
+                {detailLoading === key && !detail ? (
                   <LoadingState label={zh.skillLoadingContent} className="py-4" />
                 ) : editing ? (
                   <div className="flex flex-col gap-2">
@@ -736,7 +772,7 @@ export function SkillsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
                         variant="primary"
                         data-testid="skill-edit-save"
                         isDisabled={saving}
-                        onPress={() => void saveEdit(skill.name)}
+                        onPress={() => void saveEdit(skill)}
                         className="gap-1.5"
                       >
                         <Save size={13} />
@@ -749,7 +785,7 @@ export function SkillsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
                         data-testid="skill-edit-cancel"
                         isDisabled={saving}
                         onPress={() => {
-                          setEditingName(null);
+                          setEditingKey(null);
                           setEditError(null);
                         }}
                       >

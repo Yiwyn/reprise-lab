@@ -241,7 +241,7 @@ export function Sidebar({ isAdmin = true }: { isAdmin?: boolean }) {
       <div className="border-t border-separator px-2 py-2">
         {isAdmin && (
           <>
-            <SidebarLink to="/evals" testId="evals-link" icon={<FlaskConical size={15} />} label={zh.evals} />
+            <SidebarLink to="/evals" testId="evals-link" icon={<FlaskConical size={15} />} label={zh.evalsTitle} />
             <SidebarLink to="/memory" testId="memory-link" icon={<Brain size={15} />} label={zh.memory} />
             <SidebarLink to="/settings" testId="settings-link" icon={<Settings size={15} />} label={zh.settings} />
           </>

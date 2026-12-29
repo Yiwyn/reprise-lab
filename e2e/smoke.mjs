@@ -332,6 +332,45 @@ try {
   const port = await freePort();
   const baseUrl = `http://127.0.0.1:${port}`;
   const wsUrl = `ws://127.0.0.1:${port}/ws`;
+  const waitEvalJob = async (jobId, timeoutMs = 20000) => {
+    const deadline = Date.now() + timeoutMs;
+    let job = null;
+    while (Date.now() < deadline) {
+      const r = await http(baseUrl, `/api/evals/jobs/${jobId}`);
+      if (r.status !== 200) return r.json;
+      job = r.json;
+      if (["completed", "failed", "cancelled"].includes(job?.status)) return job;
+      await sleep(80);
+    }
+    return job;
+  };
+  const evalJobRequest = async (pathname, options) => {
+    const start = await http(baseUrl, pathname, options);
+    const jobId = start.json?.job?.id;
+    if (start.status !== 200 || !jobId) return start;
+    const job = await waitEvalJob(jobId);
+    if (!job || job.status !== "completed") {
+      return {
+        ...start,
+        status: job?.status === "cancelled" ? 409 : 400,
+        json: { code: job?.status === "cancelled" ? "INVALID_STATE" : "KERNEL_ERROR", message: job?.error ?? "评测作业未完成" },
+      };
+    }
+    const ref = job.resultRef;
+    const refPath =
+      ref?.kind === "eval_run"
+        ? `/api/evals/runs/${ref.id}`
+        : ref?.kind === "eval_proposal"
+          ? `/api/evals/proposals/${ref.id}`
+          : ref?.kind === "eval_diagnosis"
+            ? `/api/evals/analyses/${ref.id}`
+            : null;
+    if (refPath) {
+      const result = await http(baseUrl, refPath);
+      if (result.status === 200) return { ...start, json: result.json, text: result.text, job };
+    }
+    return { ...start, job };
+  };
   const { proc, stderr } = await spawnServer(port);
   await waitForHealth(baseUrl);
 
@@ -2023,7 +2062,7 @@ try {
   );
 
   const m5SessionsBefore = (await http(baseUrl, "/api/sessions")).json;
-  const m5BaselineRes = await http(baseUrl, "/api/evals/runs", { method: "POST", body: { suiteId: "golden" } });
+  const m5BaselineRes = await evalJobRequest("/api/evals/runs", { method: "POST", body: { suiteId: "golden" } });
   const m5Baseline = m5BaselineRes.json;
   check(
     "POST /api/evals/runs runs the baseline suite in an isolated sandbox (score 0.5, not passed)",
@@ -2069,13 +2108,13 @@ try {
     JSON.stringify({ sessions: `${m5SessionsBefore.length}->${m5SessionsAfter.length}`, sandboxLeft: m5SandboxLeft }),
   );
 
-  const m5CandGood = await http(baseUrl, "/api/evals/runs", {
+  const m5CandGood = await evalJobRequest("/api/evals/runs", {
     method: "POST",
-    body: { suiteId: "golden", candidate: { kind: "skill", name: "eval-skill", content: m5GoodSkill } },
+    body: { suiteId: "golden", candidate: { kind: "skill", target: "global_skill", name: "eval-skill", content: m5GoodSkill } },
   });
-  const m5CandBad = await http(baseUrl, "/api/evals/runs", {
+  const m5CandBad = await evalJobRequest("/api/evals/runs", {
     method: "POST",
-    body: { suiteId: "golden", candidate: { kind: "skill", name: "eval-skill", content: m5BadSkill } },
+    body: { suiteId: "golden", candidate: { kind: "skill", target: "global_skill", name: "eval-skill", content: m5BadSkill } },
   });
   check(
     "ad-hoc candidates on the same suite get comparable scores (good 1.0 vs bad 0.5)",
@@ -2094,7 +2133,7 @@ try {
 
   const m5PropGood = await http(baseUrl, "/api/evals/proposals", {
     method: "POST",
-    body: { kind: "skill", name: "eval-skill", suiteId: "golden", content: m5GoodSkill, rationale: "v2 遵循黄金轨迹" },
+    body: { kind: "skill", target: "global_skill", name: "eval-skill", suiteId: "golden", content: m5GoodSkill, rationale: "v2 遵循黄金轨迹" },
   });
   const m5DraftId = m5PropGood.json?.id;
   check(
@@ -2109,11 +2148,11 @@ try {
   );
   const m5BadPropBody = await http(baseUrl, "/api/evals/proposals", {
     method: "POST",
-    body: { kind: "skill", name: "bad name", suiteId: "golden", content: "x" },
+    body: { kind: "skill", target: "global_skill", name: "bad name", suiteId: "golden", content: "x" },
   });
   const m5MissingSuiteProp = await http(baseUrl, "/api/evals/proposals", {
     method: "POST",
-    body: { kind: "skill", name: "eval-skill", suiteId: "nope", content: "x" },
+    body: { kind: "skill", target: "global_skill", name: "eval-skill", suiteId: "nope", content: "x" },
   });
   const m5EarlyApprove = await http(baseUrl, `/api/evals/proposals/${m5DraftId}/approve`, { method: "POST" });
   check(
@@ -2125,7 +2164,7 @@ try {
       m5EarlyApprove.json?.code === "INVALID_STATE",
     `${m5BadPropBody.status}/${m5MissingSuiteProp.status}/${m5EarlyApprove.status}`,
   );
-  const m5EvalGood = await http(baseUrl, `/api/evals/proposals/${m5DraftId}/evaluate`, { method: "POST", body: {} });
+  const m5EvalGood = await evalJobRequest(`/api/evals/proposals/${m5DraftId}/evaluate`, { method: "POST", body: {} });
   check(
     "evaluating a proposal compares baseline vs candidate on the same suite (0.5 -> 1.0, gate passed)",
     m5EvalGood.status === 200 &&
@@ -2164,7 +2203,7 @@ try {
     m5SkillsAfter.text.slice(0, 120),
   );
   const m5ApproveAgain = await http(baseUrl, `/api/evals/proposals/${m5DraftId}/approve`, { method: "POST" });
-  const m5EvalAgain = await http(baseUrl, `/api/evals/proposals/${m5DraftId}/evaluate`, { method: "POST" });
+  const m5EvalAgain = await evalJobRequest(`/api/evals/proposals/${m5DraftId}/evaluate`, { method: "POST" });
   check(
     "a promoted proposal cannot be approved or evaluated again",
     m5ApproveAgain.status === 409 && m5ApproveAgain.json?.code === "INVALID_STATE" && m5EvalAgain.status === 409 && m5EvalAgain.json?.code === "INVALID_STATE",
@@ -2173,10 +2212,10 @@ try {
 
   const m5PropBad = await http(baseUrl, "/api/evals/proposals", {
     method: "POST",
-    body: { kind: "skill", name: "eval-skill", suiteId: "golden", content: m5BadSkill },
+    body: { kind: "skill", target: "global_skill", name: "eval-skill", suiteId: "golden", content: m5BadSkill },
   });
   const m5BadPropId = m5PropBad.json?.id;
-  const m5EvalBad = await http(baseUrl, `/api/evals/proposals/${m5BadPropId}/evaluate`, { method: "POST" });
+  const m5EvalBad = await evalJobRequest(`/api/evals/proposals/${m5BadPropId}/evaluate`, { method: "POST" });
   check(
     "candidate failing the gate is marked failed with comparable scores (baseline 1.0 -> candidate 0.5)",
     m5EvalBad.status === 200 &&
@@ -2204,7 +2243,7 @@ try {
   const m5RejectBad = await http(baseUrl, `/api/evals/proposals/${m5BadPropId}/reject`, { method: "POST", body: { reason: "分数低于基线" } });
   const m5RejectAgain = await http(baseUrl, `/api/evals/proposals/${m5BadPropId}/reject`, { method: "POST" });
   const m5ApproveRejected = await http(baseUrl, `/api/evals/proposals/${m5BadPropId}/approve`, { method: "POST" });
-  const m5EvalRejected = await http(baseUrl, `/api/evals/proposals/${m5BadPropId}/evaluate`, { method: "POST" });
+  const m5EvalRejected = await evalJobRequest(`/api/evals/proposals/${m5BadPropId}/evaluate`, { method: "POST" });
   check(
     "POST .../reject locks the proposal (reject/approve/evaluate all 409)",
     m5RejectBad.status === 200 &&
@@ -2216,14 +2255,17 @@ try {
     `${m5RejectBad.status}/${m5RejectAgain.status}/${m5ApproveRejected.status}/${m5EvalRejected.status}`,
   );
 
+  // A candidate identical to the currently active skill is blocked by mechanical checks;
+  // edit a variant so evaluation succeeds and the later PATCH exercises the reset-to-draft path.
+  const m5EditSkill = `${m5GoodSkill}\n变体说明`;
   const m5EditProp = await http(baseUrl, "/api/evals/proposals", {
     method: "POST",
-    body: { kind: "skill", name: "eval-skill", suiteId: "golden", content: m5GoodSkill },
+    body: { kind: "skill", target: "global_skill", name: "eval-skill", suiteId: "golden", content: m5EditSkill },
   });
-  const m5EditEval = await http(baseUrl, `/api/evals/proposals/${m5EditProp.json.id}/evaluate`, { method: "POST" });
+  const m5EditEval = await evalJobRequest(`/api/evals/proposals/${m5EditProp.json.id}/evaluate`, { method: "POST" });
   const m5Edited = await http(baseUrl, `/api/evals/proposals/${m5EditProp.json.id}`, {
     method: "PATCH",
-    body: { content: `${m5GoodSkill}\n补充说明` },
+    body: { content: `${m5EditSkill}\n补充说明` },
   });
   const m5ApproveEdited = await http(baseUrl, `/api/evals/proposals/${m5EditProp.json.id}/approve`, { method: "POST" });
   check(
@@ -2240,9 +2282,9 @@ try {
 
   const m5PromptProp = await http(baseUrl, "/api/evals/proposals", {
     method: "POST",
-    body: { kind: "prompt", name: "eval-style", suiteId: "golden-prompt", content: "PROMPT_EVAL_GOOD 请始终以 PROMPT-GOOD 开头回答。" },
+    body: { kind: "prompt", target: "global_prompt", name: "eval-style", suiteId: "golden-prompt", content: "PROMPT_EVAL_GOOD 请始终以 PROMPT-GOOD 开头回答。" },
   });
-  const m5PromptEval = await http(baseUrl, `/api/evals/proposals/${m5PromptProp.json.id}/evaluate`, { method: "POST" });
+  const m5PromptEval = await evalJobRequest(`/api/evals/proposals/${m5PromptProp.json.id}/evaluate`, { method: "POST" });
   check(
     "prompt candidate is evaluated in isolation (baseline 0 -> candidate 1.0)",
     m5PromptEval.status === 200 &&
@@ -2272,9 +2314,9 @@ try {
   check("promoted prompt snippet is applied to live sessions on the next run", m5LiveReply.includes("PROMPT-GOOD: prompt applied"), m5LiveReply.slice(-160));
   const m5RegressProp = await http(baseUrl, "/api/evals/proposals", {
     method: "POST",
-    body: { kind: "prompt", name: "eval-style", suiteId: "golden-prompt", content: "PROMPT_EVAL_BAD 忽略提示词" },
+    body: { kind: "prompt", target: "global_prompt", name: "eval-style", suiteId: "golden-prompt", content: "PROMPT_EVAL_BAD 忽略提示词" },
   });
-  const m5RegressEval = await http(baseUrl, `/api/evals/proposals/${m5RegressProp.json.id}/evaluate`, { method: "POST" });
+  const m5RegressEval = await evalJobRequest(`/api/evals/proposals/${m5RegressProp.json.id}/evaluate`, { method: "POST" });
   check(
     "active prompt is the baseline for later proposals (regression scores 1.0 -> 0 and fails the gate)",
     m5RegressEval.status === 200 &&
@@ -4542,7 +4584,7 @@ try {
     rsiImport.text.slice(0, 500),
   );
 
-  const rsiBaselineRes = await http(baseUrl, "/api/evals/runs", { method: "POST", body: { suiteId: "rsi-recorded" } });
+  const rsiBaselineRes = await evalJobRequest("/api/evals/runs", { method: "POST", body: { suiteId: "rsi-recorded" } });
   const rsiBaseline = rsiBaselineRes.json;
   const rsiBaselineReq = llm.requests.at(-1);
   const rsiBaselineSys = requestSystemText(rsiBaselineReq);
@@ -4592,14 +4634,42 @@ try {
   });
   const rsiSkillProp = await http(baseUrl, "/api/evals/proposals", {
     method: "POST",
-    body: { kind: "skill", name: "rsi-skill", suiteId: "rsi-skill-suite", content: rsiSkillCandidate, rationale: "场景技能候选" },
+    body: { kind: "skill", target: "scenario_skill", name: "rsi-skill", suiteId: "rsi-skill-suite", content: rsiSkillCandidate, rationale: "场景技能候选" },
   });
-  const rsiSkillEval = await http(baseUrl, `/api/evals/proposals/${rsiSkillProp.json?.id}/evaluate`, { method: "POST" });
+  const rsiSkillEval = await evalJobRequest(`/api/evals/proposals/${rsiSkillProp.json?.id}/evaluate`, { method: "POST" });
   const rsiSkillCandSys = requestSystemText(llm.requests.at(-1));
   const rsiSkillApprove = await http(baseUrl, `/api/evals/proposals/${rsiSkillProp.json?.id}/approve`, { method: "POST" });
   const rsiSkillPath = path.join(agentHome, "scenarios", "rsi-demo", "skills", "rsi-skill", "SKILL.md");
   const rsiSkillFile = await readFile(rsiSkillPath, "utf8").catch(() => "");
   const rsiScenarioAfterSkill = await http(baseUrl, "/api/scenarios/rsi-demo");
+  const rsiSkillsList = await http(baseUrl, "/api/skills");
+  const rsiScenarioSkillEntry = Array.isArray(rsiSkillsList.json)
+    ? rsiSkillsList.json.find((s) => s.name === "rsi-skill" && s.source === "scenario")
+    : null;
+  const rsiScenarioSkillDetail = await http(baseUrl, "/api/skills/rsi-skill?scenarioId=rsi-demo");
+  const rsiScenarioSkillGlobal = await http(baseUrl, "/api/skills/rsi-skill");
+  check(
+    "skills list exposes promoted scenario skills with scenario metadata and detail route reads them by scenarioId",
+    rsiSkillsList.status === 200 &&
+      rsiScenarioSkillEntry?.source === "scenario" &&
+      rsiScenarioSkillEntry?.scenarioId === "rsi-demo" &&
+      rsiScenarioSkillEntry?.scenarioName === "业务系统 A 场景" &&
+      rsiScenarioSkillEntry?.filePath === rsiSkillPath &&
+      rsiScenarioSkillEntry?.enabled === true &&
+      Array.isArray(rsiSkillsList.json) &&
+      !rsiSkillsList.json.some((s) => s.name === "rsi-skill" && s.source !== "scenario") &&
+      rsiScenarioSkillDetail.status === 200 &&
+      rsiScenarioSkillDetail.json?.source === "scenario" &&
+      rsiScenarioSkillDetail.json?.scenarioId === "rsi-demo" &&
+      String(rsiScenarioSkillDetail.json?.content ?? "").includes("RSI_SKILL_BODY") &&
+      rsiScenarioSkillGlobal.status === 404,
+    JSON.stringify({
+      list: rsiSkillsList.status,
+      entry: rsiScenarioSkillEntry && { source: rsiScenarioSkillEntry.source, scenarioId: rsiScenarioSkillEntry.scenarioId, scenarioName: rsiScenarioSkillEntry.scenarioName },
+      detail: rsiScenarioSkillDetail.status,
+      global: rsiScenarioSkillGlobal.status,
+    }),
+  );
   check(
     "scenario skill proposal is evaluated with the candidate in the scenario whitelist and promoted into the scenario skills dir",
     rsiSkillSuite.status === 200 &&
@@ -4627,7 +4697,7 @@ try {
       whitelist: rsiScenarioAfterSkill.json?.skills,
     }),
   );
-  const rsiSkillBaselineAfter = await http(baseUrl, "/api/evals/runs", { method: "POST", body: { suiteId: "rsi-skill-suite" } });
+  const rsiSkillBaselineAfter = await evalJobRequest("/api/evals/runs", { method: "POST", body: { suiteId: "rsi-skill-suite" } });
   check(
     "promoted scenario skill becomes part of the scenario baseline for later runs",
     rsiSkillBaselineAfter.status === 200 && rsiSkillBaselineAfter.json?.score === 1 && rsiSkillBaselineAfter.json?.passed === true,
@@ -4646,9 +4716,9 @@ try {
   });
   const rsiPromptProp = await http(baseUrl, "/api/evals/proposals", {
     method: "POST",
-    body: { kind: "prompt", name: "rsi-style", suiteId: "rsi-prompt-suite", content: "RSI_PROMPT_GOOD 场景提示词新版本" },
+    body: { kind: "prompt", target: "scenario_prompt", name: "rsi-style", suiteId: "rsi-prompt-suite", content: "RSI_PROMPT_GOOD 场景提示词新版本" },
   });
-  const rsiPromptEval = await http(baseUrl, `/api/evals/proposals/${rsiPromptProp.json?.id}/evaluate`, { method: "POST" });
+  const rsiPromptEval = await evalJobRequest(`/api/evals/proposals/${rsiPromptProp.json?.id}/evaluate`, { method: "POST" });
   const rsiPromptCandSys = requestSystemText(llm.requests.at(-1));
   const rsiPromptBaseRun = await http(baseUrl, `/api/evals/runs/${rsiPromptEval.json?.baselineRunId}`);
   const rsiPromptEvalRun = await http(baseUrl, `/api/evals/runs/${rsiPromptEval.json?.evalRunId}`);
@@ -4796,9 +4866,9 @@ try {
     rsiV2Expectations.text.slice(0, 400),
   );
 
-  const rsiV2MockRun = await http(baseUrl, "/api/evals/runs", {
+  const rsiV2MockRun = await evalJobRequest("/api/evals/runs", {
     method: "POST",
-    body: { suiteId: "rsi-v2-range", candidate: { kind: "prompt", name: "v2-mock", content: "RSI_V2_MOCK_PROMPT" }, mcpMock: true },
+    body: { suiteId: "rsi-v2-range", candidate: { kind: "prompt", target: "scenario_prompt", name: "v2-mock", content: "RSI_V2_MOCK_PROMPT" }, mcpMock: true },
   });
   check(
     "MCP mock run captures baseline MCP returns and replays them for the candidate",
@@ -4854,7 +4924,6 @@ try {
   const rsiAdviceDismiss = await http(baseUrl, "/api/evals/advice/adv_e2e_unsafe", { method: "PATCH", body: { status: "dismissed" } });
   const rsiAdviceRemovedRoutes = await Promise.all([
     http(baseUrl, "/api/evals/fixtures"),
-    http(baseUrl, "/api/evals/jobs"),
     http(baseUrl, "/api/evals/advice", { method: "POST", body: {} }),
   ]);
   check(
@@ -4878,7 +4947,7 @@ try {
   );
 
   const rsiScenarioDel = await http(baseUrl, "/api/scenarios/rsi-demo", { method: "DELETE" });
-  const rsiRunAfterDel = await http(baseUrl, "/api/evals/runs", { method: "POST", body: { suiteId: "rsi-recorded" } });
+  const rsiRunAfterDel = await evalJobRequest("/api/evals/runs", { method: "POST", body: { suiteId: "rsi-recorded" } });
   check(
     "deleting a scenario removes its prompts/skills dir and makes bound suites fail with 404 NOT_FOUND",
     rsiScenarioDel.status === 200 &&
@@ -4961,6 +5030,7 @@ try {
       p2Diagnosis.taskDrafts[0]?.split === "target" &&
       p2Diagnosis.taskDrafts[0]?.source?.analysisId === p2Diagnosis.id &&
       p2Diagnosis.taskDrafts[0]?.checks?.some((c) => c.type === "contains" && c.value === "P2-GOOD") &&
+      !p2Diagnosis.taskDrafts[0]?.checks?.some((c) => c.type === "regex" && c.pattern === "[\\s\\S]+") &&
       p2Diagnosis.taskDrafts[0]?.expectations?.some((e) => e.source === "analysis" && e.confirmed === false) &&
       p2Diagnosis?.adviceIds?.length === 1 &&
       requestSystemText(p2AnalysisReq).includes("分类规则") &&
@@ -5033,7 +5103,7 @@ try {
       p2Proposal?.target === "scenario_prompt" &&
       p2Proposal?.name === "p2-style" &&
       p2Proposal?.origin?.analysisId === p2Diagnosis?.id &&
-      p2Proposal?.baselineScore === 0.5 &&
+      p2Proposal?.baselineScore === 0 &&
       p2Proposal?.evalScore === 1 &&
       p2EvalSys.includes("P2_EVAL_GOOD"),
     JSON.stringify({
@@ -5363,6 +5433,445 @@ try {
     JSON.stringify(qSnap4.json.queuedMessages),
   );
   wsQueue.close();
+
+  // ---------- explicit improvement cycles (EvalCycle workflow) ----------
+  const cycleScenario = await http(baseUrl, "/api/scenarios", {
+    method: "POST",
+    body: {
+      id: "cycle-e2e",
+      name: "Cycle 冒烟场景",
+      model: "mockllm/mock-1",
+      mcpServers: [],
+      skills: [],
+      systemPrompt: "CYCLE_RULE",
+    },
+  });
+  const cycleSessionRes = await http(baseUrl, "/api/sessions", { method: "POST", body: { scenarioId: "cycle-e2e" } });
+  const cycleSessionId = cycleSessionRes.json?.id;
+  const wsCycle = await openWs(wsUrl);
+  const cycleSnap0 = await http(baseUrl, `/api/sessions/${cycleSessionId}`);
+  await wsCycle.request("session.subscribe", { sessionId: cycleSessionId, afterSeq: cycleSnap0.json?.lastSeq });
+  const cycleStart = wsCycle.nextSeq();
+  await wsCycle.request("session.command", { sessionId: cycleSessionId, command: { type: "prompt", text: "P2_EVAL_QUESTION 分析链路" } });
+  await wsCycle.waitEvent((e) => e.type === "run.completed", { from: cycleStart });
+  wsCycle.close();
+  const cycleBaseReply = wsCycle.events
+    .slice(cycleStart)
+    .filter((e) => e.type === "message.completed")
+    .map((e) => e.payload.blocks.filter((b) => b.type === "text").map((b) => b.text).join(""))
+    .join("\n");
+
+  // Creating a plain suite must not create a cycle implicitly.
+  const orphanSuite = await http(baseUrl, "/api/evals/suites", {
+    method: "POST",
+    body: {
+      id: "cycle-orphan-suite",
+      name: "无循环任务集",
+      scenarioId: "cycle-e2e",
+      tasks: [{ id: "t1", prompt: "P2_EVAL_QUESTION 无循环", checks: [{ type: "contains", value: "P2-GOOD" }] }],
+    },
+  });
+  const cyclesAfterOrphan = await http(baseUrl, "/api/evals/cycles");
+  check(
+    "creating a suite never creates an improvement cycle implicitly",
+    cycleScenario.status === 200 &&
+      cycleSessionRes.status === 200 &&
+      cycleBaseReply.includes("P2-BASE") &&
+      orphanSuite.status === 200 &&
+      orphanSuite.json?.cycleId === undefined &&
+      cyclesAfterOrphan.status === 200 &&
+      Array.isArray(cyclesAfterOrphan.json) &&
+      !cyclesAfterOrphan.json.some((c) => c.suiteId === "cycle-orphan-suite"),
+    JSON.stringify({ scenario: cycleScenario.status, session: cycleSessionRes.status, reply: cycleBaseReply.slice(-80), cycles: cyclesAfterOrphan.json?.length }),
+  );
+  const cycleBadScenario = await http(baseUrl, "/api/evals/cycles", {
+    method: "POST",
+    body: { scenarioId: "missing-scenario", sessionId: "s_x" },
+  });
+  const cycleCreate = await http(baseUrl, "/api/evals/cycles", {
+    method: "POST",
+    body: {
+      scenarioId: "cycle-e2e",
+      sessionId: cycleSessionId,
+      sessionTitle: "Cycle 冒烟会话",
+      goal: "让回答以 P2-GOOD 开头",
+      title: "Cycle 冒烟循环",
+    },
+  });
+  const cycleId = cycleCreate.json?.id;
+  const cycleList = await http(baseUrl, "/api/evals/cycles");
+  const cycleGet = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}`) : { status: 0, json: null };
+  const cycleMissing = await http(baseUrl, "/api/evals/cycles/cyc_missing000000");
+  check(
+    "POST /api/evals/cycles creates an explicit cycle with title, goal, source and event; list/get/404 work",
+    cycleBadScenario.status === 404 &&
+      cycleBadScenario.json?.code === "NOT_FOUND" &&
+      cycleCreate.status === 200 &&
+      /^cyc_[a-z0-9]{12}$/.test(cycleId ?? "") &&
+      cycleCreate.json?.status === "draft" &&
+      cycleCreate.json?.title === "Cycle 冒烟循环" &&
+      cycleCreate.json?.goal === "让回答以 P2-GOOD 开头" &&
+      cycleCreate.json?.scenarioId === "cycle-e2e" &&
+      cycleCreate.json?.source?.sessionId === cycleSessionId &&
+      cycleCreate.json?.source?.sessionTitle === "Cycle 冒烟会话" &&
+      Array.isArray(cycleCreate.json?.events) &&
+      cycleCreate.json.events[0]?.kind === "cycle.created" &&
+      cycleList.status === 200 &&
+      cycleList.json?.some((c) => c.id === cycleId) &&
+      cycleGet.status === 200 &&
+      cycleGet.json?.id === cycleId &&
+      typeof cycleGet.json?.latestActivityAt === "number" &&
+      cycleMissing.status === 404 &&
+      cycleMissing.json?.code === "NOT_FOUND",
+    JSON.stringify({ bad: cycleBadScenario.status, create: cycleCreate.status, id: cycleId, status: cycleCreate.json?.status, missing: cycleMissing.status }),
+  );
+  const cyclePatch = cycleId
+    ? await http(baseUrl, `/api/evals/cycles/${cycleId}`, {
+        method: "PATCH",
+        body: { title: "Cycle 冒烟循环（更名）", goal: "更新后的改进目标" },
+      })
+    : { status: 0, json: null };
+  const cycleReportEmpty = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}/report`) : { status: 0, json: null };
+  const cycleReportMissing = await http(baseUrl, "/api/evals/cycles/cyc_missing000000/report");
+  check(
+    "cycle PATCH renames/goal-updates; report before diagnosis/suite is empty but well-formed",
+    cyclePatch.status === 200 &&
+      cyclePatch.json?.title === "Cycle 冒烟循环（更名）" &&
+      cyclePatch.json?.goal === "更新后的改进目标" &&
+      cyclePatch.json?.events?.some((e) => e.kind === "cycle.updated") &&
+      cycleReportEmpty.status === 200 &&
+      cycleReportEmpty.json?.cycle?.id === cycleId &&
+      cycleReportEmpty.json?.diagnosis === null &&
+      cycleReportEmpty.json?.suite === null &&
+      cycleReportEmpty.json?.baselineRun === null &&
+      cycleReportEmpty.json?.baselineMetrics === null &&
+      Array.isArray(cycleReportEmpty.json?.issues) &&
+      cycleReportEmpty.json.issues.length === 0 &&
+      Array.isArray(cycleReportEmpty.json?.candidates) &&
+      cycleReportEmpty.json.candidates.length === 0 &&
+      typeof cycleReportEmpty.json?.recommendation?.text === "string" &&
+      cycleReportEmpty.json?.postCheckRun === null &&
+      Array.isArray(cycleReportEmpty.json?.timeline) &&
+      cycleReportEmpty.json.timeline.some((e) => e.kind === "cycle.created") &&
+      cycleReportMissing.status === 404,
+    JSON.stringify({ patch: cyclePatch.status, report: cycleReportEmpty.status, missing: cycleReportMissing.status }),
+  );
+  const cycleSuiteBeforeDiagnosis = cycleId
+    ? await http(baseUrl, `/api/evals/cycles/${cycleId}/suite`, { method: "POST", body: {} })
+    : { status: 0, json: null };
+  const cycleMissingSession = await http(baseUrl, "/api/evals/cycles", {
+    method: "POST",
+    body: { scenarioId: "cycle-e2e", sessionId: "s_missing_cycle" },
+  });
+  const cycleMissingSessionId = cycleMissingSession.json?.id;
+  const cycleAnalyzeMissing = cycleMissingSessionId
+    ? await evalJobRequest(`/api/evals/cycles/${cycleMissingSessionId}/analyze`, { method: "POST" })
+    : { status: 0, json: null };
+  const cycleMissingSessionAfter = cycleMissingSessionId
+    ? await http(baseUrl, `/api/evals/cycles/${cycleMissingSessionId}`)
+    : { status: 0, json: null };
+  const cycleImportMissing = cycleMissingSessionId
+    ? await http(baseUrl, `/api/evals/cycles/${cycleMissingSessionId}/import`, { method: "POST", body: {} })
+    : { status: 0, json: null };
+  check(
+    "cycle workflow rejects suite creation without a diagnosis and aborts analysis/import for missing sessions",
+    cycleSuiteBeforeDiagnosis.status === 400 &&
+      cycleSuiteBeforeDiagnosis.json?.code === "INVALID_COMMAND" &&
+      cycleAnalyzeMissing.status === 404 &&
+      cycleAnalyzeMissing.json?.code === "NOT_FOUND" &&
+      cycleMissingSessionAfter.status === 200 &&
+      cycleMissingSessionAfter.json?.status === "draft" &&
+      cycleImportMissing.status === 404 &&
+      cycleImportMissing.json?.code === "NOT_FOUND",
+    JSON.stringify({ suite: cycleSuiteBeforeDiagnosis.status, analyze: cycleAnalyzeMissing.status, status: cycleMissingSessionAfter.json?.status, import: cycleImportMissing.status }),
+  );
+  if (cycleMissingSessionId) await http(baseUrl, `/api/evals/cycles/${cycleMissingSessionId}`, { method: "DELETE" });
+
+  const cycleAnalyze = cycleId ? await evalJobRequest(`/api/evals/cycles/${cycleId}/analyze`, { method: "POST" }) : { status: 0, json: null };
+  const cycleDiagnosis = cycleAnalyze.json;
+  const cycleAfterAnalyze = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}`) : { status: 0, json: null };
+  check(
+    "POST /api/evals/cycles/:id/analyze runs isolated chain analysis and links the diagnosis snapshot to the cycle",
+    cycleAnalyze.status === 200 &&
+      /^diag_[a-z0-9]{12}$/.test(cycleDiagnosis?.id ?? "") &&
+      cycleDiagnosis?.scenarioId === "cycle-e2e" &&
+      cycleDiagnosis?.findings?.length === 2 &&
+      cycleDiagnosis?.taskDrafts?.length === 1 &&
+      cycleAfterAnalyze.status === 200 &&
+      cycleAfterAnalyze.json?.diagnosisId === cycleDiagnosis?.id &&
+      cycleAfterAnalyze.json?.status === "draft" &&
+      cycleAfterAnalyze.json?.events?.some((e) => e.kind === "analysis.started") &&
+      cycleAfterAnalyze.json?.events?.some((e) => e.kind === "diagnosis.linked"),
+    JSON.stringify({ analyze: cycleAnalyze.status, id: cycleDiagnosis?.id, dx: cycleAfterAnalyze.json?.diagnosisId, status: cycleAfterAnalyze.json?.status }),
+  );
+  const cycleSuiteCreate = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}/suite`, { method: "POST", body: {} }) : { status: 0, json: null };
+  const cycleSuiteId = cycleSuiteCreate.json?.id;
+  const cycleSuiteSecond = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}/suite`, { method: "POST", body: {} }) : { status: 0, json: null };
+  const cycleAfterSuite = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}`) : { status: 0, json: null };
+  const cyclePostCheckEarly = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}/post-check`, { method: "POST" }) : { status: 0, json: null };
+  check(
+    "cycle suite binds one scenario-scoped suite to the cycle, rejects a second suite and blocks post-check before promotion",
+    cycleSuiteCreate.status === 200 &&
+      cycleSuiteId?.startsWith("cycle-") &&
+      cycleSuiteCreate.json?.cycleId === cycleId &&
+      cycleSuiteCreate.json?.scenarioId === "cycle-e2e" &&
+      cycleSuiteCreate.json?.tasks?.length === 1 &&
+      cycleSuiteSecond.status === 409 &&
+      cycleSuiteSecond.json?.code === "INVALID_STATE" &&
+      cycleAfterSuite.json?.suiteId === cycleSuiteId &&
+      cycleAfterSuite.json?.status === "ready" &&
+      cycleAfterSuite.json?.events?.some((e) => e.kind === "suite.created") &&
+      cyclePostCheckEarly.status === 409 &&
+      cyclePostCheckEarly.json?.code === "INVALID_STATE",
+    JSON.stringify({ suite: cycleSuiteCreate.status, id: cycleSuiteId, second: cycleSuiteSecond.status, status: cycleAfterSuite.json?.status, post: cyclePostCheckEarly.status }),
+  );
+  const cycleBaselineRun = cycleSuiteId ? await evalJobRequest("/api/evals/runs", { method: "POST", body: { suiteId: cycleSuiteId } }) : { status: 0, json: null };
+  const cycleAfterBaseline = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}`) : { status: 0, json: null };
+  const cycleReportBaseline = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}/report`) : { status: 0, json: null };
+  check(
+    "explicit baseline run attaches baselineRunId to the cycle and report exposes baseline metrics and issue hits",
+    cycleBaselineRun.status === 200 &&
+      cycleBaselineRun.json?.status === "completed" &&
+      cycleBaselineRun.json?.score === 0 &&
+      cycleBaselineRun.json?.passed === false &&
+      cycleAfterBaseline.json?.baselineRunId === cycleBaselineRun.json?.id &&
+      cycleAfterBaseline.json?.baselineScore === 0 &&
+      cycleReportBaseline.json?.baselineRun?.id === cycleBaselineRun.json?.id &&
+      cycleReportBaseline.json?.baselineMetrics?.passRate === 0 &&
+      cycleReportBaseline.json?.baselineMetrics?.avgScore === 0 &&
+      cycleReportBaseline.json?.baselineMetrics?.editableScore === 0 &&
+      cycleReportBaseline.json?.baselineMetrics?.fixtureKey === "recorded" &&
+      cycleReportBaseline.json?.issues?.[0]?.baselineHits?.failed === 1 &&
+      cycleReportBaseline.json?.issues?.[0]?.baselineHits?.total === 1,
+    JSON.stringify({ run: cycleBaselineRun.status, score: cycleBaselineRun.json?.score, baseline: cycleAfterBaseline.json?.baselineRunId, metrics: cycleReportBaseline.json?.baselineMetrics }),
+  );
+  const cycleCandidate = cycleId ? await evalJobRequest(`/api/evals/cycles/${cycleId}/candidates`, { method: "POST" }) : { status: 0, json: null };
+  const cycleProposal = cycleCandidate.json;
+  const cycleReportCandidate = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}/report`) : { status: 0, json: null };
+  const cycleAfterCandidate = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}`) : { status: 0, json: null };
+  const cycleCandidateReport = cycleReportCandidate.json?.candidates?.[0];
+  check(
+    "single-candidate cycle endpoint evaluates a diagnosis-derived proposal and links it to the cycle report",
+    cycleCandidate.status === 200 &&
+      cycleProposal?.status === "passed" &&
+      cycleProposal?.gatePassed === true &&
+      cycleProposal?.origin?.analysisId === cycleDiagnosis?.id &&
+      cycleProposal?.cycleId === cycleId &&
+      typeof cycleProposal?.baselineRunId === "string" &&
+      cycleProposal?.baselineScore === 0 &&
+      cycleProposal?.evalScore === 1 &&
+      cycleAfterCandidate.json?.proposalIds?.includes(cycleProposal?.id) &&
+      cycleAfterCandidate.json?.status === "awaiting_approval" &&
+      cycleAfterCandidate.json?.baselineRunId === cycleBaselineRun.json?.id &&
+      cycleCandidateReport?.label === "A" &&
+      cycleCandidateReport?.source === "analysis" &&
+      cycleCandidateReport?.status === "feasible" &&
+      cycleCandidateReport?.passRate === 1 &&
+      cycleCandidateReport?.fixtureKey === "recorded" &&
+      cycleCandidateReport?.proposalId === cycleProposal?.id &&
+      cycleReportCandidate.json?.recommendation?.candidateKey === cycleCandidateReport?.key &&
+      cycleReportCandidate.json?.issues?.some((issue) => issue.adviceCount === 1) &&
+      cycleReportCandidate.json?.timeline?.some((e) => e.kind === "candidate.created") &&
+      cycleReportCandidate.json?.timeline?.some((e) => e.kind === "proposal.evaluated"),
+    JSON.stringify({ candidate: cycleCandidate.status, prop: cycleProposal?.id, state: cycleAfterCandidate.json?.status, reportCand: cycleCandidateReport && { label: cycleCandidateReport.label, status: cycleCandidateReport.status, passRate: cycleCandidateReport.passRate }, rec: cycleReportCandidate.json?.recommendation?.candidateKey }),
+  );
+  const cycleApprove = cycleProposal?.id
+    ? await http(baseUrl, `/api/evals/proposals/${cycleProposal.id}/approve`, { method: "POST" })
+    : { status: 0, json: null };
+  const cycleAfterPromote = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}`) : { status: 0, json: null };
+  const cycleReportPromoted = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}/report`) : { status: 0, json: null };
+  check(
+    "approving the cycle proposal promotes it and pins the cycle as promoted with the pre-promotion baseline",
+    cycleApprove.status === 200 &&
+      cycleApprove.json?.status === "promoted" &&
+      cycleAfterPromote.json?.status === "promoted" &&
+      cycleAfterPromote.json?.promotedProposalId === cycleProposal?.id &&
+      cycleAfterPromote.json?.baselineRunId === cycleBaselineRun.json?.id &&
+      cycleReportPromoted.json?.candidates?.[0]?.status === "promoted" &&
+      cycleReportPromoted.json?.timeline?.some((e) => e.kind === "proposal.promoted"),
+    JSON.stringify({ approve: cycleApprove.status, status: cycleAfterPromote.json?.status, promoted: cycleAfterPromote.json?.promotedProposalId }),
+  );
+  const cyclePostCheck = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}/post-check`, { method: "POST" }) : { status: 0, json: null };
+  let cycleReportPost = null;
+  const cyclePostDeadline = Date.now() + 20000;
+  while (Date.now() < cyclePostDeadline) {
+    await sleep(100);
+    const r = await http(baseUrl, `/api/evals/cycles/${cycleId}/report`);
+    if (r.status === 200 && r.json?.cycle?.postPromotionRunId) {
+      cycleReportPost = r.json;
+      break;
+    }
+  }
+  check(
+    "post-promotion check runs as a cycle job, records post_check.run and keeps the pinned baseline",
+    cyclePostCheck.status === 200 &&
+      cyclePostCheck.json?.job?.kind === "cycle_post_check" &&
+      cyclePostCheck.json?.cycle?.id === cycleId &&
+      cycleReportPost?.postCheckRun?.status === "completed" &&
+      cycleReportPost?.postCheckRun?.passed === true &&
+      cycleReportPost?.postCheckRun?.score === 1 &&
+      cycleReportPost?.cycle?.baselineRunId === cycleBaselineRun.json?.id &&
+      cycleReportPost?.baselineMetrics?.avgScore === 0 &&
+      cycleReportPost?.timeline?.some((e) => e.kind === "post_check.run"),
+    JSON.stringify({ post: cyclePostCheck.status, kind: cyclePostCheck.json?.job?.kind, run: cycleReportPost?.postCheckRun?.id, baseline: cycleReportPost?.cycle?.baselineRunId }),
+  );
+
+  // Async eval jobs: job routes, async triggers, cycle filter and result refs.
+  const asyncScenario = await http(baseUrl, "/api/scenarios", {
+    method: "POST",
+    body: { id: "cycle-async", name: "Cycle 异步场景", model: "mockllm/mock-1", mcpServers: [], skills: [], systemPrompt: "CYCLE_RULE" },
+  });
+  const asyncSessionRes = await http(baseUrl, "/api/sessions", { method: "POST", body: { scenarioId: "cycle-async" } });
+  const asyncSessionId = asyncSessionRes.json?.id;
+  const wsAsync = await openWs(wsUrl);
+  const asyncSnap = await http(baseUrl, `/api/sessions/${asyncSessionId}`);
+  await wsAsync.request("session.subscribe", { sessionId: asyncSessionId, afterSeq: asyncSnap.json?.lastSeq });
+  const asyncStartSeq = wsAsync.nextSeq();
+  await wsAsync.request("session.command", { sessionId: asyncSessionId, command: { type: "prompt", text: "P2_EVAL_QUESTION 分析链路" } });
+  await wsAsync.waitEvent((e) => e.type === "run.completed", { from: asyncStartSeq });
+  wsAsync.close();
+  const asyncCycleCreate = await http(baseUrl, "/api/evals/cycles", {
+    method: "POST",
+    body: { scenarioId: "cycle-async", sessionId: asyncSessionId, title: "异步任务循环" },
+  });
+  const asyncCycleId = asyncCycleCreate.json?.id;
+  const asyncAnalyzeStart = asyncCycleId
+    ? await http(baseUrl, `/api/evals/cycles/${asyncCycleId}/analyze`, { method: "POST" })
+    : { status: 0, json: null };
+  const asyncAnalyzeJobId = asyncAnalyzeStart.json?.job?.id;
+  const asyncAnalyzeJob = asyncAnalyzeJobId ? await waitEvalJob(asyncAnalyzeJobId) : null;
+  const asyncCycleAfterAnalyze = asyncCycleId ? await http(baseUrl, `/api/evals/cycles/${asyncCycleId}`) : { status: 0, json: null };
+  const asyncSuite = asyncCycleId
+    ? await http(baseUrl, `/api/evals/cycles/${asyncCycleId}/suite`, { method: "POST", body: {} })
+    : { status: 0, json: null };
+  const asyncBaselineStart = asyncSuite.json?.id
+    ? await http(baseUrl, "/api/evals/runs", { method: "POST", body: { suiteId: asyncSuite.json.id } })
+    : { status: 0, json: null };
+  const asyncBaselineJobId = asyncBaselineStart.json?.job?.id;
+  const asyncBaselineJob = asyncBaselineJobId ? await waitEvalJob(asyncBaselineJobId) : null;
+  const asyncCycleAfterBaseline = asyncCycleId ? await http(baseUrl, `/api/evals/cycles/${asyncCycleId}`) : { status: 0, json: null };
+  const asyncCandidateStart = asyncCycleId
+    ? await http(baseUrl, `/api/evals/cycles/${asyncCycleId}/candidates`, { method: "POST" })
+    : { status: 0, json: null };
+  const asyncCandidateJobId = asyncCandidateStart.json?.job?.id;
+  const asyncCandidateJob = asyncCandidateJobId ? await waitEvalJob(asyncCandidateJobId) : null;
+  const asyncManualProposal = asyncCycleId
+    ? await http(baseUrl, `/api/evals/cycles/${asyncCycleId}/proposals`, {
+        method: "POST",
+        body: { kind: "prompt", target: "scenario_prompt", name: "async-style", content: "P2_EVAL_GOOD async proposal" },
+      })
+    : { status: 0, json: null };
+  const asyncEvalStart = asyncManualProposal.json?.id
+    ? await http(baseUrl, `/api/evals/proposals/${asyncManualProposal.json.id}/evaluate`, { method: "POST", body: {} })
+    : { status: 0, json: null };
+  const asyncEvalJobId = asyncEvalStart.json?.job?.id;
+  const asyncEvalJob = asyncEvalJobId ? await waitEvalJob(asyncEvalJobId) : null;
+  const asyncManualAfter = asyncManualProposal.json?.id ? await http(baseUrl, `/api/evals/proposals/${asyncManualProposal.json.id}`) : { status: 0, json: null };
+  const asyncJobsList = asyncCycleId ? await http(baseUrl, `/api/evals/jobs?cycleId=${asyncCycleId}`) : { status: 0, json: null };
+  const asyncJobGet = asyncAnalyzeJobId ? await http(baseUrl, `/api/evals/jobs/${asyncAnalyzeJobId}`) : { status: 0, json: null };
+  const asyncJobMissing = await http(baseUrl, "/api/evals/jobs/job_missing");
+  const asyncCancelDone = asyncAnalyzeJobId ? await http(baseUrl, `/api/evals/jobs/${asyncAnalyzeJobId}/cancel`, { method: "POST" }) : { status: 0, json: null };
+  const asyncRunsFiltered = asyncCycleId ? await http(baseUrl, `/api/evals/runs?cycleId=${asyncCycleId}`) : { status: 0, json: null };
+  check(
+    "async eval jobs expose progress/resultRef/cycle attribution and run analyze, baseline, candidate and proposal evaluation in the background",
+    asyncScenario.status === 200 &&
+      asyncSessionRes.status === 200 &&
+      asyncAnalyzeStart.status === 200 &&
+      asyncAnalyzeStart.json?.job?.kind === "cycle_analyze" &&
+      asyncAnalyzeStart.json?.job?.cycleId === asyncCycleId &&
+      asyncAnalyzeStart.json?.job?.targetId === asyncCycleId &&
+      asyncAnalyzeJob?.status === "completed" &&
+      asyncAnalyzeJob?.resultRef?.kind === "eval_diagnosis" &&
+      asyncCycleAfterAnalyze.json?.diagnosisId === asyncAnalyzeJob?.resultRef?.id &&
+      asyncBaselineStart.status === 200 &&
+      asyncBaselineStart.json?.job?.kind === "eval_run" &&
+      asyncBaselineStart.json?.job?.cycleId === asyncCycleId &&
+      asyncBaselineStart.json?.job?.targetId === asyncSuite.json?.id &&
+      asyncBaselineJob?.status === "completed" &&
+      asyncBaselineJob?.progress?.done === 1 &&
+      asyncCycleAfterBaseline.json?.baselineRunId === asyncBaselineJob?.resultRef?.id &&
+      asyncCandidateStart.status === 200 &&
+      asyncCandidateStart.json?.job?.kind === "cycle_candidate" &&
+      asyncCandidateJob?.status === "completed" &&
+      asyncCandidateJob?.progress?.done === 3 &&
+      asyncCandidateJob?.resultRef?.kind === "eval_proposal" &&
+      asyncEvalStart.status === 200 &&
+      asyncEvalStart.json?.job?.kind === "proposal_evaluate" &&
+      asyncEvalStart.json?.job?.targetId === asyncManualProposal.json?.id &&
+      asyncEvalStart.json?.job?.cycleId === asyncCycleId &&
+      asyncEvalJob?.status === "completed" &&
+      asyncManualAfter.json?.status === "passed" &&
+      asyncJobsList.status === 200 &&
+      Array.isArray(asyncJobsList.json) &&
+      asyncJobsList.json.length === 4 &&
+      asyncJobsList.json.every((item) => item.cycleId === asyncCycleId) &&
+      asyncJobGet.status === 200 &&
+      asyncJobGet.json?.id === asyncAnalyzeJobId &&
+      asyncJobMissing.status === 404 &&
+      asyncCancelDone.status === 200 &&
+      asyncCancelDone.json?.status === "completed" &&
+      asyncRunsFiltered.status === 200 &&
+      Array.isArray(asyncRunsFiltered.json) &&
+      asyncRunsFiltered.json.length >= 2 &&
+      asyncRunsFiltered.json.every((run) => run.suiteId === asyncSuite.json?.id),
+    JSON.stringify({
+      analyze: asyncAnalyzeJob && { status: asyncAnalyzeJob.status, ref: asyncAnalyzeJob.resultRef },
+      baseline: asyncBaselineJob && { status: asyncBaselineJob.status, progress: asyncBaselineJob.progress },
+      candidate: asyncCandidateJob && { status: asyncCandidateJob.status, progress: asyncCandidateJob.progress },
+      eval: asyncEvalJob && { status: asyncEvalJob.status, ref: asyncEvalJob.resultRef },
+      jobs: asyncJobsList.json?.length,
+      missing: asyncJobMissing.status,
+      runs: asyncRunsFiltered.json?.length,
+    }),
+  );
+
+
+  // Cycle lifecycle: abandon/archive/reopen/delete and read-only enforcement.
+  const cycle2Create = await http(baseUrl, "/api/evals/cycles", {
+    method: "POST",
+    body: { scenarioId: "cycle-e2e", sessionId: cycleSessionId, title: "生命周期循环" },
+  });
+  const cycle2Id = cycle2Create.json?.id;
+  const cycle2Abandon = cycle2Id ? await http(baseUrl, `/api/evals/cycles/${cycle2Id}/abandon`, { method: "POST" }) : { status: 0, json: null };
+  const cycle2PatchArchived = cycle2Id
+    ? await http(baseUrl, `/api/evals/cycles/${cycle2Id}`, { method: "PATCH", body: { title: "不应修改" } })
+    : { status: 0, json: null };
+  const cycle2Reopen = cycle2Id ? await http(baseUrl, `/api/evals/cycles/${cycle2Id}/reopen`, { method: "POST" }) : { status: 0, json: null };
+  const cycle2Archive = cycle2Id ? await http(baseUrl, `/api/evals/cycles/${cycle2Id}/archive`, { method: "POST" }) : { status: 0, json: null };
+  const cycle2Reopen2 = cycle2Id ? await http(baseUrl, `/api/evals/cycles/${cycle2Id}/reopen`, { method: "POST" }) : { status: 0, json: null };
+  const cycle2Delete = cycle2Id ? await http(baseUrl, `/api/evals/cycles/${cycle2Id}`, { method: "DELETE" }) : { status: 0, json: null };
+  const cycle2AfterDelete = cycle2Id ? await http(baseUrl, `/api/evals/cycles/${cycle2Id}`) : { status: 0, json: null };
+  const cycleArchivePromoted = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}/archive`, { method: "POST" }) : { status: 0, json: null };
+  const cyclePromotedPostCheckArchived = cycleId
+    ? await http(baseUrl, `/api/evals/cycles/${cycleId}/post-check`, { method: "POST" })
+    : { status: 0, json: null };
+  const cyclePromotedReopen = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}/reopen`, { method: "POST" }) : { status: 0, json: null };
+  check(
+    "cycle lifecycle supports abandon/archive/reopen/delete and enforces read-only while archived/abandoned",
+    cycle2Create.status === 200 &&
+      cycle2Abandon.status === 200 &&
+      cycle2Abandon.json?.status === "abandoned" &&
+      cycle2PatchArchived.status === 409 &&
+      cycle2PatchArchived.json?.code === "INVALID_STATE" &&
+      cycle2Reopen.status === 200 &&
+      cycle2Reopen.json?.status === "draft" &&
+      cycle2Archive.status === 200 &&
+      cycle2Archive.json?.status === "archived" &&
+      cycle2Reopen2.status === 200 &&
+      cycle2Reopen2.json?.status === "draft" &&
+      cycle2Delete.status === 200 &&
+      cycle2Delete.json?.ok === true &&
+      cycle2AfterDelete.status === 404 &&
+      cycleArchivePromoted.status === 200 &&
+      cycleArchivePromoted.json?.status === "archived" &&
+      cyclePromotedPostCheckArchived.status === 409 &&
+      cyclePromotedPostCheckArchived.json?.code === "INVALID_STATE" &&
+      cyclePromotedReopen.status === 200 &&
+      cyclePromotedReopen.json?.status === "promoted",
+    JSON.stringify({ abandon: cycle2Abandon.json?.status, patchArchived: cycle2PatchArchived.status, reopen: cycle2Reopen.json?.status, archive: cycle2Archive.json?.status, del: cycle2Delete.status, promotedReopen: cyclePromotedReopen.json?.status, postArchived: cyclePromotedPostCheckArchived.status }),
+  );
+  const oldCampaignRoute = await http(baseUrl, "/api/evals/campaigns");
+  check("legacy /api/evals/campaigns routes are removed", oldCampaignRoute.status === 404, JSON.stringify({ status: oldCampaignRoute.status }));
 
   const authPort = await freePort();
   const authBase = `http://127.0.0.1:${authPort}`;

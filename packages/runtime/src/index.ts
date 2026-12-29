@@ -62,7 +62,6 @@ export {
 export type { McpForwardConfigResult, McpForwardRule } from "./mcp/forward.js";
 export {
   EvalCenter,
-  inferCandidateTarget,
   isSafeRelativePath,
   resolveCandidateTarget,
   validateSuiteInput,
@@ -78,6 +77,14 @@ export { describeCheck, gradeTask } from "./evals/grader.js";
 export type { GradedTask } from "./evals/grader.js";
 export { EVAL_GATE_EPSILON, editableTasks, evaluateGate } from "./evals/gate.js";
 export type { EvalGateResult } from "./evals/gate.js";
+export {
+  PROMPT_CANDIDATE_MAX_CHARS,
+  SKILL_CANDIDATE_MAX_CHARS,
+  blockingMechanicalFailures,
+  formatMechanicalFailures,
+  runMechanicalChecks,
+} from "./evals/mechanical.js";
+export type { MechanicalCheckInput } from "./evals/mechanical.js";
 export { EvalAdviceManager } from "./evals/advice.js";
 export type { EvalAdviceManagerOptions } from "./evals/advice.js";
 export { EvalJobManager } from "./evals/jobs.js";

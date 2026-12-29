@@ -16,8 +16,13 @@ import type {
   CreateMemoryInput,
   CreateSessionInput,
   CreateSkillInput,
+  CreateEvalCycleInput,
+  CreateEvalCycleProposalInput,
+  CreateEvalCycleSuiteInput,
   EvalAdvice,
   EvalCheck,
+  EvalCycle,
+  EvalCycleReport,
   EvalDiagnosis,
   EvalJob,
   EvalProposal,
@@ -30,6 +35,7 @@ import type {
   GenerateEvalCandidateInput,
   ForkSessionInput,
   ImageAttachmentRef,
+  ImportEvalCycleSessionInput,
   McpFixtureSet,
   McpProbeInput,
   McpProbeResult,
@@ -61,9 +67,11 @@ import type {
   SessionSnapshot,
   SessionSummary,
   SkillDetail,
+  StartEvalCycleEvolutionInput,
   SkillInfo,
   SlashCommandInfo,
   UpdateEvalAdviceStatusInput,
+  UpdateEvalCycleInput,
   UpdateEvalProposalInput,
   UpdateMemoryInput,
   UpdateSessionInput,
@@ -1226,10 +1234,45 @@ export class Runtime implements AgentService {
   }
 
   async getSkills(): Promise<SkillInfo[]> {
-    return this.kernel.listSkills();
+    const managed = this.kernel.listSkills();
+    const scenarioSkills: SkillInfo[] = [];
+    for (const scenario of this.scenarios.list()) {
+      for (const skill of this.kernel.listSkillsInDir(this.scenarios.skillDir(scenario.id))) {
+        scenarioSkills.push({
+          ...skill,
+          source: "scenario",
+          scenarioId: scenario.id,
+          scenarioName: scenario.name,
+        });
+      }
+    }
+    scenarioSkills.sort((a, b) => {
+      const byScenario = (a.scenarioName ?? a.scenarioId ?? "").localeCompare(b.scenarioName ?? b.scenarioId ?? "");
+      return byScenario !== 0 ? byScenario : a.name.localeCompare(b.name);
+    });
+    return [...managed, ...scenarioSkills];
   }
 
-  async getSkill(name: string): Promise<SkillDetail> {
+  async getSkill(name: string, scenarioId?: string): Promise<SkillDetail> {
+    if (scenarioId) {
+      const scenario = this.scenarios.get(scenarioId);
+      if (!scenario) throw new RuntimeError("NOT_FOUND", `场景不存在：${scenarioId}`);
+      const info = this.kernel.listSkillsInDir(this.scenarios.skillDir(scenario.id)).find((s) => s.name === name);
+      if (!info) throw new RuntimeError("NOT_FOUND", `场景技能不存在：${name}`);
+      let content = "";
+      try {
+        content = await readFile(info.filePath, "utf8");
+      } catch {
+        content = "";
+      }
+      return {
+        ...info,
+        source: "scenario",
+        scenarioId: scenario.id,
+        scenarioName: scenario.name,
+        content,
+      };
+    }
     const skill = this.kernel.readSkill(name);
     if (!skill) throw new RuntimeError("NOT_FOUND", `技能不存在：${name}`);
     return skill;
@@ -1909,48 +1952,47 @@ export class Runtime implements AgentService {
     return this.evals.createSuite(input);
   }
 
-  /** Build a scenario-bound eval suite from a recorded scenario session (ADR-013). */
-  async createEvalSuiteFromSession(input: CreateEvalSuiteFromSessionInput): Promise<EvalSuite> {
-    const file = await this.kernel.findSessionFile(input.sessionId);
-    if (!file) throw new RuntimeError("NOT_FOUND", `会话不存在：${input.sessionId}`);
+  /** Read a scenario session and extract suite tasks + metadata (shared by suite import and cycle import). */
+  private async extractSessionSuiteData(
+    sessionId: string,
+    options: Omit<CreateEvalSuiteFromSessionInput, "sessionId" | "suiteId" | "name">,
+  ): Promise<{ scenario: Scenario; tasks: Awaited<ReturnType<typeof extractEvalTasksFromSession>>; description: string }> {
+    const file = await this.kernel.findSessionFile(sessionId);
+    if (!file) throw new RuntimeError("NOT_FOUND", `会话不存在：${sessionId}`);
     const scenarioId = await this.kernel.readSessionScenarioId(file);
-    if (!scenarioId) throw new RuntimeError("INVALID_COMMAND", `会话未绑定场景，无法用于场景 RSI：${input.sessionId}`);
+    if (!scenarioId) throw new RuntimeError("INVALID_COMMAND", `会话未绑定场景，无法用于场景 RSI：${sessionId}`);
     const scenario = this.scenarios.get(scenarioId);
     if (!scenario) throw new RuntimeError("NOT_FOUND", `场景不存在：${scenarioId}`);
     const entries = await this.readEntries(file);
-    const extendedImport =
-      input.turnRange !== undefined ||
-      input.timeRange !== undefined ||
-      input.autoChecks !== undefined ||
-      input.split !== undefined;
     const tasks = extractEvalTasksFromSession(entries, {
-      ...(input.checks && input.checks.length > 0 ? { checks: input.checks } : {}),
-      ...(input.includeAllTurns ? { includeAllTurns: true } : {}),
-      ...(extendedImport
-        ? {
-            sessionId: input.sessionId,
-            now: Date.now(),
-            ...(input.turnRange ? { turnRange: input.turnRange } : {}),
-            ...(input.timeRange ? { timeRange: input.timeRange } : {}),
-            ...(input.autoChecks ? { autoChecks: input.autoChecks } : {}),
-            ...(input.split ? { split: input.split } : {}),
-          }
-        : {}),
+      sessionId,
+      now: Date.now(),
+      ...(options.checks && options.checks.length > 0 ? { checks: options.checks } : {}),
+      ...(options.includeAllTurns ? { includeAllTurns: true } : {}),
+      ...(options.turnRange ? { turnRange: options.turnRange } : {}),
+      ...(options.timeRange ? { timeRange: options.timeRange } : {}),
+      ...(options.split ? { split: options.split } : {}),
     });
     if (tasks.length === 0) {
       throw new RuntimeError("INVALID_COMMAND", "会话中没有可用的用户消息，无法生成评测任务");
     }
     const replayCount = tasks.reduce((n, t) => n + (t.mcpReplay?.length ?? 0), 0);
-    const description = input.description?.trim()
-      ? input.description.trim()
-      : `从场景「${scenario.name}」会话 ${input.sessionId} 导入：${tasks.length} 个任务，离线回放 ${replayCount} 次 MCP 调用`;
+    const description = options.description?.trim()
+      ? options.description.trim()
+      : `从场景「${scenario.name}」会话 ${sessionId} 导入：${tasks.length} 个任务，离线回放 ${replayCount} 次 MCP 调用`;
+    return { scenario, tasks, description };
+  }
+
+  /** Build a scenario-bound eval suite from a recorded scenario session (ADR-013). */
+  async createEvalSuiteFromSession(input: CreateEvalSuiteFromSessionInput): Promise<EvalSuite> {
+    const data = await this.extractSessionSuiteData(input.sessionId, input);
     return this.evals.createSuite({
       id: input.suiteId,
       name: input.name,
-      description,
+      description: data.description,
       ...(input.passThreshold !== undefined ? { passThreshold: input.passThreshold } : {}),
-      scenarioId: scenario.id,
-      tasks,
+      scenarioId: data.scenario.id,
+      tasks: data.tasks,
     });
   }
 
@@ -1970,10 +2012,6 @@ export class Runtime implements AgentService {
     return this.evals.getRun(id);
   }
 
-  async runEval(input: CreateEvalRunInput): Promise<EvalRun> {
-    return this.evals.runEval(input);
-  }
-
   async listEvalProposals(): Promise<EvalProposal[]> {
     return this.evals.listProposals();
   }
@@ -1988,10 +2026,6 @@ export class Runtime implements AgentService {
 
   async updateEvalProposal(id: string, input: UpdateEvalProposalInput): Promise<EvalProposal> {
     return this.evals.updateProposal(id, input);
-  }
-
-  async evaluateEvalProposal(id: string, input: EvaluateProposalInput = {}): Promise<EvalProposal> {
-    return this.evals.evaluateProposal(id, input);
   }
 
   async approveEvalProposal(id: string): Promise<EvalProposal> {
@@ -2023,6 +2057,10 @@ export class Runtime implements AgentService {
     return this.evals.getDiagnosis(id);
   }
 
+  async deleteEvalDiagnosis(id: string): Promise<void> {
+    this.evals.deleteDiagnosis(id);
+  }
+
   async createEvalSuiteFromDiagnosis(
     diagnosisId: string,
     input: CreateEvalSuiteFromDiagnosisInput,
@@ -2032,6 +2070,172 @@ export class Runtime implements AgentService {
 
   async generateEvalCandidate(diagnosisId: string, input: GenerateEvalCandidateInput): Promise<EvalProposal> {
     return this.evals.generateCandidateFromDiagnosis(diagnosisId, input);
+  }
+
+  // --- Explicit improvement cycles (EvalCycle workflow objects) ---
+
+  async listEvalCycles(): Promise<EvalCycle[]> {
+    return this.evals.listCycles();
+  }
+
+  async getEvalCycle(id: string): Promise<EvalCycle> {
+    return this.evals.getCycle(id);
+  }
+
+  async createEvalCycle(input: CreateEvalCycleInput): Promise<EvalCycle> {
+    const scenario = this.scenarios.get(input.scenarioId);
+    if (!scenario) throw new RuntimeError("NOT_FOUND", `场景不存在：${input.scenarioId}`);
+    return this.evals.createCycle(input);
+  }
+
+  async updateEvalCycle(id: string, input: UpdateEvalCycleInput): Promise<EvalCycle> {
+    return this.evals.updateCycleFields(id, input);
+  }
+
+  async archiveEvalCycle(id: string): Promise<EvalCycle> {
+    return this.evals.archiveCycle(id);
+  }
+
+  async abandonEvalCycle(id: string): Promise<EvalCycle> {
+    return this.evals.abandonCycle(id);
+  }
+
+  async reopenEvalCycle(id: string): Promise<EvalCycle> {
+    return this.evals.reopenCycle(id);
+  }
+
+  async deleteEvalCycle(id: string): Promise<void> {
+    this.evals.deleteCycle(id);
+  }
+
+  private async analyzeEvalCycle(
+    cycleId: string,
+    opts: { signal?: AbortSignal; onProgress?: (done: number, total: number, message?: string) => void } = {},
+  ): Promise<EvalDiagnosis> {
+    const cycle = this.evals.getCycle(cycleId);
+    const scenario = this.scenarios.get(cycle.scenarioId);
+    if (!scenario) throw new RuntimeError("NOT_FOUND", `场景不存在：${cycle.scenarioId}`);
+    if (opts.signal?.aborted) throw new Error("已取消");
+    this.evals.beginCycleAnalysis(cycleId);
+    opts.onProgress?.(0, 1, "链路分析中");
+    try {
+      const file = await this.kernel.findSessionFile(cycle.source.sessionId);
+      if (!file) throw new RuntimeError("NOT_FOUND", `会话不存在：${cycle.source.sessionId}`);
+      const sessionScenarioId = await this.kernel.readSessionScenarioId(file);
+      if (!sessionScenarioId) {
+        throw new RuntimeError("INVALID_COMMAND", `会话未绑定场景，无法进行链路分析：${cycle.source.sessionId}`);
+      }
+      if (sessionScenarioId !== cycle.scenarioId) {
+        throw new RuntimeError("INVALID_COMMAND", `会话所属场景与改进循环不一致：${sessionScenarioId}`);
+      }
+      const entries = await this.readEntries(file);
+      const diagnosis = await this.evals.analyzeSession({
+        input: {
+          sessionId: cycle.source.sessionId,
+          ...(cycle.goal ? { problemNote: cycle.goal } : {}),
+          ...(cycle.source.turnRange ? { turnRange: cycle.source.turnRange } : {}),
+          ...(cycle.source.timeRange ? { timeRange: cycle.source.timeRange } : {}),
+        },
+        scenario,
+        entries,
+        sessionId: cycle.source.sessionId,
+        ...(opts.signal ? { signal: opts.signal } : {}),
+      });
+      if (opts.signal?.aborted) throw new Error("已取消");
+      this.evals.linkCycleDiagnosis(cycleId, diagnosis.id);
+      opts.onProgress?.(1, 1, "链路分析完成");
+      return diagnosis;
+    } catch (err) {
+      this.evals.abortCycleAnalysis(cycleId);
+      throw err;
+    }
+  }
+
+  async analyzeEvalCycleAsync(cycleId: string): Promise<EvalJob> {
+    const cycle = this.evals.getCycle(cycleId);
+    if (cycle.status === "archived" || cycle.status === "abandoned") {
+      throw new RuntimeError("INVALID_STATE", "改进循环已归档或放弃，无法重新分析；请先重新打开");
+    }
+    if (!this.scenarios.get(cycle.scenarioId)) {
+      throw new RuntimeError("NOT_FOUND", `场景不存在：${cycle.scenarioId}`);
+    }
+    const file = await this.kernel.findSessionFile(cycle.source.sessionId);
+    if (!file) throw new RuntimeError("NOT_FOUND", `会话不存在：${cycle.source.sessionId}`);
+    const sessionScenarioId = await this.kernel.readSessionScenarioId(file);
+    if (!sessionScenarioId) {
+      throw new RuntimeError("INVALID_COMMAND", `会话未绑定场景，无法进行链路分析：${cycle.source.sessionId}`);
+    }
+    if (sessionScenarioId !== cycle.scenarioId) {
+      throw new RuntimeError("INVALID_COMMAND", `会话所属场景与改进循环不一致：${sessionScenarioId}`);
+    }
+    return this.evals.enqueueJob("cycle_analyze", async (ctx) => {
+      ctx.progress(0, 1, "链路分析中");
+      const diagnosis = await this.analyzeEvalCycle(cycleId, {
+        signal: ctx.signal,
+        onProgress: (done, total, message) => ctx.progress(done, Math.max(total, 1), message),
+      });
+      if (ctx.signal.aborted) throw new Error("已取消");
+      ctx.progress(1, 1, "链路分析完成");
+      return { kind: "eval_diagnosis", id: diagnosis.id };
+    }, { cycleId, targetId: cycleId });
+  }
+
+  async createEvalCycleSuite(cycleId: string, input: CreateEvalCycleSuiteInput = {}): Promise<EvalSuite> {
+    return this.evals.createCycleSuiteFromDiagnosis(cycleId, input);
+  }
+
+  async importEvalCycleSession(cycleId: string, input: ImportEvalCycleSessionInput = {}): Promise<EvalSuite> {
+    const cycle = this.evals.getCycle(cycleId);
+    if (cycle.status === "archived" || cycle.status === "abandoned") {
+      throw new RuntimeError("INVALID_STATE", "改进循环已归档或放弃，无法导入任务集；请先重新打开");
+    }
+    const sessionId = input.sessionId ?? cycle.source.sessionId;
+    const turnRange = input.turnRange ?? cycle.source.turnRange;
+    const timeRange = input.timeRange ?? cycle.source.timeRange;
+    const data = await this.extractSessionSuiteData(sessionId, {
+      ...(input.checks ? { checks: input.checks } : {}),
+      ...(input.includeAllTurns ? { includeAllTurns: true } : {}),
+      ...(turnRange ? { turnRange } : {}),
+      ...(timeRange ? { timeRange } : {}),
+      ...(input.split ? { split: input.split } : {}),
+      ...(input.description ? { description: input.description } : {}),
+    });
+    if (data.scenario.id !== cycle.scenarioId) {
+      throw new RuntimeError("INVALID_COMMAND", `会话所属场景与改进循环不一致：${data.scenario.id}`);
+    }
+    const suiteId = input.suiteId ?? `cycle-${cycleId.replace(/^cyc_/, "")}`;
+    const name = input.name?.trim() || `${data.scenario.name} · ${cycle.title}`.slice(0, 120);
+    return this.evals.createCycleSuiteFromTasks(cycleId, {
+      id: suiteId,
+      name,
+      description: data.description,
+      ...(input.passThreshold !== undefined ? { passThreshold: input.passThreshold } : {}),
+      scenarioId: data.scenario.id,
+      tasks: data.tasks,
+    });
+  }
+
+  async createEvalCycleProposal(cycleId: string, input: CreateEvalCycleProposalInput): Promise<EvalProposal> {
+    return this.evals.createCycleProposal(cycleId, input);
+  }
+
+  async generateEvalCycleCandidateAsync(cycleId: string): Promise<EvalJob> {
+    return this.evals.generateEvalCycleCandidateAsync(cycleId);
+  }
+
+  async startEvalCycleEvolution(
+    cycleId: string,
+    input: StartEvalCycleEvolutionInput = {},
+  ): Promise<{ job: EvalJob; evolution: EvolutionRun }> {
+    return this.evals.startCycleEvolution(cycleId, input);
+  }
+
+  async getEvalCycleReport(id: string, options?: { baselineRunId?: string }): Promise<EvalCycleReport> {
+    return this.evals.getCycleReport(id, options);
+  }
+
+  async startEvalCyclePostCheck(id: string): Promise<{ job: EvalJob; cycle: EvalCycle }> {
+    return this.evals.startCyclePostCheck(id);
   }
 
   async startEvalEvolution(input: CreateEvolutionRunInput): Promise<{ job: EvalJob; evolution: EvolutionRun }> {

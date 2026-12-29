@@ -710,3 +710,135 @@ $AGENT_HOME/evals/
 - 新增/修改文件：
   - 新增：`packages/runtime/src/evals/evolution.ts`、`packages/runtime/test/evals-phase3.test.ts`
   - 修改：`packages/protocol/src/index.ts`、`packages/protocol/test/schemas.test.ts`、`packages/runtime/src/evals/{center,store}.ts`、`packages/runtime/src/{runtime,types,index}.ts`、`packages/server/src/app.ts`、`packages/web/src/api.ts`、`packages/web/src/pages/EvalsPage.tsx`、`packages/web/src/i18n/zh.ts`、`e2e/mock-llm.mjs`、`e2e/smoke.mjs`、`docs/eval-rsi-v2-change-report.md`
+
+---
+
+## 20. 实际使用问题修复（2026-12-29）
+
+| 问题 | 修复 |
+| --- | --- |
+| 诊断链路结果没有管理 | 新增 `DELETE /api/evals/analyses/:id`（`EvalStore.deleteDiagnosis` / `EvalCenter.deleteDiagnosis` / `Runtime.deleteEvalDiagnosis`，相关任务集、提案、建议保留）；`/evals` 诊断卡片新增创建时间、收起/展开（`diagnosis-toggle`）与删除诊断（`diagnosis-delete`，需确认） |
+| 「确认任务集」里查看任务 / 运行基线点击后无可见反馈 | 套件展开按钮改为原生 `button`（`onClick`，带 `aria-expanded`）；基线运行使用独立状态（不再受其它异步动作的 `busy` 影响），运行中在卡片内显示计时提示（`eval-suite-baseline-running`）；完成后在卡片内展示最近基线结果（`eval-suite-latest-baseline`：状态/分数/通过/耗时 + 可展开逐任务检查详情）；任务集区块顶部内联显示错误 |
+| 「生成与演化」看不到进度与候选，只有评测运行 | 协议新增 `EvolutionRun.stage`（`phase: baseline/seed/reflection/evaluation/finalizing`、`message`、`updatedAt`、`evalRuns/maxEvalRuns`、可选 `generation`/`candidateId`）与 `EvolutionCandidate.evaluating`；演化引擎每个阶段（基线、分析种子、第 N 代反思、候选评估）实时 `setStage` 落盘并同步作业进度，候选在评测开始前即写入检查点并标记 `evaluating`，终态清除 `stage`；`/evals` 演化卡片显示阶段消息、进度条、已用时间、完成/评估中候选数，候选显示「评估中…」并可展开查看候选内容；「生成与演化」页新增启动卡片（选择诊断 + 同场景任务集，直接「开始 GEPA 演化」或「生成单候选并评测」），不再必须回到第 1 步 |
+
+- 测试：`packages/runtime/test/evals-phase2.test.ts` 增加诊断删除断言；`packages/runtime/test/evals-phase3.test.ts` 增加运行中阶段进度与 `evaluating` 标记断言。
+- 验证：`pnpm typecheck`、`pnpm test`（protocol 23 / runtime 147 / web 13）、`node e2e/smoke.mjs`（313/313）通过；`node e2e/demo.mjs` 浏览器验证诊断折叠/删除、任务集展开与基线内联结果、演化从第 3 步启动并展示候选与可物化提案。
+
+---
+
+## 21. 单候选评测问题修复：技能候选未生效 + 生成阶段进度（2026-12-29）
+
+实际使用中发现「生成单候选并评测」的候选（`scenario_skill`：`gitlab-code-retrieve`）与基线得分完全相同且页面只在按钮上显示「生成并评测中…」：
+
+1. **候选技能没有生效（根因）**：`gitlab-code-retrieve` 是用户级技能（`$AGENT_HOME/agent/skills/`），而同名场景技能候选写在评测沙箱 `<sandbox>/skills/<name>/SKILL.md`。核心 `loadSkills` 按名字冲突时先到先得，用户级技能排在 `additionalSkillPaths`（沙箱 / 场景目录）之前，候选被静默丢弃，评测读到的始终是原始 SKILL.md（artifact 中 read 路径为 `agent/skills/...`）。实时会话中同名「场景技能覆盖用户级技能」也有同样问题。
+   - 修复（[sdk.ts](../packages/runtime/src/kernel/sdk.ts)）：新增 `overlaySkills`，在 `skillsOverride` 中按优先级重新叠加 `projectSkillsDir → scenarioSkillDir`（实时会话）与 `scenarioSkillDir → <sandbox>/skills`（隔离评测），较高优先级同名技能覆盖底层技能（之后再应用 disabled/场景白名单过滤）。
+   - 资源文件：候选通常只含 `SKILL.md`；[center.ts](../packages/runtime/src/evals/center.ts) 在准备沙箱与晋升（`scenario_skill` / `global_skill`）时从当前生效技能目录复制 scripts / references 等同级资源（`seedSkillDirectory`），避免覆盖后脚本找不到。
+2. **单候选生成无阶段进度**：协议 `EvalDiagnosis.generationStage`（`baseline` / `reflection` / `evaluation` + message + updatedAt）；`generateCandidateFromDiagnosis` 每个阶段写入诊断记录并在结束/异常时清除；`/evals` 诊断卡片与第 3 步启动卡片实时展示阶段、消息与本阶段已用时间（随 2.5s 轮询刷新，并启用 1s 计时）。
+3. **评测默认超时 60s 过短**：真实任务单次约 50s、候选评测多次触发 60s 超时（出现 0 分基线记录），`runIsolated` 默认 `timeoutMs` 调为 **180s**（任务显式 `timeoutMs` 仍优先）。
+4. **提案对比视图（参考「Prompt 自我改进闭环」报告的对比表方向）**：提案卡片新增「查看基线 vs 候选对比」：逐任务基线/候选分数与变化（提升/退化/持平）、两侧运行分数 / 耗时 / 工具调用次数、候选侧逐检查项明细。
+
+- 测试：`packages/runtime/test/evals.test.ts` 新增场景技能候选覆盖 + 沙箱/晋升资源复制测试；`packages/runtime/test/evals-phase2.test.ts` 新增阶段进度写入/清除测试；`packages/runtime/test/skill-overlay.test.ts` 直接验证 `overlaySkills`（同名覆盖、目录顺序优先级、保留其它技能）。最终 `pnpm test`（protocol 23 / runtime 151 / web 13）、`pnpm typecheck`、`node e2e/smoke.mjs`（313/313）通过；另在临时 demo 实例上端到端验证：诊断管理（收起/展开/删除）、创建任务集与基线内联结果、删除任务集、第 3 步启动 GEPA 演化（3 候选/前沿/物化）、审批对比表与晋升、运行记录/诊断管理页、设置页不再包含评测项、侧栏入口跳转 `/evals/analyze`。
+
+---
+
+## 22. 评测与自进化提升为一级入口（2026-12-29）
+
+- 新增顶层布局 `components/EvalsLayout.tsx`：页头面包屑「评测与自进化 / 当前阶段」+ 二级菜单（流程：分析对话 `/evals/analyze`、确认任务集 `/evals/tasks`、生成与演化 `/evals/evolve`、审批与建议 `/evals/approve`；记录与管理：运行记录 `/evals/runs`、诊断管理 `/evals/diagnoses`），与「设置」平级的独立二级导航，不再复用 `SettingsLayout`。
+- 路由：`/evals` 重定向到 `/evals/analyze`；`/evals/:stage` 渲染 `EvalsPage`，当前阶段由路径推导（`evalTabFromPathname`），4 步卡片点击改为路由跳转。
+- 侧栏：「评测与自进化」入口保持独立于设置，文案改为完整名称；设置中心导航组移除「评测」项，不再作为设置子页。
+- 新页面：「运行记录」展示全部可见运行（原演化页折叠区，演化页改为跳转按钮）；「诊断管理」集中展示诊断卡片（可收起/展开/删除），与第 1 步共用同一诊断卡片渲染。
+- 提案卡片新增「基线 vs 候选对比」：逐任务分数变化、两侧运行分数/耗时/工具调用数、候选逐检查项明细（参考「Prompt 自我改进闭环」报告方向的第一步）。
+
+
+---
+
+## 23. 报告式改进循环（Campaign）实现：数据底座 + 报告 UI + Pareto + 上线后复测（2026-12-29）
+
+按 [evals-campaign-report-design.md](evals-campaign-report-design.md) 完成 Phase A–D：
+
+1. **数据底座**
+   - Kernel 采集 tokens：`runIsolated` 在 dispose 前读取会话 usage；`EvalTaskResult.usage` 与 `EvalRun.usage { totalTokens, avgTokensPerTask }`；演化 `cost.tokens` 累加。
+   - 协议扩展：`MechanicalCheckResult`、`EvalReportCandidate`（统一提案与演化候选，A/B/C 编号/来源/状态/分数/成本/机械检查/门禁原因）、`EvalBaselineMetrics`、`EvalReportIssue`（基线命中）、`EvalReportPareto`、`EvalReportRecommendation`、`EvalCampaign` / `CampaignEvent` / `EvalCampaignReport`；`EvalProposal.gateReasons` / `mechanicalChecks`、`EvolutionCandidate.mechanicalChecks`、作业类型 `campaign_post_check`。
+   - 机械检查 `evals/mechanical.ts`：阻断（空 / 超长 / 未改动 / 技能 frontmatter 非法）与警告（标题保留 <50%）；单候选生成与演化候选在评测前执行，失败不消耗评测运行并写入事件/候选错误。
+   - `EvalStore` 新增 `evals/campaigns/<cyc_...>.json`；`EvalCenter` 新增 Campaign 生命周期与事件时间线（诊断创建、任务集确认、基线运行、候选创建/物化/评测/晋升/驳回、演化开始/恢复/完成、复测），旧数据在读取时惰性重建并按 `diagnosisId` / `suiteId` / 演化来源关联。
+   - 平台路由：`GET /api/evals/campaigns`、`GET /api/evals/campaigns/:id/report`、`POST /api/evals/campaigns/:id/post-check`；运行时新增 `listEvalCampaigns` / `getEvalCampaignReport` / `startEvalCampaignPostCheck` 与 Web API 方法。上线后复测使用 `recordBaseline` 关闭基线覆盖，保留晋升前基线用于前后对比。
+2. **报告 UI**
+   - 新组件 `components/EvalReport.tsx`：CampaignBar（循环选择、四阶段进度与计数、基线分/最优候选/待审批、运行基线/刷新）、基线指标卡 + 逐任务结果表、问题清单（期望检查命中 `x/y 任务`、MCP 建议数、证据折叠）、候选矩阵（并排卡 + 机械检查徽标 + 评估中/门禁原因）、回测对比表（基线 + 已评测候选逐任务分数/成本/Δ/门禁）、Pareto SVG 散点图（X 切换延迟/工具调用/Tokens、前沿虚线、基线菱形、前沿列表、最优谱系、组合建议）、综合评估与推荐（确定性规则：可行优先 → 可编辑均分 → 成本 → 创建时间；不可行时聚合门禁原因）、上线后复测面板（上线前 vs 复测指标对比）、候选详情（内容/机械检查/门禁原因/逐任务得分）、版本时间线（正倒序切换）。
+   - `EvalsPage`：移除原顶部 4 步导航卡片与 CampaignBar 内的重复阶段条（阶段导航统一由左侧二级菜单承担），CampaignBar 精简为「循环选择 + 状态 + 基线分/最优候选/待审批 + 运行基线」一行式上下文条；① 分析页嵌入问题清单；② 任务集页嵌入基线指标/逐任务表与推荐；③ 演化页嵌入候选矩阵、Pareto、对比表、推荐；④ 审批页嵌入推荐、候选详情、上线后复测、时间线。操作后按 suiteId/diagnosisId 自动切换循环；报告随现有 2.5s 轮询刷新；原有全部操作保留。
+3. **测试与验证**
+   - 新增 `packages/runtime/test/evals-campaign.test.ts`：机械检查规则、campaign 生命周期与报告（基线指标/命中/候选/推荐/晋升/时间线/复测且基线不被覆盖）、演化候选统一编号与 Pareto、机械检查失败跳过评测。
+   - 验证：`pnpm build`、`pnpm typecheck`、`pnpm test`（protocol 23 / runtime 155 / web 13）、`node e2e/smoke.mjs`（313/313）通过；dev 实例浏览器验证 CampaignBar/问题清单/基线指标与逐任务表/候选矩阵/回测表/Pareto/审批页详情/复测提示/时间线渲染正常，历史提案门禁原因与推荐理由按评测运行补齐。
+
+---
+
+## 24. 审查修复：报告口径、Campaign 生命周期与机械检查（2026-12-29）
+
+按审查结论整体修复（不保留旧数据 / 旧行为兼容）：
+
+- **基线**：`runEval` 增加 `baseline: "update" | "if-missing" | "skip"`；晋升后 `recordBaselineRun` 不再覆盖 `baselineRunId`（仅记录「上线后运行基线（保留上线前基线）」事件）；`evaluateProposal` / `generateCandidateFromDiagnosis` 内部基线使用 `if-missing` 且不重复追加事件；`post-check` 使用 `skip`，复用 `runEval` 并在失败时写入 `post_check.failed` 事件；`getCampaignReport(id, { baselineRunId? })` 支持同任务集历史基线切换；`GET /api/evals/campaigns/:id/report?baselineRunId=` 透传。
+- **机械检查**：`evaluateProposal` 阻断失败 → 提案状态新增 `checks_failed`（不执行基线 / 候选、记录 `candidate.rejected_by_checks` 事件）；`approveProposal` 晋升前复核阻断项；报告状态映射阻断优先于 passed / failed，推荐排除带机械阻断的候选；`changed_from_active` 改为去除全部空白后比较。
+- **Campaign 生命周期**：移除每次列表 / 报告读取全量重建的 `syncLegacyCampaigns`；`ensureCampaignForSuite` 仅在诊断 Campaign 未绑定任务集时关联，否则创建独立 Campaign；提案 / 演化挂接优先按 `suiteId`；新增 `refreshCampaignStatus`（驳回 / 机械驳回后回到 `ready`，演化完成按可行候选或已通过提案进入 `awaiting_approval`，运行中为 `evolving`）；`deleteDiagnosis` 清理或解绑 Campaign；`GET /api/evals/campaigns/:id` 不存在返回 404；`startPostCheck` 先校验任务集存在；`listCampaigns` 附带 `baselineScore` 与 `latestActivityAt`。
+- **报告字段**：`EvalBaselineMetrics.editableScore / fixtureKey`；`EvalReportCandidate.passRate / fixtureKey / activeContent`；`EvalReportIssue.relatedCandidateKeys` 与按 finding 统计的 `adviceCount`（`EvalAdvice.source.findingId`）。
+- **Web**：复测成本类 delta 反向着色（增加标红、降低标绿）；候选矩阵 / 对比表 / 推荐统一用基线 `editableScore` 计算 Δ；对比表新增通过率行并按 `fixtureKey` 分组（与基线夹具集不同不计算 Δ）；问题清单显示「未计算」与关联候选；基线指标卡支持切换历史基线；候选详情展示相对当前生效内容的行级 LCS diff；Pareto 前沿 ≥2 时提供「从当前前沿继续演化」（以当前前沿候选为 seeds 启动新演化）；`CampaignBar` 与报告面板随场景筛选联动，切换循环不闪现旧报告，待审批只统计已物化提案；复测轮询识别 `post_check.failed` 与超时。
+- **文档**：`docs/design.md` 更新至 v0.25（§2 R-12、§6.10.1、§7.2、§8 存储树、§9.7.1、§11 M6）；README 评测能力 / 路线图 / ADR 列表同步；新增 `docs/adr-022-eval-rsi-v2.md`；`docs/evals-campaign-report-design.md` 与实现对齐并补充 §10 修复记录。
+- **验证**：`pnpm typecheck`、`pnpm build`、`pnpm test`（protocol 23 / runtime 160 / web 13）、`node e2e/smoke.mjs`（317/317，新增 4 项 Campaign API 检查）通过；新增 `packages/runtime/test/evals-campaign.test.ts` 5 项回归用例。
+
+---
+
+## 25. Option B 重构：显式改进循环 EvalCycle（2026-12-29）
+
+按评审结论整体重做（不保留旧 Campaign 模型、路由与兼容）：
+
+- **协议与存储**
+  - `packages/protocol/src/index.ts`：移除 `EvalCampaign*` / `CampaignEvent*`；新增 `EvalCycle`（`id, title, goal?, scenarioId, source, diagnosisId?, suiteId?, baselineRunId?, baselineScore?, evolutionIds[], proposalIds[], promotedProposalId?, postPromotionRunId?, status, events[], latestActivityAt?, createdAt, updatedAt`）与 `EvalCycleStatus`（`draft / analyzing / ready / evolving / awaiting_approval / promoted / abandoned / archived`）、`EvalCycleEvent`、创建 / 更新 / 循环任务集 / 导入会话 / 提案 / 演化输入 schema、`EvalCycleReport`（`cycle` 字段 + `timeline`）；`EvalSuite / EvalProposal / EvolutionRun` 增加可选 `cycleId`；作业类型 `campaign_post_check` → `cycle_post_check`。
+  - `EvalStore`：`campaigns/` 改为 `cycles/`（`listCycles / getCycle / saveCycle / deleteCycle`）。
+- **运行时与服务**
+  - `EvalCenter`：移除全部 Campaign 方法与隐式挂接；新增显式循环生命周期（`createCycle / updateCycleFields / archiveCycle / abandonCycle / reopenCycle / deleteCycle / listCycles / getCycle`）、`refreshCycleStatus`、`assertCycleActive / assertSuiteCycleActive`（归档 / 放弃只读：分析、任务集 / 导入、提案创建 / 修改 / 评测 / 审批 / 驳回、演化启动 / 恢复、物化、复测、重命名均 409）、`cycleForSuite`（按 `suite.cycleId` 确定归属）；工作流 `beginCycleAnalysis / linkCycleDiagnosis / abortCycleAnalysis`、`createCycleSuiteFromDiagnosis / createCycleSuiteFromTasks`（一循环一任务集，重复 409，场景一致校验）、`createCycleProposal`、`generateCycleCandidate`、`startCycleEvolution`、`startCyclePostCheck`（先校验活跃、任务集存在、已晋升提案）、`getCycleReport`；提案与演化挂接使用自身 / 任务集 `cycleId`；晋升后基线锁定与历史基线覆盖保持；删除诊断只清除循环 `diagnosisId`。
+  - `Runtime / types.ts`：移除 Campaign 服务，新增 `list/get/create/update/delete/archive/abandon/reopenEvalCycle`、`analyzeEvalCycle`（读取来源会话、校验场景一致后编排 `analyzeSession`，失败中止恢复状态）、`createEvalCycleSuite`、`importEvalCycleSession`（来源会话或指定会话导入为唯一任务集，默认 suiteId `cycle-<id>`）、`createEvalCycleProposal`、`generateEvalCycleCandidate`、`startEvalCycleEvolution`、`getEvalCycleReport`、`startEvalCyclePostCheck`；`createEvalSuiteFromSession` 与循环导入共享会话任务提取逻辑。
+  - `packages/server/src/app.ts`：移除 `/api/evals/campaigns*`；新增 `/api/evals/cycles`（GET/POST）、`/cycles/:id`（GET/PATCH/DELETE）、`/archive`、`/abandon`、`/reopen`、`/analyze`、`/suite`、`/import`、`/candidates`、`/proposals`、`/evolutions`、`/report`、`/post-check`；通用内部路由保留。
+- **Web**
+  - `api.ts` 增加全部循环方法；`EvalReport.tsx` 切到 `EvalCycleReport`、`cycleStatusLabel/Color`、`CycleTimeline`，移除 `CampaignBar`；`EvalsLayout.tsx` 支持动态菜单 `navGroups` 与多段面包屑，新增默认菜单与 `cycleNavGroups(cycleId)`；`App.tsx` 路由改为 `/evals`、`/evals/runs`、`/evals/diagnoses`、`/evals/cycles/:cycleId/:stage?`。
+  - `EvalsPage.tsx` 重写：`/evals` 改进循环列表（场景筛选、新建表单：场景 / 会话 / 标题 / 目标 → 创建后进入分析页、进行中卡片含状态 / 目标 / 来源 / 基线 / 建议下一步 / 打开 / 归档 / 放弃 / 删除、历史区重开 / 删除）；循环工作区（头部行内重命名、状态 / 目标 / 来源 / 基线 / 建议下一步 / 更新时间、运行基线、重命名、归档、放弃、重开、删除、只读横幅；四阶段：分析（分析 / 重新分析、诊断卡片、创建唯一任务集、导入表单、问题清单）、任务集（唯一任务集、任务 / 期望 / 回放、基线运行与最近结果、基线指标与历史基线、推荐）、演化（循环内单候选 / GEPA 启动、预算 / MCP mock、演化卡片、候选矩阵、Pareto 与前沿继续演化、回测对比、推荐）、审批（循环内提案、手动提案、候选详情、复测、循环时间线、循环诊断关联的 MCP 建议））；诊断管理页简化为详情 / 折叠 / 删除 / 关联循环跳转；`zh.ts` 新增循环与状态文案并清理旧 CampaignBar 文案。
+- **测试与验证**
+  - `packages/runtime/test/evals-campaign.test.ts` 替换为 `evals-cycle.test.ts`（10 项：机械检查规则；显式创建且不隐式创建；分析状态 / 诊断关联 / 报告聚合 / 晋升 / 复测基线锁定；演化接入与候选物化；机械阻断不消耗运行；手工提案机械阻断；基线锁定与历史基线 / 报告字段；驳回状态重置与诊断删除；一循环一任务集 / 场景不一致；重命名 / 归档 / 放弃 / 重开 / 删除与只读；按 finding 建议计数与复测前置校验）。
+  - `e2e/smoke.mjs` 原 Campaign 检查替换为循环 API 检查（通用创建任务集不隐式创建循环；循环创建 / 列表 / 详情 404；PATCH 重命名与目标；空报告结构；无诊断不能建任务集且缺失会话分析 / 导入中止；分析关联诊断；绑定唯一任务集且第二次 409、未晋升复测 409；显式基线写入与报告指标 / 命中；单候选评测与报告推荐；审批晋升与基线锁定；复测作业 `cycle_post_check` 与 `post_check.run`；生命周期与只读 409；旧 `/api/evals/campaigns` 404）。
+  - 验证：`pnpm build`、`pnpm typecheck`、`pnpm test`（protocol 23 / runtime 161 / web 13）、`node e2e/smoke.mjs`（325/325）通过；浏览器 demo 实例验证 `/evals` 新建循环、分析 → 创建任务集 → 运行基线 → 生成单候选并评测 → 审批晋升 → 上线后复测、行内重命名、归档只读 / 重开、放弃历史区 / 删除、运行记录与诊断管理（关联循环链接）及导航面包屑无报错。
+- **文档**：`docs/design.md` 至 v0.26、README、`docs/adr-022-eval-rsi-v2.md`（标题与 §6/§7/取舍/验收改写为显式 EvalCycle）、`docs/evals-campaign-report-design.md`（同步最终设计并新增 §11）均已对齐；不保留旧 Campaign 文档描述（历史章节标明为已取代记录）。
+
+---
+
+## 26. 改进循环各阶段增加「下一步」引导（2026-12-29）
+
+实际使用中反馈「确认任务集页不知道下一步是什么」：任务集页虽有基线指标与推荐文案（「还没有候选：可先生成单候选并评测，或启动 GEPA 演化」），但缺少可点击的后续入口。
+
+- **改动**（`packages/web/src/pages/EvalsPage.tsx`、`i18n/zh.ts`）：各循环阶段底部新增 `cycle-next-step` 引导卡：
+  - `analyze`：任务集就绪时显示「下一步：确认任务集」按钮（跳转 `tasks`）；未建任务集时提示先用诊断草稿创建或直接导入会话。
+  - `tasks`：未运行基线时提示并直接提供「运行基线」；基线完成且无候选时显示主按钮「去第 3 步：生成与演化」，有诊断且尚未启动演化时提供次按钮「生成单候选并评测」；已有提案时引导「去第 4 步：审批与建议」；仅演化已启动时提示去演化页物化候选。
+  - `evolve`：已有演化或提案时显示下一步引导与「去第 4 步：审批与建议」。
+- **验证**：`pnpm --filter @reprise-lab/web typecheck`、`pnpm build`、web 测试通过；demo 实例浏览器验证任务集页出现引导卡（含基线完成后的「去第 3 步：生成与演化」与「生成单候选并评测」），点击「生成单候选并评测」后跳转审批页并生成 `passed` 提案，控制台无报错。
+
+
+---
+
+## 27. 驳回后的下一步引导（2026-12-29）
+
+- `i18n/zh.ts`：驳回确认文案补充「驳回后不可恢复，需要重新生成或新建提案」；新增驳回锁定提示与下一步引导文案。
+- `EvalsPage.tsx`：已驳回提案卡片显示锁定提示（`proposal-rejected-hint`）；当循环内提案全部为 `rejected` 时，「审批与建议」页显示「提案已驳回，下一步」引导卡（`cycle-rejected-next-step`），说明驳回为终态，并提供「去第 3 步：生成与演化」按钮（`cycle-rejected-go-evolve`），提示可重新生成单候选 / 启动 GEPA 演化 / 继续前沿演化，或使用上方手动新建提案。
+- 验证：web typecheck / build 通过；demo 实例浏览器验证通过稿提案驳回答辩后状态变为 `已驳回`、评测与批准按钮禁用、出现锁定提示与下一步引导卡，点击后跳转 `/evals/cycles/:id/evolve`，无控制台报错。
+
+---
+
+## 28. 澄清场景技能晋升落点（2026-12-29）
+
+- 排查确认：`prop_e72167cab9a5`（`gitlab-code-retrieve`，目标 `scenario_skill`）批准后已写入 `~/.reprise-lab/scenarios/dev-qa/skills/gitlab-code-retrieve/SKILL.md`（内容与提案一致，版本 2.2.1），同时复制 scripts / references；全局技能 `~/.reprise-lab/agent/skills/gitlab-code-retrieve/SKILL.md` 仍为 2.0.1 是既有设计（场景技能只覆盖该场景，不修改全局技能；「设置 → Skills」页只列全局 / 项目技能）。
+- 为减少误解，已晋升的场景目标提案卡片新增提示（`proposal-promoted-scope-note`）：仅对该场景生效，写入场景专属目录，不修改「设置 → Skills」中的全局技能，该场景的新会话或已刷新会话会直接使用新版本。
+
+---
+
+## 29. Skills 页展示场景技能 + 移除顶部说明（2026-12-29）
+
+- **协议**：`SkillSource` 增加 `"scenario"`；`SkillInfo` 增加可选 `scenarioId / scenarioName`。
+- **内核 / 运行时 / 服务端**：`Kernel.listSkillsInDir(dir)` 只读取单个场景技能目录（不走全局 / 项目同名去重）；`Runtime.getSkills()` 在项目级 / 用户级技能后追加各场景目录技能（`source=scenario`、`scenarioId/scenarioName`、按场景名排序）；`Runtime.getSkill(name, scenarioId?)` 支持读取场景技能详情（场景不存在 / 技能不存在返回 404）；`GET /api/skills/:name?scenarioId=<id>` 透传；`GET /api/skills` 列表附带场景技能。场景技能在 Skills 页只读显示（场景徽标、文件路径、只读说明、仅「查看」按钮），不提供编辑 / 启停 / 删除。
+- **Web**：`SkillsPage` 以 `scenario:<scenarioId>:<name>` 作为卡片 key（允许同名场景技能与全局技能并存）；详情请求带 `scenarioId`；移除 Skills 页顶部那段长说明文案（`zh.skillsHint` 一并删除）。
+- **测试与验证**：`packages/runtime/test/skills-mcp-config.test.ts` 新增 1 项（场景技能列表元数据 / 同名不冲突 / 详情按 scenarioId 读取 / 未知场景与未知技能 404），runtime 162 项通过；`e2e/smoke.mjs` 新增 1 项（场景技能晋升后 `/api/skills` 出现 `source=scenario` 条目，`?scenarioId=rsi-demo` 读取内容，无名查询 404），326/326 通过；`pnpm typecheck`、`pnpm build` 通过；demo 浏览器验证 Skills 页显示「场景：CRM 演示场景」卡片、只读查看内容正常、顶部说明已移除、无控制台报错。
+
