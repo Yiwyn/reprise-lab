@@ -29,6 +29,8 @@ import type {
   ExportFormat,
   GenerateEvalCandidateInput,
   McpFixtureSet,
+  McpProbeInput,
+  McpProbeResult,
   McpServerConfigInput,
   McpStatus,
   MemoryQuery,
@@ -225,6 +227,8 @@ export const api = {
   reconnectMcp: (name: string) =>
     apiFetch<McpStatus>(`/api/mcp/servers/${encodeURIComponent(name)}/reconnect`, { method: "POST" }),
   reloadMcp: () => apiFetch<McpStatus>("/api/mcp/reload", { method: "POST" }),
+  probeMcp: (input: McpProbeInput) =>
+    apiFetch<McpProbeResult>("/api/mcp/probe", { method: "POST", body: JSON.stringify(input) }),
   listScenarios: () => apiFetch<Scenario[]>("/api/scenarios"),
   getScenario: (id: string) => apiFetch<Scenario>(`/api/scenarios/${encodeURIComponent(id)}`),
   createScenario: (input: ScenarioInput) =>

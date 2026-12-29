@@ -27,6 +27,8 @@ import type {
   ExportFormat,
   ForkSessionInput,
   McpFixtureSet,
+  McpProbeInput,
+  McpProbeResult,
   McpServerConfigInput,
   McpStatus,
   MemoryQuery,
@@ -126,6 +128,8 @@ export interface AgentService {
   deleteModelProvider(providerId: string): Promise<void>;
   // 模型检测 / 获取模型 / 上下文默认值（ADR-014；只读，不写入 models.json）
   probeModelProvider(input: ModelProbeInput): Promise<ModelProbeResult>;
+  // MCP 检测（只读，不写入 mcp.json）：使用表单当前配置连接并列出全部工具
+  probeMcpServer(input: McpProbeInput): Promise<McpProbeResult>;
   resolveModelDefaults(input: ModelDefaultsInput): Promise<ModelDefaults>;
   // 场景配置（ADR-010）
   listScenarios(): Promise<Scenario[]>;

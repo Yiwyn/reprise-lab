@@ -31,6 +31,8 @@ import type {
   ForkSessionInput,
   ImageAttachmentRef,
   McpFixtureSet,
+  McpProbeInput,
+  McpProbeResult,
   McpServerConfigInput,
   McpStatus,
   MemoryQuery,
@@ -1399,6 +1401,21 @@ export class Runtime implements AgentService {
     }
     await this.reloadLiveSessions();
     return this.getMcpStatus();
+  }
+
+  /** Read-only MCP probe: connect with the given (possibly unsaved) config, list every tool, disconnect. */
+  async probeMcpServer(input: McpProbeInput): Promise<McpProbeResult> {
+    let result: McpProbeResult;
+    try {
+      result = await this.kernel.probeMcpServer(input);
+    } catch (err) {
+      this.rethrowKernelError(err);
+    }
+    const policy = this.broker.getPolicy();
+    return {
+      ...result,
+      tools: result.tools.map((t) => ({ ...t, permission: evaluatePolicy(t.name, policy) })),
+    };
   }
 
   // ---- API Server access key (ADR-012) -----------------------------------

@@ -39,6 +39,8 @@ import type {
   CreateMcpServerInput,
   CreateSkillInput,
   EvalMcpReplay,
+  McpProbeInput,
+  McpProbeResult,
   McpScope,
   McpServerConfigInput,
   McpServerConfigView,
@@ -293,6 +295,8 @@ export interface Kernel {
   createMcpServer(input: CreateMcpServerInput): Promise<void>;
   updateMcpServer(name: string, input: McpServerConfigInput): Promise<void>;
   deleteMcpServer(name: string): Promise<void>;
+  /** Connect once with a (possibly unsaved) config, list every tool, and disconnect — nothing is persisted. */
+  probeMcpServer(input: McpProbeInput): Promise<McpProbeResult>;
   /** Best-effort warm-up of request-header-authenticated MCP connections for one inbound request. */
   prepareMcpForRequest(headers: Record<string, string>): Promise<void>;
   /** Run one prompt in an isolated eval session (auto-allow tools, no MCP/memory) and collect its trajectory. */
@@ -918,6 +922,59 @@ class McpManager {
     }
     if (!removed) throw new KernelInputError(`MCP 服务器不存在：${name}`, "not_found");
     await this.reload();
+  }
+
+  /** Saved raw config for a server name (live state first, then mcp.json files). */
+  private findExistingRaw(name: string | undefined): Record<string, unknown> | undefined {
+    if (!name) return undefined;
+    const st = this.states.get(name);
+    if (st) return st.entry.config as Record<string, unknown>;
+    const raw = this.readDoc(this.projectPath).servers[name] ?? this.readDoc(this.globalPath).servers[name];
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : undefined;
+  }
+
+  /**
+   * Read-only MCP probe: connect with the effective config (masked placeholders keep stored secrets),
+   * list every advertised tool, then close the temporary client. Nothing is written to mcp.json.
+   */
+  async probe(input: McpProbeInput): Promise<McpProbeResult> {
+    const started = Date.now();
+    const elapsed = () => Date.now() - started;
+    const displayName = input.name;
+    try {
+      const raw = buildMcpRawConfig(this.findExistingRaw(input.name), input, true);
+      const checkName = displayName ?? "probe";
+      const result = validateMcpServerConfig(checkName, raw);
+      if (result.kind === "invalid") {
+        return { ok: false, latencyMs: elapsed(), message: result.error, tools: [] };
+      }
+      const forward = parseMcpForwardConfig(checkName, result.kind, raw);
+      if (!forward.ok) {
+        return { ok: false, latencyMs: elapsed(), message: forward.error, tools: [] };
+      }
+      const entry: McpConfigEntry = {
+        name: checkName,
+        transport: result.kind,
+        config: raw as PiMcpServerConfig & Record<string, unknown>,
+        enabled: true,
+        source: "project",
+        rules: forward.rules,
+      };
+      const { client, tools } = await this.openMcpClient(entry);
+      await this.closeClient(client);
+      const outTools = tools.map((t) => ({
+        name: displayName ? createMcpToolName(displayName, t.name) : t.name,
+        ...(t.description ? { description: t.description } : {}),
+      }));
+      return {
+        ok: true,
+        latencyMs: elapsed(),
+        message: outTools.length > 0 ? `连接成功，发现 ${outTools.length} 个工具` : "连接成功，但服务器未提供任何工具",
+        tools: outTools,
+      };
+    } catch (err) {
+      return { ok: false, latencyMs: elapsed(), message: err instanceof Error ? err.message : String(err), tools: [] };
+    }
   }
 
   private createTransport(
@@ -2360,6 +2417,10 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
 
     async deleteMcpServer(name: string): Promise<void> {
       await mcp.removeServer(name);
+    },
+
+    async probeMcpServer(input: McpProbeInput): Promise<McpProbeResult> {
+      return mcp.probe(input);
     },
 
     async reconnectMcp(name: string): Promise<McpStatus> {

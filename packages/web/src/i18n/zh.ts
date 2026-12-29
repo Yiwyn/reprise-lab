@@ -240,6 +240,12 @@ export const zh = {
   mcpFormSave: "保存配置",
   mcpFormSaving: "保存中…",
   mcpFormCancel: "取消",
+  mcpProbe: "检测",
+  mcpProbeTesting: "检测中…",
+  mcpProbeSuccess: "检测成功",
+  mcpProbeFailed: "检测失败",
+  mcpProbeLatency: "耗时",
+  mcpProbeHint: "检测会用当前表单配置连接服务器并列出全部工具，不会保存配置。",
   mcpFormSecretHint:
     "敏感值（请求头 / 环境变量）以 •••• 显示：保持不变即保留原值，删除整行可清除；支持 ${VAR} 插值，变量可来自工作区 .env、$AGENT_HOME/.env 或进程环境变量。",
   mcpFormInvalidHeader: "格式不正确（应为 Name: Value）",

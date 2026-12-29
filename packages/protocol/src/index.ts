@@ -427,6 +427,24 @@ export const CreateMcpServerInputSchema = z
   .superRefine(refineMcpTransport);
 export type CreateMcpServerInput = z.infer<typeof CreateMcpServerInputSchema>;
 
+/**
+ * Probe an MCP server configuration (form values, saved or unsaved) without persisting it.
+ * When `name` matches an existing server, masked secret placeholders ("••••") resolve to its stored values.
+ */
+export const McpProbeInputSchema = z
+  .object({ name: McpServerNameSchema.optional(), ...McpServerConfigFields })
+  .superRefine(refineMcpTransport);
+export type McpProbeInput = z.infer<typeof McpProbeInputSchema>;
+
+export const McpProbeResultSchema = z.object({
+  ok: z.boolean(),
+  latencyMs: z.number().int().nonnegative(),
+  message: z.string(),
+  /** Every tool advertised by the server (qualified as mcp__<server>__<tool> when a name is known). */
+  tools: z.array(McpToolInfoSchema),
+});
+export type McpProbeResult = z.infer<typeof McpProbeResultSchema>;
+
 export const MemorySourceSchema = z.enum(["user", "tool", "reflection"]);
 export type MemorySource = z.infer<typeof MemorySourceSchema>;
 

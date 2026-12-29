@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Button, Card, Chip, Input, Label, TextArea } from "@heroui/react";
-import { Pencil, Plus, RefreshCw, RotateCw, Save, Trash2, X } from "lucide-react";
+import { Activity, ChevronRight, Pencil, Plus, RefreshCw, RotateCw, Save, Trash2, X } from "lucide-react";
 import type {
   CreateMcpServerInput,
+  McpProbeResult,
   McpScope,
   McpServerConfigInput,
   McpServerStatus,
@@ -140,6 +141,47 @@ function splitLines(text: string): string[] {
     .filter((line) => line.length > 0);
 }
 
+/** Convert the page-side form into an API payload (shared by save and probe). */
+function buildConfigFields(form: McpFormState): McpServerConfigInput {
+  const timeoutText = form.timeout.trim();
+  const timeout = timeoutText ? Number(timeoutText) : undefined;
+  if (timeout !== undefined && (!Number.isFinite(timeout) || timeout <= 0)) {
+    throw new Error("超时必须是大于 0 的秒数");
+  }
+  const common = {
+    scope: form.scope,
+    enabled: form.enabled,
+    ...(form.description.trim() ? { description: form.description.trim() } : {}),
+    ...(timeout !== undefined ? { timeout } : {}),
+  };
+  if (form.transport === "http") {
+    const headers = parsePairs(form.headers, ":", zh.mcpFormHeaders);
+    const forwardHeaders = splitLines(form.forwardHeaders);
+    const headersFromRequest = parsePairs(form.headersFromRequest, ":", zh.mcpFormHeadersFromRequest);
+    if (!form.url.trim()) throw new Error("HTTP 服务器需要填写 URL");
+    return {
+      ...common,
+      transport: "http",
+      url: form.url.trim(),
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
+      ...(forwardHeaders.length > 0 ? { forwardHeaders } : {}),
+      ...(Object.keys(headersFromRequest).length > 0 ? { headersFromRequest } : {}),
+    };
+  }
+  const command = form.command.trim();
+  if (!command) throw new Error("stdio 服务器需要填写命令");
+  const env = parsePairs(form.env, "=", zh.mcpFormEnv);
+  const args = splitLines(form.args);
+  return {
+    ...common,
+    transport: "stdio",
+    command,
+    ...(args.length > 0 ? { args } : {}),
+    ...(form.cwd.trim() ? { cwd: form.cwd.trim() } : {}),
+    ...(Object.keys(env).length > 0 ? { env } : {}),
+  };
+}
+
 export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const [status, setStatus] = useState<McpStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -154,6 +196,10 @@ export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const [form, setForm] = useState<McpFormState>(() => emptyForm("project"));
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [probing, setProbing] = useState(false);
+  const [probeResult, setProbeResult] = useState<McpProbeResult | null>(null);
+  // Server-card tool lists are collapsed by default; keyed by server name.
+  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
 
   const load = useCallback(async (silent = false) => {
     try {
@@ -222,6 +268,7 @@ export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     setFormError(null);
     setNotice(null);
     setConfirmDelete(null);
+    setProbeResult(null);
     setFormOpen(true);
   };
 
@@ -231,14 +278,38 @@ export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     setFormError(null);
     setNotice(null);
     setConfirmDelete(null);
+    setProbeResult(null);
     setFormOpen(true);
   };
 
   const closeForm = () => {
-    if (saving) return;
+    if (saving || probing) return;
     setFormOpen(false);
     setEditingName(null);
     setFormError(null);
+    setProbeResult(null);
+  };
+
+  const updateForm = (patch: Partial<McpFormState>) => {
+    setForm((prev) => ({ ...prev, ...patch }));
+    setProbeResult(null);
+  };
+
+  const probe = async () => {
+    if (probing || saving) return;
+    setProbing(true);
+    setProbeResult(null);
+    setFormError(null);
+    try {
+      const fields = buildConfigFields(form);
+      const name = form.name.trim();
+      const result = await api.probeMcp({ ...(name ? { name } : {}), ...fields });
+      setProbeResult(result);
+    } catch (err) {
+      setFormError(errorText(err));
+    } finally {
+      setProbing(false);
+    }
   };
 
   const submit = async (event: FormEvent) => {
@@ -247,45 +318,7 @@ export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     setSaving(true);
     setFormError(null);
     try {
-      const timeoutText = form.timeout.trim();
-      const timeout = timeoutText ? Number(timeoutText) : undefined;
-      if (timeout !== undefined && (!Number.isFinite(timeout) || timeout <= 0)) {
-        throw new Error("超时必须是大于 0 的秒数");
-      }
-      const common = {
-        scope: form.scope,
-        enabled: form.enabled,
-        ...(form.description.trim() ? { description: form.description.trim() } : {}),
-        ...(timeout !== undefined ? { timeout } : {}),
-      };
-      let fields: McpServerConfigInput;
-      if (form.transport === "http") {
-        const headers = parsePairs(form.headers, ":", zh.mcpFormHeaders);
-        const forwardHeaders = splitLines(form.forwardHeaders);
-        const headersFromRequest = parsePairs(form.headersFromRequest, ":", zh.mcpFormHeadersFromRequest);
-        if (!form.url.trim()) throw new Error("HTTP 服务器需要填写 URL");
-        fields = {
-          ...common,
-          transport: "http",
-          url: form.url.trim(),
-          ...(Object.keys(headers).length > 0 ? { headers } : {}),
-          ...(forwardHeaders.length > 0 ? { forwardHeaders } : {}),
-          ...(Object.keys(headersFromRequest).length > 0 ? { headersFromRequest } : {}),
-        };
-      } else {
-        const command = form.command.trim();
-        if (!command) throw new Error("stdio 服务器需要填写命令");
-        const env = parsePairs(form.env, "=", zh.mcpFormEnv);
-        const args = splitLines(form.args);
-        fields = {
-          ...common,
-          transport: "stdio",
-          command,
-          ...(args.length > 0 ? { args } : {}),
-          ...(form.cwd.trim() ? { cwd: form.cwd.trim() } : {}),
-          ...(Object.keys(env).length > 0 ? { env } : {}),
-        };
-      }
+      const fields = buildConfigFields(form);
       if (editingName) {
         const next = await api.updateMcpServer(editingName, fields);
         setStatus(next);
@@ -366,7 +399,7 @@ export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
         </>
       }
     >
-      <p className="text-xs leading-relaxed text-muted">{zh.mcpHint}</p>
+      {!formOpen && <p className="text-xs leading-relaxed text-muted">{zh.mcpHint}</p>}
 
       {formOpen && (
         <form data-testid="mcp-form" onSubmit={(e) => void submit(e)} className="w-full">
@@ -382,7 +415,7 @@ export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                 isIconOnly
                 aria-label={zh.mcpFormCancel}
                 data-testid="mcp-form-close"
-                isDisabled={saving}
+                isDisabled={saving || probing}
                 onPress={closeForm}
               >
                 <X size={14} />
@@ -401,21 +434,22 @@ export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                   variant="secondary"
                   value={form.name}
                   disabled={Boolean(editingName)}
-                  onChange={(e) => setForm({ ...form, name: e.target.value })}
+                  onChange={(e) => updateForm({ name: e.target.value })}
                   placeholder={zh.mcpFormNamePlaceholder}
                 />
               </div>
               <div className="flex flex-col gap-1.5">
-                <Label className="text-xs text-muted">{zh.mcpFormScope}</Label>
-                <SelectField
-                  testId="mcp-form-scope"
-                  ariaLabel={zh.mcpFormScope}
-                  value={form.scope}
-                  onChange={(value) => setForm({ ...form, scope: value === "global" ? "global" : "project" })}
-                  options={[
-                    { value: "project", label: zh.mcpFormScopeProject },
-                    { value: "global", label: zh.mcpFormScopeGlobal },
-                  ]}
+                <Label htmlFor="mcp-form-description" className="text-xs text-muted">
+                  {zh.mcpFormDescription}
+                </Label>
+                <Input
+                  id="mcp-form-description"
+                  data-testid="mcp-form-description"
+                  fullWidth
+                  variant="secondary"
+                  value={form.description}
+                  onChange={(e) => updateForm({ description: e.target.value })}
+                  placeholder="例如：CRM 业务系统 MCP"
                 />
               </div>
             </div>
@@ -427,7 +461,7 @@ export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                   testId="mcp-form-transport"
                   ariaLabel={zh.mcpFormTransport}
                   value={form.transport}
-                  onChange={(value) => setForm({ ...form, transport: value === "http" ? "http" : "stdio" })}
+                  onChange={(value) => updateForm({ transport: value === "http" ? "http" : "stdio" })}
                   options={[
                     { value: "stdio", label: zh.mcpTransportStdio },
                     { value: "http", label: zh.mcpTransportHttp },
@@ -435,17 +469,16 @@ export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                 />
               </div>
               <div className="flex flex-col gap-1.5 sm:col-span-2">
-                <Label htmlFor="mcp-form-description" className="text-xs text-muted">
-                  {zh.mcpFormDescription}
-                </Label>
-                <Input
-                  id="mcp-form-description"
-                  data-testid="mcp-form-description"
-                  fullWidth
-                  variant="secondary"
-                  value={form.description}
-                  onChange={(e) => setForm({ ...form, description: e.target.value })}
-                  placeholder="例如：CRM 业务系统 MCP"
+                <Label className="text-xs text-muted">{zh.mcpFormScope}</Label>
+                <SelectField
+                  testId="mcp-form-scope"
+                  ariaLabel={zh.mcpFormScope}
+                  value={form.scope}
+                  onChange={(value) => updateForm({ scope: value === "global" ? "global" : "project" })}
+                  options={[
+                    { value: "project", label: zh.mcpFormScopeProject },
+                    { value: "global", label: zh.mcpFormScopeGlobal },
+                  ]}
                 />
               </div>
             </div>
@@ -463,7 +496,7 @@ export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                       fullWidth
                       variant="secondary"
                       value={form.command}
-                      onChange={(e) => setForm({ ...form, command: e.target.value })}
+                      onChange={(e) => updateForm({ command: e.target.value })}
                       placeholder={zh.mcpFormCommandPlaceholder}
                       className="font-mono"
                     />
@@ -480,7 +513,7 @@ export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                       type="number"
                       min={1}
                       value={form.timeout}
-                      onChange={(e) => setForm({ ...form, timeout: e.target.value })}
+                      onChange={(e) => updateForm({ timeout: e.target.value })}
                       placeholder="60"
                     />
                   </div>
@@ -495,7 +528,7 @@ export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                     fullWidth
                     variant="secondary"
                     value={form.args}
-                    onChange={(e) => setForm({ ...form, args: e.target.value })}
+                    onChange={(e) => updateForm({ args: e.target.value })}
                     placeholder={zh.mcpFormArgsPlaceholder}
                     rows={3}
                     className="resize-y font-mono text-xs"
@@ -511,7 +544,7 @@ export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                     fullWidth
                     variant="secondary"
                     value={form.cwd}
-                    onChange={(e) => setForm({ ...form, cwd: e.target.value })}
+                    onChange={(e) => updateForm({ cwd: e.target.value })}
                     placeholder={zh.mcpFormCwdPlaceholder}
                     className="font-mono"
                   />
@@ -526,7 +559,7 @@ export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                     fullWidth
                     variant="secondary"
                     value={form.env}
-                    onChange={(e) => setForm({ ...form, env: e.target.value })}
+                    onChange={(e) => updateForm({ env: e.target.value })}
                     placeholder={zh.mcpFormEnvPlaceholder}
                     rows={3}
                     className="resize-y font-mono text-xs"
@@ -546,7 +579,7 @@ export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                       fullWidth
                       variant="secondary"
                       value={form.url}
-                      onChange={(e) => setForm({ ...form, url: e.target.value })}
+                      onChange={(e) => updateForm({ url: e.target.value })}
                       placeholder={zh.mcpFormUrlPlaceholder}
                       className="font-mono"
                     />
@@ -563,7 +596,7 @@ export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                       type="number"
                       min={1}
                       value={form.timeout}
-                      onChange={(e) => setForm({ ...form, timeout: e.target.value })}
+                      onChange={(e) => updateForm({ timeout: e.target.value })}
                       placeholder="60"
                     />
                   </div>
@@ -578,7 +611,7 @@ export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                     fullWidth
                     variant="secondary"
                     value={form.headers}
-                    onChange={(e) => setForm({ ...form, headers: e.target.value })}
+                    onChange={(e) => updateForm({ headers: e.target.value })}
                     placeholder={zh.mcpFormHeadersPlaceholder}
                     rows={3}
                     className="resize-y font-mono text-xs"
@@ -595,7 +628,7 @@ export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                       fullWidth
                       variant="secondary"
                       value={form.forwardHeaders}
-                      onChange={(e) => setForm({ ...form, forwardHeaders: e.target.value })}
+                      onChange={(e) => updateForm({ forwardHeaders: e.target.value })}
                       placeholder={zh.mcpFormForwardHeadersPlaceholder}
                       rows={3}
                       className="resize-y font-mono text-xs"
@@ -611,7 +644,7 @@ export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                       fullWidth
                       variant="secondary"
                       value={form.headersFromRequest}
-                      onChange={(e) => setForm({ ...form, headersFromRequest: e.target.value })}
+                      onChange={(e) => updateForm({ headersFromRequest: e.target.value })}
                       placeholder={zh.mcpFormHeadersFromRequestPlaceholder}
                       rows={3}
                       className="resize-y font-mono text-xs"
@@ -622,7 +655,7 @@ export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
             )}
 
             <div className="text-xs leading-relaxed text-muted">{zh.mcpFormSecretHint}</div>
-            <CheckboxField testId="mcp-form-enabled" isSelected={form.enabled} onChange={(v) => setForm({ ...form, enabled: v })}>
+            <CheckboxField testId="mcp-form-enabled" isSelected={form.enabled} onChange={(v) => updateForm({ enabled: v })}>
               {zh.mcpFormEnabled}
             </CheckboxField>
 
@@ -631,19 +664,75 @@ export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                 {formError}
               </AlertBox>
             )}
-            <div className="flex items-center gap-2">
-              <Button type="submit" size="sm" variant="primary" data-testid="mcp-form-save" isDisabled={saving} className="gap-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <Button type="submit" size="sm" variant="primary" data-testid="mcp-form-save" isDisabled={saving || probing} className="gap-1.5">
                 <Save size={13} />
                 {saving ? zh.mcpFormSaving : zh.mcpFormSave}
               </Button>
-              <Button type="button" size="sm" variant="ghost" data-testid="mcp-form-cancel" isDisabled={saving} onPress={closeForm}>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                data-testid="mcp-form-probe"
+                isDisabled={saving || probing}
+                onPress={() => void probe()}
+                className="gap-1.5"
+              >
+                <Activity size={13} />
+                {probing ? zh.mcpProbeTesting : zh.mcpProbe}
+              </Button>
+              <Button type="button" size="sm" variant="ghost" data-testid="mcp-form-cancel" isDisabled={saving || probing} onPress={closeForm}>
                 {zh.mcpFormCancel}
               </Button>
+              <span className="text-[11px] text-muted">{zh.mcpProbeHint}</span>
             </div>
+            {probeResult && (
+              <div
+                data-testid="mcp-probe-result"
+                data-ok={probeResult.ok ? "true" : "false"}
+                className={`flex flex-col gap-2 rounded-xl border px-3 py-2.5 text-xs ${
+                  probeResult.ok
+                    ? "border-border bg-surface-secondary text-foreground"
+                    : "border-danger bg-danger-soft text-danger-soft-foreground"
+                }`}
+              >
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span data-testid="mcp-probe-message" className="font-medium">
+                    {probeResult.ok ? zh.mcpProbeSuccess : zh.mcpProbeFailed}：{probeResult.message}
+                  </span>
+                  <span className="text-muted">
+                    {zh.mcpProbeLatency} {probeResult.latencyMs} ms
+                  </span>
+                </div>
+                {probeResult.ok && probeResult.tools.length > 0 && (
+                  <ul data-testid="mcp-probe-tools" className="flex flex-col gap-1.5">
+                    {probeResult.tools.map((tool) => (
+                      <li
+                        key={tool.name}
+                        data-testid="mcp-probe-tool"
+                        className="rounded-lg border border-separator bg-surface px-2.5 py-1.5"
+                      >
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="break-all font-mono text-[11px] text-foreground">{tool.name}</span>
+                          <Chip color={permissionColor(tool.permission)} variant="soft" size="sm">
+                            {permissionLabel(tool.permission)}
+                          </Chip>
+                        </div>
+                        {tool.description && (
+                          <div className="mt-0.5 break-words text-[11px] text-muted">{tool.description}</div>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
           </Card>
         </form>
       )}
 
+      {!formOpen && (
+        <>
       {notice && (
         <AlertBox status="success" testId="mcp-notice">
           {notice}
@@ -790,34 +879,50 @@ export function McpPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
             )}
 
             <div>
-              <div className="text-[11px] font-medium uppercase tracking-wide text-muted">{zh.mcpTools}</div>
-              {server.tools.length === 0 ? (
-                <div className="mt-1 text-xs text-muted">{zh.mcpNoTools}</div>
-              ) : (
-                <ul className="mt-1.5 flex flex-col gap-1.5">
-                  {server.tools.map((tool) => (
-                    <li
-                      key={tool.name}
-                      data-testid="mcp-tool"
-                      className="rounded-xl border border-separator bg-surface-secondary px-3 py-2"
-                    >
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="break-all font-mono text-xs text-foreground">{tool.name}</span>
-                        <Chip color={permissionColor(tool.permission)} variant="soft" size="sm">
-                          {permissionLabel(tool.permission)}
-                        </Chip>
-                      </div>
-                      {tool.description && (
-                        <div className="mt-0.5 break-words text-xs text-muted">{tool.description}</div>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-              )}
+              <button
+                type="button"
+                data-testid="mcp-tools-toggle"
+                aria-expanded={Boolean(expandedTools[server.name])}
+                onClick={() => setExpandedTools((prev) => ({ ...prev, [server.name]: !prev[server.name] }))}
+                className="flex items-center gap-1 text-[11px] font-medium uppercase tracking-wide text-muted hover:text-foreground"
+              >
+                <ChevronRight
+                  size={12}
+                  className={`transition-transform ${expandedTools[server.name] ? "rotate-90" : ""}`}
+                />
+                {zh.mcpTools}
+                <span className="normal-case">（{server.tools.length}）</span>
+              </button>
+              {expandedTools[server.name] &&
+                (server.tools.length === 0 ? (
+                  <div className="mt-1 text-xs text-muted">{zh.mcpNoTools}</div>
+                ) : (
+                  <ul className="mt-1.5 flex flex-col gap-1.5">
+                    {server.tools.map((tool) => (
+                      <li
+                        key={tool.name}
+                        data-testid="mcp-tool"
+                        className="rounded-xl border border-separator bg-surface-secondary px-3 py-2"
+                      >
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="break-all font-mono text-xs text-foreground">{tool.name}</span>
+                          <Chip color={permissionColor(tool.permission)} variant="soft" size="sm">
+                            {permissionLabel(tool.permission)}
+                          </Chip>
+                        </div>
+                        {tool.description && (
+                          <div className="mt-0.5 break-words text-xs text-muted">{tool.description}</div>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                ))}
             </div>
           </Card>
         );
       })}
+        </>
+      )}
     </SettingsLayout>
   );
 }

@@ -30,6 +30,7 @@ import {
   GenerateEvalCandidateInputSchema,
   ForkSessionInputSchema,
   MAX_WS_PAYLOAD_BYTES,
+  McpProbeInputSchema,
   McpServerConfigInputSchema,
   ModelDefaultsInputSchema,
   ModelInputSchema,
@@ -511,6 +512,16 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   app.post("/api/mcp/reload", async (_request, reply) => {
     try {
       return await runtime.reloadMcp();
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/mcp/probe", async (request, reply) => {
+    const parsed = parseJsonSafe(McpProbeInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return await runtime.probeMcpServer(parsed.data);
     } catch (err) {
       return sendError(reply, err);
     }
