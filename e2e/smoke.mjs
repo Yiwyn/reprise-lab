@@ -2314,6 +2314,16 @@ try {
   // ======================================================================
   // OpenAI-compatible API checks (/v1, Hermes-style)
   // ======================================================================
+  // Every /v1/chat/completions and /v1/runs request must name a scenario; e2e-all keeps default behavior.
+  const e2eAllScenario = await http(baseUrl, "/api/scenarios", {
+    method: "POST",
+    body: { id: "e2e-all", name: "E2E 全量场景" },
+  });
+  check(
+    "POST /api/scenarios creates the e2e-all scenario used by OpenAI API checks",
+    e2eAllScenario.status === 200 && e2eAllScenario.json?.id === "e2e-all",
+    e2eAllScenario.text.slice(0, 200),
+  );
   const v1Models = await http(baseUrl, "/v1/models");
   check(
     "GET /v1/models lists configured models in OpenAI format",
@@ -2334,7 +2344,7 @@ try {
 
   const v1Chat1 = await http(baseUrl, "/v1/chat/completions", {
     method: "POST",
-    body: { model: "mockllm/mock-1", messages: [{ role: "user", content: "hello via openai api" }] },
+    body: { scenario_id: "e2e-all", model: "mockllm/mock-1", messages: [{ role: "user", content: "hello via openai api" }] },
   });
   const v1ConvId = v1Chat1.json?.conversation_id;
   const v1Msg = v1Chat1.json?.choices?.[0]?.message;
@@ -2366,7 +2376,7 @@ try {
 
   const v1Chat2 = await http(baseUrl, "/v1/chat/completions", {
     method: "POST",
-    body: { conversation_id: v1ConvId, messages: [{ role: "user", content: "second turn via api" }] },
+    body: { scenario_id: "e2e-all", conversation_id: v1ConvId, messages: [{ role: "user", content: "second turn via api" }] },
   });
   const v1Snap2 = await http(baseUrl, `/api/sessions/${v1ConvId}`);
   check(
@@ -2382,7 +2392,7 @@ try {
   const v1Chat3 = await http(baseUrl, "/v1/chat/completions", {
     method: "POST",
     headers: { "x-conversation-id": v1ConvId },
-    body: { messages: [{ role: "system", content: "SYS_MARKER" }, { role: "user", content: "third turn via header" }] },
+    body: { scenario_id: "e2e-all", messages: [{ role: "system", content: "SYS_MARKER" }, { role: "user", content: "third turn via header" }] },
   });
   const v1ReqLast = llm.requests[llm.requests.length - 1];
   const v1LastUserText =
@@ -2402,7 +2412,7 @@ try {
 
   const v1ChatNew = await http(baseUrl, "/v1/chat/completions", {
     method: "POST",
-    body: { messages: [{ role: "user", content: "fresh conversation" }] },
+    body: { scenario_id: "e2e-all", messages: [{ role: "user", content: "fresh conversation" }] },
   });
   check(
     "a request without conversation_id starts a new conversation (default model)",
@@ -2416,16 +2426,16 @@ try {
 
   const v1BadModel = await http(baseUrl, "/v1/chat/completions", {
     method: "POST",
-    body: { model: "nope/nope", messages: [{ role: "user", content: "hi" }] },
+    body: { scenario_id: "e2e-all", model: "nope/nope", messages: [{ role: "user", content: "hi" }] },
   });
-  const v1BadBody = await http(baseUrl, "/v1/chat/completions", { method: "POST", body: { messages: [] } });
+  const v1BadBody = await http(baseUrl, "/v1/chat/completions", { method: "POST", body: { scenario_id: "e2e-all", messages: [] } });
   const v1NoUser = await http(baseUrl, "/v1/chat/completions", {
     method: "POST",
-    body: { messages: [{ role: "system", content: "only system" }] },
+    body: { scenario_id: "e2e-all", messages: [{ role: "system", content: "only system" }] },
   });
   const v1BadConv = await http(baseUrl, "/v1/chat/completions", {
     method: "POST",
-    body: { conversation_id: "s_missing", messages: [{ role: "user", content: "hi" }] },
+    body: { scenario_id: "e2e-all", conversation_id: "s_missing", messages: [{ role: "user", content: "hi" }] },
   });
   check(
     "OpenAI-compatible endpoint returns OpenAI-shaped errors for bad model/body/conversation",
@@ -2449,7 +2459,7 @@ try {
 
   const v1Stream = await http(baseUrl, "/v1/chat/completions", {
     method: "POST",
-    body: {
+    body: { scenario_id: "e2e-all",
       model: "mockllm/mock-1",
       stream: true,
       stream_options: { include_usage: true },
@@ -2504,7 +2514,7 @@ try {
 
   const v1Denied = await http(baseUrl, "/v1/chat/completions", {
     method: "POST",
-    body: { messages: [{ role: "user", content: "CALL_MCP via api default" }] },
+    body: { scenario_id: "e2e-all", messages: [{ role: "user", content: "CALL_MCP via api default" }] },
   });
   const v1SnapDenied = await http(baseUrl, `/api/sessions/${v1Denied.json?.conversation_id}`);
   check(
@@ -2519,7 +2529,7 @@ try {
 
   const v1Allowed = await http(baseUrl, "/v1/chat/completions", {
     method: "POST",
-    body: { messages: [{ role: "user", content: "CALL_MCP via api auto" }], permission_mode: "auto_allow" },
+    body: { scenario_id: "e2e-all", messages: [{ role: "user", content: "CALL_MCP via api auto" }], permission_mode: "auto_allow" },
   });
   check(
     "permission_mode=auto_allow auto-approves tool calls within the API session",
@@ -2683,7 +2693,7 @@ try {
 
   const v1ImgChat = await http(baseUrl, "/v1/chat/completions", {
     method: "POST",
-    body: {
+    body: { scenario_id: "e2e-all",
       messages: [
         {
           role: "user",
@@ -2706,7 +2716,7 @@ try {
   const v1ImgRemoteUrl = `${llm.baseUrl.replace(/\/v1$/, "")}/assets/pixel.png`;
   const v1ImgRemote = await http(baseUrl, "/v1/chat/completions", {
     method: "POST",
-    body: {
+    body: { scenario_id: "e2e-all",
       messages: [
         {
           role: "user",
@@ -2727,7 +2737,7 @@ try {
 
   const v1ImgBad = await http(baseUrl, "/v1/chat/completions", {
     method: "POST",
-    body: {
+    body: { scenario_id: "e2e-all",
       messages: [
         {
           role: "user",
@@ -2744,7 +2754,7 @@ try {
 
   const v1ImgRun = await http(baseUrl, "/v1/runs", {
     method: "POST",
-    body: {
+    body: { scenario_id: "e2e-all",
       input: [
         {
           role: "user",
@@ -2777,7 +2787,7 @@ try {
 
   const v1Run1 = await http(baseUrl, "/v1/runs", {
     method: "POST",
-    body: { model: "mockllm/mock-1", input: "hello via runs api" },
+    body: { scenario_id: "e2e-all", model: "mockllm/mock-1", input: "hello via runs api" },
   });
   const v1Run1Id = v1Run1.json?.id;
   const v1Run1Conv = v1Run1.json?.conversation_id;
@@ -2872,7 +2882,7 @@ try {
 
   const v1Run2 = await http(baseUrl, "/v1/runs", {
     method: "POST",
-    body: {
+    body: { scenario_id: "e2e-all",
       conversation_id: v1Run1Conv,
       instructions: "RUN_INSTRUCTIONS_MARKER",
       input: [{ role: "user", content: "second run turn" }],
@@ -2913,16 +2923,16 @@ try {
     JSON.stringify({ conv: v1RunListConv.json?.data?.map((r) => r.id), all: v1RunListAll.json?.data?.length }),
   );
 
-  const v1RunBadEmpty = await http(baseUrl, "/v1/runs", { method: "POST", body: { input: "" } });
-  const v1RunBadMissingInput = await http(baseUrl, "/v1/runs", { method: "POST", body: {} });
-  const v1RunBadModel = await http(baseUrl, "/v1/runs", { method: "POST", body: { model: "nope/nope", input: "hi" } });
+  const v1RunBadEmpty = await http(baseUrl, "/v1/runs", { method: "POST", body: { scenario_id: "e2e-all", input: "" } });
+  const v1RunBadMissingInput = await http(baseUrl, "/v1/runs", { method: "POST", body: { scenario_id: "e2e-all" } });
+  const v1RunBadModel = await http(baseUrl, "/v1/runs", { method: "POST", body: { scenario_id: "e2e-all", model: "nope/nope", input: "hi" } });
   const v1RunNoUser = await http(baseUrl, "/v1/runs", {
     method: "POST",
-    body: { input: [{ role: "system", content: "only system" }] },
+    body: { scenario_id: "e2e-all", input: [{ role: "system", content: "only system" }] },
   });
   const v1RunBadConv = await http(baseUrl, "/v1/runs", {
     method: "POST",
-    body: { conversation_id: "s_missing", input: "hi" },
+    body: { scenario_id: "e2e-all", conversation_id: "s_missing", input: "hi" },
   });
   const v1RunGetMissing = await http(baseUrl, "/v1/runs/run_doesnotexist");
   const v1RunCancelMissing = await http(baseUrl, "/v1/runs/run_doesnotexist/cancel", { method: "POST" });
@@ -2958,7 +2968,7 @@ try {
 
   const v1RunDenied = await http(baseUrl, "/v1/runs", {
     method: "POST",
-    body: { input: "CALL_MCP via runs default" },
+    body: { scenario_id: "e2e-all", input: "CALL_MCP via runs default" },
   });
   const v1RunDeniedDone = await waitRunTerminal(baseUrl, v1RunDenied.json?.id);
   const v1RunDeniedSnap = await http(baseUrl, `/api/sessions/${v1RunDeniedDone.json?.conversation_id}`);
@@ -2977,7 +2987,7 @@ try {
 
   const v1RunAllowed = await http(baseUrl, "/v1/runs", {
     method: "POST",
-    body: { input: "CALL_MCP via runs auto", permission_mode: "auto_allow" },
+    body: { scenario_id: "e2e-all", input: "CALL_MCP via runs auto", permission_mode: "auto_allow" },
   });
   const v1RunAllowedDone = await waitRunTerminal(baseUrl, v1RunAllowed.json?.id);
   const v1RunAllowedEvents = parseRunSse((await http(baseUrl, `/v1/runs/${v1RunAllowed.json?.id}/events`)).text);
@@ -2998,7 +3008,7 @@ try {
 
   const v1RunSlow = await http(baseUrl, "/v1/runs", {
     method: "POST",
-    body: { model: "mockllm/mock-1", input: "CALL_BASH_SLOW via runs", permission_mode: "auto_allow" },
+    body: { scenario_id: "e2e-all", model: "mockllm/mock-1", input: "CALL_BASH_SLOW via runs", permission_mode: "auto_allow" },
   });
   const v1RunSlowRunning = await waitFor(async () => {
     const r = await http(baseUrl, `/api/sessions/${v1RunSlow.json?.conversation_id}`);
@@ -3030,7 +3040,7 @@ try {
   const v1RunCancelAgain = await http(baseUrl, `/v1/runs/${v1RunSlow.json?.id}/cancel`, { method: "POST" });
   const v1RunAfterCancel = await http(baseUrl, "/v1/runs", {
     method: "POST",
-    body: { conversation_id: v1RunSlow.json?.conversation_id, input: "after cancel runs" },
+    body: { scenario_id: "e2e-all", conversation_id: v1RunSlow.json?.conversation_id, input: "after cancel runs" },
   });
   const v1RunAfterCancelDone = await waitRunTerminal(baseUrl, v1RunAfterCancel.json?.id);
   check(
@@ -3073,7 +3083,7 @@ try {
       "x-corp-token": "Bearer corp-abc",
       "x-not-forwarded": "should-not-leave",
     },
-    body: { messages: [{ role: "user", content: "CALL_MCP_HTTP via chat" }], permission_mode: "auto_allow" },
+    body: { scenario_id: "e2e-all", messages: [{ role: "user", content: "CALL_MCP_HTTP via chat" }], permission_mode: "auto_allow" },
   });
   const fwdChatSlice = mcpHttp.requests.slice(fwdChatStart);
   const fwdChatCall = [...fwdChatSlice].reverse().find((r) => r.rpc === "tools/call");
@@ -3097,7 +3107,7 @@ try {
   const fwdRun1 = await http(baseUrl, "/v1/runs", {
     method: "POST",
     headers: { "x-tenant-id": "tenant-B", "x-corp-token": "Bearer corp-run" },
-    body: { input: "CALL_MCP_HTTP via runs", permission_mode: "auto_allow" },
+    body: { scenario_id: "e2e-all", input: "CALL_MCP_HTTP via runs", permission_mode: "auto_allow" },
   });
   const fwdRun1Done = await waitRunTerminal(baseUrl, fwdRun1.json?.id);
   const fwdRun1Slice = mcpHttp.requests.slice(fwdRunStart);
@@ -3119,7 +3129,7 @@ try {
   const fwdRun2 = await http(baseUrl, "/v1/runs", {
     method: "POST",
     headers: { "x-tenant-id": "tenant-C", "x-user-id": "user-3" },
-    body: { conversation_id: fwdRun1.json?.conversation_id, input: "CALL_MCP_HTTP second turn", permission_mode: "auto_allow" },
+    body: { scenario_id: "e2e-all", conversation_id: fwdRun1.json?.conversation_id, input: "CALL_MCP_HTTP second turn", permission_mode: "auto_allow" },
   });
   const fwdRun2Done = await waitRunTerminal(baseUrl, fwdRun2.json?.id);
   const fwdRun2Slice = mcpHttp.requests.slice(fwdRun2Start);
@@ -3139,7 +3149,7 @@ try {
   const fwdPlainStart = mcpHttp.requests.length;
   const fwdPlain = await http(baseUrl, "/v1/chat/completions", {
     method: "POST",
-    body: { messages: [{ role: "user", content: "CALL_MCP_HTTP no headers" }], permission_mode: "auto_allow" },
+    body: { scenario_id: "e2e-all", messages: [{ role: "user", content: "CALL_MCP_HTTP no headers" }], permission_mode: "auto_allow" },
   });
   const fwdPlainCall = [...mcpHttp.requests.slice(fwdPlainStart)].reverse().find((r) => r.rpc === "tools/call");
   check(
@@ -3179,7 +3189,7 @@ try {
   const mcpAuthRun = await http(baseUrl, "/v1/runs", {
     method: "POST",
     headers: { "x-corp-token": "Bearer user-ok" },
-    body: { input: "CALL_MCP_AUTH per-user init", permission_mode: "auto_allow" },
+    body: { scenario_id: "e2e-all", input: "CALL_MCP_AUTH per-user init", permission_mode: "auto_allow" },
   });
   const mcpAuthRunDone = await waitRunTerminal(baseUrl, mcpAuthRun.json?.id);
   const mcpAuthSlice = mcpHttpAuth.requests.slice(mcpAuthStart);
@@ -3483,7 +3493,7 @@ try {
   const scnChatConv = scnChat.json?.conversation_id;
   const scnChatCont = await http(baseUrl, "/v1/chat/completions", {
     method: "POST",
-    body: { conversation_id: scnChatConv, messages: [{ role: "user", content: "second scenario chat" }] },
+    body: { scenario_id: "api-scn", conversation_id: scnChatConv, messages: [{ role: "user", content: "second scenario chat" }] },
   });
   const scnChatHeader = await http(baseUrl, "/v1/chat/completions", {
     method: "POST",
@@ -3494,10 +3504,22 @@ try {
     method: "POST",
     body: { scenario_id: "nope", messages: [{ role: "user", content: "hi" }] },
   });
+  const scnChatRequired = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    body: { messages: [{ role: "user", content: "missing scenario chat" }] },
+  });
   const scnChatMismatch = await http(baseUrl, "/v1/chat/completions", {
     method: "POST",
     body: { conversation_id: scnChatConv, scenario_id: "other", messages: [{ role: "user", content: "hi" }] },
   });
+  check(
+    "OpenAI chat requires a scenario: missing scenario_id/X-Scenario-Id returns 400 scenario_required",
+    scnChatRequired.status === 400 &&
+      scnChatRequired.json?.error?.code === "scenario_required" &&
+      scnChatRequired.json?.error?.param === "scenario_id" &&
+      scnChatRequired.json?.error?.type === "invalid_request_error",
+    JSON.stringify({ status: scnChatRequired.status, error: scnChatRequired.json?.error }),
+  );
   check(
     "OpenAI chat: scenario continues without model resets, X-Scenario-Id works, unknown/mismatched scenarios return OpenAI errors",
     scnChatCont.status === 200 &&
@@ -3532,6 +3554,18 @@ try {
     method: "POST",
     body: { conversation_id: scnRun.json?.conversation_id, scenario_id: "other", input: "hi" },
   });
+  const scnRunRequired = await http(baseUrl, "/v1/runs", {
+    method: "POST",
+    body: { input: "missing scenario run" },
+  });
+  check(
+    "OpenAI runs requires a scenario: missing scenario_id/X-Scenario-Id returns 400 scenario_required",
+    scnRunRequired.status === 400 &&
+      scnRunRequired.json?.error?.code === "scenario_required" &&
+      scnRunRequired.json?.error?.param === "scenario_id" &&
+      scnRunRequired.json?.error?.type === "invalid_request_error",
+    JSON.stringify({ status: scnRunRequired.status, error: scnRunRequired.json?.error }),
+  );
   check(
     "OpenAI runs: scenario_id/X-Scenario-Id bind new runs, apply scenario model/system prompt/permissions, and reject unknown/mismatched scenarios",
     scnRun.status === 202 &&
@@ -3804,7 +3838,7 @@ try {
   const gwReqBefore = llm.requests.length;
   const gwChat = await http(baseUrl, "/v1/chat/completions", {
     method: "POST",
-    body: { model: "mockgw/org/model-a", messages: [{ role: "user", content: "hello added model" }] },
+    body: { scenario_id: "e2e-all", model: "mockgw/org/model-a", messages: [{ role: "user", content: "hello added model" }] },
   });
   const gwChatReq = llm.requests.at(-1);
   check(
@@ -3959,7 +3993,7 @@ try {
   const v1WithMock3 = await http(baseUrl, "/v1/models");
   const mock3Run = await http(baseUrl, "/v1/runs", {
     method: "POST",
-    body: { model: "mockllm/mock-3", input: "hello mock-3 run" },
+    body: { scenario_id: "e2e-all", model: "mockllm/mock-3", input: "hello mock-3 run" },
   });
   const mock3RunDone = mock3Run.status === 202 ? await waitRunTerminal(baseUrl, mock3Run.json?.id) : null;
   const mock3RunReq = llm.requests.at(-1);
@@ -5381,7 +5415,7 @@ try {
     method: "POST",
     token: "s3cret-token",
     headers: { "x-tenant-id": "tenant-auth", "x-corp-token": "Bearer corp-auth" },
-    body: { messages: [{ role: "user", content: "CALL_MCP_HTTP via auth" }], permission_mode: "auto_allow" },
+    body: { scenario_id: "e2e-all", messages: [{ role: "user", content: "CALL_MCP_HTTP via auth" }], permission_mode: "auto_allow" },
   });
   const authFwdCall = [...mcpHttp.requests.slice(authFwdStart)].reverse().find((r) => r.rpc === "tools/call");
   check(

@@ -75,9 +75,9 @@
 
 ### 3.3 OpenAI 兼容 API
 
-- `POST /v1/chat/completions` 与 `POST /v1/runs` 接受 body `scenario_id` 或请求头 `X-Scenario-Id`（body 优先）。
-- 新会话：按场景模型（若请求未指定 `model`）与场景配置创建会话；chat 响应返回 `scenario_id` 顶层字段与 `X-Scenario-Id` 响应头（仅场景会话），runs 的 run 对象记录 `scenario_id`。
-- 已有会话：只在请求显式携带了 `scenario_id`/`X-Scenario-Id` 时校验，与会话所属场景不一致 → 409 `scenario_mismatch`；未携带则沿用会话原场景。未知场景 → 404 `scenario_not_found`。
+- `POST /v1/chat/completions` 与 `POST /v1/runs` **必须**通过 body `scenario_id` 或请求头 `X-Scenario-Id` 指定场景（body 优先）；两者都缺失返回 400 `scenario_required`（`param: "scenario_id"`，与 Web 端一致，不再提供无场景的 API 会话）。
+- 新会话：按场景模型（若请求未指定 `model`）与场景配置创建会话；chat 响应返回 `scenario_id` 顶层字段与 `X-Scenario-Id` 响应头，runs 的 run 对象记录 `scenario_id`。
+- 已有会话：每次请求都必须携带场景；与会话所属场景不一致（含未绑定场景的旧会话）→ 409 `scenario_mismatch`。未知场景 → 404 `scenario_not_found`。
 - 模型：新会话 `model ?? scenario.model ?? 全局默认`；继续已有会话时，显式 `model` 仍切换到该模型，**省略 `model` 时沿用会话当前模型**（修正了 ADR-007/008 中省略 model 会把会话切回全局默认的行为，避免场景会话被意外降级）。
 - 请求头透传（ADR-009）与场景正交互不干扰（场景只限制工具绑定与权限，透传规则仍按 `mcp.json` 配置）。
 

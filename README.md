@@ -64,7 +64,7 @@ Reprise Lab 把编码 Agent 的内核（`@earendil-works/pi-coding-agent`）包�
 
 ### 🧭 场景（Scenario）
 - 每个场景打包：默认模型、可用 MCP 服务器子集、技能白名单（支持场景专属技能目录）、权限追加（allow / deny，deny 优先）、系统提示词规则
-- 新建会话时选择场景并持久化；`/v1/chat/completions` 与 `/v1/runs` 支持 `scenario_id` / `X-Scenario-Id`
+- 新建会话时选择场景并持久化；`/v1/chat/completions` 与 `/v1/runs` 必须通过 `scenario_id` / `X-Scenario-Id` 指定场景（缺失返回 400 `scenario_required`）
 - Web 端 `/settings/scenarios` 可视化管理
 
 ### 🧠 长期记忆
@@ -205,25 +205,20 @@ cp .env.example .env   # 仓库已提供模板
 # 模型列表
 curl -s http://127.0.0.1:3000/v1/models
 
-# 对话（新建会话；响应里的 conversation_id 用于续聊）
+# 对话（新建会话；必须指定场景，可用 body scenario_id 或请求头 X-Scenario-Id: crm；响应里的 conversation_id 用于续聊）
 curl -s http://127.0.0.1:3000/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model":"mockllm/mock-1","messages":[{"role":"user","content":"你好"}]}'
+  -d '{"scenario_id":"crm","model":"mockllm/mock-1","messages":[{"role":"user","content":"你好"}]}'
 
 # SSE 流式
 curl -N http://127.0.0.1:3000/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"stream":true,"messages":[{"role":"user","content":"你好"}]}'
+  -d '{"scenario_id":"crm","stream":true,"messages":[{"role":"user","content":"你好"}]}'
 
-# 指定场景（或使用请求头 X-Scenario-Id: crm）
-curl -s http://127.0.0.1:3000/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"scenario_id":"crm","messages":[{"role":"user","content":"你好"}]}'
-
-# 异步 run：提交后立即返回 202（响应里是 run 对象，id 形如 run_xxxx）
+# 异步 run：提交后立即返回 202（响应里是 run 对象，id 形如 run_xxxx；同样必须指定场景）
 curl -s http://127.0.0.1:3000/v1/runs \
   -H "Content-Type: application/json" \
-  -d '{"input":"帮我看一下 README","permission_mode":"auto_allow"}'
+  -d '{"scenario_id":"crm","input":"帮我看一下 README","permission_mode":"auto_allow"}'
 
 # 轮询状态 / 订阅事件流（断线重连用 Last-Event-ID 或 ?after=<seq>）/ 取消
 curl -s http://127.0.0.1:3000/v1/runs/<run_id>

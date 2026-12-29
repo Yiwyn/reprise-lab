@@ -530,7 +530,7 @@ type ServerFrame =
 - 响应：非流式返回 `chat.completion`（`choices[0].message.content` 为本次 run 所有助手文本段，`finish_reason: "stop"`，`usage` 为本次 run 的 token 增量）；流式仅转发文本 delta，客户端断开时 abort 运行。
 - 错误：统一 OpenAI 错误体 `{ error: { message, type, param?, code? } }`；未授权 401 `invalid_api_key`；未知 `/v1/*` 返回 JSON 404 而非 SPA。
 - 请求头透传（ADR-009）：`/v1/chat/completions` 与 `POST /v1/runs` 会把入站请求头带入 MCP 转发上下文（仅内存）；MCP 服务器在 `mcp.json` 中配置 `forwardHeaders` / `headersFromRequest` 后，对应头会发往 HTTP MCP（`Authorization` 只能由业务头映射，API 的 `AGENT_TOKEN` 永不转发）；解析出转发头时使用按身份隔离的连接池，无转发头时使用共享静态连接。Web/WS 会话不携带入站头。
-- 场景选择（ADR-010）：请求可用 body `scenario_id` 或请求头 `X-Scenario-Id` 指定场景。新会话按 `model ?? scenario.model ?? 默认模型` 选模型并绑定场景；已有会话显式携带不一致的场景返回 409 `scenario_mismatch`，未知场景 404 `scenario_not_found`；未指定 `model` 续聊时保持会话当前模型。chat 响应带 `scenario_id` 与 `X-Scenario-Id`，run 对象记录 `scenario_id`。
+- 场景选择（ADR-010）：请求必须用 body `scenario_id` 或请求头 `X-Scenario-Id` 指定场景，缺失返回 400 `scenario_required`（`param: "scenario_id"`）。新会话按 `model ?? scenario.model ?? 默认模型` 选模型并绑定场景；已有会话携带不一致的场景（含无场景旧会话）返回 409 `scenario_mismatch`，未知场景 404 `scenario_not_found`；未指定 `model` 续聊时保持会话当前模型。chat 响应带 `scenario_id` 与 `X-Scenario-Id`，run 对象记录 `scenario_id`。
 
 ### 6.7 场景配置（Scenario；ADR-010）
 

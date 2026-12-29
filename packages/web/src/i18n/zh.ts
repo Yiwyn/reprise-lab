@@ -302,8 +302,6 @@ export const zh = {
   settingsTabModels: "模型",
   settingsTabApiServer: "API Server",
   apiServerTitle: "API Server",
-  apiServerHint:
-    "OpenAI 兼容 API Server 提供 /v1/models、/v1/chat/completions、/v1/runs 等接口，供外部客户端（OpenAI SDK / WebUI / 脚本）调用。设置访问密钥后，/api、/ws 与 /v1 都需要 Authorization: Bearer <key>（OpenAI SDK 的 api_key 填该密钥）；未设置时仅本机直接放行。密钥保存在 $AGENT_HOME/config.json 的 apiServerKey，环境变量 AGENT_TOKEN 优先于此设置。",
   apiServerRefresh: "刷新",
   apiServerLoading: "加载 API Server 设置中…",
   apiServerBaseUrl: "Base URL",
@@ -336,7 +334,38 @@ export const zh = {
   apiServerConfigFile: "配置文件",
   apiServerConfigFileValue: "$AGENT_HOME/config.json → apiServerKey",
   apiServerCurlTitle: "调用示例",
-  apiServerCurlHint: "将 $API_SERVER_KEY 替换为访问密钥（未启用认证时可省略 Authorization 头）。",
+  apiServerCurlHint:
+    "将 $API_SERVER_KEY 替换为访问密钥（未启用认证时可省略 Authorization 头）。/v1/chat/completions 与 POST /v1/runs 必须指定场景（scenario_id 或请求头 X-Scenario-Id）；点击条目展开示例。",
+  apiServerExampleModelsTitle: "模型列表",
+  apiServerExampleModelsDesc: "GET /v1/models — 列出可用模型（OpenAI 格式）",
+  apiServerExampleChatTitle: "对话补全（新建会话）",
+  apiServerExampleChatDesc: "POST /v1/chat/completions — 必须指定 scenario_id；model 可省略",
+  apiServerExampleStreamTitle: "流式对话（SSE）",
+  apiServerExampleStreamDesc: "POST /v1/chat/completions，stream: true — 增量返回文本 delta",
+  apiServerExampleContinueTitle: "多轮续聊",
+  apiServerExampleContinueDesc: "携带 conversation_id 继续同一会话；每次请求仍需指定场景",
+  apiServerExampleParamsTitle: "参数说明",
+  apiServerExampleParamsDesc: "scenario_id、model、messages / input、conversation_id、permission_mode 等",
+  apiServerExampleRunTitle: "异步 Run",
+  apiServerExampleRunDesc: "POST /v1/runs — 立即返回 202 与 run 对象，必须指定 scenario_id",
+  apiServerExampleRunContinueTitle: "Run 多轮续聊",
+  apiServerExampleRunContinueDesc: "携带 conversation_id 继续同一会话；每轮需带一致的 scenario_id，同一会话运行中再提交返回 409 conversation_busy",
+  apiServerExampleRunLifecycleTitle: "Run 轮询 / 事件流 / 取消",
+  apiServerExampleRunLifecycleDesc: "查询状态、订阅 SSE 事件（支持 Last-Event-ID 或 ?after=<seq> 断线续传）与取消",
+  apiServerParamRequired: "必填",
+  apiServerParamOptional: "可选",
+  apiServerParamScenarioDesc:
+    "指定场景（也可用请求头 X-Scenario-Id，body 优先）。缺失 → 400 scenario_required；未知场景 → 404 scenario_not_found；与已有会话所属场景不一致（含无场景旧会话）→ 409 scenario_mismatch。",
+  apiServerParamModelDesc:
+    "可省略。新建会话按 场景 model → 全局默认模型 → 首个可用模型 解析；续聊省略时沿用会话当前模型；显式传入不存在的模型 → 404 model_not_found，传入不同模型会切换会话模型。",
+  apiServerParamMessagesDesc:
+    "chat 必填：OpenAI 格式消息数组（支持文本与 image_url 图片）。runs 改用 input，可为字符串或消息数组；runs 还支持 instructions 作为本次输入的系统指令前缀。",
+  apiServerParamConversationDesc:
+    "可选：继续已有会话；也可用 session_id / thread_id 或请求头 X-Conversation-Id。响应返回 conversation_id 顶层字段与 X-Conversation-Id 响应头。",
+  apiServerParamPermissionDesc:
+    "可选：deny_ask（默认，策略为「需确认」的工具调用自动拒绝）、auto_allow（自动允许）、wait（挂起等待 Web 端人工确认）。",
+  apiServerParamStreamDesc:
+    "chat 专用，可选：stream: true 返回 SSE 流；stream_options: { include_usage: true } 在流末尾附带 token 用量。",
   modelsTitle: "模型配置",
   modelsHint:
     "模型配置保存在 $AGENT_HOME/agent/models.json（SDK 原生格式，保留未识别字段与 image/classifier 模型）。可配置 Provider（baseUrl、api、apiKey、headers）与聊天模型；API Key 不会回传明文，仅显示来源，编辑时留空保持不变。保存后立即热生效：新会话、场景默认模型与 /v1/models 都会使用最新配置。没有凭据的 Provider 下的模型会标记为「缺少凭据」，不会出现在可选模型列表中。",

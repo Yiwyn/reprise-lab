@@ -295,13 +295,22 @@ export async function buildPromptFromMessages(
 }
 
 export type ScenarioLookupResult =
-  | { ok: true; scenario: Scenario | null }
+  | { ok: true; scenario: Scenario }
   | { ok: false; status: number; message: string; type: string; code: string; param?: string };
 
-/** Resolve the optional `scenario_id` / `X-Scenario-Id` of an API request into OpenAI-shaped errors. */
+/** Resolve the required `scenario_id` / `X-Scenario-Id` of an API request into OpenAI-shaped errors. */
 export async function resolveRequestedScenario(runtime: AgentService, scenarioId: string | undefined): Promise<ScenarioLookupResult> {
   const id = typeof scenarioId === "string" ? scenarioId.trim() : "";
-  if (!id) return { ok: true, scenario: null };
+  if (!id) {
+    return {
+      ok: false,
+      status: 400,
+      message: "缺少场景：请在请求体中提供 scenario_id，或通过 X-Scenario-Id 请求头指定",
+      type: "invalid_request_error",
+      code: "scenario_required",
+      param: "scenario_id",
+    };
+  }
   try {
     const scenario = await runtime.getScenario(id);
     return { ok: true, scenario };

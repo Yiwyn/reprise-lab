@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Button, Card, Chip, Input, Label } from "@heroui/react";
-import { Copy, KeyRound, RefreshCw } from "lucide-react";
+import { ChevronRight, Copy, KeyRound, RefreshCw } from "lucide-react";
 import type { ApiServerKeyUpdateResult, ApiServerSettings } from "@reprise-lab/protocol";
 import { api, setToken } from "../api";
 import { SettingsLayout } from "../components/SettingsLayout";
@@ -15,7 +15,9 @@ export function ApiServerPage({ onToggleSidebar }: { onToggleSidebar: () => void
   const [error, setError] = useState<string | null>(null);
   const [customKey, setCustomKey] = useState("");
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
-  const [copied, setCopied] = useState<"base" | "key" | null>(null);
+  const [copied, setCopied] = useState<string | null>(null);
+  // Usage-example cards are collapsed by default; keyed by example id.
+  const [openExamples, setOpenExamples] = useState<Record<string, boolean>>({});
 
   const load = useCallback(async () => {
     try {
@@ -35,7 +37,7 @@ export function ApiServerPage({ onToggleSidebar }: { onToggleSidebar: () => void
 
   const baseUrl = `${window.location.origin}/v1`;
 
-  const copy = async (text: string, target: "base" | "key") => {
+  const copy = async (text: string, target: string) => {
     try {
       await navigator.clipboard.writeText(text);
       setCopied(target);
@@ -116,12 +118,109 @@ export function ApiServerPage({ onToggleSidebar }: { onToggleSidebar: () => void
           : zh.apiServerSourceNone
     : zh.apiServerSourceNone;
 
-  const curlExample = `curl ${baseUrl}/models -H "Authorization: Bearer $API_SERVER_KEY"
-
+  const authHeader = `-H "Authorization: Bearer $API_SERVER_KEY"`;
+  const examples: Array<{
+    id: string;
+    title: string;
+    desc: string;
+    code?: string;
+    params?: Array<{ name: string; required?: boolean; desc: string }>;
+  }> = [
+    {
+      id: "models",
+      title: zh.apiServerExampleModelsTitle,
+      desc: zh.apiServerExampleModelsDesc,
+      code: `curl ${baseUrl}/models \\
+  ${authHeader}`,
+    },
+    {
+      id: "chat",
+      title: zh.apiServerExampleChatTitle,
+      desc: zh.apiServerExampleChatDesc,
+      code: `# 必须指定场景；model 可省略（使用场景模型或全局默认模型）
 curl ${baseUrl}/chat/completions \\
-  -H "Authorization: Bearer $API_SERVER_KEY" \\
+  ${authHeader} \\
   -H "Content-Type: application/json" \\
-  -d '{"model":"mockllm/mock-1","messages":[{"role":"user","content":"你好"}]}'`;
+  -d '{"scenario_id":"crm","messages":[{"role":"user","content":"你好"}]}'
+
+# 也可以用请求头 X-Scenario-Id 指定场景
+curl ${baseUrl}/chat/completions \\
+  ${authHeader} \\
+  -H "X-Scenario-Id: crm" \\
+  -H "Content-Type: application/json" \\
+  -d '{"messages":[{"role":"user","content":"你好"}]}'`,
+    },
+    {
+      id: "stream",
+      title: zh.apiServerExampleStreamTitle,
+      desc: zh.apiServerExampleStreamDesc,
+      code: `curl -N ${baseUrl}/chat/completions \\
+  ${authHeader} \\
+  -H "Content-Type: application/json" \\
+  -d '{"scenario_id":"crm","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"你好"}]}'`,
+    },
+    {
+      id: "continue",
+      title: zh.apiServerExampleContinueTitle,
+      desc: zh.apiServerExampleContinueDesc,
+      code: `curl ${baseUrl}/chat/completions \\
+  ${authHeader} \\
+  -H "Content-Type: application/json" \\
+  -d '{"scenario_id":"crm","conversation_id":"<conversation_id>","messages":[{"role":"user","content":"继续刚才的话题"}]}'`,
+    },
+    {
+      id: "params",
+      title: zh.apiServerExampleParamsTitle,
+      desc: zh.apiServerExampleParamsDesc,
+      params: [
+        { name: "scenario_id", required: true, desc: zh.apiServerParamScenarioDesc },
+        { name: "model", desc: zh.apiServerParamModelDesc },
+        { name: "messages / input", required: true, desc: zh.apiServerParamMessagesDesc },
+        { name: "conversation_id", desc: zh.apiServerParamConversationDesc },
+        { name: "permission_mode", desc: zh.apiServerParamPermissionDesc },
+        { name: "stream", desc: zh.apiServerParamStreamDesc },
+      ],
+    },
+    {
+      id: "run",
+      title: zh.apiServerExampleRunTitle,
+      desc: zh.apiServerExampleRunDesc,
+      code: `# 立即返回 202 与 run 对象（id 形如 run_xxxx）；必须指定场景
+curl ${baseUrl}/runs \\
+  ${authHeader} \\
+  -H "Content-Type: application/json" \\
+  -d '{"scenario_id":"crm","input":"帮我看一下 README","permission_mode":"auto_allow"}'`,
+    },
+    {
+      id: "run-continue",
+      title: zh.apiServerExampleRunContinueTitle,
+      desc: zh.apiServerExampleRunContinueDesc,
+      code: `# 第一轮：返回 202 与 run 对象，响应内含 conversation_id（响应头 X-Conversation-Id）
+RUN1=$(curl -s ${baseUrl}/runs \\
+  ${authHeader} \\
+  -H "Content-Type: application/json" \\
+  -d '{"scenario_id":"crm","input":"帮我看下工单 A"}')
+CONV_ID=$(echo "$RUN1" | sed -n 's/.*"conversation_id":"\\([^"]*\\)".*/\\1/p')
+
+# 第二轮：带上 conversation_id 继续同一会话（每轮都必须带一致的 scenario_id）
+curl ${baseUrl}/runs \\
+  ${authHeader} \\
+  -H "Content-Type: application/json" \\
+  -d "{\\"scenario_id\\":\\"crm\\",\\"conversation_id\\":\\"$CONV_ID\\",\\"input\\":\\"再看下工单 B\\"}"`,
+    },
+    {
+      id: "run-lifecycle",
+      title: zh.apiServerExampleRunLifecycleTitle,
+      desc: zh.apiServerExampleRunLifecycleDesc,
+      code: `# 查询状态 / 订阅 SSE 事件流（断线重连用 Last-Event-ID 或 ?after=<seq>）/ 取消
+curl ${baseUrl}/runs/<run_id> \\
+  ${authHeader}
+curl -N ${baseUrl}/runs/<run_id>/events \\
+  ${authHeader}
+curl -X POST ${baseUrl}/runs/<run_id>/cancel \\
+  ${authHeader}`,
+    },
+  ];
 
   return (
     <SettingsLayout
@@ -144,7 +243,6 @@ curl ${baseUrl}/chat/completions \\
         </Button>
       }
     >
-      <p className="text-xs leading-relaxed text-muted">{zh.apiServerHint}</p>
       {error && (
         <AlertBox status="danger" testId="api-server-error">
           {error}
@@ -305,12 +403,80 @@ curl ${baseUrl}/chat/completions \\
             <Card className="gap-3 p-5">
               <h2 className="text-sm font-semibold text-foreground">{zh.apiServerCurlTitle}</h2>
               <p className="text-xs text-muted">{zh.apiServerCurlHint}</p>
-              <pre
-                data-testid="api-server-curl"
-                className="scrollbar-thin overflow-x-auto rounded-xl bg-surface-secondary p-3.5 font-mono text-[11px] leading-relaxed text-foreground"
-              >
-                {curlExample}
-              </pre>
+              <div data-testid="api-server-examples" className="flex flex-col gap-2">
+                {examples.map((example) => {
+                  const open = Boolean(openExamples[example.id]);
+                  const copyKey = `example:${example.id}`;
+                  return (
+                    <div
+                      key={example.id}
+                      data-testid={`api-server-example-${example.id}`}
+                      className="rounded-xl border border-separator bg-surface"
+                    >
+                      <button
+                        type="button"
+                        data-testid={`api-server-example-toggle-${example.id}`}
+                        aria-expanded={open}
+                        onClick={() => setOpenExamples((prev) => ({ ...prev, [example.id]: !prev[example.id] }))}
+                        className="flex w-full items-center gap-2 px-3.5 py-2.5 text-left"
+                      >
+                        <ChevronRight
+                          size={14}
+                          className={`shrink-0 text-muted transition-transform ${open ? "rotate-90" : ""}`}
+                        />
+                        <span className="min-w-0 flex-1">
+                          <span className="block text-xs font-medium text-foreground">{example.title}</span>
+                          <span className="block text-[11px] text-muted">{example.desc}</span>
+                        </span>
+                      </button>
+                      {open && (
+                        <div className="flex flex-col gap-2 px-3.5 pb-3.5">
+                          {example.code && (
+                            <div className="relative">
+                              <pre
+                                data-testid={`api-server-example-code-${example.id}`}
+                                className="scrollbar-thin overflow-x-auto rounded-xl bg-surface-secondary p-3.5 pr-16 font-mono text-[11px] leading-relaxed text-foreground"
+                              >
+                                {example.code}
+                              </pre>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                data-testid={`api-server-example-copy-${example.id}`}
+                                onPress={() => void copy(example.code ?? "", copyKey)}
+                                className="absolute right-2 top-2 gap-1"
+                              >
+                                <Copy size={12} />
+                                {copied === copyKey ? zh.apiServerCopied : zh.apiServerCopy}
+                              </Button>
+                            </div>
+                          )}
+                          {example.params && (
+                            <ul className="flex flex-col gap-2">
+                              {example.params.map((param) => (
+                                <li
+                                  key={param.name}
+                                  data-testid="api-server-param"
+                                  className="rounded-xl bg-surface-secondary px-3 py-2 text-xs"
+                                >
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <code className="font-mono text-foreground">{param.name}</code>
+                                    <Chip color={param.required ? "accent" : "default"} variant="soft" size="sm">
+                                      {param.required ? zh.apiServerParamRequired : zh.apiServerParamOptional}
+                                    </Chip>
+                                  </div>
+                                  <div className="mt-1 leading-relaxed text-muted">{param.desc}</div>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             </Card>
           </>
         )
