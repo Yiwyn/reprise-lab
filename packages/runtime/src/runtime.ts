@@ -60,6 +60,11 @@ import type {
   RuntimeConfig,
   Scenario,
   ScenarioInput,
+  ScenarioPromptInput,
+  ScenarioPromptUpdateInput,
+  ScenarioResources,
+  ScenarioSkillInput,
+  ScenarioSkillUpdateInput,
   SessionCommand,
   SessionEvent,
   SessionEntryView,
@@ -80,6 +85,12 @@ import type {
   UploadSkillsResult,
 } from "@reprise-lab/protocol";
 import { ModelProviderIdSchema } from "@reprise-lab/protocol";
+import {
+  ScenarioPromptInputSchema,
+  ScenarioPromptUpdateInputSchema,
+  ScenarioSkillInputSchema,
+  ScenarioSkillUpdateInputSchema,
+} from "@reprise-lab/protocol";
 import { RuntimeError } from "./errors.js";
 import { AttachmentStore } from "./attachments/store.js";
 import { EvalCenter } from "./evals/center.js";
@@ -105,6 +116,7 @@ import { classifyApiKey, maskHeaders, MASKED_SECRET } from "./models/format.js";
 import { DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, probeModels, resolveConfigValue } from "./models/probe.js";
 import { ModelConfigStore, type JsonObject } from "./models/store.js";
 import { ScenarioStore } from "./scenarios/store.js";
+import { buildSkillMarkdown, parseSkillMarkdown } from "./skills/manage.js";
 import { DEFAULT_PERMISSION_POLICY, evaluatePolicy, PermissionBroker, type PermissionPolicyConfig } from "./permissions/broker.js";
 import { SidecarWriter } from "./sidecar/writer.js";
 import { renderSessionMarkdown } from "./sessions/export.js";
@@ -1864,6 +1876,158 @@ export class Runtime implements AgentService {
     const scenario = this.scenarios.get(id);
     if (!scenario) throw new RuntimeError("NOT_FOUND", `场景不存在：${id}`);
     return scenario;
+  }
+
+  private scenarioInputOf(scenario: Scenario): ScenarioInput {
+    return {
+      id: scenario.id,
+      name: scenario.name,
+      description: scenario.description,
+      model: scenario.model,
+      mcpServers: scenario.mcpServers,
+      skills: scenario.skills,
+      permissions: scenario.permissions,
+      systemPrompt: scenario.systemPrompt,
+    };
+  }
+
+  private async readScenarioSkillDetails(scenario: Scenario): Promise<SkillDetail[]> {
+    const skillDir = this.scenarios.skillDir(scenario.id);
+    const skills: SkillDetail[] = [];
+    for (const info of this.kernel.listSkillsInDir(skillDir)) {
+      let content = "";
+      try {
+        content = await readFile(info.filePath, "utf8");
+      } catch {
+        content = "";
+      }
+      skills.push({
+        ...info,
+        source: "scenario" as const,
+        scenarioId: scenario.id,
+        scenarioName: scenario.name,
+        content,
+      });
+    }
+    return skills;
+  }
+
+  private async scenarioResources(scenario: Scenario): Promise<ScenarioResources> {
+    return {
+      scenario,
+      skills: await this.readScenarioSkillDetails(scenario),
+      prompts: this.scenarios.listPrompts(scenario.id),
+    };
+  }
+
+  async getScenarioResources(id: string): Promise<ScenarioResources> {
+    return this.scenarioResources(await this.getScenario(id));
+  }
+
+  async createScenarioSkill(id: string, input: ScenarioSkillInput): Promise<ScenarioResources> {
+    const scenario = await this.getScenario(id);
+    const parsed = ScenarioSkillInputSchema.safeParse(input);
+    if (!parsed.success) {
+      throw new RuntimeError("INVALID_COMMAND", parsed.error.issues[0]?.message ?? "无效的技能配置");
+    }
+    const { name, description, content } = parsed.data;
+    if (this.kernel.listSkillsInDir(this.scenarios.skillDir(scenario.id)).some((s) => s.name === name)) {
+      throw new RuntimeError("INVALID_COMMAND", `场景技能已存在：${name}`);
+    }
+    try {
+      this.scenarios.writeSkill(scenario.id, name, buildSkillMarkdown(name, description, content));
+    } catch (err) {
+      if (err instanceof RuntimeError) throw err;
+      throw new RuntimeError("INTERNAL", `写入场景技能失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+    let updated = scenario;
+    if (scenario.skills !== null && !scenario.skills.includes(name)) {
+      // A manually added scenario skill must be visible when the scenario uses a finite whitelist.
+      updated = this.scenarios.update(scenario.id, {
+        ...this.scenarioInputOf(scenario),
+        skills: [...scenario.skills, name],
+      });
+    }
+    await this.refreshScenarioSessions(scenario.id);
+    return this.scenarioResources(updated);
+  }
+
+  async updateScenarioSkill(id: string, name: string, input: ScenarioSkillUpdateInput): Promise<ScenarioResources> {
+    const scenario = await this.getScenario(id);
+    const parsed = ScenarioSkillUpdateInputSchema.safeParse(input);
+    if (!parsed.success) {
+      throw new RuntimeError("INVALID_COMMAND", parsed.error.issues[0]?.message ?? "无效的技能内容");
+    }
+    const info = this.kernel.listSkillsInDir(this.scenarios.skillDir(scenario.id)).find((s) => s.name === name);
+    if (!info) throw new RuntimeError("NOT_FOUND", `场景技能不存在：${name}`);
+    const normalized = parsed.data.content.replace(/\r\n/g, "\n");
+    let parsedSkill: ReturnType<typeof parseSkillMarkdown>;
+    try {
+      parsedSkill = parseSkillMarkdown(normalized);
+    } catch (err) {
+      throw new RuntimeError("INVALID_COMMAND", err instanceof Error ? err.message : String(err));
+    }
+    if (!parsedSkill.name || parsedSkill.name !== name) {
+      throw new RuntimeError("INVALID_COMMAND", `SKILL.md frontmatter 的 name 必须是 "${name}"`);
+    }
+    try {
+      await writeFile(info.filePath, normalized.endsWith("\n") ? normalized : `${normalized}\n`, "utf8");
+    } catch (err) {
+      throw new RuntimeError("INTERNAL", `保存场景技能失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+    await this.refreshScenarioSessions(scenario.id);
+    return this.scenarioResources(scenario);
+  }
+
+  async deleteScenarioSkill(id: string, name: string): Promise<ScenarioResources> {
+    const scenario = await this.getScenario(id);
+    if (!this.scenarios.deleteSkill(scenario.id, name)) {
+      throw new RuntimeError("NOT_FOUND", `场景技能不存在：${name}`);
+    }
+    let updated = scenario;
+    if (scenario.skills !== null && scenario.skills.includes(name)) {
+      updated = this.scenarios.update(scenario.id, {
+        ...this.scenarioInputOf(scenario),
+        skills: scenario.skills.filter((n) => n !== name),
+      });
+    }
+    await this.refreshScenarioSessions(scenario.id);
+    return this.scenarioResources(updated);
+  }
+
+  async createScenarioPrompt(id: string, input: ScenarioPromptInput): Promise<ScenarioResources> {
+    const scenario = await this.getScenario(id);
+    const parsed = ScenarioPromptInputSchema.safeParse(input);
+    if (!parsed.success) {
+      throw new RuntimeError("INVALID_COMMAND", parsed.error.issues[0]?.message ?? "无效的提示词配置");
+    }
+    const { name, content } = parsed.data;
+    if (this.scenarios.readPrompt(scenario.id, name) !== null) {
+      throw new RuntimeError("INVALID_COMMAND", `提示词片段已存在：${name}`);
+    }
+    this.scenarios.writePrompt(scenario.id, name, content);
+    return this.scenarioResources(scenario);
+  }
+
+  async updateScenarioPrompt(id: string, name: string, input: ScenarioPromptUpdateInput): Promise<ScenarioResources> {
+    const scenario = await this.getScenario(id);
+    const parsed = ScenarioPromptUpdateInputSchema.safeParse(input);
+    if (!parsed.success) {
+      throw new RuntimeError("INVALID_COMMAND", parsed.error.issues[0]?.message ?? "无效的提示词内容");
+    }
+    if (this.scenarios.readPrompt(scenario.id, name) === null) {
+      throw new RuntimeError("NOT_FOUND", `提示词片段不存在：${name}`);
+    }
+    this.scenarios.writePrompt(scenario.id, name, parsed.data.content);
+    return this.scenarioResources(scenario);
+  }
+
+  async deleteScenarioPrompt(id: string, name: string): Promise<ScenarioResources> {
+    const scenario = await this.getScenario(id);
+    if (!this.scenarios.deletePrompt(scenario.id, name)) {
+      throw new RuntimeError("NOT_FOUND", `提示词片段不存在：${name}`);
+    }
+    return this.scenarioResources(scenario);
   }
 
   private validateScenarioModel(input: ScenarioInput): void {

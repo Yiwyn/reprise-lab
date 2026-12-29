@@ -55,6 +55,11 @@ import type {
   RuntimeConfig,
   Scenario,
   ScenarioInput,
+  ScenarioPromptInput,
+  ScenarioPromptUpdateInput,
+  ScenarioResources,
+  ScenarioSkillInput,
+  ScenarioSkillUpdateInput,
   SessionCommand,
   SessionEvent,
   SessionInfo,
@@ -142,6 +147,14 @@ export interface AgentService {
   // 场景配置（ADR-010）
   listScenarios(): Promise<Scenario[]>;
   getScenario(id: string): Promise<Scenario>;
+  /** Scenario-owned skills (with SKILL.md content) and prompt snippets under $AGENT_HOME/scenarios/<id>/. */
+  getScenarioResources(id: string): Promise<ScenarioResources>;
+  createScenarioSkill(id: string, input: ScenarioSkillInput): Promise<ScenarioResources>;
+  updateScenarioSkill(id: string, name: string, input: ScenarioSkillUpdateInput): Promise<ScenarioResources>;
+  deleteScenarioSkill(id: string, name: string): Promise<ScenarioResources>;
+  createScenarioPrompt(id: string, input: ScenarioPromptInput): Promise<ScenarioResources>;
+  updateScenarioPrompt(id: string, name: string, input: ScenarioPromptUpdateInput): Promise<ScenarioResources>;
+  deleteScenarioPrompt(id: string, name: string): Promise<ScenarioResources>;
   createScenario(input: ScenarioInput): Promise<Scenario>;
   updateScenario(id: string, input: ScenarioInput): Promise<Scenario>;
   deleteScenario(id: string): Promise<void>;

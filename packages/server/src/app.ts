@@ -43,6 +43,10 @@ import {
   ModelUpdateInputSchema,
   RejectProposalInputSchema,
   ScenarioInputSchema,
+  ScenarioPromptInputSchema,
+  ScenarioPromptUpdateInputSchema,
+  ScenarioSkillInputSchema,
+  ScenarioSkillUpdateInputSchema,
   StartEvalCycleEvolutionInputSchema,
   UpdateEvalAdviceStatusInputSchema,
   UpdateEvalCycleInputSchema,
@@ -587,6 +591,77 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     const { id } = request.params as { id: string };
     try {
       return await runtime.getScenario(id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.get("/api/scenarios/:id/resources", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      return await runtime.getScenarioResources(id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/scenarios/:id/skills", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = parseJsonSafe(ScenarioSkillInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return reply.code(201).send(await runtime.createScenarioSkill(id, parsed.data));
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.put("/api/scenarios/:id/skills/:name", async (request, reply) => {
+    const { id, name } = request.params as { id: string; name: string };
+    const parsed = parseJsonSafe(ScenarioSkillUpdateInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return await runtime.updateScenarioSkill(id, name, parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.delete("/api/scenarios/:id/skills/:name", async (request, reply) => {
+    const { id, name } = request.params as { id: string; name: string };
+    try {
+      return await runtime.deleteScenarioSkill(id, name);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/scenarios/:id/prompts", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = parseJsonSafe(ScenarioPromptInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return reply.code(201).send(await runtime.createScenarioPrompt(id, parsed.data));
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.put("/api/scenarios/:id/prompts/:name", async (request, reply) => {
+    const { id, name } = request.params as { id: string; name: string };
+    const parsed = parseJsonSafe(ScenarioPromptUpdateInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return await runtime.updateScenarioPrompt(id, name, parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.delete("/api/scenarios/:id/prompts/:name", async (request, reply) => {
+    const { id, name } = request.params as { id: string; name: string };
+    try {
+      return await runtime.deleteScenarioPrompt(id, name);
     } catch (err) {
       return sendError(reply, err);
     }

@@ -541,13 +541,20 @@ type ServerFrame =
 | GET | `/api/scenarios` | 场景列表 |
 | POST | `/api/scenarios` | 创建场景 `{ id, name, description?, model?, mcpServers?, skills?, permissions?, systemPrompt? }`（重复 id 400 `INVALID_COMMAND`；未知模型 400 `MODEL_NOT_FOUND`） |
 | GET | `/api/scenarios/:id` | 读取场景；未知 404 `NOT_FOUND` |
+| GET | `/api/scenarios/:id/resources` | 场景内容查看：`{ scenario, skills, prompts }`（场景专属技能含 SKILL.md 内容 + 提示词片段）；未知 404 `NOT_FOUND` |
+| POST | `/api/scenarios/:id/skills` | 新增场景技能（写入 `scenarios/<id>/skills/<name>/SKILL.md`，frontmatter 自动生成；有限白名单自动追加该技能并刷新场景会话）；重复/非法 400 `INVALID_COMMAND` |
+| PUT | `/api/scenarios/:id/skills/:name` | 替换场景技能 SKILL.md 内容（frontmatter name 必须一致，刷新场景会话）；未知 404 `NOT_FOUND` |
+| DELETE | `/api/scenarios/:id/skills/:name` | 删除场景技能目录并从有限白名单移除；未知 404 `NOT_FOUND` |
+| POST | `/api/scenarios/:id/prompts` | 新增提示词片段 `{ name, content }` → `scenarios/<id>/prompts/<name>.md`；重复/非法 400 `INVALID_COMMAND` |
+| PUT | `/api/scenarios/:id/prompts/:name` | 更新提示词片段内容；未知 404 `NOT_FOUND` |
+| DELETE | `/api/scenarios/:id/prompts/:name` | 删除提示词片段；未知 404 `NOT_FOUND` |
 | PUT | `/api/scenarios/:id` | 全量更新（body id 必须与路径一致）；空闲绑定会话立即重建生效，运行中的会话在 run 结束后生效 |
 | DELETE | `/api/scenarios/:id` | 删除场景目录（含 `skills/` 与 `prompts/`）与配置；原会话回退为无场景（`scenarioId: null`）；绑定该场景的评测任务集之后运行返回 404 `NOT_FOUND`（ADR-013） |
 
 - 存储：`$AGENT_HOME/scenarios/<id>/scenario.json` + 场景专属技能目录 `$AGENT_HOME/scenarios/<id>/skills/<skill>/SKILL.md` + 场景提示词目录 `$AGENT_HOME/scenarios/<id>/prompts/<name>.md`（ADR-013）。
 - 字段语义：`model` 仅作为该场景新会话默认模型；`mcpServers` 为 `null` 时用全部 MCP 服务器，数组时只把列出的服务器工具绑定到会话（`[]` 为无 MCP）；`skills` 为白名单（`null` = 全部全局启用技能，场景目录技能同样受白名单约束，全局禁用始终生效）；`permissions.allow/deny` 与全局策略取并集（追加模式，deny 优先，按会话实时计算）；`systemPrompt` 与场景提示词片段（`prompts/*.md`，按名称排序）每次 agent loop 追加在全局活跃提示词之后（`systemPrompt` 在前、片段在后，ADR-013）。
 - 会话 API：`POST /api/sessions { scenarioId }`；`SessionInfo` / 列表 / 快照返回 `scenarioId`。
-- Web：`/settings/scenarios` 管理页（新建/编辑/删除）；侧栏新会话下方场景下拉只列出场景（不再提供「无场景」选项，选择存 `localStorage`），会话行显示场景名；聊天页显示场景徽标。必须有场景才能对话：未选择场景时草稿页提示先选场景并禁用输入框，未绑定场景的旧会话只读并提示无法继续对话。
+- Web：`/settings/scenarios` 管理页（列表/新建/编辑/删除均使用弹窗；查看弹窗展示场景规则、场景专属技能与提示词片段，并可添加/编辑/删除场景技能与提示词片段）；侧栏新会话下方场景下拉只列出场景（不再提供「无场景」选项，选择存 `localStorage`），会话行显示场景名；聊天页显示场景徽标。必须有场景才能对话：未选择场景时草稿页提示先选场景并禁用输入框，未绑定场景的旧会话只读并提示无法继续对话。
 - 限制：无场景专属 `AGENTS.md`/多文件规则；`mcpServers` 不校验存在性；场景删除不级联删除场景记忆（记忆保留原 `scenarioId`，可在 `/memory` 查看、改归属或删除）。场景绑定的评测见 §6.10；场景级记忆见 §9.5（ADR-016）。
 - 限制：客户端 `tools` 不生效（Agent 使用服务端工具自主执行，响应不返回 `tool_calls`）；`/v1/responses`、`/v1/embeddings`、`n>1`、采样参数透传未实现。
 - 异步 runs（ADR-008）：run 状态 `queued → in_progress → completed | failed | cancelled`，字段含 `conversation_id / model / input / output / usage / error / permission_mode / tool_calls / metadata?` 与 `created_at / started_at / completed_at / failed_at / cancelled_at`；持久化在 `$AGENT_HOME/api/runs/<runId>.json`，启动时把遗留的非终态 run 标记为 `failed`（`server_restarted`）。权限模式、输出拼接、usage 增量口径与 chat completions 一致；事件仅保留内存缓冲（每 run 最多 5000 条），重启后不可回放。同一会话同时只允许一个活跃 run（否则 409 `conversation_busy`）；未实现 OpenAI Assistants/Threads 完整对象模型、steps 与客户端工具回调。
@@ -651,7 +658,7 @@ type ServerFrame =
 | `/settings/models` | 模型配置：模型列表（可用/缺少凭据、内置/覆盖内置/默认徽标）、新增/编辑/删除模型、设为默认；Provider 列表与配置（baseUrl/api/apiKey/headers，密钥脱敏）；Provider 卡片「检测」「获取模型」、Provider 表单「检测」、模型表单「获取模型列表」与「自动获取上下文」 | ADR-011 ✅ / ADR-014 ✅ |
 | `/settings/skills` | Skills 列表（项目级 / 用户级可管理 + 场景技能只读展示与查看内容）、查看 / 编辑 SKILL.md、启停、新建、删除与拖拽上传（技能文件夹 / SKILL.md / .md，可选作用域与同名覆盖）、斜杠命令触发 | M3 ✅ / ADR-018 |
 | `/settings/mcp` | MCP server 状态、工具清单（含权限）、页面内新增 / 编辑 / 删除配置（stdio / HTTP、参数、环境变量、请求头、请求头透传，密文脱敏保留）、启停、重连、重载配置（热加载 `mcp.json`） | M3 ✅ / ADR-009 / ADR-018 |
-| `/settings/scenarios` | 场景列表、新建/编辑/删除（默认模型、MCP 子集、技能白名单、权限覆盖、规则） | ADR-010 |
+| `/settings/scenarios` | 场景列表、弹窗新建/编辑/删除/查看（默认模型、MCP 子集、技能白名单、权限覆盖、规则；查看弹窗展示场景规则、场景专属技能与提示词片段，并支持添加/编辑/删除场景技能与提示词片段） | ADR-010 |
 | `/settings/api-server` | API Server 访问密钥：认证状态、脱敏预览、来源（`AGENT_TOKEN` 只读优先 / `config.json` / 未设置）、设置自定义密钥、生成新密钥（仅显示一次 + 复制）、关闭认证、Base URL 与 `curl` 示例 | ADR-012 ✅ |
 | `/memory` | 记忆浏览、搜索、新建/编辑/删除（来源徽标、标签） | M4 ✅ |
 | `/evals`、`/evals/cycles/:id/:stage`、`/evals/runs`、`/evals/diagnoses` | 评测与自进化一级入口：`/evals` 改进循环列表与新建 / 历史区；`/evals/cycles/:cycleId/:stage` 循环工作区（分析对话 / 确认任务集 / 生成与演化 / 审批与建议，未指定 stage 按循环状态推荐阶段；工作区头部支持重命名 / 归档 / 放弃 / 重开 / 删除 / 运行基线）；`/evals/runs` 运行记录；`/evals/diagnoses` 诊断管理（含关联循环链接） | M5 ✅ / ADR-013 ✅ / ADR-022 ✅ |

@@ -45,7 +45,12 @@ import {
   OpenAiChatCompletionRequestSchema,
   OpenAiRunSchema,
   ScenarioInputSchema,
+  ScenarioPromptInputSchema,
+  ScenarioPromptUpdateInputSchema,
+  ScenarioResourcesSchema,
   ScenarioSchema,
+  ScenarioSkillInputSchema,
+  ScenarioSkillUpdateInputSchema,
   UpdateEvalProposalInputSchema,
   UpdateMemoryInputSchema,
   SessionCommandSchema,
@@ -632,6 +637,36 @@ describe("protocol schemas", () => {
     expect(parseJsonSafe(ScenarioSchema, { ...record, id: "" }).ok).toBe(false);
     expect(parseJsonSafe(CreateSessionInputSchema, { scenarioId: "crm" }).ok).toBe(true);
     expect(parseJsonSafe(CreateSessionInputSchema, { scenarioId: "  " }).ok).toBe(false);
+    expect(
+      parseJsonSafe(ScenarioResourcesSchema, {
+        scenario: record,
+        skills: [
+          {
+            name: "crm-only",
+            description: "CRM skill",
+            source: "scenario",
+            filePath: "/tmp/scenarios/crm/skills/crm-only/SKILL.md",
+            enabled: true,
+            disableModelInvocation: false,
+            scenarioId: "crm",
+            scenarioName: "CRM 助手",
+            content: "CRM_ONLY_BODY",
+          },
+        ],
+        prompts: [{ name: "style", content: "PROMPT_BODY" }],
+      }).ok,
+    ).toBe(true);
+    expect(parseJsonSafe(ScenarioResourcesSchema, { scenario: record, skills: [], prompts: [{ name: "style" }] }).ok).toBe(false);
+    expect(parseJsonSafe(ScenarioSkillInputSchema, { name: "crm-skill", description: "CRM", content: "# Body" }).ok).toBe(true);
+    expect(parseJsonSafe(ScenarioSkillInputSchema, { name: "Bad Name", description: "CRM" }).ok).toBe(false);
+    expect(parseJsonSafe(ScenarioSkillInputSchema, { name: "crm-skill", description: "   " }).ok).toBe(false);
+    expect(parseJsonSafe(ScenarioSkillUpdateInputSchema, { content: "---\nname: crm-skill\ndescription: x\n---\n" }).ok).toBe(true);
+    expect(parseJsonSafe(ScenarioSkillUpdateInputSchema, { content: "" }).ok).toBe(false);
+    expect(parseJsonSafe(ScenarioPromptInputSchema, { name: "style-guide", content: "Use short answers." }).ok).toBe(true);
+    expect(parseJsonSafe(ScenarioPromptInputSchema, { name: "../escape", content: "x" }).ok).toBe(false);
+    expect(parseJsonSafe(ScenarioPromptInputSchema, { name: "ok", content: "   " }).ok).toBe(false);
+    expect(parseJsonSafe(ScenarioPromptUpdateInputSchema, { content: "updated" }).ok).toBe(true);
+    expect(parseJsonSafe(ScenarioPromptUpdateInputSchema, { content: "" }).ok).toBe(false);
   });
 
   it("validates model configuration inputs and catalog DTOs", () => {

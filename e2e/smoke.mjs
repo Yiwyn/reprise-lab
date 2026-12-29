@@ -3379,6 +3379,150 @@ try {
     path.join(agentHome, "scenarios", "crm", "skills", "crm-only", "SKILL.md"),
     "---\nname: crm-only\ndescription: Skill only available inside the CRM scenario.\n---\n\n# CRM scenario skill\n\nCRM_ONLY_BODY\n",
   );
+  await writeFile(
+    path.join(agentHome, "scenarios", "crm", "prompts", "crm-style.md"),
+    "SCENARIO_PROMPT_SNIPPET_BODY\n",
+  );
+
+  const scenarioResources = await http(baseUrl, "/api/scenarios/crm/resources");
+  const scenarioResourcesMissing = await http(baseUrl, "/api/scenarios/nope/resources");
+  check(
+    "GET /api/scenarios/:id/resources returns scenario skills (with content) and prompt snippets",
+    scenarioResources.status === 200 &&
+      scenarioResources.json?.scenario?.id === "crm" &&
+      scenarioResources.json?.skills?.length === 1 &&
+      scenarioResources.json.skills[0]?.name === "crm-only" &&
+      scenarioResources.json.skills[0]?.source === "scenario" &&
+      scenarioResources.json.skills[0]?.scenarioId === "crm" &&
+      scenarioResources.json.skills[0]?.scenarioName === "CRM 助手" &&
+      String(scenarioResources.json.skills[0]?.content ?? "").includes("CRM_ONLY_BODY") &&
+      scenarioResources.json?.prompts?.length === 1 &&
+      scenarioResources.json.prompts[0]?.name === "crm-style" &&
+      String(scenarioResources.json.prompts[0]?.content ?? "").includes("SCENARIO_PROMPT_SNIPPET_BODY") &&
+      scenarioResourcesMissing.status === 404 &&
+      scenarioResourcesMissing.json?.code === "NOT_FOUND",
+    scenarioResources.text.slice(0, 300),
+  );
+
+  const scenarioSkillCreate = await http(baseUrl, "/api/scenarios/crm/skills", {
+    method: "POST",
+    body: { name: "http-skill", description: "HTTP skill", content: "# HTTP skill\n\nHTTP_SKILL_BODY" },
+  });
+  const scenarioSkillDup = await http(baseUrl, "/api/scenarios/crm/skills", {
+    method: "POST",
+    body: { name: "http-skill", description: "dup" },
+  });
+  const scenarioSkillBad = await http(baseUrl, "/api/scenarios/crm/skills", {
+    method: "POST",
+    body: { name: "Bad Name", description: "bad" },
+  });
+  const scenarioSkillFile = path.join(agentHome, "scenarios", "crm", "skills", "http-skill", "SKILL.md");
+  const scenarioSkillUpdate = await http(baseUrl, "/api/scenarios/crm/skills/http-skill", {
+    method: "PUT",
+    body: { content: "---\nname: http-skill\ndescription: HTTP skill v2\n---\n\nHTTP_SKILL_V2\n" },
+  });
+  const scenarioSkillUpdateBad = await http(baseUrl, "/api/scenarios/crm/skills/http-skill", {
+    method: "PUT",
+    body: { content: "---\nname: other\ndescription: d\n---\n\nX\n" },
+  });
+  const scenarioSkillMissingUpdate = await http(baseUrl, "/api/scenarios/crm/skills/no-such-skill", {
+    method: "PUT",
+    body: { content: "---\nname: no-such-skill\ndescription: d\n---\n\nX\n" },
+  });
+  check(
+    "scenario skill API creates (auto-appending to the whitelist), updates and validates SKILL.md",
+    scenarioSkillCreate.status === 201 &&
+      scenarioSkillCreate.json?.scenario?.skills?.includes("http-skill") &&
+      scenarioSkillCreate.json?.skills?.some((s) => s.name === "http-skill" && String(s.content ?? "").includes("HTTP_SKILL_BODY")) &&
+      (await exists(scenarioSkillFile)) &&
+      scenarioSkillDup.status === 400 &&
+      scenarioSkillDup.json?.code === "INVALID_COMMAND" &&
+      scenarioSkillBad.status === 400 &&
+      scenarioSkillUpdate.status === 200 &&
+      scenarioSkillUpdate.json?.skills?.some(
+        (s) => s.name === "http-skill" && s.description === "HTTP skill v2" && String(s.content ?? "").includes("HTTP_SKILL_V2"),
+      ) &&
+      scenarioSkillUpdateBad.status === 400 &&
+      scenarioSkillMissingUpdate.status === 404,
+    JSON.stringify({
+      create: scenarioSkillCreate.status,
+      dup: scenarioSkillDup.status,
+      bad: scenarioSkillBad.status,
+      update: scenarioSkillUpdate.status,
+      mismatch: scenarioSkillUpdateBad.status,
+      missing: scenarioSkillMissingUpdate.status,
+    }),
+  );
+
+  const scenarioPromptCreate = await http(baseUrl, "/api/scenarios/crm/prompts", {
+    method: "POST",
+    body: { name: "http-prompt", content: "HTTP_PROMPT_BODY" },
+  });
+  const scenarioPromptCreatedFile = await exists(path.join(agentHome, "scenarios", "crm", "prompts", "http-prompt.md"));
+  const scenarioPromptDup = await http(baseUrl, "/api/scenarios/crm/prompts", {
+    method: "POST",
+    body: { name: "http-prompt", content: "dup" },
+  });
+  const scenarioPromptBadName = await http(baseUrl, "/api/scenarios/crm/prompts", {
+    method: "POST",
+    body: { name: "../escape", content: "x" },
+  });
+  const scenarioPromptBlank = await http(baseUrl, "/api/scenarios/crm/prompts", {
+    method: "POST",
+    body: { name: "blank", content: "   " },
+  });
+  const scenarioPromptUpdate = await http(baseUrl, "/api/scenarios/crm/prompts/http-prompt", {
+    method: "PUT",
+    body: { content: "HTTP_PROMPT_V2" },
+  });
+  const scenarioPromptMissingUpdate = await http(baseUrl, "/api/scenarios/crm/prompts/no-such", {
+    method: "PUT",
+    body: { content: "x" },
+  });
+  const scenarioPromptDelete = await http(baseUrl, "/api/scenarios/crm/prompts/http-prompt", { method: "DELETE" });
+  const scenarioPromptDeleteAgain = await http(baseUrl, "/api/scenarios/crm/prompts/http-prompt", { method: "DELETE" });
+  check(
+    "scenario prompt API creates, updates, deletes and validates prompt snippets",
+    scenarioPromptCreate.status === 201 &&
+      scenarioPromptCreate.json?.prompts?.some((p) => p.name === "http-prompt" && p.content === "HTTP_PROMPT_BODY") &&
+      scenarioPromptCreatedFile &&
+      scenarioPromptDup.status === 400 &&
+      scenarioPromptBadName.status === 400 &&
+      scenarioPromptBlank.status === 400 &&
+      scenarioPromptUpdate.status === 200 &&
+      scenarioPromptUpdate.json?.prompts?.some((p) => p.name === "http-prompt" && p.content === "HTTP_PROMPT_V2") &&
+      scenarioPromptMissingUpdate.status === 404 &&
+      scenarioPromptDelete.status === 200 &&
+      !scenarioPromptDelete.json?.prompts?.some((p) => p.name === "http-prompt") &&
+      scenarioPromptDeleteAgain.status === 404,
+    JSON.stringify({
+      create: scenarioPromptCreate.status,
+      dup: scenarioPromptDup.status,
+      badName: scenarioPromptBadName.status,
+      blank: scenarioPromptBlank.status,
+      update: scenarioPromptUpdate.status,
+      missing: scenarioPromptMissingUpdate.status,
+      del: scenarioPromptDelete.status,
+      delAgain: scenarioPromptDeleteAgain.status,
+    }),
+  );
+
+  const scenarioSkillDelete = await http(baseUrl, "/api/scenarios/crm/skills/http-skill", { method: "DELETE" });
+  const scenarioSkillDeleteAgain = await http(baseUrl, "/api/scenarios/crm/skills/http-skill", { method: "DELETE" });
+  check(
+    "deleting a scenario skill removes its directory and whitelist entry",
+    scenarioSkillDelete.status === 200 &&
+      !scenarioSkillDelete.json?.skills?.some((s) => s.name === "http-skill") &&
+      !scenarioSkillDelete.json?.scenario?.skills?.includes("http-skill") &&
+      scenarioSkillDelete.json?.scenario?.skills?.includes("crm-only") &&
+      !(await exists(path.join(agentHome, "scenarios", "crm", "skills", "http-skill"))) &&
+      scenarioSkillDeleteAgain.status === 404,
+    JSON.stringify({
+      del: scenarioSkillDelete.status,
+      skills: scenarioSkillDelete.json?.scenario?.skills,
+      delAgain: scenarioSkillDeleteAgain.status,
+    }),
+  );
 
   const scenarioSession = await http(baseUrl, "/api/sessions", { method: "POST", body: { scenarioId: "crm" } });
   const scenarioSessionId = scenarioSession.json?.id;

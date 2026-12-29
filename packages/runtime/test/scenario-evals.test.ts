@@ -566,3 +566,137 @@ describe("Runtime.createEvalSuiteFromSession", () => {
     ).rejects.toMatchObject({ code: "INVALID_COMMAND" });
   });
 });
+
+describe("Runtime.getScenarioResources", () => {
+  let tmp: string;
+  let runtime: AgentService | null = null;
+
+  beforeEach(() => {
+    tmp = mkdtempSync(path.join(os.tmpdir(), "scenario-resources-test-"));
+  });
+
+  afterEach(async () => {
+    await runtime?.dispose();
+    runtime = null;
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("returns scenario-owned skills with content and prompt snippets, and 404 for unknown scenarios", async () => {
+    const home = path.join(tmp, "home");
+    const workspace = path.join(tmp, "workspace");
+    mkdirSync(path.join(home, "agent"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    runtime = await createRuntime({ workspace, agentHome: home });
+    await runtime.createScenario({ id: "crm", name: "CRM 助手", skills: ["crm-only"], systemPrompt: "RULE" });
+    await runtime.createScenario({ id: "empty", name: "空场景" });
+    const skillDir = path.join(home, "scenarios", "crm", "skills", "crm-only");
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(
+      path.join(skillDir, "SKILL.md"),
+      "---\nname: crm-only\ndescription: CRM skill\n---\n\nCRM_ONLY_BODY\n",
+    );
+    mkdirSync(path.join(home, "scenarios", "crm", "prompts"), { recursive: true });
+    writeFileSync(path.join(home, "scenarios", "crm", "prompts", "style.md"), "PROMPT_SNIPPET_BODY");
+
+    const resources = await runtime.getScenarioResources("crm");
+    expect(resources.scenario.id).toBe("crm");
+    expect(resources.skills).toHaveLength(1);
+    expect(resources.skills[0]).toMatchObject({
+      name: "crm-only",
+      description: "CRM skill",
+      source: "scenario",
+      scenarioId: "crm",
+      scenarioName: "CRM 助手",
+      enabled: true,
+    });
+    expect(resources.skills[0]?.content).toContain("CRM_ONLY_BODY");
+    expect(resources.prompts).toEqual([{ name: "style", content: "PROMPT_SNIPPET_BODY" }]);
+
+    const empty = await runtime.getScenarioResources("empty");
+    expect(empty.scenario.id).toBe("empty");
+    expect(empty.skills).toEqual([]);
+    expect(empty.prompts).toEqual([]);
+    await expect(runtime.getScenarioResources("missing")).rejects.toMatchObject({ code: "NOT_FOUND" });
+  });
+
+  it("manages scenario-owned skills and prompt snippets with whitelist sync and validation", async () => {
+    const home = path.join(tmp, "home");
+    const workspace = path.join(tmp, "workspace");
+    mkdirSync(path.join(home, "agent"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    runtime = await createRuntime({ workspace, agentHome: home });
+    await runtime.createScenario({ id: "crm", name: "CRM 助手", skills: ["existing"], systemPrompt: "RULE" });
+    await runtime.createScenario({ id: "open", name: "开放场景" });
+
+    // Create auto-appends to a finite whitelist and writes SKILL.md under the scenario skills dir.
+    const created = await runtime.createScenarioSkill("crm", {
+      name: "new-skill",
+      description: "New scenario skill",
+      content: "# Body\n\nNEW_SKILL_BODY",
+    });
+    expect(created.scenario.skills).toEqual(["existing", "new-skill"]);
+    expect(created.skills.map((s) => s.name)).toEqual(["new-skill"]);
+    expect(created.skills[0]?.description).toBe("New scenario skill");
+    expect(created.skills[0]?.content).toContain("NEW_SKILL_BODY");
+    expect(created.skills[0]?.content).toContain('name: "new-skill"');
+    const skillFile = path.join(home, "scenarios", "crm", "skills", "new-skill", "SKILL.md");
+    expect(existsSync(skillFile)).toBe(true);
+
+    await expect(
+      runtime.createScenarioSkill("crm", { name: "new-skill", description: "dup" }),
+    ).rejects.toMatchObject({ code: "INVALID_COMMAND" });
+    await expect(
+      runtime.createScenarioSkill("crm", { name: "Bad Name", description: "bad" }),
+    ).rejects.toMatchObject({ code: "INVALID_COMMAND" });
+
+    // Update replaces raw SKILL.md content and requires the frontmatter name to stay stable.
+    const updated = await runtime.updateScenarioSkill("crm", "new-skill", {
+      content: "---\nname: new-skill\ndescription: Updated desc\n---\n\nUPDATED_SKILL_BODY\n",
+    });
+    expect(updated.skills[0]).toMatchObject({ name: "new-skill", description: "Updated desc" });
+    expect(updated.skills[0]?.content).toContain("UPDATED_SKILL_BODY");
+    await expect(
+      runtime.updateScenarioSkill("crm", "new-skill", { content: "---\nname: other\ndescription: d\n---\n" }),
+    ).rejects.toMatchObject({ code: "INVALID_COMMAND" });
+    await expect(runtime.updateScenarioSkill("crm", "missing", { content: "x" })).rejects.toMatchObject({
+      code: "NOT_FOUND",
+    });
+
+    // A scenario with an unrestricted skill list keeps skills === null.
+    const openCreated = await runtime.createScenarioSkill("open", { name: "open-skill", description: "Open" });
+    expect(openCreated.scenario.skills).toBeNull();
+    expect(openCreated.skills.map((s) => s.name)).toEqual(["open-skill"]);
+
+    // Delete removes the skill directory and drops the name from a finite whitelist.
+    const afterDeleteSkill = await runtime.deleteScenarioSkill("crm", "new-skill");
+    expect(afterDeleteSkill.scenario.skills).toEqual(["existing"]);
+    expect(afterDeleteSkill.skills).toEqual([]);
+    expect(existsSync(path.join(home, "scenarios", "crm", "skills", "new-skill"))).toBe(false);
+    await expect(runtime.deleteScenarioSkill("crm", "new-skill")).rejects.toMatchObject({ code: "NOT_FOUND" });
+
+    // Prompt snippets: create, update, delete with duplicate/missing/validation errors.
+    const withPrompt = await runtime.createScenarioPrompt("crm", { name: "new-prompt", content: "NEW_PROMPT_BODY" });
+    expect(withPrompt.prompts).toEqual([{ name: "new-prompt", content: "NEW_PROMPT_BODY" }]);
+    expect(existsSync(path.join(home, "scenarios", "crm", "prompts", "new-prompt.md"))).toBe(true);
+    await expect(
+      runtime.createScenarioPrompt("crm", { name: "new-prompt", content: "dup" }),
+    ).rejects.toMatchObject({ code: "INVALID_COMMAND" });
+    await expect(
+      runtime.createScenarioPrompt("crm", { name: "../escape", content: "bad" }),
+    ).rejects.toMatchObject({ code: "INVALID_COMMAND" });
+    await expect(
+      runtime.createScenarioPrompt("crm", { name: "blank", content: "   " }),
+    ).rejects.toMatchObject({ code: "INVALID_COMMAND" });
+    const afterPromptUpdate = await runtime.updateScenarioPrompt("crm", "new-prompt", { content: "PROMPT_V2" });
+    expect(afterPromptUpdate.prompts).toEqual([{ name: "new-prompt", content: "PROMPT_V2" }]);
+    await expect(
+      runtime.updateScenarioPrompt("crm", "missing", { content: "x" }),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    const afterPromptDelete = await runtime.deleteScenarioPrompt("crm", "new-prompt");
+    expect(afterPromptDelete.prompts).toEqual([]);
+    await expect(runtime.deleteScenarioPrompt("crm", "new-prompt")).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect(runtime.createScenarioSkill("missing", { name: "x-skill", description: "d" })).rejects.toMatchObject({
+      code: "NOT_FOUND",
+    });
+  });
+});

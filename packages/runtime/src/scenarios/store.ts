@@ -122,6 +122,24 @@ export class ScenarioStore {
     return file;
   }
 
+  /** Removes a scenario prompt snippet file. Returns false when absent. */
+  deletePrompt(id: string, name: string): boolean {
+    if (!isSafeScenarioResourceName(name)) return false;
+    const file = path.join(this.promptsDir(id), `${name}.md`);
+    if (!existsSync(file)) return false;
+    rmSync(file, { force: true });
+    return true;
+  }
+
+  /** Removes a scenario-specific skill directory. Returns false when absent. */
+  deleteSkill(id: string, name: string): boolean {
+    if (!isSafeScenarioResourceName(name)) return false;
+    const dir = path.join(this.skillDir(id), name);
+    if (!existsSync(dir)) return false;
+    rmSync(dir, { recursive: true, force: true });
+    return true;
+  }
+
   private definitionFile(id: string): string {
     return path.join(this.dir, id, "scenario.json");
   }

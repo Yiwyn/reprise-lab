@@ -269,6 +269,58 @@ export type SkillInfo = z.infer<typeof SkillInfoSchema>;
 export const SkillDetailSchema = SkillInfoSchema.extend({ content: z.string() });
 export type SkillDetail = z.infer<typeof SkillDetailSchema>;
 
+/** Scenario prompt snippet under $AGENT_HOME/scenarios/<id>/prompts/<name>.md (ADR-013). */
+export const ScenarioPromptSnippetSchema = z.object({
+  name: z.string(),
+  content: z.string(),
+});
+export type ScenarioPromptSnippet = z.infer<typeof ScenarioPromptSnippetSchema>;
+
+/** Scenario view: the scenario plus resources it owns (skills dir and prompt snippets). */
+export const ScenarioResourcesSchema = z.object({
+  scenario: ScenarioSchema,
+  skills: z.array(SkillDetailSchema),
+  prompts: z.array(ScenarioPromptSnippetSchema),
+});
+export type ScenarioResources = z.infer<typeof ScenarioResourcesSchema>;
+
+/** Create a scenario-owned skill (`scenarios/<id>/skills/<name>/SKILL.md`, frontmatter generated). */
+export const ScenarioSkillInputSchema = z.object({
+  name: SkillNameSchema,
+  description: z.string().trim().min(1, "description 不能为空").max(1024, "description 不能超过 1024 个字符"),
+  content: z.string().max(100_000).optional(),
+});
+export type ScenarioSkillInput = z.infer<typeof ScenarioSkillInputSchema>;
+
+/** Replace a scenario skill's SKILL.md content (frontmatter included). */
+export const ScenarioSkillUpdateInputSchema = z.object({
+  content: z.string().min(1).max(200_000),
+});
+export type ScenarioSkillUpdateInput = z.infer<typeof ScenarioSkillUpdateInputSchema>;
+
+export const ScenarioPromptNameSchema = z
+  .string()
+  .trim()
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$/, "提示词名称只能包含字母、数字、._-，且以字母或数字开头（最长 60）")
+  .refine((value) => !value.includes(".."), "提示词名称不能包含 ..");
+
+const ScenarioPromptContentSchema = z
+  .string()
+  .min(1, "提示词内容不能为空")
+  .max(100_000, "提示词内容不能超过 100000 个字符")
+  .refine((value) => value.trim().length > 0, "提示词内容不能为空");
+
+export const ScenarioPromptInputSchema = z.object({
+  name: ScenarioPromptNameSchema,
+  content: ScenarioPromptContentSchema,
+});
+export type ScenarioPromptInput = z.infer<typeof ScenarioPromptInputSchema>;
+
+export const ScenarioPromptUpdateInputSchema = z.object({
+  content: ScenarioPromptContentSchema,
+});
+export type ScenarioPromptUpdateInput = z.infer<typeof ScenarioPromptUpdateInputSchema>;
+
 export const UpdateSkillInputSchema = z.object({ enabled: z.boolean() });
 export type UpdateSkillInput = z.infer<typeof UpdateSkillInputSchema>;
 

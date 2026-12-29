@@ -56,6 +56,11 @@ import type {
   RuntimeConfig,
   Scenario,
   ScenarioInput,
+  ScenarioPromptInput,
+  ScenarioPromptUpdateInput,
+  ScenarioResources,
+  ScenarioSkillInput,
+  ScenarioSkillUpdateInput,
   SessionCommand,
   SessionInfo,
   SessionSnapshot,
@@ -242,6 +247,36 @@ export const api = {
     apiFetch<McpProbeResult>("/api/mcp/probe", { method: "POST", body: JSON.stringify(input) }),
   listScenarios: () => apiFetch<Scenario[]>("/api/scenarios"),
   getScenario: (id: string) => apiFetch<Scenario>(`/api/scenarios/${encodeURIComponent(id)}`),
+  getScenarioResources: (id: string) =>
+    apiFetch<ScenarioResources>(`/api/scenarios/${encodeURIComponent(id)}/resources`),
+  createScenarioSkill: (id: string, input: ScenarioSkillInput) =>
+    apiFetch<ScenarioResources>(`/api/scenarios/${encodeURIComponent(id)}/skills`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  updateScenarioSkill: (id: string, name: string, input: ScenarioSkillUpdateInput) =>
+    apiFetch<ScenarioResources>(`/api/scenarios/${encodeURIComponent(id)}/skills/${encodeURIComponent(name)}`, {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+  deleteScenarioSkill: (id: string, name: string) =>
+    apiFetch<ScenarioResources>(`/api/scenarios/${encodeURIComponent(id)}/skills/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+    }),
+  createScenarioPrompt: (id: string, input: ScenarioPromptInput) =>
+    apiFetch<ScenarioResources>(`/api/scenarios/${encodeURIComponent(id)}/prompts`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  updateScenarioPrompt: (id: string, name: string, input: ScenarioPromptUpdateInput) =>
+    apiFetch<ScenarioResources>(`/api/scenarios/${encodeURIComponent(id)}/prompts/${encodeURIComponent(name)}`, {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+  deleteScenarioPrompt: (id: string, name: string) =>
+    apiFetch<ScenarioResources>(`/api/scenarios/${encodeURIComponent(id)}/prompts/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+    }),
   createScenario: (input: ScenarioInput) =>
     apiFetch<Scenario>("/api/scenarios", { method: "POST", body: JSON.stringify(input) }),
   updateScenario: (id: string, input: ScenarioInput) =>
