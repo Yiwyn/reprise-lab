@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { Button, Card, Chip, Input, Label, TextArea } from "@heroui/react";
 import { RefreshCw } from "lucide-react";
 import type {
@@ -13,6 +13,8 @@ import type {
     EvalCycle,
     EvalCycleReport,
     EvalDiagnosis,
+    EvalJob,
+    EvalJobKind,
     EvalProposal,
     EvalProposalStatus,
     EvalReportCandidate,
@@ -33,7 +35,7 @@ import type {
 } from "@reprise-lab/protocol";
 import { dropPlaceholderEvalChecks, isPlaceholderEvalCheck } from "@reprise-lab/protocol";
 import { api } from "../api";
-import { EvalsLayout, cycleNavGroups } from "../components/EvalsLayout";
+import { EvalsLayout, cycleStepperItems } from "../components/EvalsLayout";
 import {
     ApproveConfirmDialog,
     CandidateDetailDrawer,
@@ -55,6 +57,15 @@ import {
 } from "../components/EvalReport";
 import { AlertBox, CheckboxField, SelectField } from "../components/ui";
 import { buildNextActionContext, getNextAction, type NextActionKind } from "../evals/nextAction";
+import {
+    evalJobBusyKey,
+    evalJobKindLabel,
+    evalJobNotice,
+    evalJobStatusColor,
+    evalJobStatusLabel,
+    isTerminalEvalJob,
+    jobProgressPercent,
+} from "../evals/jobs";
 import { zh } from "../i18n/zh";
 const EMPTY_IMPORT_FORM: ImportFormState = {
     scenarioId: "",
@@ -490,8 +501,11 @@ interface NewCycleFormState {
     sessionId: string;
     title: string;
     goal: string;
+    turnFrom: string;
+    turnTo: string;
+    analyzeNow: boolean;
 }
-const EMPTY_NEW_CYCLE_FORM: NewCycleFormState = { scenarioId: "", sessionId: "", title: "", goal: "" };
+const EMPTY_NEW_CYCLE_FORM: NewCycleFormState = { scenarioId: "", sessionId: "", title: "", goal: "", turnFrom: "", turnTo: "", analyzeNow: true };
 function EvalRunCards({ runs, visibleRuns, scenarioName }: {
     runs: EvalRun[] | null;
     visibleRuns: EvalRun[];
@@ -649,11 +663,10 @@ export function EvalsPage({ onToggleSidebar }: {
     const [form, setForm] = useState<ProposalFormState>(EMPTY_FORM);
     const [createAndEvaluate, setCreateAndEvaluate] = useState(true);
     const [replayDraft, setReplayDraft] = useState<Record<string, string[]>>({});
-    const [analysisBusy, setAnalysisBusy] = useState(false);
     const [analysisError, setAnalysisError] = useState<string | null>(null);
     const [collapsedDiagnoses, setCollapsedDiagnoses] = useState<Record<string, boolean>>({});
-    const [baselineSuiteId, setBaselineSuiteId] = useState<string | null>(null);
-    const [baselineStartedAt, setBaselineStartedAt] = useState<number | null>(null);
+    const [jobs, setJobs] = useState<EvalJob[]>([]);
+    const jobSeenRef = useRef<Map<string, string>>(new Map());
     const [nowTick, setNowTick] = useState<number>(() => Date.now());
     const [report, setReport] = useState<EvalCycleReport | null>(null);
     const [reportTick, setReportTick] = useState(0);
@@ -665,9 +678,12 @@ export function EvalsPage({ onToggleSidebar }: {
     const [editingTaskKey, setEditingTaskKey] = useState<string | null>(null);
     const [taskDraft, setTaskDraft] = useState<{ split: EvalTaskSplit | ""; rootCause: EvalTaskRootCause | ""; checks: EvalCheck[] } | null>(null);
     const [taskEditError, setTaskEditError] = useState<string | null>(null);
-    const [postCheckBusy, setPostCheckBusy] = useState(false);
     const [baselineOverride, setBaselineOverride] = useState<{ cycleId: string; runId: string } | null>(null);
     const [newCycleForm, setNewCycleForm] = useState<NewCycleFormState>(EMPTY_NEW_CYCLE_FORM);
+    const [newCycleOpen, setNewCycleOpen] = useState(false);
+    const [newCycleSearch, setNewCycleSearch] = useState("");
+    const [sessionPreviews, setSessionPreviews] = useState<Record<string, { turns: number; lastUserText: string }>>({});
+    const sessionPreviewRequestedRef = useRef<Set<string>>(new Set());
     const [newCycleError, setNewCycleError] = useState<string | null>(null);
     const [newCycleBusy, setNewCycleBusy] = useState(false);
     const [renamingCycle, setRenamingCycle] = useState(false);
@@ -710,9 +726,29 @@ export function EvalsPage({ onToggleSidebar }: {
         : null;
     const stage: CycleStage = route.stage ?? (cycleNextAction?.stage ?? "analyze");
 
+    const activeJobs = jobs.filter((job) => !isTerminalEvalJob(job.status));
+    const cycleJobs = cycleId ? activeJobs.filter((job) => job.cycleId === cycleId) : [];
+    const analysisJob = cycleJobs.find((job) => job.kind === "cycle_analyze") ?? null;
+    const baselineJob = activeJobs.find((job) => job.kind === "eval_run") ?? null;
+    const baselineSuiteId = baselineJob?.targetId ?? null;
+    const baselineStartedAt = baselineJob ? (baselineJob.startedAt ?? baselineJob.createdAt) : null;
+    const postCheckJob = cycleJobs.find((job) => job.kind === "cycle_post_check") ?? null;
+    const candidateJob = cycleJobs.find((job) => job.kind === "cycle_candidate") ?? null;
+    const analysisBusy = Boolean(analysisJob);
+    const postCheckBusy = Boolean(postCheckJob);
+    const cycleBusyKey = cycleJobs.map((job) => evalJobBusyKey(job)).find((key): key is string => key !== null)
+        ?? (cycleJobs.length > 0 ? "job:active" : null);
+    const effectiveBusy = busy ?? cycleBusyKey;
+    const cycleJobActive = cycleJobs.length > 0;
+    const hasActiveWork = activeJobs.length > 0
+        || (evolutions ?? []).some((e) => e.status === "queued" || e.status === "running")
+        || (diagnoses ?? []).some((d) => Boolean(d.generationStage))
+        || (runs ?? []).some((r) => r.status === "running")
+        || (cycles ?? []).some((c) => c.status === "analyzing");
+
     const load = useCallback(async (silent = false) => {
         try {
-            const [suiteList, runList, proposalList, adviceList, diagnosisList, evolutionList, scenarioList, sessionList, cycleList] = await Promise.all([
+            const [suiteList, runList, proposalList, adviceList, diagnosisList, evolutionList, scenarioList, sessionList, cycleList, jobList] = await Promise.all([
                 api.listEvalSuites(),
                 api.listEvalRuns(),
                 api.listEvalProposals(),
@@ -722,6 +758,7 @@ export function EvalsPage({ onToggleSidebar }: {
                 api.listScenarios(),
                 api.listSessions(),
                 api.listEvalCycles(),
+                api.listEvalJobs(),
             ]);
             setSuites(suiteList);
             setRuns(runList);
@@ -732,6 +769,7 @@ export function EvalsPage({ onToggleSidebar }: {
             setScenarios(scenarioList);
             setSessions(sessionList);
             setCycles(cycleList);
+            setJobs(jobList);
             setReportTick((v) => v + 1);
             setNewCycleForm((prev) => {
                 const scenarioId = scenarioList.some((s) => s.id === prev.scenarioId) ? prev.scenarioId : (scenarioList[0]?.id ?? "");
@@ -774,18 +812,66 @@ export function EvalsPage({ onToggleSidebar }: {
         };
     }, [isWorkspace, cycleId, baselineOverride, reportTick]);
     useEffect(() => {
-        const timer = window.setInterval(() => void load(true), 2500);
+        if (!hasActiveWork)
+            return;
+        const timer = window.setInterval(() => void load(true), 2000);
         return () => window.clearInterval(timer);
+    }, [hasActiveWork, load]);
+    useEffect(() => {
+        const refresh = () => void load(true);
+        const onVisibility = () => {
+            if (document.visibilityState === "visible")
+                refresh();
+        };
+        window.addEventListener("focus", refresh);
+        document.addEventListener("visibilitychange", onVisibility);
+        return () => {
+            window.removeEventListener("focus", refresh);
+            document.removeEventListener("visibilitychange", onVisibility);
+        };
     }, [load]);
     useEffect(() => {
-        const active = baselineSuiteId !== null
+        const seen = jobSeenRef.current;
+        const finished: EvalJob[] = [];
+        for (const job of jobs) {
+            const before = seen.get(job.id);
+            if (before === undefined) {
+                seen.set(job.id, job.status);
+                continue;
+            }
+            if (before === job.status)
+                continue;
+            seen.set(job.id, job.status);
+            if (isTerminalEvalJob(job.status) && job.status !== "cancelled")
+                finished.push(job);
+        }
+        if (finished.length === 0)
+            return;
+        const relevant = finished.filter((job) => (!job.cycleId || job.cycleId === cycleId) && (job.finishedAt ?? Date.now()) > Date.now() - 120_000);
+        if (relevant.length === 0)
+            return;
+        const latest = [...relevant].sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0))[0]!;
+        const info = evalJobNotice(latest);
+        if (info.status === "success") {
+            setError(null);
+            setNotice(info.text);
+        }
+        else {
+            setError(info.text);
+            if (latest.kind === "cycle_analyze")
+                setAnalysisError(latest.error ?? info.text);
+        }
+        void load(true);
+    }, [jobs, cycleId, load]);
+    useEffect(() => {
+        const active = activeJobs.length > 0
             || (evolutions ?? []).some((e) => e.status === "queued" || e.status === "running")
             || (diagnoses ?? []).some((d) => Boolean(d.generationStage));
         if (!active)
             return;
         const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
         return () => window.clearInterval(timer);
-    }, [baselineSuiteId, evolutions, diagnoses]);
+    }, [activeJobs.length, evolutions, diagnoses]);
     useEffect(() => {
         setDetailKey(null);
         setPendingApprove(null);
@@ -802,6 +888,47 @@ export function EvalsPage({ onToggleSidebar }: {
         setAnalysisError(null);
         setImportForm(EMPTY_IMPORT_FORM);
     }, [cycleId]);
+    useEffect(() => {
+        if (!newCycleOpen)
+            return;
+        const ids = sessions
+            .filter((s) => s.scenarioId === newCycleForm.scenarioId && !sessionPreviewRequestedRef.current.has(s.id))
+            .slice(0, 20)
+            .map((s) => s.id);
+        if (ids.length === 0)
+            return;
+        for (const id of ids)
+            sessionPreviewRequestedRef.current.add(id);
+        let cancelled = false;
+        void (async () => {
+            const updates: Record<string, { turns: number; lastUserText: string }> = {};
+            for (const id of ids) {
+                try {
+                    const snap = await api.getSession(id);
+                    const userEntries = snap.entries.filter((entry) => entry.author === "user");
+                    const lastUser = userEntries[userEntries.length - 1];
+                    const lastUserText = lastUser
+                        ? lastUser.blocks
+                            .filter((block): block is Extract<typeof block, { type: "text" }> => block.type === "text")
+                            .map((block) => block.text)
+                            .join(" ")
+                            .replace(/\s+/g, " ")
+                            .trim()
+                            .slice(0, 60)
+                        : "";
+                    updates[id] = { turns: userEntries.length, lastUserText };
+                }
+                catch {
+                    // preview is optional; ignore per-session failures
+                }
+            }
+            if (!cancelled && Object.keys(updates).length > 0)
+                setSessionPreviews((prev) => ({ ...prev, ...updates }));
+        })();
+        return () => {
+            cancelled = true;
+        };
+    }, [newCycleOpen, newCycleForm.scenarioId, sessions]);
     useEffect(() => {
         if (!cycle)
             return;
@@ -848,6 +975,36 @@ export function EvalsPage({ onToggleSidebar }: {
     const replaceSuite = (updated: EvalSuite) => {
         setSuites((prev) => (prev ? prev.map((s) => (s.id === updated.id ? updated : s)) : prev));
     };
+    const upsertJob = (job: EvalJob) => {
+        jobSeenRef.current.set(job.id, job.status);
+        setJobs((prev) => [job, ...prev.filter((item) => item.id !== job.id)]);
+    };
+    const cancelJobAction = async (job: EvalJob) => {
+        if (busy)
+            return;
+        setBusy(`job:${job.id}:cancel`);
+        setError(null);
+        try {
+            const cancelled = await api.cancelEvalJob(job.id);
+            upsertJob(cancelled);
+            jobSeenRef.current.set(cancelled.id, cancelled.status);
+            if (cancelled.status === "cancelled")
+                setNotice(zh.evalJobCancelledNotice.replace("{kind}", evalJobKindLabel(cancelled.kind)));
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const closeNewCycleModal = () => {
+        setNewCycleOpen(false);
+        setNewCycleSearch("");
+        setNewCycleError(null);
+        setNewCycleForm((prev) => ({ ...prev, title: "", goal: "", turnFrom: "", turnTo: "", analyzeNow: true }));
+    };
 
     // --- cycle lifecycle actions ---
     const changeNewCycleScenario = (scenarioId: string) => {
@@ -868,6 +1025,18 @@ export function EvalsPage({ onToggleSidebar }: {
             setNewCycleError(zh.cycleNewNeedFields);
             return;
         }
+        const fromRaw = newCycleForm.turnFrom.trim();
+        const toRaw = newCycleForm.turnTo.trim();
+        let turnRange: { from: number; to: number } | undefined;
+        if (fromRaw || toRaw) {
+            const from = Number(fromRaw);
+            const to = Number(toRaw);
+            if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < from) {
+                setNewCycleError(zh.cycleNewTurnInvalid);
+                return;
+            }
+            turnRange = { from, to };
+        }
         setNewCycleBusy(true);
         setNewCycleError(null);
         try {
@@ -878,11 +1047,24 @@ export function EvalsPage({ onToggleSidebar }: {
                 ...(session?.title?.trim() ? { sessionTitle: session.title.trim() } : {}),
                 ...(newCycleForm.title.trim() ? { title: newCycleForm.title.trim() } : {}),
                 ...(newCycleForm.goal.trim() ? { goal: newCycleForm.goal.trim() } : {}),
+                ...(turnRange ? { turnRange } : {}),
             });
             setCycles((prev) => [created, ...(prev ?? []).filter((c) => c.id !== created.id)]);
-            setNewCycleForm((prev) => ({ ...prev, title: "", goal: "" }));
+            let analyzeError: string | null = null;
+            if (newCycleForm.analyzeNow) {
+                try {
+                    const { job } = await api.analyzeEvalCycleAsync(created.id);
+                    upsertJob(job);
+                }
+                catch (err) {
+                    analyzeError = err instanceof Error ? err.message : String(err);
+                }
+            }
+            closeNewCycleModal();
             await load(true);
             navigate(`/evals/cycles/${encodeURIComponent(created.id)}/analyze`);
+            if (analyzeError)
+                setError(analyzeError);
         }
         catch (err) {
             setNewCycleError(err instanceof Error ? err.message : String(err));
@@ -966,18 +1148,17 @@ export function EvalsPage({ onToggleSidebar }: {
     const runCycleAnalysis = async () => {
         if (!cycle || analysisBusy || readOnly || cycle.status === "analyzing")
             return;
-        setAnalysisBusy(true);
         setAnalysisError(null);
+        setError(null);
+        setNotice(null);
         try {
-            await api.analyzeEvalCycle(cycle.id);
+            const { job } = await api.analyzeEvalCycleAsync(cycle.id);
+            upsertJob(job);
             await load(true);
         }
         catch (err) {
             setAnalysisError(err instanceof Error ? err.message : String(err));
             await load(true);
-        }
-        finally {
-            setAnalysisBusy(false);
         }
     };
     const createSuiteFromCycleDiagnosis = async () => {
@@ -1061,24 +1242,19 @@ export function EvalsPage({ onToggleSidebar }: {
         }
     };
     const runBaseline = async (suite: EvalSuite) => {
-        if (baselineSuiteId)
+        if (baselineSuiteId || readOnly)
             return;
-        setBaselineSuiteId(suite.id);
-        setBaselineStartedAt(Date.now());
-        setNowTick(Date.now());
         setError(null);
         setNotice(null);
+        setNowTick(Date.now());
         try {
-            const run = await api.runEval({ suiteId: suite.id });
-            setRuns((prev) => [run, ...(prev ?? []).filter((r) => r.id !== run.id)]);
+            const { job } = await api.runEvalAsync({ suiteId: suite.id });
+            upsertJob(job);
             await load(true);
         }
         catch (err) {
             setError(err instanceof Error ? err.message : String(err));
-        }
-        finally {
-            setBaselineSuiteId(null);
-            setBaselineStartedAt(null);
+            await load(true);
         }
     };
     const confirmExpectations = async (suiteId: string, taskId: string) => {
@@ -1236,11 +1412,12 @@ export function EvalsPage({ onToggleSidebar }: {
                 content: form.content,
                 ...(form.rationale.trim() ? { rationale: form.rationale.trim() } : {}),
             });
-            let finalProposal = created;
+            const finalProposal = created;
             if (createAndEvaluate) {
                 setFormError(null);
-                finalProposal = await api.evaluateEvalProposal(created.id, mcpMock ? { mcpMock: true } : {});
-                setNotice(zh.candidateCreatedEvaluated);
+                const { job } = await api.evaluateEvalProposalAsync(created.id, mcpMock ? { mcpMock: true } : {});
+                upsertJob(job);
+                setNotice(zh.candidateCreatedEvaluating);
             }
             else {
                 setNotice(zh.candidateCreated);
@@ -1260,21 +1437,18 @@ export function EvalsPage({ onToggleSidebar }: {
         }
     };
     const evaluateProposal = async (proposal: EvalProposal) => {
-        if (busy)
+        if (busy || cycleBusyKey || readOnly)
             return;
-        setBusy(`prop:${proposal.id}:evaluate`);
         setError(null);
         setNotice(null);
         try {
-            replaceProposal(await api.evaluateEvalProposal(proposal.id, mcpMock ? { mcpMock: true } : {}));
+            const { job } = await api.evaluateEvalProposalAsync(proposal.id, mcpMock ? { mcpMock: true } : {});
+            upsertJob(job);
             await load(true);
         }
         catch (err) {
             setError(err instanceof Error ? err.message : String(err));
             await load(true);
-        }
-        finally {
-            setBusy(null);
         }
     };
     const openApproveProposal = (proposal: EvalProposal, candidate?: EvalReportCandidate) => {
@@ -1366,9 +1540,9 @@ export function EvalsPage({ onToggleSidebar }: {
             const updated = await api.updateEvalProposal(proposal.id, input);
             replaceProposal(updated);
             if (evaluate) {
-                const evaluated = await api.evaluateEvalProposal(updated.id, mcpMock ? { mcpMock: true } : {});
-                replaceProposal(evaluated);
-                setNotice(zh.candidateEditEvaluated);
+                const { job } = await api.evaluateEvalProposalAsync(updated.id, mcpMock ? { mcpMock: true } : {});
+                upsertJob(job);
+                setNotice(zh.candidateEditEvaluating);
             }
             else {
                 setNotice(zh.candidateEditSaved);
@@ -1455,6 +1629,7 @@ export function EvalsPage({ onToggleSidebar }: {
                 ...(mcpMock ? { mcpMock: true } : {}),
                 ...(parsedBudget.budget ? { budget: parsedBudget.budget } : {}),
             });
+            upsertJob(started.job);
             setEvolutions((prev) => [started.evolution, ...(prev ?? []).filter((e) => e.id !== started.evolution.id)]);
             await load(true);
         }
@@ -1466,7 +1641,7 @@ export function EvalsPage({ onToggleSidebar }: {
         }
     };
     const generateCycleCandidate = async () => {
-        if (!cycle || busy || readOnly)
+        if (!cycle || busy || cycleBusyKey || readOnly)
             return;
         if (!cycle.suiteId) {
             setError(zh.cycleNeedSuite);
@@ -1480,9 +1655,8 @@ export function EvalsPage({ onToggleSidebar }: {
         setError(null);
         setNotice(null);
         try {
-            const proposal = await api.generateEvalCycleCandidate(cycle.id);
-            replaceProposal(proposal);
-            setNotice(zh.candidateGeneratedEvaluated);
+            const { job } = await api.generateEvalCycleCandidateAsync(cycle.id);
+            upsertJob(job);
             await load(true);
             if (stage !== "approve")
                 goStage("evolve");
@@ -1555,44 +1729,17 @@ export function EvalsPage({ onToggleSidebar }: {
     const runCyclePostCheck = async () => {
         if (!cycleId || postCheckBusy || readOnly)
             return;
-        const previousRunId = activeReport?.cycle.postPromotionRunId;
-        const previousFailures = (activeReport?.timeline ?? []).filter((event) => event.kind === "post_check.failed").length;
-        const targetCycleId = cycleId;
-        setPostCheckBusy(true);
         setError(null);
+        setNotice(null);
         try {
-            await api.startEvalCyclePostCheck(targetCycleId);
-            let finished = false;
-            for (let i = 0; i < 600; i += 1) {
-                await new Promise((resolve) => window.setTimeout(resolve, 1000));
-                let next: EvalCycleReport;
-                try {
-                    const overrideRunId = baselineOverride?.cycleId === targetCycleId ? baselineOverride.runId || undefined : undefined;
-                    next = await api.getEvalCycleReport(targetCycleId, overrideRunId);
-                }
-                catch {
-                    continue;
-                }
-                setReport(next);
-                if (next.cycle.postPromotionRunId && next.cycle.postPromotionRunId !== previousRunId) {
-                    finished = true;
-                    break;
-                }
-                const failures = next.timeline.filter((event) => event.kind === "post_check.failed");
-                if (failures.length > previousFailures) {
-                    throw new Error(failures[failures.length - 1]!.message);
-                }
-            }
-            if (!finished)
-                setError(zh.campaignReportPostCheckTimeout);
+            const started = await api.startEvalCyclePostCheck(cycleId);
+            upsertJob(started.job);
+            patchCycleLocal(started.cycle);
             await load(true);
         }
         catch (err) {
             setError(err instanceof Error ? err.message : String(err));
             await load(true);
-        }
-        finally {
-            setPostCheckBusy(false);
         }
     };
     const deleteDiagnosis = async (diagnosis: EvalDiagnosis) => {
@@ -1713,7 +1860,7 @@ export function EvalsPage({ onToggleSidebar }: {
         }
     };
     const candidateHandlers: CandidateHandlers = {
-        busy,
+        busy: effectiveBusy,
         readOnly,
         onOpenDetail: (key) => setDetailKey(key),
         onEvaluateProposal: (proposal) => void evaluateProposal(proposal),
@@ -1724,31 +1871,39 @@ export function EvalsPage({ onToggleSidebar }: {
         onSaveProposal: saveProposalEdit,
     };
     const stageHints: Partial<Record<CycleStage, string>> = !cycle ? {} : {
-        analyze: !cycle.diagnosisId
-            ? "未分析"
-            : `${cycleDiagnosis?.findings.length ?? 0} 个根因发现${cycleAdvice.length > 0 ? ` · ${cycleAdvice.length} 条 MCP 建议` : ""}`,
-        tasks: !cycle.suiteId
-            ? "未建任务集"
-            : !cycleSuite
-                ? "任务集缺失"
-                : cycle.baselineStale
-                    ? "基线已过期，需重跑"
-                    : cycle.baselineRunId
-                        ? `基线 ${fmtScore(cycle.baselineScore)}`
-                        : `${cycleSuite.tasks.length} 题 · 未跑基线`,
+        analyze: analysisJob
+            ? "分析中…"
+            : !cycle.diagnosisId
+                ? "未分析"
+                : `${cycleDiagnosis?.findings.length ?? 0} 个根因发现${cycleAdvice.length > 0 ? ` · ${cycleAdvice.length} 条 MCP 建议` : ""}`,
+        tasks: baselineJob && baselineJob.targetId === cycle.suiteId
+            ? "基线运行中…"
+            : !cycle.suiteId
+                ? "未建任务集"
+                : !cycleSuite
+                    ? "任务集缺失"
+                    : cycle.baselineStale
+                        ? "基线已过期，需重跑"
+                        : cycle.baselineRunId
+                            ? `基线 ${fmtScore(cycle.baselineScore)}`
+                            : `${cycleSuite.tasks.length} 题 · 未跑基线`,
         evolve: cycleEvolutions.some((e) => e.status === "queued" || e.status === "running")
             ? "演化进行中"
-            : (activeReport?.candidates.length ?? 0) > 0
-                ? `${activeReport?.candidates.length} 个候选`
-                : "尚未生成候选",
-        approve: cycle.promotedProposalId
-            ? (cycle.postPromotionRunId ? "已上线并复测" : "已上线 · 待复测")
-            : (cycleProposals.some((p) => p.status === "passed")
-                || cycleEvolutions.some((e) => e.candidates.some((c) => c.feasible && !c.error && !c.proposalId)))
-                ? "有候选可上线"
+            : candidateJob
+                ? "生成候选中…"
                 : (activeReport?.candidates.length ?? 0) > 0
-                    ? "候选待处理"
-                    : "暂无候选",
+                    ? `${activeReport?.candidates.length} 个候选`
+                    : "尚未生成候选",
+        approve: postCheckJob
+            ? "上线后复测中…"
+            : cycle.promotedProposalId
+                ? (cycle.postPromotionRunId ? "已上线并复测" : "已上线 · 待复测")
+                : (cycleProposals.some((p) => p.status === "passed")
+                    || cycleEvolutions.some((e) => e.candidates.some((c) => c.feasible && !c.error && !c.proposalId)))
+                    ? "有候选可上线"
+                    : (activeReport?.candidates.length ?? 0) > 0
+                        ? "候选待处理"
+                        : "暂无候选",
     };
 
     // --- shared render helpers ---
@@ -2565,12 +2720,26 @@ export function EvalsPage({ onToggleSidebar }: {
     };
 
     // --- derived lists ---
-    const visibleRuns = (runs ?? []).filter((r) => matchesScenarioFilter(r.scenarioId));
+    const runsCycleFilterId = view === "runs" ? (new URLSearchParams(location.search).get("cycleId") ?? "") : "";
+    const runsFilterCycle = runsCycleFilterId ? ((cycles ?? []).find((c) => c.id === runsCycleFilterId) ?? null) : null;
+    const visibleRuns = (runs ?? []).filter((r) => {
+        if (!matchesScenarioFilter(r.scenarioId))
+            return false;
+        if (!runsCycleFilterId)
+            return true;
+        return Boolean(runsFilterCycle?.suiteId) && r.suiteId === runsFilterCycle?.suiteId;
+    });
     const visibleDiagnoses = (diagnoses ?? []).filter((d) => matchesScenarioFilter(d.scenarioId));
     const orderedCycles = [...(cycles ?? [])].sort((a, b) => b.updatedAt - a.updatedAt);
     const activeCycles = orderedCycles.filter((c) => matchesScenarioFilter(c.scenarioId) && c.status !== "archived" && c.status !== "abandoned");
     const historyCycles = orderedCycles.filter((c) => matchesScenarioFilter(c.scenarioId) && (c.status === "archived" || c.status === "abandoned"));
     const newCycleSessions = sessions.filter((s) => s.scenarioId === newCycleForm.scenarioId);
+    const filteredNewCycleSessions = newCycleSessions.filter((s) => {
+        const q = newCycleSearch.trim().toLowerCase();
+        if (!q)
+            return true;
+        return (s.title?.toLowerCase().includes(q) ?? false) || s.id.toLowerCase().includes(q);
+    });
     const baselineOptions = (runs ?? [])
         .filter((run) => !run.candidate && cycleSuite && run.suiteId === cycleSuite.id)
         .slice(0, 20)
@@ -2689,13 +2858,57 @@ export function EvalsPage({ onToggleSidebar }: {
         </div>
     );
 
+    const stepperNode = isWorkspace ? (
+        <div className="flex flex-wrap items-center gap-2">
+            <nav aria-label={zh.evalStepperLabel} className="flex min-w-0 flex-1 items-stretch gap-1 overflow-x-auto">
+                {cycleStepperItems(cycleId, stageHints).map((item, index) => {
+                    const active = item.stage === stage;
+                    return (
+                        <div key={item.stage} className="flex min-w-0 flex-1 items-center gap-1">
+                            {index > 0 && <span className="shrink-0 text-[11px] text-muted">→</span>}
+                            <Link
+                                to={item.to}
+                                data-testid={item.testId}
+                                aria-current={active ? "page" : undefined}
+                                className={`min-w-[120px] flex-1 rounded-xl border px-2.5 py-1.5 transition-colors ${
+                                    active
+                                        ? "border-accent bg-accent-soft text-accent-soft-foreground"
+                                        : "border-border bg-surface text-muted hover:bg-surface-secondary hover:text-foreground"
+                                }`}
+                            >
+                                <span className="flex items-center gap-1.5">
+                                    <span
+                                        className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold ${
+                                            active ? "bg-accent text-accent-foreground" : "bg-surface-secondary text-muted"
+                                        }`}
+                                    >
+                                        {item.step}
+                                    </span>
+                                    <span className="truncate text-xs font-medium">{item.label}</span>
+                                </span>
+                                <span data-testid={`${item.testId}-hint`} className="mt-0.5 block truncate text-[11px] font-normal text-muted">
+                                    {item.desc}
+                                </span>
+                            </Link>
+                        </div>
+                    );
+                })}
+            </nav>
+            <div className="flex shrink-0 items-center gap-2 border-l border-separator pl-2 text-[11px] text-muted" aria-label={zh.evalStepperLinksLabel}>
+                <Link to="/evals" data-testid="stepper-link-cycles" className="hover:text-foreground hover:underline">{zh.evalsNavCycles}</Link>
+                <Link to="/evals/runs" data-testid="stepper-link-runs" className="hover:text-foreground hover:underline">{zh.evalsNavRuns}</Link>
+                <Link to="/evals/diagnoses" data-testid="stepper-link-diagnoses" className="hover:text-foreground hover:underline">{zh.evalsNavDiagnoses}</Link>
+            </div>
+        </div>
+    ) : undefined;
+
     return (
         <EvalsLayout
             testId="evals-page"
             onToggleSidebar={onToggleSidebar}
             actions={layoutActions}
             {...(isWorkspace
-                ? { navGroups: cycleNavGroups(cycleId, stageHints), breadcrumb: [cycle?.title ?? cycleId, STAGE_LABEL[stage]] }
+                ? { stepper: stepperNode, breadcrumb: [cycle?.title ?? cycleId, STAGE_LABEL[stage]] }
                 : { breadcrumb: view === "runs" ? zh.evalsNavRuns : view === "diagnoses" ? zh.evalsDiagnosesManageTitle : zh.evalsCyclesTitle })}
         >
             {error && <AlertBox status="danger" testId="evals-error">{error}</AlertBox>}
@@ -2865,7 +3078,7 @@ export function EvalsPage({ onToggleSidebar }: {
                                             size="sm"
                                             variant="ghost"
                                             data-testid={`cycle-secondary-action-${option.kind}`}
-                                            isDisabled={busy !== null || (option.kind === "run-baseline" && baselineSuiteId !== null)}
+                                            isDisabled={effectiveBusy !== null || cycleJobActive || (option.kind === "run-baseline" && baselineSuiteId !== null)}
                                             onPress={() => executeNextAction(option.kind, option.stage ?? cycleNextAction.stage)}
                                         >
                                             {option.label}
@@ -2877,9 +3090,10 @@ export function EvalsPage({ onToggleSidebar }: {
                                         variant="primary"
                                         data-testid="cycle-primary-action"
                                         isDisabled={cycleNextAction.kind === "none"
-                                            || busy !== null
+                                            || effectiveBusy !== null
+                                            || cycleJobActive
                                             || (cycleNextAction.kind === "run-baseline" && baselineSuiteId !== null)
-                                            || (cycleNextAction.kind === "run-analysis" && (analysisBusy || cycle.status === "analyzing"))
+                                            || (cycleNextAction.kind === "run-analysis" && cycle.status === "analyzing")
                                             || (cycleNextAction.kind === "post-check" && postCheckBusy)}
                                         onPress={() => executeNextAction(cycleNextAction.kind, cycleNextAction.stage)}
                                     >
@@ -2887,10 +3101,63 @@ export function EvalsPage({ onToggleSidebar }: {
                                             ? zh.evalsDiagnosisStarting
                                             : cycleNextAction.kind === "run-baseline" && baselineSuiteId !== null
                                                 ? zh.evalsRunning
-                                                : cycleNextAction.label}
+                                                : cycleNextAction.kind === "generate-candidate" && (cycleBusyKey === "cycle:candidate" || busy === "cycle:candidate")
+                                                    ? zh.evalsDiagnosisGeneratingCandidate
+                                                    : cycleNextAction.kind === "post-check" && postCheckBusy
+                                                        ? zh.evalsRunning
+                                                        : cycleNextAction.label}
                                     </Button>
                                 </div>
                             </div>
+                        </Card>
+                    )}
+                    {cycleJobs.length > 0 && (
+                        <Card data-testid="cycle-job-progress" className="gap-2 border border-accent/30 bg-surface p-3">
+                            <div className="text-[11px] font-medium text-muted">{zh.evalJobTitle}</div>
+                            {cycleJobs.map((job) => {
+                                const startedAt = job.startedAt ?? job.createdAt;
+                                const elapsed = Math.max(0, Math.floor((nowTick - startedAt) / 1000));
+                                const total = job.progress?.total ?? 0;
+                                const done = job.progress?.done ?? 0;
+                                const pct = jobProgressPercent(job);
+                                const cancelBusy = busy === `job:${job.id}:cancel`;
+                                return (
+                                    <div key={job.id} data-testid={`eval-job-${job.kind}`} data-job={job.id} className="flex flex-col gap-1.5">
+                                        <div className="flex flex-wrap items-center gap-2">
+                                            <Chip color={evalJobStatusColor(job.status)} variant="soft" size="sm">{evalJobStatusLabel(job.status)}</Chip>
+                                            <span className="text-xs font-medium text-foreground">{evalJobKindLabel(job.kind)}</span>
+                                            <span data-testid="eval-job-message" className="text-[11px] text-muted">
+                                                {job.progress?.message ?? (job.status === "queued" ? zh.evalJobQueuedHint : "")}
+                                            </span>
+                                            <span data-testid="eval-job-elapsed" className="text-[11px] text-muted">
+                                                {zh.evalJobElapsed.replace("{s}", String(elapsed))}
+                                            </span>
+                                            {total > 0 && <span className="font-mono text-[11px] text-muted">{`${done}/${total}`}</span>}
+                                            <Button
+                                                type="button"
+                                                size="sm"
+                                                variant="danger-soft"
+                                                className="ml-auto"
+                                                data-testid="eval-job-cancel"
+                                                isDisabled={busy !== null || cancelBusy}
+                                                onPress={() => void cancelJobAction(job)}
+                                            >
+                                                {cancelBusy ? zh.evalJobCancelling : zh.evalJobCancel}
+                                            </Button>
+                                        </div>
+                                        <div
+                                            data-testid="eval-job-progressbar"
+                                            className="h-1.5 w-full overflow-hidden rounded-full bg-surface-secondary"
+                                            role="progressbar"
+                                            aria-valuemin={0}
+                                            aria-valuemax={total > 0 ? total : 1}
+                                            aria-valuenow={done}
+                                        >
+                                            <div className="h-full rounded-full bg-accent transition-all" style={{ width: `${pct}%` }} />
+                                        </div>
+                                    </div>
+                                );
+                            })}
                         </Card>
                     )}
                     {notice && <AlertBox status="success" testId="cycle-notice">{notice}</AlertBox>}
@@ -3023,7 +3290,7 @@ export function EvalsPage({ onToggleSidebar }: {
                                                                 size="sm"
                                                                 variant="outline"
                                                                 data-testid="eval-run-baseline"
-                                                                isDisabled={anyBaselineRunning || readOnly}
+                                                                isDisabled={anyBaselineRunning || cycleJobActive || readOnly}
                                                                 onPress={() => void runBaseline(suite)}
                                                             >
                                                                 {suiteBaselineRunning ? zh.evalsRunning : zh.evalsRunBaseline}
@@ -3147,65 +3414,69 @@ export function EvalsPage({ onToggleSidebar }: {
                                             <h3 className="text-xs font-semibold text-foreground">{zh.evalsEvolutionStartTitle}</h3>
                                             <p className="mt-1 text-[11px] leading-relaxed text-muted">{zh.cycleEvolutionStartHint}</p>
                                         </div>
-                                        <div data-testid="eval-evolution-config" className="flex flex-col gap-2 rounded-xl border border-border bg-surface-secondary p-3">
-                                            <div className="text-[11px] font-medium text-muted">演化参数</div>
-                                            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                                                <div className="flex flex-col gap-1.5">
-                                                    <Label className="text-xs text-muted">{zh.evalsEvolutionMaxGenerations}</Label>
-                                                    <Input
-                                                        data-testid="evolution-max-generations"
-                                                        type="number"
-                                                        min={0}
-                                                        variant="secondary"
-                                                        fullWidth
-                                                        value={evolutionMaxGenerations}
-                                                        onChange={(e) => setEvolutionMaxGenerations(e.target.value)}
-                                                    />
-                                                </div>
-                                                <div className="flex flex-col gap-1.5">
-                                                    <Label className="text-xs text-muted">{zh.evalsEvolutionMaxEvalRuns}</Label>
-                                                    <Input
-                                                        data-testid="evolution-max-eval-runs"
-                                                        type="number"
-                                                        min={1}
-                                                        variant="secondary"
-                                                        fullWidth
-                                                        value={evolutionMaxEvalRuns}
-                                                        onChange={(e) => setEvolutionMaxEvalRuns(e.target.value)}
-                                                    />
-                                                </div>
-                                            </div>
-                                            <CheckboxField
-                                                testId="evolution-mcp-mock"
-                                                isSelected={mcpMock}
-                                                onChange={setMcpMock}
-                                            >
-                                                <span className="text-xs text-foreground">{zh.evalsEvolutionMcpMock}</span>
-                                            </CheckboxField>
-                                            <div className="text-[11px] text-muted">{zh.evalsEvolutionConfigHint}</div>
-                                        </div>
                                         <div className="flex flex-wrap items-center gap-2">
                                             <Button
                                                 type="button"
                                                 size="sm"
-                                                variant="outline"
+                                                variant="primary"
                                                 data-testid="evolution-start-candidate"
-                                                isDisabled={busy !== null || readOnly}
+                                                isDisabled={effectiveBusy !== null || cycleJobActive || readOnly}
                                                 onPress={() => void generateCycleCandidate()}
                                             >
-                                                {busy === "cycle:candidate" ? zh.evalsDiagnosisGeneratingCandidate : zh.evalsEvolutionStartCandidate}
+                                                {effectiveBusy === "cycle:candidate" ? zh.evalsDiagnosisGeneratingCandidate : zh.evalsEvolutionStartCandidate}
                                             </Button>
                                             <Button
                                                 type="button"
                                                 size="sm"
-                                                variant="primary"
+                                                variant="outline"
                                                 data-testid="evolution-start"
-                                                isDisabled={busy !== null || readOnly}
+                                                isDisabled={effectiveBusy !== null || cycleJobActive || readOnly}
                                                 onPress={() => void startCycleEvolutionInternal(undefined, "evolve:start")}
                                             >
-                                                {busy === "evolve:start" ? zh.evalsEvolutionStarting : zh.evalsEvolutionStart}
+                                                {effectiveBusy === "evolve:start" ? zh.evalsEvolutionStarting : zh.evalsEvolutionStart}
                                             </Button>
                                         </div>
+                                        <details data-testid="eval-evolution-advanced" className="rounded-xl border border-border bg-surface-secondary px-3 py-2">
+                                            <summary className="cursor-pointer select-none text-[11px] font-medium text-muted">
+                                                {zh.evolutionAdvanced}
+                                            </summary>
+                                            <div data-testid="eval-evolution-config" className="mt-2 flex flex-col gap-2">
+                                                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                                                    <div className="flex flex-col gap-1.5">
+                                                        <Label className="text-xs text-muted">{zh.evalsEvolutionMaxGenerations}</Label>
+                                                        <Input
+                                                            data-testid="evolution-max-generations"
+                                                            type="number"
+                                                            min={0}
+                                                            variant="secondary"
+                                                            fullWidth
+                                                            value={evolutionMaxGenerations}
+                                                            onChange={(e) => setEvolutionMaxGenerations(e.target.value)}
+                                                        />
+                                                    </div>
+                                                    <div className="flex flex-col gap-1.5">
+                                                        <Label className="text-xs text-muted">{zh.evalsEvolutionMaxEvalRuns}</Label>
+                                                        <Input
+                                                            data-testid="evolution-max-eval-runs"
+                                                            type="number"
+                                                            min={1}
+                                                            variant="secondary"
+                                                            fullWidth
+                                                            value={evolutionMaxEvalRuns}
+                                                            onChange={(e) => setEvolutionMaxEvalRuns(e.target.value)}
+                                                        />
+                                                    </div>
+                                                </div>
+                                                <CheckboxField
+                                                    testId="evolution-mcp-mock"
+                                                    isSelected={mcpMock}
+                                                    onChange={setMcpMock}
+                                                >
+                                                    <span className="text-xs text-foreground">{zh.evalsEvolutionMcpMock}</span>
+                                                </CheckboxField>
+                                                <div className="text-[11px] text-muted">{zh.evalsEvolutionConfigHint}</div>
+                                            </div>
+                                        </details>
                                     </Card>
                                 )}
                                 {cycleDiagnosis?.generationStage && (
@@ -3256,7 +3527,13 @@ export function EvalsPage({ onToggleSidebar }: {
                             )}
                             <div className="flex items-center justify-between gap-2 rounded-2xl border border-border bg-surface px-4 py-3">
                                 <span className="text-sm font-semibold text-foreground">{zh.evalsRunsTitle}</span>
-                                <Button type="button" size="sm" variant="outline" data-testid="eval-runs-history-link" onPress={() => navigate("/evals/runs")}>
+                                <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    data-testid="eval-runs-history-link"
+                                    onPress={() => navigate(`/evals/runs?cycleId=${encodeURIComponent(cycle.id)}`)}
+                                >
                                     {`${zh.evalsRunsHistoryToggle}（${(runs ?? []).filter((r) => r.suiteId === cycleSuite?.id).length}）`}
                                 </Button>
                             </div>
@@ -3283,7 +3560,7 @@ export function EvalsPage({ onToggleSidebar }: {
                                                             size="sm"
                                                             variant="primary"
                                                             data-testid="eval-proposals-generate"
-                                                            isDisabled={busy !== null}
+                                                            isDisabled={effectiveBusy !== null || cycleJobActive}
                                                             onPress={() => executeNextAction("generate-candidate", "evolve")}
                                                         >
                                                             {zh.nextActionGenerateCandidate}
@@ -3455,92 +3732,29 @@ export function EvalsPage({ onToggleSidebar }: {
 
             {view === "cycles" && (
                 <section className="flex flex-col gap-2.5" data-testid="evals-cycles-section">
-                    <div>
-                        <h2 className="text-sm font-semibold text-foreground">{zh.evalsCyclesTitle}</h2>
-                        <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsCyclesHint}</p>
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                            <h2 className="text-sm font-semibold text-foreground">{zh.evalsCyclesTitle}</h2>
+                            <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsCyclesHint}</p>
+                        </div>
+                        <Button
+                            type="button"
+                            size="sm"
+                            variant="primary"
+                            data-testid="cycle-new-open"
+                            isDisabled={scenarios.length === 0}
+                            onPress={() => {
+                                setNewCycleError(null);
+                                setNewCycleOpen(true);
+                            }}
+                        >
+                            {zh.cycleNewOpen}
+                        </Button>
                     </div>
                     {scenarioFilterRow}
-                    <Card data-testid="cycle-new-card" className="gap-4 p-5">
-                        <div>
-                            <h3 className="text-sm font-semibold text-foreground">{zh.cycleNewTitle}</h3>
-                            <p className="mt-1 text-xs leading-relaxed text-muted">{zh.cycleNewHint}</p>
-                        </div>
-                        {scenarios.length === 0 ? (
-                            <div data-testid="cycle-new-no-scenarios" className="text-xs text-muted">{zh.evalsImportNoScenarios}</div>
-                        ) : (
-                            <form data-testid="cycle-new-form" onSubmit={(e) => void submitNewCycle(e)} className="flex flex-col gap-3">
-                                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                                    <div className="flex flex-col gap-1.5">
-                                        <Label className="text-xs text-muted">{zh.evalsImportScenario}</Label>
-                                        <SelectField
-                                            testId="cycle-new-scenario"
-                                            ariaLabel={zh.evalsImportScenario}
-                                            value={newCycleForm.scenarioId}
-                                            onChange={changeNewCycleScenario}
-                                            options={scenarios.map((s) => ({ value: s.id, label: `${s.name}（${s.id}）` }))}
-                                        />
-                                    </div>
-                                    <div className="flex flex-col gap-1.5">
-                                        <Label className="text-xs text-muted">{zh.evalsImportSession}</Label>
-                                        <SelectField
-                                            testId="cycle-new-session"
-                                            ariaLabel={zh.evalsImportSession}
-                                            value={newCycleForm.sessionId}
-                                            onChange={(value) => { setNewCycleError(null); setNewCycleForm((prev) => ({ ...prev, sessionId: value })); }}
-                                            options={
-                                                newCycleSessions.length === 0
-                                                    ? [{ value: "", label: zh.evalsImportNoSessions }]
-                                                    : newCycleSessions.map((s) => ({
-                                                        value: s.id,
-                                                        label: `${s.title?.trim() || "未命名会话"} · ${s.id.slice(0, 12)}`,
-                                                    }))
-                                            }
-                                        />
-                                    </div>
-                                </div>
-                                {newCycleSessions.length === 0 && (
-                                    <div data-testid="cycle-new-no-sessions" className="text-xs text-muted">{zh.evalsImportNoSessionsHint}</div>
-                                )}
-                                <div className="flex flex-col gap-1.5">
-                                    <Label className="text-xs text-muted">{zh.cycleNewTitleLabel}</Label>
-                                    <Input
-                                        data-testid="cycle-new-title"
-                                        type="text"
-                                        variant="secondary"
-                                        fullWidth
-                                        value={newCycleForm.title}
-                                        onChange={(e) => setNewCycleForm((prev) => ({ ...prev, title: e.target.value }))}
-                                        placeholder={zh.cycleNewTitlePlaceholder}
-                                    />
-                                </div>
-                                <div className="flex flex-col gap-1.5">
-                                    <Label className="text-xs text-muted">{zh.cycleNewGoal}</Label>
-                                    <TextArea
-                                        data-testid="cycle-new-goal"
-                                        variant="secondary"
-                                        fullWidth
-                                        value={newCycleForm.goal}
-                                        onChange={(e) => setNewCycleForm((prev) => ({ ...prev, goal: e.target.value }))}
-                                        placeholder={zh.cycleNewGoalPlaceholder}
-                                        rows={2}
-                                        className="resize-y"
-                                    />
-                                </div>
-                                {newCycleError && <AlertBox status="danger" testId="cycle-new-error">{newCycleError}</AlertBox>}
-                                <div>
-                                    <Button
-                                        type="submit"
-                                        size="sm"
-                                        variant="primary"
-                                        data-testid="cycle-new-submit"
-                                        isDisabled={newCycleBusy || !newCycleForm.sessionId}
-                                    >
-                                        {newCycleBusy ? zh.cycleNewCreating : zh.cycleNewSubmit}
-                                    </Button>
-                                </div>
-                            </form>
-                        )}
-                    </Card>
+                    {scenarios.length === 0 && (
+                        <div data-testid="cycle-new-no-scenarios" className="text-xs text-muted">{zh.evalsImportNoScenarios}</div>
+                    )}
                     <div className="pt-1">
                         <h3 className="text-sm font-semibold text-foreground">{zh.cyclesActiveTitle}</h3>
                     </div>
@@ -3561,6 +3775,187 @@ export function EvalsPage({ onToggleSidebar }: {
                             {historyCycles.map((item) => renderCycleCard(item, true))}
                         </>
                     )}
+                    {newCycleOpen && (
+                        <div
+                            data-testid="cycle-new-overlay"
+                            className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/40 px-4 py-10"
+                            role="presentation"
+                            onClick={closeNewCycleModal}
+                        >
+                            <div
+                                data-testid="cycle-new-modal"
+                                role="dialog"
+                                aria-modal="true"
+                                aria-label={zh.cycleNewTitle}
+                                className="w-full max-w-xl rounded-2xl border border-border bg-surface p-5 shadow-2xl"
+                                onClick={(e) => e.stopPropagation()}
+                            >
+                                <div className="flex items-start justify-between gap-2">
+                                    <div>
+                                        <h3 className="text-sm font-semibold text-foreground">{zh.cycleNewTitle}</h3>
+                                        <p className="mt-1 text-xs leading-relaxed text-muted">{zh.cycleNewModalHint}</p>
+                                    </div>
+                                    <Button type="button" size="sm" variant="ghost" data-testid="cycle-new-close" onPress={closeNewCycleModal}>
+                                        {zh.cycleNewCancel}
+                                    </Button>
+                                </div>
+                                {scenarios.length === 0 ? (
+                                    <div data-testid="cycle-new-no-scenarios" className="mt-4 text-xs text-muted">{zh.evalsImportNoScenarios}</div>
+                                ) : (
+                                    <form data-testid="cycle-new-form" onSubmit={(e) => void submitNewCycle(e)} className="mt-4 flex flex-col gap-3">
+                                        <div className="flex flex-col gap-1.5">
+                                            <Label className="text-xs text-muted">{zh.evalsImportScenario}</Label>
+                                            <SelectField
+                                                testId="cycle-new-scenario"
+                                                ariaLabel={zh.evalsImportScenario}
+                                                value={newCycleForm.scenarioId}
+                                                onChange={changeNewCycleScenario}
+                                                options={scenarios.map((s) => ({ value: s.id, label: `${s.name}（${s.id}）` }))}
+                                            />
+                                        </div>
+                                        <div data-testid="cycle-new-session" className="flex flex-col gap-1.5">
+                                            <Label className="text-xs text-muted">{zh.evalsImportSession}</Label>
+                                            <Input
+                                                data-testid="cycle-new-session-search"
+                                                type="text"
+                                                variant="secondary"
+                                                fullWidth
+                                                value={newCycleSearch}
+                                                onChange={(e) => setNewCycleSearch(e.target.value)}
+                                                placeholder={zh.cycleNewSessionSearch}
+                                            />
+                                            <div
+                                                data-testid="cycle-new-session-list"
+                                                className="scrollbar-thin flex max-h-44 flex-col gap-1 overflow-y-auto rounded-xl border border-border bg-surface-secondary p-1"
+                                            >
+                                                {filteredNewCycleSessions.length === 0 ? (
+                                                    <div data-testid="cycle-new-session-empty" className="px-2 py-3 text-center text-[11px] text-muted">
+                                                        {newCycleSessions.length === 0 ? zh.evalsImportNoSessions : zh.cycleNewSessionEmpty}
+                                                    </div>
+                                                ) : (
+                                                    filteredNewCycleSessions.map((s) => {
+                                                        const selected = s.id === newCycleForm.sessionId;
+                                                        const preview = sessionPreviews[s.id];
+                                                        return (
+                                                            <button
+                                                                key={s.id}
+                                                                type="button"
+                                                                data-testid="cycle-new-session-option"
+                                                                data-session={s.id}
+                                                                aria-pressed={selected}
+                                                                onClick={() => {
+                                                                    setNewCycleError(null);
+                                                                    setNewCycleForm((prev) => ({ ...prev, sessionId: s.id }));
+                                                                }}
+                                                                className={`flex w-full flex-col items-start rounded-lg border px-2 py-1.5 text-left transition-colors ${
+                                                                    selected
+                                                                        ? "border-accent bg-accent-soft text-accent-soft-foreground"
+                                                                        : "border-transparent text-foreground hover:bg-surface"
+                                                                }`}
+                                                            >
+                                                                <span className="w-full truncate text-xs font-medium">{s.title?.trim() || "未命名会话"}</span>
+                                                                {preview && (
+                                                                    <span data-testid="cycle-new-session-preview" className="w-full truncate text-[11px] text-muted">
+                                                                        {preview.turns > 0
+                                                                            ? `${zh.cycleNewSessionTurns.replace("{n}", String(preview.turns))} · ${zh.cycleNewSessionLastPrefix}${preview.lastUserText || zh.cycleNewSessionNoDialog}`
+                                                                            : zh.cycleNewSessionNoDialog}
+                                                                    </span>
+                                                                )}
+                                                                <span className="w-full truncate text-[11px] text-muted">
+                                                                    {`${s.id} · ${zh.cycleNewSessionMeta.replace("{n}", String(s.entryCount)).replace("{time}", new Date(s.updatedAt).toLocaleString())}`}
+                                                                </span>
+                                                            </button>
+                                                        );
+                                                    })
+                                                )}
+                                            </div>
+                                            {newCycleSessions.length === 0 && (
+                                                <div data-testid="cycle-new-no-sessions" className="text-[11px] text-muted">{zh.evalsImportNoSessionsHint}</div>
+                                            )}
+                                        </div>
+                                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                                            <div className="flex flex-col gap-1.5">
+                                                <Label className="text-xs text-muted">{zh.cycleNewTitleLabel}</Label>
+                                                <Input
+                                                    data-testid="cycle-new-title"
+                                                    type="text"
+                                                    variant="secondary"
+                                                    fullWidth
+                                                    value={newCycleForm.title}
+                                                    onChange={(e) => setNewCycleForm((prev) => ({ ...prev, title: e.target.value }))}
+                                                    placeholder={zh.cycleNewTitlePlaceholder}
+                                                />
+                                            </div>
+                                            <div className="flex flex-col gap-1.5">
+                                                <Label className="text-xs text-muted">{zh.cycleNewTurnRange}</Label>
+                                                <div className="flex items-center gap-1.5">
+                                                    <Input
+                                                        data-testid="cycle-new-turn-from"
+                                                        type="number"
+                                                        min={1}
+                                                        variant="secondary"
+                                                        fullWidth
+                                                        value={newCycleForm.turnFrom}
+                                                        onChange={(e) => setNewCycleForm((prev) => ({ ...prev, turnFrom: e.target.value }))}
+                                                        placeholder={zh.cycleNewTurnFrom}
+                                                    />
+                                                    <span className="text-xs text-muted">~</span>
+                                                    <Input
+                                                        data-testid="cycle-new-turn-to"
+                                                        type="number"
+                                                        min={1}
+                                                        variant="secondary"
+                                                        fullWidth
+                                                        value={newCycleForm.turnTo}
+                                                        onChange={(e) => setNewCycleForm((prev) => ({ ...prev, turnTo: e.target.value }))}
+                                                        placeholder={zh.cycleNewTurnTo}
+                                                    />
+                                                </div>
+                                            </div>
+                                        </div>
+                                        <div className="text-[11px] text-muted">{zh.cycleNewTurnHint}</div>
+                                        <div className="flex flex-col gap-1.5">
+                                            <Label className="text-xs text-muted">{zh.cycleNewGoal}</Label>
+                                            <TextArea
+                                                data-testid="cycle-new-goal"
+                                                variant="secondary"
+                                                fullWidth
+                                                value={newCycleForm.goal}
+                                                onChange={(e) => setNewCycleForm((prev) => ({ ...prev, goal: e.target.value }))}
+                                                placeholder={zh.cycleNewGoalPlaceholder}
+                                                rows={2}
+                                                className="resize-y"
+                                            />
+                                        </div>
+                                        <CheckboxField
+                                            testId="cycle-new-analyze"
+                                            isSelected={newCycleForm.analyzeNow}
+                                            onChange={(checked) => setNewCycleForm((prev) => ({ ...prev, analyzeNow: checked }))}
+                                        >
+                                            <span className="text-xs text-foreground">{zh.cycleNewAnalyzeNow}</span>
+                                        </CheckboxField>
+                                        {newCycleError && <AlertBox status="danger" testId="cycle-new-error">{newCycleError}</AlertBox>}
+                                        <div className="flex justify-end gap-2">
+                                            <Button type="button" size="sm" variant="ghost" data-testid="cycle-new-cancel" isDisabled={newCycleBusy} onPress={closeNewCycleModal}>
+                                                {zh.cycleNewCancel}
+                                            </Button>
+                                            <Button
+                                                type="submit"
+                                                size="sm"
+                                                variant="primary"
+                                                data-testid="cycle-new-submit"
+                                                isDisabled={newCycleBusy || !newCycleForm.sessionId}
+                                            >
+                                                {newCycleBusy
+                                                    ? (newCycleForm.analyzeNow ? zh.cycleNewCreatingAndAnalyzing : zh.cycleNewCreating)
+                                                    : zh.cycleNewSubmit}
+                                            </Button>
+                                        </div>
+                                    </form>
+                                )}
+                            </div>
+                        </div>
+                    )}
                 </section>
             )}
 
@@ -3571,6 +3966,21 @@ export function EvalsPage({ onToggleSidebar }: {
                         <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsRunsHint}</p>
                     </div>
                     {scenarioFilterRow}
+                    {runsCycleFilterId && (
+                        <div
+                            data-testid="runs-cycle-filter"
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-accent/30 bg-accent-soft px-3 py-2 text-xs text-accent-soft-foreground"
+                        >
+                            <span>
+                                {runsFilterCycle
+                                    ? `${zh.runsCycleFilterPrefix}「${runsFilterCycle.title}」${zh.evalsRunsTitle}（${visibleRuns.length}）`
+                                    : zh.runsCycleFilterMissing}
+                            </span>
+                            <Button type="button" size="sm" variant="outline" data-testid="runs-cycle-filter-clear" onPress={() => navigate("/evals/runs")}>
+                                {zh.runsCycleFilterClear}
+                            </Button>
+                        </div>
+                    )}
                     {error && <AlertBox status="danger" testId="eval-runs-error">{error}</AlertBox>}
                     <EvalRunCards runs={runs} visibleRuns={visibleRuns} scenarioName={scenarioName} />
                 </section>

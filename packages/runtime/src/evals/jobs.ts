@@ -56,8 +56,19 @@ export class EvalJobManager {
     return job;
   }
 
-  enqueue(kind: EvalJobKind, runner: JobRunner): EvalJob {
-    const job: EvalJob = { id: genJobId(), kind, status: "queued", createdAt: Date.now() };
+  enqueue(
+    kind: EvalJobKind,
+    runner: JobRunner,
+    meta: { cycleId?: string; targetId?: string } = {},
+  ): EvalJob {
+    const job: EvalJob = {
+      id: genJobId(),
+      kind,
+      status: "queued",
+      ...(meta.cycleId ? { cycleId: meta.cycleId } : {}),
+      ...(meta.targetId ? { targetId: meta.targetId } : {}),
+      createdAt: Date.now(),
+    };
     this.store.saveJob(job);
     const controller = new AbortController();
     this.controllers.set(job.id, controller);

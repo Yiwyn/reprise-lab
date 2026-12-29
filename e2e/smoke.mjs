@@ -4885,7 +4885,6 @@ try {
   const rsiAdviceDismiss = await http(baseUrl, "/api/evals/advice/adv_e2e_unsafe", { method: "PATCH", body: { status: "dismissed" } });
   const rsiAdviceRemovedRoutes = await Promise.all([
     http(baseUrl, "/api/evals/fixtures"),
-    http(baseUrl, "/api/evals/jobs"),
     http(baseUrl, "/api/evals/advice", { method: "POST", body: {} }),
   ]);
   check(
@@ -5677,6 +5676,128 @@ try {
       cycleReportPost?.timeline?.some((e) => e.kind === "post_check.run"),
     JSON.stringify({ post: cyclePostCheck.status, kind: cyclePostCheck.json?.job?.kind, run: cycleReportPost?.postCheckRun?.id, baseline: cycleReportPost?.cycle?.baselineRunId }),
   );
+
+  // Async eval jobs: job routes, async triggers, cycle filter and result refs.
+  const asyncScenario = await http(baseUrl, "/api/scenarios", {
+    method: "POST",
+    body: { id: "cycle-async", name: "Cycle 异步场景", model: "mockllm/mock-1", mcpServers: [], skills: [], systemPrompt: "CYCLE_RULE" },
+  });
+  const asyncSessionRes = await http(baseUrl, "/api/sessions", { method: "POST", body: { scenarioId: "cycle-async" } });
+  const asyncSessionId = asyncSessionRes.json?.id;
+  const wsAsync = await openWs(wsUrl);
+  const asyncSnap = await http(baseUrl, `/api/sessions/${asyncSessionId}`);
+  await wsAsync.request("session.subscribe", { sessionId: asyncSessionId, afterSeq: asyncSnap.json?.lastSeq });
+  const asyncStartSeq = wsAsync.nextSeq();
+  await wsAsync.request("session.command", { sessionId: asyncSessionId, command: { type: "prompt", text: "P2_EVAL_QUESTION 分析链路" } });
+  await wsAsync.waitEvent((e) => e.type === "run.completed", { from: asyncStartSeq });
+  wsAsync.close();
+  const asyncCycleCreate = await http(baseUrl, "/api/evals/cycles", {
+    method: "POST",
+    body: { scenarioId: "cycle-async", sessionId: asyncSessionId, title: "异步任务循环" },
+  });
+  const asyncCycleId = asyncCycleCreate.json?.id;
+  const waitEvalJob = async (jobId, timeoutMs = 20000) => {
+    const deadline = Date.now() + timeoutMs;
+    let job = null;
+    while (Date.now() < deadline) {
+      const r = await http(baseUrl, `/api/evals/jobs/${jobId}`);
+      if (r.status !== 200) return r.json;
+      job = r.json;
+      if (["completed", "failed", "cancelled"].includes(job?.status)) return job;
+      await sleep(80);
+    }
+    return job;
+  };
+  const asyncAnalyzeStart = asyncCycleId
+    ? await http(baseUrl, `/api/evals/cycles/${asyncCycleId}/analyze?async=1`, { method: "POST" })
+    : { status: 0, json: null };
+  const asyncAnalyzeJobId = asyncAnalyzeStart.json?.job?.id;
+  const asyncAnalyzeJob = asyncAnalyzeJobId ? await waitEvalJob(asyncAnalyzeJobId) : null;
+  const asyncCycleAfterAnalyze = asyncCycleId ? await http(baseUrl, `/api/evals/cycles/${asyncCycleId}`) : { status: 0, json: null };
+  const asyncSuite = asyncCycleId
+    ? await http(baseUrl, `/api/evals/cycles/${asyncCycleId}/suite`, { method: "POST", body: {} })
+    : { status: 0, json: null };
+  const asyncBaselineStart = asyncSuite.json?.id
+    ? await http(baseUrl, "/api/evals/runs?async=1", { method: "POST", body: { suiteId: asyncSuite.json.id } })
+    : { status: 0, json: null };
+  const asyncBaselineJobId = asyncBaselineStart.json?.job?.id;
+  const asyncBaselineJob = asyncBaselineJobId ? await waitEvalJob(asyncBaselineJobId) : null;
+  const asyncCycleAfterBaseline = asyncCycleId ? await http(baseUrl, `/api/evals/cycles/${asyncCycleId}`) : { status: 0, json: null };
+  const asyncCandidateStart = asyncCycleId
+    ? await http(baseUrl, `/api/evals/cycles/${asyncCycleId}/candidates?async=1`, { method: "POST" })
+    : { status: 0, json: null };
+  const asyncCandidateJobId = asyncCandidateStart.json?.job?.id;
+  const asyncCandidateJob = asyncCandidateJobId ? await waitEvalJob(asyncCandidateJobId) : null;
+  const asyncManualProposal = asyncCycleId
+    ? await http(baseUrl, `/api/evals/cycles/${asyncCycleId}/proposals`, {
+        method: "POST",
+        body: { kind: "prompt", target: "scenario_prompt", name: "async-style", content: "P2_EVAL_GOOD async proposal" },
+      })
+    : { status: 0, json: null };
+  const asyncEvalStart = asyncManualProposal.json?.id
+    ? await http(baseUrl, `/api/evals/proposals/${asyncManualProposal.json.id}/evaluate?async=1`, { method: "POST", body: {} })
+    : { status: 0, json: null };
+  const asyncEvalJobId = asyncEvalStart.json?.job?.id;
+  const asyncEvalJob = asyncEvalJobId ? await waitEvalJob(asyncEvalJobId) : null;
+  const asyncManualAfter = asyncManualProposal.json?.id ? await http(baseUrl, `/api/evals/proposals/${asyncManualProposal.json.id}`) : { status: 0, json: null };
+  const asyncJobsList = asyncCycleId ? await http(baseUrl, `/api/evals/jobs?cycleId=${asyncCycleId}`) : { status: 0, json: null };
+  const asyncJobGet = asyncAnalyzeJobId ? await http(baseUrl, `/api/evals/jobs/${asyncAnalyzeJobId}`) : { status: 0, json: null };
+  const asyncJobMissing = await http(baseUrl, "/api/evals/jobs/job_missing");
+  const asyncCancelDone = asyncAnalyzeJobId ? await http(baseUrl, `/api/evals/jobs/${asyncAnalyzeJobId}/cancel`, { method: "POST" }) : { status: 0, json: null };
+  const asyncRunsFiltered = asyncCycleId ? await http(baseUrl, `/api/evals/runs?cycleId=${asyncCycleId}`) : { status: 0, json: null };
+  check(
+    "async eval jobs expose progress/resultRef/cycle attribution and run analyze, baseline, candidate and proposal evaluation in the background",
+    asyncScenario.status === 200 &&
+      asyncSessionRes.status === 200 &&
+      asyncAnalyzeStart.status === 200 &&
+      asyncAnalyzeStart.json?.job?.kind === "cycle_analyze" &&
+      asyncAnalyzeStart.json?.job?.cycleId === asyncCycleId &&
+      asyncAnalyzeStart.json?.job?.targetId === asyncCycleId &&
+      asyncAnalyzeJob?.status === "completed" &&
+      asyncAnalyzeJob?.resultRef?.kind === "eval_diagnosis" &&
+      asyncCycleAfterAnalyze.json?.diagnosisId === asyncAnalyzeJob?.resultRef?.id &&
+      asyncBaselineStart.status === 200 &&
+      asyncBaselineStart.json?.job?.kind === "eval_run" &&
+      asyncBaselineStart.json?.job?.cycleId === asyncCycleId &&
+      asyncBaselineStart.json?.job?.targetId === asyncSuite.json?.id &&
+      asyncBaselineJob?.status === "completed" &&
+      asyncBaselineJob?.progress?.done === 1 &&
+      asyncCycleAfterBaseline.json?.baselineRunId === asyncBaselineJob?.resultRef?.id &&
+      asyncCandidateStart.status === 200 &&
+      asyncCandidateStart.json?.job?.kind === "cycle_candidate" &&
+      asyncCandidateJob?.status === "completed" &&
+      asyncCandidateJob?.progress?.done === 3 &&
+      asyncCandidateJob?.resultRef?.kind === "eval_proposal" &&
+      asyncEvalStart.status === 200 &&
+      asyncEvalStart.json?.job?.kind === "proposal_evaluate" &&
+      asyncEvalStart.json?.job?.targetId === asyncManualProposal.json?.id &&
+      asyncEvalStart.json?.job?.cycleId === asyncCycleId &&
+      asyncEvalJob?.status === "completed" &&
+      asyncManualAfter.json?.status === "passed" &&
+      asyncJobsList.status === 200 &&
+      Array.isArray(asyncJobsList.json) &&
+      asyncJobsList.json.length === 4 &&
+      asyncJobsList.json.every((item) => item.cycleId === asyncCycleId) &&
+      asyncJobGet.status === 200 &&
+      asyncJobGet.json?.id === asyncAnalyzeJobId &&
+      asyncJobMissing.status === 404 &&
+      asyncCancelDone.status === 200 &&
+      asyncCancelDone.json?.status === "completed" &&
+      asyncRunsFiltered.status === 200 &&
+      Array.isArray(asyncRunsFiltered.json) &&
+      asyncRunsFiltered.json.length >= 2 &&
+      asyncRunsFiltered.json.every((run) => run.suiteId === asyncSuite.json?.id),
+    JSON.stringify({
+      analyze: asyncAnalyzeJob && { status: asyncAnalyzeJob.status, ref: asyncAnalyzeJob.resultRef },
+      baseline: asyncBaselineJob && { status: asyncBaselineJob.status, progress: asyncBaselineJob.progress },
+      candidate: asyncCandidateJob && { status: asyncCandidateJob.status, progress: asyncCandidateJob.progress },
+      eval: asyncEvalJob && { status: asyncEvalJob.status, ref: asyncEvalJob.resultRef },
+      jobs: asyncJobsList.json?.length,
+      missing: asyncJobMissing.status,
+      runs: asyncRunsFiltered.json?.length,
+    }),
+  );
+
 
   // Cycle lifecycle: abandon/archive/reopen/delete and read-only enforcement.
   const cycle2Create = await http(baseUrl, "/api/evals/cycles", {

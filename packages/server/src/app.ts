@@ -219,6 +219,11 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     return reply.code(status).send(payload);
   };
 
+  const wantsAsync = (request: FastifyRequest): boolean => {
+    const query = (request.query ?? {}) as { async?: string };
+    return query.async === "1" || query.async === "true";
+  };
+
   app.get("/api/health", async () => ({ ok: true }));
   app.get("/api/api-server", async () => apiServerSettings());
   app.put("/api/api-server", async (request, reply) => {
@@ -834,9 +839,18 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     }
   });
 
-  app.get("/api/evals/runs", async (_request, reply) => {
+  app.get("/api/evals/runs", async (request, reply) => {
     try {
-      return await runtime.listEvalRuns();
+      const query = (request.query ?? {}) as { cycleId?: string; suiteId?: string };
+      let runs = await runtime.listEvalRuns();
+      if (typeof query.suiteId === "string" && query.suiteId) {
+        runs = runs.filter((run) => run.suiteId === query.suiteId);
+      } else if (typeof query.cycleId === "string" && query.cycleId) {
+        const cycles = await runtime.listEvalCycles();
+        const cycle = cycles.find((item) => item.id === query.cycleId);
+        runs = cycle?.suiteId ? runs.filter((run) => run.suiteId === cycle.suiteId) : [];
+      }
+      return runs;
     } catch (err) {
       return sendError(reply, err);
     }
@@ -846,6 +860,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     const parsed = parseJsonSafe(CreateEvalRunInputSchema, request.body ?? {});
     if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
     try {
+      if (wantsAsync(request)) return { job: await runtime.runEvalAsync(parsed.data) };
       return await runtime.runEval(parsed.data);
     } catch (err) {
       return sendError(reply, err);
@@ -904,6 +919,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     const parsed = parseJsonSafe(EvaluateProposalInputSchema, request.body ?? {});
     if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
     try {
+      if (wantsAsync(request)) return { job: await runtime.evaluateEvalProposalAsync(id, parsed.data) };
       return await runtime.evaluateEvalProposal(id, parsed.data);
     } catch (err) {
       return sendError(reply, err);
@@ -932,8 +948,39 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
 
   // -------------------------------------------------------------------------
   // 平台端内部路由（evals v2）— 仅限 /evals 平台页面的交互操作使用，不属于对外 API 契约。
-  // 非交互的平台服务（夹具集列表/捕获、建议创建、异步作业等）只保留在 runtime 内部服务中，不暴露 HTTP 路由。
+  // 交互式异步作业（进度/取消/结果）通过 /api/evals/jobs 暴露给平台页面；夹具集、建议创建等
+  // 非交互的平台服务只保留在 runtime 内部服务中，不暴露 HTTP 路由。
   // -------------------------------------------------------------------------
+
+  app.get("/api/evals/jobs", async (request, reply) => {
+    try {
+      const query = (request.query ?? {}) as { cycleId?: string };
+      const jobs = await runtime.listEvalJobs();
+      return typeof query.cycleId === "string" && query.cycleId
+        ? jobs.filter((job) => job.cycleId === query.cycleId)
+        : jobs;
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.get("/api/evals/jobs/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      return await runtime.getEvalJob(id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/jobs/:id/cancel", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      return await runtime.cancelEvalJob(id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
 
   app.patch("/api/evals/suites/:id/tasks/:taskId/expectations", async (request, reply) => {
     const { id, taskId } = request.params as { id: string; taskId: string };
@@ -1103,6 +1150,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   app.post("/api/evals/cycles/:id/analyze", async (request, reply) => {
     const { id } = request.params as { id: string };
     try {
+      if (wantsAsync(request)) return { job: await runtime.analyzeEvalCycleAsync(id) };
       return await runtime.analyzeEvalCycle(id);
     } catch (err) {
       return sendError(reply, err);
@@ -1134,6 +1182,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   app.post("/api/evals/cycles/:id/candidates", async (request, reply) => {
     const { id } = request.params as { id: string };
     try {
+      if (wantsAsync(request)) return { job: await runtime.generateEvalCycleCandidateAsync(id) };
       return await runtime.generateEvalCycleCandidate(id);
     } catch (err) {
       return sendError(reply, err);

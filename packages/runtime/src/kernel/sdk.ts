@@ -171,6 +171,8 @@ export interface KernelIsolatedRunInput {
   promptAppend?: string;
   model?: string | null;
   timeoutMs?: number;
+  /** Optional cancellation signal; aborting calls session.abort() and resolves with stopReason "aborted". */
+  signal?: AbortSignal;
   /** Scenario skill whitelist for scenario-bound evals (ADR-013); null = all enabled skills. */
   scenarioSkills?: string[] | null;
   /** Scenario-specific skills directory scanned in addition to project/global skills. */
@@ -2498,6 +2500,9 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
     },
 
     async runIsolated(input: KernelIsolatedRunInput): Promise<KernelIsolatedRunResult> {
+      if (input.signal?.aborted) {
+        return { stopReason: "aborted", error: "评测已取消", finalText: "", toolCalls: [] };
+      }
       const sandbox = path.resolve(input.workspace);
       const isolateSessionsDir = path.resolve(input.sessionsDir);
       mkdirSync(sandbox, { recursive: true });
@@ -2636,9 +2641,19 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
       await session.bindExtensions({});
       const timeoutMs = input.timeoutMs ?? 180_000;
       let timedOut = false;
+      let abortedBySignal = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      const onAbort = () => {
+        if (abortedBySignal) return;
+        abortedBySignal = true;
+        void session.abort().catch(() => {});
+      };
+      if (input.signal) {
+        if (input.signal.aborted) onAbort();
+        else input.signal.addEventListener("abort", onAbort, { once: true });
+      }
       const promptPromise = session.prompt(input.prompt).catch((err) => {
-        if (!timedOut) {
+        if (!timedOut && !abortedBySignal) {
           stopReason = "error";
           runError = err instanceof Error ? err.message : String(err);
         }
@@ -2649,11 +2664,21 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
           resolve();
         }, timeoutMs);
       });
+      const abortPromise = new Promise<void>((resolve) => {
+        if (!input.signal) return;
+        if (input.signal.aborted) {
+          resolve();
+          return;
+        }
+        input.signal.addEventListener("abort", () => resolve(), { once: true });
+      });
       let usageInfo: ReturnType<typeof readUsage> = null;
       try {
-        await Promise.race([promptPromise, timeoutPromise]);
+        await Promise.race([promptPromise, timeoutPromise, abortPromise]);
         if (timedOut) {
           await session.abort().catch(() => {});
+          await Promise.race([promptPromise, new Promise<void>((resolve) => setTimeout(resolve, 2000))]);
+        } else if (abortedBySignal) {
           await Promise.race([promptPromise, new Promise<void>((resolve) => setTimeout(resolve, 2000))]);
         } else {
           for (let i = 0; i < 20 && !sawRunCompleted; i++) {
@@ -2662,6 +2687,7 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
         }
       } finally {
         if (timer) clearTimeout(timer);
+        input.signal?.removeEventListener("abort", onAbort);
         unsubscribe();
         usageInfo = readUsage(session);
         try {
@@ -2673,6 +2699,9 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
       if (timedOut) {
         stopReason = "timeout";
         runError = `评测任务超时（${timeoutMs}ms）`;
+      } else if (abortedBySignal) {
+        stopReason = "aborted";
+        runError = "评测已取消";
       }
       const result: KernelIsolatedRunResult = { stopReason, finalText, toolCalls };
       if (replay) result.replay = replay.stats();

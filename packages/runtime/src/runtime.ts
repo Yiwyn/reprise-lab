@@ -2126,11 +2126,16 @@ export class Runtime implements AgentService {
     this.evals.deleteCycle(id);
   }
 
-  async analyzeEvalCycle(cycleId: string): Promise<EvalDiagnosis> {
+  async analyzeEvalCycle(
+    cycleId: string,
+    opts: { signal?: AbortSignal; onProgress?: (done: number, total: number, message?: string) => void } = {},
+  ): Promise<EvalDiagnosis> {
     const cycle = this.evals.getCycle(cycleId);
     const scenario = this.scenarios.get(cycle.scenarioId);
     if (!scenario) throw new RuntimeError("NOT_FOUND", `场景不存在：${cycle.scenarioId}`);
+    if (opts.signal?.aborted) throw new Error("已取消");
     this.evals.beginCycleAnalysis(cycleId);
+    opts.onProgress?.(0, 1, "链路分析中");
     try {
       const file = await this.kernel.findSessionFile(cycle.source.sessionId);
       if (!file) throw new RuntimeError("NOT_FOUND", `会话不存在：${cycle.source.sessionId}`);
@@ -2152,13 +2157,33 @@ export class Runtime implements AgentService {
         scenario,
         entries,
         sessionId: cycle.source.sessionId,
+        ...(opts.signal ? { signal: opts.signal } : {}),
       });
+      if (opts.signal?.aborted) throw new Error("已取消");
       this.evals.linkCycleDiagnosis(cycleId, diagnosis.id);
+      opts.onProgress?.(1, 1, "链路分析完成");
       return diagnosis;
     } catch (err) {
       this.evals.abortCycleAnalysis(cycleId);
       throw err;
     }
+  }
+
+  async analyzeEvalCycleAsync(cycleId: string): Promise<EvalJob> {
+    const cycle = this.evals.getCycle(cycleId);
+    if (cycle.status === "archived" || cycle.status === "abandoned") {
+      throw new RuntimeError("INVALID_STATE", "改进循环已归档或放弃，无法重新分析；请先重新打开");
+    }
+    return this.evals.enqueueJob("cycle_analyze", async (ctx) => {
+      ctx.progress(0, 1, "链路分析中");
+      const diagnosis = await this.analyzeEvalCycle(cycleId, {
+        signal: ctx.signal,
+        onProgress: (done, total, message) => ctx.progress(done, Math.max(total, 1), message),
+      });
+      if (ctx.signal.aborted) throw new Error("已取消");
+      ctx.progress(1, 1, "链路分析完成");
+      return { kind: "eval_diagnosis", id: diagnosis.id };
+    }, { cycleId, targetId: cycleId });
   }
 
   async createEvalCycleSuite(cycleId: string, input: CreateEvalCycleSuiteInput = {}): Promise<EvalSuite> {
@@ -2201,8 +2226,15 @@ export class Runtime implements AgentService {
     return this.evals.createCycleProposal(cycleId, input);
   }
 
-  async generateEvalCycleCandidate(cycleId: string): Promise<EvalProposal> {
-    return this.evals.generateCycleCandidate(cycleId);
+  async generateEvalCycleCandidate(
+    cycleId: string,
+    opts: { signal?: AbortSignal; onProgress?: (done: number, total: number, message?: string) => void } = {},
+  ): Promise<EvalProposal> {
+    return this.evals.generateCycleCandidate(cycleId, opts);
+  }
+
+  async generateEvalCycleCandidateAsync(cycleId: string): Promise<EvalJob> {
+    return this.evals.generateEvalCycleCandidateAsync(cycleId);
   }
 
   async startEvalCycleEvolution(

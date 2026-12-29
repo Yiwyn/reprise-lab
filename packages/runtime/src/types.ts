@@ -188,11 +188,19 @@ export interface AgentService {
   abandonEvalCycle(id: string): Promise<EvalCycle>;
   reopenEvalCycle(id: string): Promise<EvalCycle>;
   deleteEvalCycle(id: string): Promise<void>;
-  analyzeEvalCycle(id: string): Promise<EvalDiagnosis>;
+  analyzeEvalCycle(
+    id: string,
+    opts?: { signal?: AbortSignal; onProgress?: (done: number, total: number, message?: string) => void },
+  ): Promise<EvalDiagnosis>;
+  analyzeEvalCycleAsync(id: string): Promise<EvalJob>;
   createEvalCycleSuite(cycleId: string, input?: CreateEvalCycleSuiteInput): Promise<EvalSuite>;
   importEvalCycleSession(cycleId: string, input: ImportEvalCycleSessionInput): Promise<EvalSuite>;
   createEvalCycleProposal(cycleId: string, input: CreateEvalCycleProposalInput): Promise<EvalProposal>;
-  generateEvalCycleCandidate(cycleId: string): Promise<EvalProposal>;
+  generateEvalCycleCandidate(
+    cycleId: string,
+    opts?: { signal?: AbortSignal; onProgress?: (done: number, total: number, message?: string) => void },
+  ): Promise<EvalProposal>;
+  generateEvalCycleCandidateAsync(cycleId: string): Promise<EvalJob>;
   startEvalCycleEvolution(cycleId: string, input: StartEvalCycleEvolutionInput): Promise<{ job: EvalJob; evolution: EvolutionRun }>;
   getEvalCycleReport(id: string, options?: { baselineRunId?: string }): Promise<EvalCycleReport>;
   startEvalCyclePostCheck(id: string): Promise<{ job: EvalJob; cycle: EvalCycle }>;

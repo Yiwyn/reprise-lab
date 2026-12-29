@@ -39,6 +39,7 @@ import type {
   EvalCandidateTarget,
   EvalCheck,
   EvalJob,
+  EvalJobKind,
   EvalMcpReplay,
   EvalProposal,
   EvalReplayStats,
@@ -97,7 +98,7 @@ import {
 import { evaluateGate } from "./gate.js";
 import { gradeTask } from "./grader.js";
 import { blockingMechanicalFailures, formatMechanicalFailures, runMechanicalChecks } from "./mechanical.js";
-import { EvalJobManager } from "./jobs.js";
+import { EvalJobManager, type EvalJobContext, type EvalJobResultRef } from "./jobs.js";
 import { EvalStore } from "./store.js";
 
 export interface EvalCenterKernel {
@@ -646,6 +647,8 @@ export class EvalCenter {
       mcpMock?: boolean;
       evolutionRunId?: string;
       candidateId?: string;
+      signal?: AbortSignal;
+      onProgress?: (done: number, total: number, taskId: string) => void;
     } = {},
   ): Promise<EvalRun> {
     const run: EvalRun = {
@@ -678,6 +681,7 @@ export class EvalCenter {
       const fixtureSetIds: Record<string, string> = {};
       const sources = new Set<"session_recorded" | "baseline">();
       for (let index = 0; index < suite.tasks.length; index++) {
+        if (opts.signal?.aborted) throw new Error("已取消");
         const task = suite.tasks[index]!;
         const taskDir = path.join(runDir, `task-${index + 1}`);
         const sandbox = path.join(taskDir, "workspace");
@@ -715,8 +719,10 @@ export class EvalCenter {
             ...(scenario ? { scenarioSkills, scenarioSkillDir } : {}),
             ...(fixtures ? { mcpReplay: fixtures } : {}),
             ...(task.timeoutMs ? { timeoutMs: task.timeoutMs } : {}),
+            ...(opts.signal ? { signal: opts.signal } : {}),
           });
         } catch (err) {
+          if (opts.signal?.aborted) throw new Error("已取消");
           trajectory = {
             stopReason: "error",
             error: err instanceof Error ? err.message : String(err),
@@ -724,8 +730,10 @@ export class EvalCenter {
             toolCalls: [],
           };
         }
+        if (opts.signal?.aborted) throw new Error("已取消");
         run.results.push(this.buildTaskResult(run.id, index, task, trajectory, this.now() - started));
         this.store.saveRun(run);
+        opts.onProgress?.(index + 1, suite.tasks.length, task.id);
       }
       const total = run.results.length > 0 ? run.results.reduce((sum, r) => sum + r.score, 0) / run.results.length : 0;
       const score = round4(total);
@@ -787,15 +795,28 @@ export class EvalCenter {
    */
   async runEval(
     input: CreateEvalRunInput,
-    options: { baseline?: "update" | "if-missing" | "skip" } = {},
+    options: {
+      baseline?: "update" | "if-missing" | "skip";
+      signal?: AbortSignal;
+      onProgress?: (done: number, total: number, message?: string) => void;
+    } = {},
   ): Promise<EvalRun> {
     const suite = this.requireSuite(input.suiteId);
     const scenario = suite.scenarioId ? this.requireScenario(suite.scenarioId) : null;
     const resolved = input.candidate ? resolveCandidateTarget(suite, input.candidate) : null;
     const baselineMode = options.baseline ?? "update";
+    const taskCount = suite.tasks.length;
+    const signalOpt = options.signal ? { signal: options.signal } : {};
     if (input.mcpMock && resolved) {
       // MCP mock: run baseline first, capture its MCP returns, then replay them for the candidate.
-      const baseline = await this.executeSuiteRun(suite, scenario, null, { fixtureMode: "recorded" });
+      const total = taskCount * 2;
+      const baseline = await this.executeSuiteRun(suite, scenario, null, {
+        fixtureMode: "recorded",
+        ...signalOpt,
+        ...(options.onProgress
+          ? { onProgress: (done: number, _total: number, taskId: string) => options.onProgress?.(done, total, `基线任务 ${taskId}`) }
+          : {}),
+      });
       if (baseline.status !== "completed") {
         throw new RuntimeError("INVALID_STATE", `基线运行失败：${baseline.error ?? baseline.status}`);
       }
@@ -808,9 +829,22 @@ export class EvalCenter {
         fixtureMode: "baseline",
         fixtureSetIds: fixtureMap,
         mcpMock: true,
+        ...signalOpt,
+        ...(options.onProgress
+          ? {
+              onProgress: (done: number, _total: number, taskId: string) =>
+                options.onProgress?.(taskCount + done, total, `候选任务 ${taskId}`),
+            }
+          : {}),
       });
     }
-    const run = await this.executeSuiteRun(suite, scenario, resolved, { ...(input.mcpMock ? { mcpMock: true } : {}) });
+    const run = await this.executeSuiteRun(suite, scenario, resolved, {
+      ...(input.mcpMock ? { mcpMock: true } : {}),
+      ...signalOpt,
+      ...(options.onProgress
+        ? { onProgress: (done: number, _total: number, taskId: string) => options.onProgress?.(done, taskCount, `任务 ${taskId}`) }
+        : {}),
+    });
     if (input.mcpMock && !resolved && run.status === "completed") {
       this.captureBaselineFixtures(run, suite);
     }
@@ -1029,7 +1063,11 @@ export class EvalCenter {
     return next;
   }
 
-  async evaluateProposal(id: string, input: EvaluateProposalInput = {}): Promise<EvalProposal> {
+  async evaluateProposal(
+    id: string,
+    input: EvaluateProposalInput = {},
+    opts: { signal?: AbortSignal; onProgress?: (done: number, total: number, message?: string) => void } = {},
+  ): Promise<EvalProposal> {
     const proposal = this.requireProposal(id);
     if (proposal.status === "promoted") throw new RuntimeError("INVALID_STATE", "已晋升的提案不能重复评测");
     if (proposal.status === "rejected") throw new RuntimeError("INVALID_STATE", "已驳回的提案不能评测");
@@ -1074,11 +1112,23 @@ export class EvalCenter {
       });
       return rejected;
     }
+    if (opts.signal?.aborted) throw new Error("已取消");
+    const taskCount = suite.tasks.length;
+    const total = taskCount * 2;
+    const signalOpt = opts.signal ? { signal: opts.signal } : {};
+    const progress = opts.onProgress;
     let baselineRun: EvalRun;
     let candidateRun: EvalRun;
     if (input.mcpMock) {
-      baselineRun = await this.executeSuiteRun(suite, scenario, null, { fixtureMode: "recorded", mcpMock: true });
-      this.recordBaselineRun(suite, baselineRun, "if-missing");
+      baselineRun = await this.executeSuiteRun(suite, scenario, null, {
+        fixtureMode: "recorded",
+        mcpMock: true,
+        ...signalOpt,
+        ...(progress
+          ? { onProgress: (done: number, _total: number, taskId: string) => progress(done, total, `基线任务 ${taskId}`) }
+          : {}),
+      });
+      if (opts.signal?.aborted || baselineRun.error === "已取消") throw new Error("已取消");
       const sets = this.captureBaselineFixtures(baselineRun, suite);
       const fixtureMap: Record<string, string> = {};
       for (const set of sets) {
@@ -1088,7 +1138,16 @@ export class EvalCenter {
         fixtureMode: "baseline",
         fixtureSetIds: fixtureMap,
         mcpMock: true,
+        ...signalOpt,
+        ...(progress
+          ? {
+              onProgress: (done: number, _total: number, taskId: string) =>
+                progress(taskCount + done, total, `候选任务 ${taskId}`),
+            }
+          : {}),
       });
+      if (opts.signal?.aborted || candidateRun.error === "已取消") throw new Error("已取消");
+      this.recordBaselineRun(suite, baselineRun, "if-missing");
     } else {
       // Reuse the cycle's locked baseline when it was captured at the current suite revision so
       // baseline, gate reasons, report deltas and approval all reference the exact same run.
@@ -1102,12 +1161,29 @@ export class EvalCenter {
       );
       if (canReuseLocked && lockedBaseline) {
         baselineRun = lockedBaseline;
+        progress?.(taskCount, total, "复用循环锁定基线");
       } else {
-        baselineRun = await this.executeSuiteRun(suite, scenario, null, {});
+        baselineRun = await this.executeSuiteRun(suite, scenario, null, {
+          ...signalOpt,
+          ...(progress
+            ? { onProgress: (done: number, _total: number, taskId: string) => progress(done, total, `基线任务 ${taskId}`) }
+            : {}),
+        });
+        if (opts.signal?.aborted || baselineRun.error === "已取消") throw new Error("已取消");
         this.recordBaselineRun(suite, baselineRun, cycle?.baselineRunId ? "update" : "if-missing");
       }
-      candidateRun = await this.executeSuiteRun(suite, scenario, resolved, {});
+      candidateRun = await this.executeSuiteRun(suite, scenario, resolved, {
+        ...signalOpt,
+        ...(progress
+          ? {
+              onProgress: (done: number, _total: number, taskId: string) =>
+                progress(taskCount + done, total, `候选任务 ${taskId}`),
+            }
+          : {}),
+      });
+      if (opts.signal?.aborted || candidateRun.error === "已取消") throw new Error("已取消");
     }
+    progress?.(total, total, "评测完成");
     const baselineScore = baselineRun.score ?? 0;
     const evalScore = candidateRun.score ?? 0;
     const gate = evaluateGate(baselineRun, candidateRun, suite);
@@ -1355,6 +1431,7 @@ export class EvalCenter {
     systemPrompt: string,
     userPrompt: string,
     timeoutMs = 180_000,
+    signal?: AbortSignal,
   ): Promise<string> {
     const scratch = path.join(this.store.sandboxDir, `analysis-${crypto.randomBytes(4).toString("hex")}`);
     const sandbox = path.join(scratch, "workspace");
@@ -1367,7 +1444,11 @@ export class EvalCenter {
         promptAppend: systemPrompt,
         ...(modelRef ? { model: modelRef } : {}),
         timeoutMs,
+        ...(signal ? { signal } : {}),
       });
+      if (signal?.aborted || (result.stopReason === "aborted" && signal)) {
+        throw new Error("已取消");
+      }
       if (result.stopReason !== "completed" || result.error) {
         throw new RuntimeError(
           "KERNEL_ERROR",
@@ -1389,8 +1470,9 @@ export class EvalCenter {
     scenario: Scenario;
     entries: SessionEntryView[];
     sessionId: string;
+    signal?: AbortSignal;
   }): Promise<EvalDiagnosis> {
-    const { input, scenario, entries, sessionId } = params;
+    const { input, scenario, entries, sessionId, signal } = params;
     if (input.turnRange && input.timeRange) {
       throw new RuntimeError("INVALID_COMMAND", "不能同时指定轮次范围与时间段");
     }
@@ -1421,7 +1503,8 @@ export class EvalCenter {
       ...(input.problemNote?.trim() ? { problemNote: input.problemNote.trim() } : {}),
     });
     const modelRef = this.resolveAnalysisModel(scenario);
-    const text = await this.completeModelText(modelRef, systemPrompt, userPrompt);
+    const text = await this.completeModelText(modelRef, systemPrompt, userPrompt, 180_000, signal);
+    if (signal?.aborted) throw new Error("已取消");
     const parsed = parseAnalysisResponse(text);
     const diagnosisId = genId("diag");
     const findings: EvalDiagnosisFinding[] = parsed.findings.map((item, index) => ({
@@ -1520,6 +1603,7 @@ export class EvalCenter {
   async generateCandidateFromDiagnosis(
     diagnosisId: string,
     input: GenerateEvalCandidateInput,
+    opts: { signal?: AbortSignal; onProgress?: (done: number, total: number, message?: string) => void } = {},
   ): Promise<EvalProposal> {
     const diagnosis = this.requireDiagnosis(diagnosisId);
     const suite = this.requireSuite(input.suiteId);
@@ -1527,16 +1611,21 @@ export class EvalCenter {
       throw new RuntimeError("INVALID_COMMAND", "候选生成需要绑定到诊断对应场景的任务集");
     }
     const scenario = this.requireScenario(suite.scenarioId);
-    const setStage = (phase: EvalDiagnosisStage["phase"], message: string) => {
+    const signalOpt = opts.signal ? { signal: opts.signal } : {};
+    const setStage = (phase: EvalDiagnosisStage["phase"], message: string, done = 0) => {
       this.store.saveDiagnosis({ ...diagnosis, generationStage: { phase, message, updatedAt: this.now() } });
+      opts.onProgress?.(done, 3, message);
     };
     try {
-      setStage("baseline", "运行基线获取失败反馈（隔离评测中）");
-      const baselineRun = await this.runEval({ suiteId: suite.id }, { baseline: "if-missing" });
+      if (opts.signal?.aborted) throw new Error("已取消");
+      setStage("baseline", "运行基线获取失败反馈（隔离评测中）", 0);
+      const baselineRun = await this.runEval({ suiteId: suite.id }, { baseline: "if-missing", ...signalOpt });
+      if (opts.signal?.aborted || baselineRun.error === "已取消") throw new Error("已取消");
       if (baselineRun.status !== "completed") {
         throw new RuntimeError("INVALID_STATE", `基线运行失败：${baselineRun.error ?? baselineRun.status}`);
       }
-      setStage("reflection", "反思模型生成候选（模型调用中）");
+      opts.onProgress?.(1, 3, "基线运行完成");
+      setStage("reflection", "反思模型生成候选（模型调用中）", 1);
       const systemPrompt = buildReflectionSystemPrompt();
       const userPrompt = buildReflectionUserPrompt({
         diagnosis,
@@ -1546,7 +1635,14 @@ export class EvalCenter {
         scenarioPrompts: this.scenarioPrompts(scenario.id),
         globalPrompts: this.store.listActivePrompts(),
       });
-      const text = await this.completeModelText(this.resolveAnalysisModel(scenario), systemPrompt, userPrompt);
+      const text = await this.completeModelText(
+        this.resolveAnalysisModel(scenario),
+        systemPrompt,
+        userPrompt,
+        180_000,
+        opts.signal,
+      );
+      if (opts.signal?.aborted) throw new Error("已取消");
       const draft = parseReflectionResponse(text);
       const resolvedDraft = resolveCandidateTarget(suite, draft);
       const blocking = blockingMechanicalFailures(this.mechanicalChecksFor(resolvedDraft, scenario));
@@ -1571,8 +1667,15 @@ export class EvalCenter {
         ...(draft.rationale ? { rationale: draft.rationale } : {}),
         origin: { analysisId: diagnosis.id },
       });
-      setStage("evaluation", "评测候选（基线 + 候选对比，隔离评测中）");
-      return await this.evaluateProposal(proposal.id);
+      setStage("evaluation", "评测候选（基线 + 候选对比，隔离评测中）", 2);
+      const evaluated = await this.evaluateProposal(proposal.id, {}, {
+        ...signalOpt,
+        ...(opts.onProgress
+          ? { onProgress: (done: number, total: number) => opts.onProgress?.(2, 3, `评测候选 ${done}/${total}`) }
+          : {}),
+      });
+      opts.onProgress?.(3, 3, "候选评测完成");
+      return evaluated;
     } finally {
       const latest = this.store.getDiagnosis(diagnosisId);
       if (latest?.generationStage) {
@@ -2179,6 +2282,9 @@ export class EvalCenter {
       });
       if (done.status === "failed") throw new RuntimeError("KERNEL_ERROR", done.error ?? "演化失败");
       return { kind: "eval_evolution", id: done.id };
+    }, {
+      ...(evolution.cycleId ? { cycleId: evolution.cycleId } : {}),
+      targetId: evolution.id,
     });
     record = { ...evolution, jobId: job.id };
     this.store.saveEvolution(record);
@@ -2251,6 +2357,9 @@ export class EvalCenter {
       });
       if (done.status === "failed") throw new RuntimeError("KERNEL_ERROR", done.error ?? "演化失败");
       return { kind: "eval_evolution", id: done.id };
+    }, {
+      ...(reset.cycleId ? { cycleId: reset.cycleId } : {}),
+      targetId: reset.id,
     });
     record = { ...reset, jobId: job.id };
     this.store.saveEvolution(record);
@@ -2761,12 +2870,15 @@ export class EvalCenter {
     return this.createProposal({ ...input, suiteId: cycle.suiteId });
   }
 
-  async generateCycleCandidate(cycleId: string): Promise<EvalProposal> {
+  async generateCycleCandidate(
+    cycleId: string,
+    opts: { signal?: AbortSignal; onProgress?: (done: number, total: number, message?: string) => void } = {},
+  ): Promise<EvalProposal> {
     const cycle = this.requireCycle(cycleId);
     this.assertCycleActive(cycle, "生成候选");
     if (!cycle.suiteId) throw new RuntimeError("INVALID_COMMAND", "改进循环还没有任务集");
     if (!cycle.diagnosisId) throw new RuntimeError("INVALID_COMMAND", "改进循环还没有诊断结果，无法生成分析候选");
-    return this.generateCandidateFromDiagnosis(cycle.diagnosisId, { suiteId: cycle.suiteId });
+    return this.generateCandidateFromDiagnosis(cycle.diagnosisId, { suiteId: cycle.suiteId }, opts);
   }
 
   startCycleEvolution(
@@ -2798,10 +2910,19 @@ export class EvalCenter {
     if (!cycle.suiteId) throw new RuntimeError("INVALID_COMMAND", "改进循环还没有任务集，无法上线后复测");
     if (!cycle.promotedProposalId) throw new RuntimeError("INVALID_STATE", "尚无已晋升提案，无法上线后复测");
     const suite = this.requireSuite(cycle.suiteId);
+    const taskCount = Math.max(1, suite.tasks.length);
     const job = this.jobs.enqueue("cycle_post_check", async (ctx) => {
-      ctx.progress(0, 1, "上线后复测运行中");
+      ctx.progress(0, taskCount, "上线后复测运行中");
       try {
-        const run = await this.runEval({ suiteId: suite.id }, { baseline: "skip" });
+        const run = await this.runEval(
+          { suiteId: suite.id },
+          {
+            baseline: "skip",
+            signal: ctx.signal,
+            onProgress: (done, total, message) => ctx.progress(done, Math.max(total, 1), message ?? "上线后复测"),
+          },
+        );
+        if (ctx.signal.aborted || run.error === "已取消") throw new Error("已取消");
         if (run.status !== "completed") {
           throw new RuntimeError("KERNEL_ERROR", run.error ?? `上线后复测运行失败：${run.status}`);
         }
@@ -2814,19 +2935,21 @@ export class EvalCenter {
           `上线后复测：分数 ${run.score !== undefined ? run.score.toFixed(2) : "-"}（${run.passed ? "通过" : "未通过"}）`,
           { type: "eval_run", id: run.id },
         );
-        ctx.progress(1, 1);
+        ctx.progress(taskCount, taskCount);
         return { kind: "eval_cycle", id: cycleId };
       } catch (err) {
-        const latest = this.store.getCycle(cycleId) ?? cycle;
-        this.appendCycleEvent(
-          latest,
-          "post_check.failed",
-          "system",
-          `上线后复测失败：${err instanceof Error ? err.message : String(err)}`,
-        );
+        if (!ctx.signal.aborted && !(err instanceof Error && err.message === "已取消")) {
+          const latest = this.store.getCycle(cycleId) ?? cycle;
+          this.appendCycleEvent(
+            latest,
+            "post_check.failed",
+            "system",
+            `上线后复测失败：${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
         throw err;
       }
-    });
+    }, { cycleId, targetId: cycleId });
     return { job, cycle: this.cycleSummary(cycle) };
   }
 
@@ -3262,22 +3385,69 @@ export class EvalCenter {
     return this.jobs.wait(id);
   }
 
+  /** Enqueue a custom job (used by runtime-level analysis jobs) with cycle attribution. */
+  enqueueJob(
+    kind: EvalJobKind,
+    runner: (ctx: EvalJobContext) => Promise<EvalJobResultRef>,
+    meta: { cycleId?: string; targetId?: string } = {},
+  ): EvalJob {
+    return this.jobs.enqueue(kind, runner, meta);
+  }
+
   runEvalAsync(input: CreateEvalRunInput): EvalJob {
+    const suite = this.store.getSuite(input.suiteId);
+    const cycleId = this.cycleForSuite(input.suiteId)?.id;
+    const taskCount = Math.max(1, suite?.tasks.length ?? 1);
     return this.jobs.enqueue("eval_run", async (ctx) => {
-      ctx.progress(0, 1, "评测运行中");
-      const run = await this.runEval(input);
-      ctx.progress(1, 1);
+      ctx.progress(0, taskCount, "准备评测");
+      const run = await this.runEval(input, {
+        signal: ctx.signal,
+        onProgress: (done, total, message) => ctx.progress(done, Math.max(total, 1), message ?? "评测运行中"),
+      });
+      if (ctx.signal.aborted || run.error === "已取消") throw new Error("已取消");
+      if (run.status !== "completed") {
+        throw new RuntimeError("KERNEL_ERROR", run.error ?? `评测运行未完成：${run.status}`);
+      }
+      ctx.progress(taskCount, taskCount, "评测完成");
       return { kind: "eval_run", id: run.id };
+    }, {
+      ...(cycleId ? { cycleId } : {}),
+      targetId: input.suiteId,
     });
   }
 
   evaluateProposalAsync(id: string, input: EvaluateProposalInput = {}): EvalJob {
+    const proposal = this.store.getProposal(id);
+    const cycleId = proposal?.cycleId ?? (proposal ? this.cycleForSuite(input.suiteId ?? proposal.suiteId)?.id : undefined);
     return this.jobs.enqueue("proposal_evaluate", async (ctx) => {
-      ctx.progress(0, 1, "提案评测中");
-      const proposal = await this.evaluateProposal(id, input);
-      ctx.progress(1, 1);
-      return { kind: "eval_proposal", id: proposal.id };
+      ctx.progress(0, 1, "候选评测中");
+      const result = await this.evaluateProposal(id, input, {
+        signal: ctx.signal,
+        onProgress: (done, total, message) => ctx.progress(done, Math.max(total, 1), message ?? "候选评测中"),
+      });
+      if (ctx.signal.aborted) throw new Error("已取消");
+      return { kind: "eval_proposal", id: result.id };
+    }, {
+      ...(cycleId ? { cycleId } : {}),
+      targetId: id,
     });
+  }
+
+  generateEvalCycleCandidateAsync(cycleId: string): EvalJob {
+    const cycle = this.requireCycle(cycleId);
+    this.assertCycleActive(cycle, "生成候选");
+    if (!cycle.suiteId) throw new RuntimeError("INVALID_COMMAND", "改进循环还没有任务集");
+    if (!cycle.diagnosisId) throw new RuntimeError("INVALID_COMMAND", "改进循环还没有诊断结果，无法生成分析候选");
+    return this.jobs.enqueue("cycle_candidate", async (ctx) => {
+      ctx.progress(0, 3, "准备生成候选");
+      const proposal = await this.generateCycleCandidate(cycleId, {
+        signal: ctx.signal,
+        onProgress: (done, total, message) => ctx.progress(done, Math.max(total, 1), message),
+      });
+      if (ctx.signal.aborted) throw new Error("已取消");
+      ctx.progress(3, 3, "候选评测完成");
+      return { kind: "eval_proposal", id: proposal.id };
+    }, { cycleId, targetId: cycleId });
   }
 }
 

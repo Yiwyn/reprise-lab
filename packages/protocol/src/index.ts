@@ -1003,7 +1003,7 @@ export const UpdateEvalAdviceStatusInputSchema = z.object({
 });
 export type UpdateEvalAdviceStatusInput = z.infer<typeof UpdateEvalAdviceStatusInputSchema>;
 
-export const EvalJobKindSchema = z.enum(["eval_run", "proposal_evaluate", "evolution_run", "cycle_post_check"]);
+export const EvalJobKindSchema = z.enum(["eval_run", "proposal_evaluate", "evolution_run", "cycle_post_check", "cycle_analyze", "cycle_candidate"]);
 export type EvalJobKind = z.infer<typeof EvalJobKindSchema>;
 
 export const EvalJobStatusSchema = z.enum(["queued", "running", "completed", "failed", "cancelled"]);
@@ -1020,6 +1020,10 @@ export const EvalJobSchema = z.object({
   id: z.string(),
   kind: EvalJobKindSchema,
   status: EvalJobStatusSchema,
+  /** Owning improvement cycle (when the job belongs to a cycle) so the UI can scope progress and cancel. */
+  cycleId: z.string().optional(),
+  /** Target record the job works on (suite / proposal / evolution / cycle id), known before completion. */
+  targetId: z.string().optional(),
   progress: EvalJobProgressSchema.optional(),
   resultRef: z.object({ kind: z.string(), id: z.string() }).optional(),
   error: z.string().optional(),

@@ -680,3 +680,115 @@ describe("explicit improvement cycles", () => {
     expect(center.getCycleReport(cycle.id).timeline.map((e) => e.kind)).toContain("proposal.updated");
   });
 });
+
+function setupAbortableKernel() {
+  const store = new EvalStore({ agentHome, workspace });
+  store.init();
+  const scenarios = new ScenarioStore({ agentHome });
+  scenarios.init();
+  scenarios.create({ id: "camp", name: "循环场景", model: "mock/mock-1", systemPrompt: "SCN_SYS" });
+  const kernel: EvalCenterKernel = {
+    workspace,
+    agentHome,
+    defaultModel: "mock/mock-1",
+    async runIsolated(input) {
+      if (input.signal?.aborted) return trajectory({ stopReason: "aborted", error: "评测已取消" });
+      return await new Promise<KernelIsolatedRunResult>((resolve) => {
+        input.signal?.addEventListener(
+          "abort",
+          () => resolve(trajectory({ stopReason: "aborted", error: "评测已取消" })),
+          { once: true },
+        );
+      });
+    },
+  };
+  const center = new EvalCenter({
+    kernel,
+    store,
+    scenarios,
+    reloadLiveSessions: async () => {},
+    refreshScenarioSessions: async () => {},
+    resolveModel: (scenario) => scenario?.model ?? "mock/mock-1",
+  });
+  return { store, scenarios, center };
+}
+
+describe("async eval jobs", () => {
+  it("runEvalAsync records cycle attribution, per-task progress and resultRef", async () => {
+    const { center, store } = setup();
+    const { cycle, suiteId } = createCycleWithSuite(center, store, "job-suite", "异步任务集");
+    const job = center.runEvalAsync({ suiteId });
+    expect(job).toMatchObject({ kind: "eval_run", cycleId: cycle.id, targetId: suiteId });
+    await waitJob(center, job);
+    const done = center.getJob(job.id);
+    expect(done.status).toBe("completed");
+    expect(done.progress).toMatchObject({ done: 1, total: 1 });
+    expect(done.resultRef?.kind).toBe("eval_run");
+    expect(center.getCycle(cycle.id).baselineRunId).toBe(done.resultRef?.id);
+    expect(center.listJobs().some((item) => item.id === job.id)).toBe(true);
+  });
+
+  it("evaluateProposalAsync records cycle attribution and completes with a resultRef", async () => {
+    const { center, store } = setup();
+    const { cycle } = createCycleWithSuite(center, store, "job-prop-suite", "提案任务集");
+    const proposal = center.createCycleProposal(cycle.id, {
+      kind: "prompt",
+      target: "scenario_prompt",
+      name: "style",
+      content: "CAND_GOOD",
+      rationale: "fix",
+    });
+    const job = center.evaluateProposalAsync(proposal.id);
+    expect(job).toMatchObject({ kind: "proposal_evaluate", cycleId: cycle.id, targetId: proposal.id });
+    await waitJob(center, job);
+    const done = center.getJob(job.id);
+    expect(done.status).toBe("completed");
+    expect(done.resultRef).toEqual({ kind: "eval_proposal", id: proposal.id });
+    expect(center.getProposal(proposal.id).status).toBe("passed");
+  });
+
+  it("generateEvalCycleCandidateAsync runs as a cycle_candidate job with staged progress", async () => {
+    const { center, store } = setup();
+    const { cycle } = createCycleWithSuite(center, store, "job-cand-suite", "候选任务集");
+    const job = center.generateEvalCycleCandidateAsync(cycle.id);
+    expect(job).toMatchObject({ kind: "cycle_candidate", cycleId: cycle.id, targetId: cycle.id });
+    await waitJob(center, job);
+    const done = center.getJob(job.id);
+    expect(done.status).toBe("completed");
+    expect(done.resultRef?.kind).toBe("eval_proposal");
+    expect(done.progress?.done).toBe(3);
+    expect(center.getProposal(done.resultRef!.id).status).toBe("passed");
+  });
+
+  it("cancelling an active run aborts the isolated task and leaves the baseline untouched", async () => {
+    const { center, store } = setupAbortableKernel();
+    const { cycle, suiteId } = createCycleWithSuite(center, store, "job-cancel-suite", "取消任务集");
+    const job = center.runEvalAsync({ suiteId });
+    await waitUntil(() => center.getJob(job.id).status === "running");
+    const cancelled = center.cancelJob(job.id);
+    expect(cancelled.status).toBe("cancelled");
+    await waitJob(center, job);
+    expect(center.getJob(job.id).status).toBe("cancelled");
+    expect(store.listRuns()[0]).toMatchObject({ status: "failed", error: "已取消" });
+    expect(center.getCycle(cycle.id).baselineRunId).toBeUndefined();
+  });
+
+  it("cancelling a proposal evaluation leaves the proposal un-evaluated", async () => {
+    const { center, store } = setupAbortableKernel();
+    const { cycle } = createCycleWithSuite(center, store, "job-cancel-prop", "取消提案任务集");
+    const proposal = center.createCycleProposal(cycle.id, {
+      kind: "prompt",
+      target: "scenario_prompt",
+      name: "style",
+      content: "CAND_GOOD",
+    });
+    const job = center.evaluateProposalAsync(proposal.id);
+    await waitUntil(() => center.getJob(job.id).status === "running");
+    center.cancelJob(job.id);
+    await waitJob(center, job);
+    expect(center.getJob(job.id).status).toBe("cancelled");
+    const latest = center.getProposal(proposal.id);
+    expect(latest.status).toBe("draft");
+    expect(latest.evalRunId).toBeUndefined();
+  });
+});

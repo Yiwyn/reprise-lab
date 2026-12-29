@@ -53,6 +53,27 @@ export function cycleNavGroups(cycleId: string, stageHints?: Partial<Record<stri
   ];
 }
 
+export interface CycleStepperItem {
+  stage: "analyze" | "tasks" | "evolve" | "approve";
+  step: string;
+  label: string;
+  desc: string;
+  to: string;
+  testId: string;
+}
+
+/** Horizontal in-cycle stepper items with per-stage result hints (same testids as the old sidebar nav). */
+export function cycleStepperItems(cycleId: string, stageHints?: Partial<Record<string, string>>): CycleStepperItem[] {
+  const base = `/evals/cycles/${encodeURIComponent(cycleId)}`;
+  const desc = (stage: CycleStepperItem["stage"], fallback: string) => stageHints?.[stage] ?? fallback;
+  return [
+    { stage: "analyze", step: "1", label: zh.evalsStepAnalyze, desc: desc("analyze", zh.evalsStepAnalyzeDesc), to: `${base}/analyze`, testId: "evals-nav-analyze" },
+    { stage: "tasks", step: "2", label: zh.evalsStepTasks, desc: desc("tasks", zh.evalsStepTasksDesc), to: `${base}/tasks`, testId: "evals-nav-tasks" },
+    { stage: "evolve", step: "3", label: zh.evalsStepEvolve, desc: desc("evolve", zh.evalsStepEvolveDesc), to: `${base}/evolve`, testId: "evals-nav-evolve" },
+    { stage: "approve", step: "4", label: zh.evalsStepApprove, desc: desc("approve", zh.evalsStepApproveDesc), to: `${base}/approve`, testId: "evals-nav-approve" },
+  ];
+}
+
 /**
  * Top-level frame for the eval & self-evolution section (peer of the settings center):
  * breadcrumb header plus a second-level menu split by workflow stage and record management.
@@ -64,6 +85,7 @@ export function EvalsLayout({
   children,
   navGroups = DEFAULT_EVAL_NAV_GROUPS,
   breadcrumb,
+  stepper,
 }: {
   testId: string;
   onToggleSidebar: () => void;
@@ -71,6 +93,8 @@ export function EvalsLayout({
   children: ReactNode;
   navGroups?: EvalsNavGroup[];
   breadcrumb?: string | string[];
+  /** When provided (cycle workspace), the left sidebar is replaced by this horizontal stepper bar. */
+  stepper?: ReactNode;
 }) {
   const location = useLocation();
   const navigate = useNavigate();
@@ -119,7 +143,14 @@ export function EvalsLayout({
         </Button>
       </header>
 
+      {stepper !== undefined && (
+        <div data-testid="evals-stepper" className="shrink-0 border-b border-separator bg-surface px-6 py-2.5">
+          <div className="mx-auto max-w-4xl">{stepper}</div>
+        </div>
+      )}
+
       <div className="flex min-h-0 flex-1">
+        {stepper === undefined && (
         <aside
           data-testid="evals-nav"
           className="scrollbar-thin w-56 shrink-0 overflow-y-auto border-r border-separator bg-surface px-3 py-4"
@@ -166,6 +197,7 @@ export function EvalsLayout({
             ))}
           </div>
         </aside>
+        )}
 
         <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto bg-background px-6 py-6">
           <div className="mx-auto flex max-w-4xl flex-col gap-5">{children}</div>

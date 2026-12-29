@@ -508,7 +508,7 @@ export const zh = {
   cycleNewNeedFields: "请选择场景与会话",
   cyclesActiveTitle: "进行中的改进循环",
   cyclesHistoryTitle: "历史记录（已放弃 / 已归档）",
-  cyclesEmpty: "还没有改进循环。填写上方表单创建第一个改进循环。",
+  cyclesEmpty: "还没有改进循环。点击右上角「+ 新建改进循环」开始第一个改进循环。",
   cyclesHistoryEmpty: "暂无历史记录。",
   cycleOpen: "打开",
   cycleOpenSuggested: "继续下一步",
@@ -1137,6 +1137,8 @@ export const zh = {
   candidateEditSaved: "候选已保存，需重新评测后才可上线。",
   candidateEditEvaluated: "候选已保存并重新评测。",
   candidateCreated: "候选已创建。评测通过后才能上线。",
+  candidateCreatedEvaluating: "候选已创建，正在评测…",
+  candidateEditEvaluating: "候选已保存，正在重新评测…",
   candidateCreatedEvaluated: "候选已创建并完成评测。",
   candidateGeneratedEvaluated: "已生成候选并完成评测。",
   candidateStatusApprovable: "可上线",
@@ -1164,6 +1166,63 @@ export const zh = {
   candidateDrawerClose: "关闭",
   candidateDrawerHint: "点击右上角标签切换候选；编辑请回到列表中的「编辑」。",
   candidateDrawerEmpty: "候选不存在。",
+
+  // --- Async eval jobs (progress / cancel / completion) ---
+  evalJobTitle: "后台任务",
+  evalJobQueued: "排队中",
+  evalJobRunning: "运行中",
+  evalJobCompleted: "已完成",
+  evalJobFailed: "失败",
+  evalJobCancelled: "已取消",
+  evalJobKindEvalRun: "运行基线评测",
+  evalJobKindProposalEvaluate: "评测候选",
+  evalJobKindEvolutionRun: "多代演化",
+  evalJobKindCyclePostCheck: "上线后复测",
+  evalJobKindCycleAnalyze: "链路分析",
+  evalJobKindCycleCandidate: "生成并评测候选",
+  evalJobCancel: "取消任务",
+  evalJobCancelling: "取消中…",
+  evalJobCancelledNotice: "已取消：{kind}",
+  evalJobElapsed: "已用 {s}s",
+  evalJobDoneEvalRun: "基线评测已完成。",
+  evalJobDoneProposalEvaluate: "候选评测已完成。",
+  evalJobDoneEvolutionRun: "多代演化已完成。",
+  evalJobDoneCyclePostCheck: "上线后复测已完成。",
+  evalJobDoneCycleAnalyze: "链路分析已完成。",
+  evalJobDoneCycleCandidate: "候选已生成并完成评测。",
+  evalJobFailedNotice: "{kind}失败：{reason}",
+  evalJobQueuedHint: "等待前一个任务完成…",
+
+  // --- Horizontal cycle stepper ---
+  evalStepperLabel: "改进步骤",
+  evalStepperLinksLabel: "记录与管理",
+
+  // --- GEPA advanced settings ---
+  evolutionAdvanced: "高级设置（演化参数与 MCP mock）",
+
+  // --- New cycle modal ---
+  cycleNewOpen: "+ 新建改进循环",
+  cycleNewModalHint: "选择一个场景会话发起改进；可只分析指定轮次，并在创建后立即开始链路分析。",
+  cycleNewSessionSearch: "搜索会话标题或 ID",
+  cycleNewSessionEmpty: "没有匹配的会话",
+  cycleNewSessionMeta: "{n} 条记录 · 更新于 {time}",
+  cycleNewSessionTurns: "{n} 轮对话",
+  cycleNewSessionLastPrefix: "最后：",
+  cycleNewSessionNoDialog: "暂无对话",
+  cycleNewSessionIdPrefix: "会话",
+  cycleNewTurnRange: "分析轮次范围（可选）",
+  cycleNewTurnFrom: "起始轮次",
+  cycleNewTurnTo: "结束轮次",
+  cycleNewTurnHint: "只分析第 N~M 轮用户消息；留空则分析全部会话。",
+  cycleNewTurnInvalid: "轮次范围无效：起始与结束需同时填写，且起始不大于结束。",
+  cycleNewAnalyzeNow: "创建后立即开始链路分析",
+  cycleNewCancel: "取消",
+  cycleNewCreatingAndAnalyzing: "创建并启动分析中…",
+
+  // --- Runs filtered by cycle ---
+  runsCycleFilterPrefix: "仅显示改进循环",
+  runsCycleFilterClear: "查看全部运行记录",
+  runsCycleFilterMissing: "未找到该改进循环或绑定的任务集，无法显示其运行记录。",
 } as const;
 
 export type ZhKey = keyof typeof zh;

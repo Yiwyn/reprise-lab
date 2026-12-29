@@ -345,6 +345,8 @@ export const api = {
     apiFetch<EvalCycle>(`/api/evals/cycles/${encodeURIComponent(id)}/reopen`, { method: "POST" }),
   analyzeEvalCycle: (id: string) =>
     apiFetch<EvalDiagnosis>(`/api/evals/cycles/${encodeURIComponent(id)}/analyze`, { method: "POST" }),
+  analyzeEvalCycleAsync: (id: string) =>
+    apiFetch<{ job: EvalJob }>(`/api/evals/cycles/${encodeURIComponent(id)}/analyze?async=1`, { method: "POST" }),
   createEvalCycleSuite: (id: string, input: CreateEvalCycleSuiteInput = {}) =>
     apiFetch<EvalSuite>(`/api/evals/cycles/${encodeURIComponent(id)}/suite`, {
       method: "POST",
@@ -362,6 +364,8 @@ export const api = {
     }),
   generateEvalCycleCandidate: (id: string) =>
     apiFetch<EvalProposal>(`/api/evals/cycles/${encodeURIComponent(id)}/candidates`, { method: "POST" }),
+  generateEvalCycleCandidateAsync: (id: string) =>
+    apiFetch<{ job: EvalJob }>(`/api/evals/cycles/${encodeURIComponent(id)}/candidates?async=1`, { method: "POST" }),
   startEvalCycleEvolution: (id: string, input: StartEvalCycleEvolutionInput) =>
     apiFetch<{ job: EvalJob; evolution: EvolutionRun }>(`/api/evals/cycles/${encodeURIComponent(id)}/evolutions`, {
       method: "POST",
@@ -406,10 +410,18 @@ export const api = {
       `/api/evals/evolutions/${encodeURIComponent(evolutionId)}/candidates/${encodeURIComponent(candidateId)}/proposal`,
       { method: "POST" },
     ),
-  listEvalRuns: () => apiFetch<EvalRun[]>("/api/evals/runs"),
+  listEvalRuns: (cycleId?: string) =>
+    apiFetch<EvalRun[]>(`/api/evals/runs${cycleId ? `?cycleId=${encodeURIComponent(cycleId)}` : ""}`),
   runEval: (input: CreateEvalRunInput) =>
     apiFetch<EvalRun>("/api/evals/runs", { method: "POST", body: JSON.stringify(input) }),
+  runEvalAsync: (input: CreateEvalRunInput) =>
+    apiFetch<{ job: EvalJob }>("/api/evals/runs?async=1", { method: "POST", body: JSON.stringify(input) }),
   getEvalRun: (id: string) => apiFetch<EvalRun>(`/api/evals/runs/${encodeURIComponent(id)}`),
+  listEvalJobs: (cycleId?: string) =>
+    apiFetch<EvalJob[]>(`/api/evals/jobs${cycleId ? `?cycleId=${encodeURIComponent(cycleId)}` : ""}`),
+  getEvalJob: (id: string) => apiFetch<EvalJob>(`/api/evals/jobs/${encodeURIComponent(id)}`),
+  cancelEvalJob: (id: string) =>
+    apiFetch<EvalJob>(`/api/evals/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
   listEvalProposals: () => apiFetch<EvalProposal[]>("/api/evals/proposals"),
   createEvalProposal: (input: CreateEvalProposalInput) =>
     apiFetch<EvalProposal>("/api/evals/proposals", { method: "POST", body: JSON.stringify(input) }),
@@ -420,6 +432,14 @@ export const api = {
     }),
   evaluateEvalProposal: (id: string, options?: { suiteId?: string; mcpMock?: boolean }) =>
     apiFetch<EvalProposal>(`/api/evals/proposals/${encodeURIComponent(id)}/evaluate`, {
+      method: "POST",
+      body: JSON.stringify({
+        ...(options?.suiteId ? { suiteId: options.suiteId } : {}),
+        ...(options?.mcpMock ? { mcpMock: true } : {}),
+      }),
+    }),
+  evaluateEvalProposalAsync: (id: string, options?: { suiteId?: string; mcpMock?: boolean }) =>
+    apiFetch<{ job: EvalJob }>(`/api/evals/proposals/${encodeURIComponent(id)}/evaluate?async=1`, {
       method: "POST",
       body: JSON.stringify({
         ...(options?.suiteId ? { suiteId: options.suiteId } : {}),
