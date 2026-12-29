@@ -14,6 +14,9 @@ import {
   DEFAULT_ADMIN_AK,
   ConfirmEvalTaskExpectationsInputSchema,
   ConfirmRecordedMcpReplayInputSchema,
+  CreateEvalCycleInputSchema,
+  CreateEvalCycleProposalInputSchema,
+  CreateEvalCycleSuiteInputSchema,
   CreateEvalDiagnosisInputSchema,
   CreateEvalProposalInputSchema,
   CreateEvalRunInputSchema,
@@ -29,6 +32,7 @@ import {
   ExportFormatSchema,
   GenerateEvalCandidateInputSchema,
   ForkSessionInputSchema,
+  ImportEvalCycleSessionInputSchema,
   MAX_WS_PAYLOAD_BYTES,
   McpProbeInputSchema,
   McpServerConfigInputSchema,
@@ -39,7 +43,9 @@ import {
   ModelUpdateInputSchema,
   RejectProposalInputSchema,
   ScenarioInputSchema,
+  StartEvalCycleEvolutionInputSchema,
   UpdateEvalAdviceStatusInputSchema,
+  UpdateEvalCycleInputSchema,
   UpdateEvalProposalInputSchema,
   UpdateMcpServerInputSchema,
   UpdateMemoryInputSchema,
@@ -442,8 +448,10 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
 
   app.get("/api/skills/:name", async (request, reply) => {
     const { name } = request.params as { name: string };
+    const query = request.query as { scenarioId?: string } | undefined;
+    const scenarioId = typeof query?.scenarioId === "string" && query.scenarioId.trim() ? query.scenarioId.trim() : undefined;
     try {
-      return await runtime.getSkill(name);
+      return await runtime.getSkill(name, scenarioId);
     } catch (err) {
       return sendError(reply, err);
     }
@@ -1001,6 +1009,178 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     const { id } = request.params as { id: string };
     try {
       return await runtime.getEvalDiagnosis(id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.delete("/api/evals/analyses/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      await runtime.deleteEvalDiagnosis(id);
+      return { ok: true };
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  // Explicit improvement cycles — user-created workflow objects (ADR-022).
+  app.get("/api/evals/cycles", async (_request, reply) => {
+    try {
+      return await runtime.listEvalCycles();
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/cycles", async (request, reply) => {
+    const parsed = parseJsonSafe(CreateEvalCycleInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return await runtime.createEvalCycle(parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.get("/api/evals/cycles/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      return await runtime.getEvalCycle(id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.patch("/api/evals/cycles/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = parseJsonSafe(UpdateEvalCycleInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return await runtime.updateEvalCycle(id, parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.delete("/api/evals/cycles/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      await runtime.deleteEvalCycle(id);
+      return { ok: true };
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/cycles/:id/archive", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      return await runtime.archiveEvalCycle(id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/cycles/:id/abandon", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      return await runtime.abandonEvalCycle(id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/cycles/:id/reopen", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      return await runtime.reopenEvalCycle(id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/cycles/:id/analyze", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      return await runtime.analyzeEvalCycle(id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/cycles/:id/suite", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = parseJsonSafe(CreateEvalCycleSuiteInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return await runtime.createEvalCycleSuite(id, parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/cycles/:id/import", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = parseJsonSafe(ImportEvalCycleSessionInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return await runtime.importEvalCycleSession(id, parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/cycles/:id/candidates", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      return await runtime.generateEvalCycleCandidate(id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/cycles/:id/proposals", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = parseJsonSafe(CreateEvalCycleProposalInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return await runtime.createEvalCycleProposal(id, parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/cycles/:id/evolutions", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = parseJsonSafe(StartEvalCycleEvolutionInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return await runtime.startEvalCycleEvolution(id, parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.get("/api/evals/cycles/:id/report", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const query = request.query as { baselineRunId?: string };
+    try {
+      return await runtime.getEvalCycleReport(
+        id,
+        typeof query.baselineRunId === "string" && query.baselineRunId.trim()
+          ? { baselineRunId: query.baselineRunId.trim() }
+          : undefined,
+      );
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/cycles/:id/post-check", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      return await runtime.startEvalCyclePostCheck(id);
     } catch (err) {
       return sendError(reply, err);
     }

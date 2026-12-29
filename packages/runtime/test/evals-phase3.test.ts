@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { EvalSuiteInput, EvolutionCandidate } from "@reprise-lab/protocol";
+import type { EvalSuiteInput, EvolutionCandidate, EvolutionRun } from "@reprise-lab/protocol";
 import {
   EvalCenter,
   EvalStore,
@@ -539,5 +539,40 @@ describe("GEPA evolution engine (Phase 3)", () => {
     expect(evolution.status).toBe("completed");
     expect(evolution.candidates).toHaveLength(2);
     expect(evolution.stopReason).toBe("max_generations");
+  });
+
+  it("persists live stage progress and marks candidates as evaluating while they run", async () => {
+    const snapshots: EvolutionRun[] = [];
+    let evoId = "";
+    const { store, center } = await setup({
+      evolutionReplies: [candJson("CAND_FIX child1")],
+      onRun: (input) => {
+        if (!evoId || input.prompt !== "T_QUESTION") return;
+        const cur = store.getEvolution(evoId);
+        if (cur) snapshots.push(JSON.parse(JSON.stringify(cur)) as EvolutionRun);
+      },
+    });
+    center.createSuite(evoSuite());
+    const started = center.startEvolution({
+      suiteId: "evo-suite",
+      seeds: [{ kind: "prompt", name: "evo-style", content: "CAND_FIX seed" }],
+      budget: { maxGenerations: 1, maxEvalRuns: 5 },
+    });
+    evoId = started.evolution.id;
+    const job = await center.waitForJob(started.job.id);
+    expect(job.status).toBe("completed");
+    expect(snapshots.some((s) => s.stage?.phase === "baseline" && typeof s.stage?.message === "string")).toBe(true);
+    expect(
+      snapshots.some(
+        (s) =>
+          s.stage?.phase === "evaluation" &&
+          typeof s.stage?.candidateId === "string" &&
+          s.candidates.some((c) => c.id === s.stage?.candidateId && c.evaluating === true),
+      ),
+    ).toBe(true);
+    const done = center.getEvolution(evoId);
+    expect(done.status).toBe("completed");
+    expect(done.stage).toBeUndefined();
+    expect(done.candidates.every((c) => c.evaluating === undefined)).toBe(true);
   });
 });

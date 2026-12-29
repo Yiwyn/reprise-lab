@@ -1,9 +1,9 @@
-# Reprise Lab · 设计文档（v0.22）
+# Reprise Lab · 设计文档（v0.27）
 
-- 状态：**M0、M1、M2、M3、M4、M5 已完成**（设计里程碑全部达成；R-12 的轨迹挖掘等 M5+ 演进项继续迭代），并新增 OpenAI 兼容 API 层（`/v1`，[ADR-007](adr-007-openai-compatible-api.md)）、轻量异步 Runs API（`/v1/runs`，[ADR-008](adr-008-async-runs-api.md)）、MCP 请求头透传 / 热加载（[ADR-009](adr-009-mcp-request-headers.md)）、场景配置（[ADR-010](adr-010-scenarios.md)）、模型配置管理（[ADR-011](adr-011-model-configuration.md)）、API Server 访问密钥管理（[ADR-012](adr-012-api-server-key.md)）、场景 RSI / MCP 离线回放（[ADR-013](adr-013-scenario-rsi.md)）、设置中心 / 模型检测（[ADR-014](adr-014-settings-and-model-probe.md)）、记忆召回增强（[ADR-015](adr-015-memory-recall-profile.md)）与场景级记忆隔离（[ADR-016](adr-016-scenario-memory.md)），将前端迁移到 HeroUI v3 统一样式（[ADR-017](adr-017-hero-ui.md)），支持在页面内直接配置 MCP 与 Skills（Skills 支持拖拽上传，[ADR-018](adr-018-skills-mcp-page-config.md)），并将默认数据目录改为 `~/.reprise-lab`、支持 `.env` 密钥加载（[ADR-019](adr-019-dotenv-and-reprise-lab-home.md)）；核心设计已定稿
+- 状态：**M0、M1、M2、M3、M4、M5 已完成**（设计里程碑全部达成；R-12 的轨迹挖掘等 M5+ 演进项继续迭代），并新增 OpenAI 兼容 API 层（`/v1`，[ADR-007](adr-007-openai-compatible-api.md)）、轻量异步 Runs API（`/v1/runs`，[ADR-008](adr-008-async-runs-api.md)）、MCP 请求头透传 / 热加载（[ADR-009](adr-009-mcp-request-headers.md)）、场景配置（[ADR-010](adr-010-scenarios.md)）、模型配置管理（[ADR-011](adr-011-model-configuration.md)）、API Server 访问密钥管理（[ADR-012](adr-012-api-server-key.md)）、场景 RSI / MCP 离线回放（[ADR-013](adr-013-scenario-rsi.md)）、设置中心 / 模型检测（[ADR-014](adr-014-settings-and-model-probe.md)）、记忆召回增强（[ADR-015](adr-015-memory-recall-profile.md)）与场景级记忆隔离（[ADR-016](adr-016-scenario-memory.md)），将前端迁移到 HeroUI v3 统一样式（[ADR-017](adr-017-hero-ui.md)），支持在页面内直接配置 MCP 与 Skills（Skills 支持拖拽上传，[ADR-018](adr-018-skills-mcp-page-config.md)），并将默认数据目录改为 `~/.reprise-lab`、支持 `.env` 密钥加载（[ADR-019](adr-019-dotenv-and-reprise-lab-home.md)）；并在 M5 / ADR-013 基础上完成评测与自进化 RSI v2（链路分析、单候选反思、GEPA 演化、MCP 建议、异步作业、机械检查）与显式改进循环 EvalCycle（显式创建工作流、循环工作区四阶段、重命名 / 归档 / 放弃 / 重开 / 删除、Pareto、上线后复测、版本时间线，[ADR-022](adr-022-eval-rsi-v2.md)）；核心设计已定稿
 - 日期：2026-12-27
 - 前置决策：内核采用 `@earendil-works/pi-coding-agent@1.12.0`（TypeScript / Node），Web 优先，不内置 TUI / CLI
-- 版本记录：v0.1 初稿 → v0.2 定稿（第 13 节默认决策）→ v0.3 同步 M0 接缝验证结论（[ADR-001](adr-001-seams.md)）→ v0.4 同步 M1 实现与验收（[ADR-002](adr-002-m1-implementation-notes.md)）→ v0.5 同步 M2 实现与验收（[ADR-003](adr-003-m2-implementation-notes.md)）→ v0.6 同步 M3 实现与验收（[ADR-004](adr-004-m3-implementation-notes.md)）→ v0.7 同步 M4 实现与验收（[ADR-005](adr-005-m4-implementation-notes.md)）→ v0.8 同步 M5 实现与验收（[ADR-006](adr-006-m5-implementation-notes.md)）→ v0.9 新增 OpenAI 兼容 API 层（`/v1`，[ADR-007](adr-007-openai-compatible-api.md)）→ v0.10 新增轻量异步 Runs API（`/v1/runs`，[ADR-008](adr-008-async-runs-api.md)）→ v0.11 新增 MCP 请求头透传、`${VAR}` 内联插值与配置热加载（[ADR-009](adr-009-mcp-request-headers.md)）→ v0.12 新增场景配置（Scenario，[ADR-010](adr-010-scenarios.md)）→ v0.13 新增模型配置管理（models.json CRUD、动态刷新与 `/settings/models` 页，[ADR-011](adr-011-model-configuration.md)）→ v0.14 新增 API Server 访问密钥管理（`config.json` 的 `apiServerKey`、热生效鉴权与 `/settings/api-server` 页，[ADR-012](adr-012-api-server-key.md)）→ v0.15 新增场景 RSI 与 MCP 离线回放（场景绑定评测集、从场景会话导入、离线回放桩工具与场景目录晋升，[ADR-013](adr-013-scenario-rsi.md)）→ v0.16 项目更名为 Reprise Lab，根包 `reprise-lab`、内部包改为 `@reprise-lab/*`（`~/.pi-web` 数据目录、`AGENT_*` 环境变量与 `pi-agent-web.scenario` 会话标记保持不变以兼容旧数据）→ v0.17 新增 magpie 风格设置中心与外观偏好、模型检测 / 获取模型 / 上下文默认值（[ADR-014](adr-014-settings-and-model-probe.md)）→ v0.18 记忆召回增强：身份 / 偏好问句查询扩展与核心画像记忆常驻注入（[ADR-015](adr-015-memory-recall-profile.md)）→ v0.19 记忆按场景区分：全局记忆 + 场景专属记忆，场景会话读写仅限自身场景与全局、场景间互不可见（[ADR-016](adr-016-scenario-memory.md)）→ v0.20 前端迁移到 HeroUI v3 并统一各页面视觉与交互组件（语义化令牌、共享适配层、明暗主题桥接，[ADR-017](adr-017-hero-ui.md)）→ v0.21 页面内直接配置 MCP 与 Skills：MCP 服务器增删改（全局 / 项目作用域、密文脱敏保留）、Skills 新建 / 编辑 / 删除与拖拽上传（文件夹 / SKILL.md / .md，[ADR-018](adr-018-skills-mcp-page-config.md)）→ v0.22 默认数据目录由 `~/.pi-web` 改为 `~/.reprise-lab`；启动时加载 `$AGENT_HOME/.env` 与 `$AGENT_WORKSPACE/.env`（真实环境变量优先），供 MCP `${VAR}` 插值与技能 bash 命令读取密钥（[ADR-019](adr-019-dotenv-and-reprise-lab-home.md)）→ v0.23 项目级技能迁移到 `$AGENT_HOME/workspaces/<workspaceId>/skills`，不再读取/写入工作区 `.pi/skills`（[ADR-020](adr-020-project-skills-in-agent-home.md)）→ v0.24 项目级 MCP 配置迁移到 `$AGENT_HOME/workspaces/<workspaceId>/mcp.json`，关闭项目信任不再读取工作区 `.pi/`（[ADR-021](adr-021-project-mcp-config-in-agent-home.md)）
+- 版本记录：v0.1 初稿 → v0.2 定稿（第 13 节默认决策）→ v0.3 同步 M0 接缝验证结论（[ADR-001](adr-001-seams.md)）→ v0.4 同步 M1 实现与验收（[ADR-002](adr-002-m1-implementation-notes.md)）→ v0.5 同步 M2 实现与验收（[ADR-003](adr-003-m2-implementation-notes.md)）→ v0.6 同步 M3 实现与验收（[ADR-004](adr-004-m3-implementation-notes.md)）→ v0.7 同步 M4 实现与验收（[ADR-005](adr-005-m4-implementation-notes.md)）→ v0.8 同步 M5 实现与验收（[ADR-006](adr-006-m5-implementation-notes.md)）→ v0.9 新增 OpenAI 兼容 API 层（`/v1`，[ADR-007](adr-007-openai-compatible-api.md)）→ v0.10 新增轻量异步 Runs API（`/v1/runs`，[ADR-008](adr-008-async-runs-api.md)）→ v0.11 新增 MCP 请求头透传、`${VAR}` 内联插值与配置热加载（[ADR-009](adr-009-mcp-request-headers.md)）→ v0.12 新增场景配置（Scenario，[ADR-010](adr-010-scenarios.md)）→ v0.13 新增模型配置管理（models.json CRUD、动态刷新与 `/settings/models` 页，[ADR-011](adr-011-model-configuration.md)）→ v0.14 新增 API Server 访问密钥管理（`config.json` 的 `apiServerKey`、热生效鉴权与 `/settings/api-server` 页，[ADR-012](adr-012-api-server-key.md)）→ v0.15 新增场景 RSI 与 MCP 离线回放（场景绑定评测集、从场景会话导入、离线回放桩工具与场景目录晋升，[ADR-013](adr-013-scenario-rsi.md)）→ v0.16 项目更名为 Reprise Lab，根包 `reprise-lab`、内部包改为 `@reprise-lab/*`（`~/.pi-web` 数据目录、`AGENT_*` 环境变量与 `pi-agent-web.scenario` 会话标记保持不变以兼容旧数据）→ v0.17 新增 magpie 风格设置中心与外观偏好、模型检测 / 获取模型 / 上下文默认值（[ADR-014](adr-014-settings-and-model-probe.md)）→ v0.18 记忆召回增强：身份 / 偏好问句查询扩展与核心画像记忆常驻注入（[ADR-015](adr-015-memory-recall-profile.md)）→ v0.19 记忆按场景区分：全局记忆 + 场景专属记忆，场景会话读写仅限自身场景与全局、场景间互不可见（[ADR-016](adr-016-scenario-memory.md)）→ v0.20 前端迁移到 HeroUI v3 并统一各页面视觉与交互组件（语义化令牌、共享适配层、明暗主题桥接，[ADR-017](adr-017-hero-ui.md)）→ v0.21 页面内直接配置 MCP 与 Skills：MCP 服务器增删改（全局 / 项目作用域、密文脱敏保留）、Skills 新建 / 编辑 / 删除与拖拽上传（文件夹 / SKILL.md / .md，[ADR-018](adr-018-skills-mcp-page-config.md)）→ v0.22 默认数据目录由 `~/.pi-web` 改为 `~/.reprise-lab`；启动时加载 `$AGENT_HOME/.env` 与 `$AGENT_WORKSPACE/.env`（真实环境变量优先），供 MCP `${VAR}` 插值与技能 bash 命令读取密钥（[ADR-019](adr-019-dotenv-and-reprise-lab-home.md)）→ v0.23 项目级技能迁移到 `$AGENT_HOME/workspaces/<workspaceId>/skills`，不再读取/写入工作区 `.pi/skills`（[ADR-020](adr-020-project-skills-in-agent-home.md)）→ v0.24 项目级 MCP 配置迁移到 `$AGENT_HOME/workspaces/<workspaceId>/mcp.json`，关闭项目信任不再读取工作区 `.pi/`（[ADR-021](adr-021-project-mcp-config-in-agent-home.md)）→ v0.25 评测与自进化 RSI v2 + 报告式改进循环：会话选区与链路分析、单候选反思、GEPA 演化（Pareto / 预算 / 取消恢复）、MCP 建议、机械检查、异步作业、Campaign 报告（基线指标 / 问题清单 / 候选矩阵 / 回测对比 / Pareto / 推荐 / 审批 / 上线后复测 / 时间线）、`/evals/:stage` 一级入口（[ADR-022](adr-022-eval-rsi-v2.md)）→ v0.26 按 Option B 重构为显式改进循环 EvalCycle：显式创建工作流、独立生命周期（draft / analyzing / ready / evolving / awaiting_approval / promoted / abandoned / archived）、`/evals` 循环列表与 `/evals/cycles/:id/:stage` 四阶段工作区、`/api/evals/cycles*` 路由、一循环一任务集、只读终态保护、报告与时间线归属循环（不保留旧 Campaign） → v0.27 Skills 页只读展示场景技能（`GET /api/skills` 附带 `source=scenario` 条目，`?scenarioId=` 读取详情），移除 Skills 页顶部说明文案
 
 ---
 
@@ -57,7 +57,7 @@
 | R-09 | 对话回放 | 只读回放时间线、导出；从任意节点分叉出新会话；对照复跑（远期） | M3（回放/分叉）/ M5（对照） |
 | R-10 | 记忆 | 记忆读写工具、Markdown 存储、SQLite 检索、会话结束反思、记忆管理页 | M4 |
 | R-11 | 评测 | 黄金轨迹任务集与评分器，作为自进化的地基 | M5 |
-| R-12 | RSI 自进化 | 轨迹挖掘 → 技能/提示词提案 → 沙箱评测 → 人工审批晋升 | M5+ |
+| R-12 | RSI 自进化 | 会话选区与链路分析 → skill/prompt 候选（target 槽位）与 MCP 建议 → 重跑与 Pareto 门禁 → GEPA 演化 → 人工审批晋升 → 显式改进循环（EvalCycle）工作流、报告与上线后复测 | M5+ / M6（ADR-022） |
 | R-13 | 多端口子 | 协议、运行时与 Web 解耦；TUI/CLI 将来可远程接入或进程内嵌 | 从 M1 起持续遵守 |
 
 非功能需求见第 10 节。
@@ -584,6 +584,21 @@ type ServerFrame =
 - **Web**：`/evals` 增加场景筛选（全部 / 具体场景 / 全局）、从场景对话记录导入表单（场景 → 会话 → 任务集 ID/名称 → 额外关键词 / 全部轮次）、任务集/运行/提案场景徽标、任务「离线回放 MCP：…（N 次调用）」摘要、提案场景晋升目标提示。
 - **限制**：不采集非 MCP 工具与任务 `files`；多轮任务不携带前序上下文；回放匹配为参数精确/顺序轮转的启发式；尚未自动挖掘轨迹生成提案；场景任务集不能晋升到全局目录（反之亦然）；场景删除后需手动改绑任务集。
 
+### 6.10.1 评测 RSI v2 与显式改进循环（ADR-022）
+
+- **会话选区与链路分析**：`POST /api/evals/analyses`（`analyzeEvalSession`）读取场景会话的轮次范围 / 时间段，隔离调用模型输出结构化 `EvalDiagnosis`（summary、findings、taskDrafts、adviceIds）；mcp / mixed 发现生成 `EvalAdvice`（`source.analysisId + findingId`），不进评测门禁。改进循环通过 `POST /api/evals/cycles/:id/analyze` 编排：`beginCycleAnalysis` → 校验会话存在且场景一致 → `analyzeSession`（循环 goal 作为 `problemNote`，来源轮次 / 时间段）→ `linkCycleDiagnosis`，失败调用 `abortCycleAnalysis` 恢复状态；通用分析接口不隐式创建循环。`DELETE /api/evals/analyses/:id` 删除诊断（相关任务集 / 提案 / 建议保留，循环清除 `diagnosisId`）。
+- **候选目标槽位**：`EvalCandidate.target` ∈ `scenario_skill` / `scenario_prompt` / `scenario_system_prompt` / `global_skill` / `global_prompt`；`buildPromptAppend` 对 `scenario_system_prompt` 原位替换、对同名片段替换；晋升按槽位落盘（场景 systemPrompt 更新后 `refreshScenarioSessions`；场景技能写入并追加白名单；全局目标不产生工作区 git 提交）。同名技能覆盖优先级：项目级 > 场景目录 > 用户级，隔离评测中沙箱候选技能最高（`overlaySkills`）；技能候选与晋升会从当前生效技能目录复制 scripts / references 等同级资源。
+- **任务与评分**：`EvalTask` 支持 `context` 前序上下文、`source` 证据、`split`（target / regression / holdout）、`rootCause`、`expectations`（人工确认后生效）、`mcpReplaySelection`；`EvalTaskResult` 记录 `vector`、`replay` 统计、`traceRef`（完整轨迹 artifact）、`usage`（tokens）；`EvalRun` 记录 `scoreVector`、`editableScore`（排除 `rootCause=mcp` 任务）、`blockedByMcp`、`usage { totalTokens, avgTokensPerTask }`、`mcpReplaySource`、`mcpMock`、`fixtureSetIds`、`capturedMcpReplay`。演示/回放夹具：`McpFixtureSet` 支持当时录制人工勾选（`POST /api/evals/suites/:id/tasks/:taskId/replay-selection`）与基线捕获（MCP mock）。
+- **门禁与 Pareto**：`evaluateGate`（ε = 0.02）在可编辑任务上做逐任务无回归 + 可编辑均分 ≥ `passThreshold` + 存在 `split=target` 时 target 均分严格提升；`approveProposal` 回查评测记录并复算同一门禁。GEPA 演化以逐任务分数向量计算非支配前沿（可行候选优先，全部同分互不支配），`feasible` 由门禁决定，MCP 根因任务不计入适应度。
+- **机械检查（评测前确定性校验）**：`runtime/src/evals/mechanical.ts` —— 正文非空、长度限制（prompt/systemPrompt ≤ 8000，skill ≤ 100000）、与当前生效内容去空白后不同、SKILL.md frontmatter 合法（name 一致 / description 非空）为阻断项；章节标题保留 < 50% 为警告。阻断失败不消耗评测运行：`generateCandidateFromDiagnosis` 直接失败并记录事件，`evaluateProposal` 置提案状态 `checks_failed` 且不跑评测，演化候选标记 error / `mechanical_checks` 并跳过评测，`approveProposal` 再次复核阻断项并拒绝晋升。
+- **GEPA 演化**：`POST /api/evals/evolutions`（异步作业 `evolution_run`）持久化 `EvolutionRun`（种子 / 反思 / 合并、代际、谱系、逐任务分数、成本 `evalRuns / reflectionCalls / tokens / wallClockMs`、`stage` 实时阶段、`evaluating` 候选、stopReason），支持取消与检查点恢复（不重跑基线、不重评已评测候选）；预算硬上限 `maxGenerations / maxEvalRuns / maxCandidates / maxReflectionCalls / wallClockMs`；连续 2 代前沿不变早停。仅可行的已评测候选可物化为 `EvalProposal` 并走审批晋升。
+- **显式改进循环 EvalCycle**：`EvalCycle`（`cyc_<12hex>`，`$AGENT_HOME/evals/cycles/<cycId>.json`）字段 `{ title, goal?, scenarioId, source{sessionId,sessionTitle?,turnRange?,timeRange?}, diagnosisId?, suiteId?, baselineRunId?, baselineScore?, evolutionIds[], proposalIds[], promotedProposalId?, postPromotionRunId?, status, events[], latestActivityAt?, createdAt, updatedAt }`，事件最多 300 条（`cycle.created/updated/archived/abandoned/reopened`、`analysis.started`、`diagnosis.linked`、`suite.created`、`baseline.run`、`candidate.created/materialized/rejected_by_checks`、`proposal.evaluated/promoted/rejected`、`evolution.started/resumed/finished`、`post_check.run/failed`）。仅 `POST /api/evals/cycles` 显式创建；一个循环最多绑定一个任务集（`EvalSuite.cycleId`，重复 409 `INVALID_STATE`，场景必须一致）；提案 / 演化归属循环时带 `cycleId`；诊断是可复用输入快照，不随循环创建或删除。状态：`draft | analyzing | ready | evolving | awaiting_approval | promoted | abandoned | archived`，非终态由 `refreshCycleStatus` 依据提案 / 演化状态重算；`archived` / `abandoned` 为只读（分析、任务集 / 导入、提案创建 / 修改 / 评测 / 审批 / 驳回、演化启动 / 恢复、物化、复测、重命名均 409），可 `reopen`。**上线前基线锁定**：晋升后再次运行基线不覆盖 `baselineRunId`（事件「上线后运行基线（保留上线前基线）」）；内部评测基线仅在循环尚无基线时回填且不重复记事件。
+- **上线后复测**：`POST /api/evals/cycles/:id/post-check`（异步作业 `cycle_post_check`）先校验循环可操作、任务集存在且已有晋升提案，以同一任务集重跑基线（`baseline: "skip"`）写入 `postPromotionRunId` 与 `post_check.run` 事件，失败写入 `post_check.failed`；不覆盖上线前基线。
+- **报告聚合**：`GET /api/evals/cycles/:id/report`（可选 `?baselineRunId=` 选择同任务集的已完成基线运行，拒绝候选运行 / 跨任务集）返回 `cycle`、`diagnosis`、`suite`、`baselineRun`、`baselineMetrics`（taskCount / passRate / avgScore / editableScore / fixtureKey / 平均延迟 / 平均工具调用 / 平均 Tokens）、`issues`（基线期望命中、按 finding 关联的建议数、关联候选编号）、`candidates`（提案与演化候选统一编号 A/B/C…，含 passRate、fixtureKey、activeContent、机械检查、门禁原因、逐任务分数、成本）、`pareto`、确定性 `recommendation`（可行且无机械阻断 → 可编辑均分 → 延迟 / 工具调用 / Tokens → 创建时间）、`postCheckRun` 与 `timeline`（循环事件）。
+- **平台端内部路由**（仅供 `/evals` 页面使用，不作为对外契约）：`PATCH /api/evals/suites/:id/tasks/:taskId/expectations`、`POST /api/evals/suites/:id/tasks/:taskId/replay-selection`、`/api/evals/advice*`、`/api/evals/analyses*`（含 DELETE）、`/api/evals/evolutions*`、`/api/evals/cycles*`（列表 / 创建 / 详情 / 更新 / 删除 / archive / abandon / reopen / analyze / suite / import / candidates / proposals / evolutions / report / post-check）；旧 `/api/evals/campaigns*` 已移除（404）。
+- **Web**：评测与自进化提升为与设置平级的一级入口。`/evals` 为改进循环列表与新建（场景 / 会话 / 可选标题 / 目标；进行中循环卡片含状态、目标、基线分、建议下一步与打开 / 归档 / 放弃 / 删除；历史区含已放弃 / 已归档与重开 / 删除；场景筛选）；`/evals/cycles/:id/:stage` 为循环工作区（阶段 `analyze | tasks | evolve | approve`，缺省按 `suggestedStage` 重定向），`EvalsLayout` 二级菜单为四阶段（链接带循环 id）+ 改进循环 / 运行记录 / 诊断管理，面包屑「评测与自进化 / 循环标题 / 阶段」。工作区头部支持行内重命名、重开 / 归档 / 放弃 / 删除、运行基线，终态显示只读横幅并禁用修改。四阶段嵌入对应报告章节：问题清单、基线指标与逐任务表（可切换同任务集历史基线）、候选矩阵、Pareto（X 轴延迟 / 工具调用 / Tokens，前沿虚线，≥2 前沿时「从当前前沿继续演化」）、回测对比表（可编辑均分 / 目标均分 / 通过率 / 逐任务 / 成本 / Δ / 门禁；按夹具集分组，与基线夹具集不同不计算 Δ）、推荐、候选详情（相对当前生效内容的行级 diff、机械检查、门禁原因、逐任务得分）、上线后复测（成本类指标增加标红、降低标绿）与循环时间线。各阶段底部有「下一步」引导卡（分析完成→确认任务集；无基线→运行基线；基线完成无候选→去第 3 步生成与演化 / 生成单候选并评测；已有候选→去第 4 步审批与建议）。诊断管理页仅保留查看 / 收起 / 删除 / 关联循环跳转，不再提供跨循环操作。
+- **限制**：不引入 rubric / LLM-as-judge 检查；不自动应用候选或 MCP 建议；MCP 回放仍为参数精确 / 轮转启发式；场景内晋升不产生 git 提交，场景任务集与全局任务集不互相迁移；候选仍为单个 SKILL.md / 提示词文本（不打包多文件 diff）；历史基线切换仅限同任务集已完成运行。
+
 ### 6.11 模型检测 / 获取模型 / 上下文默认值（ADR-014）
 
 - **接口**：`POST /api/models/probe`（`ModelProbeInput → ModelProbeResult`）与 `POST /api/models/defaults`（`{ provider, id } → ModelDefaults`），均为只读操作，不写 `models.json`。
@@ -634,12 +649,12 @@ type ServerFrame =
 | `/replay/:id` | 回放视图（只读时间线、逐条「从此分叉」、导出 Markdown/JSONL） | M3 ✅ |
 | `/settings`（及 `/settings/permissions` 别名） | 设置中心·常规：外观（主题 跟随系统/浅色/深色、强调色、文字大小）、默认模型、allow/deny 权限策略、运行信息（`/settings/permissions` 保留为别名） | M2 / ADR-014 ✅ |
 | `/settings/models` | 模型配置：模型列表（可用/缺少凭据、内置/覆盖内置/默认徽标）、新增/编辑/删除模型、设为默认；Provider 列表与配置（baseUrl/api/apiKey/headers，密钥脱敏）；Provider 卡片「检测」「获取模型」、Provider 表单「检测」、模型表单「获取模型列表」与「自动获取上下文」 | ADR-011 ✅ / ADR-014 ✅ |
-| `/settings/skills` | Skills 列表、查看 / 编辑 SKILL.md、启停、新建、删除与拖拽上传（技能文件夹 / SKILL.md / .md，可选作用域与同名覆盖）、斜杠命令触发 | M3 ✅ / ADR-018 |
+| `/settings/skills` | Skills 列表（项目级 / 用户级可管理 + 场景技能只读展示与查看内容）、查看 / 编辑 SKILL.md、启停、新建、删除与拖拽上传（技能文件夹 / SKILL.md / .md，可选作用域与同名覆盖）、斜杠命令触发 | M3 ✅ / ADR-018 |
 | `/settings/mcp` | MCP server 状态、工具清单（含权限）、页面内新增 / 编辑 / 删除配置（stdio / HTTP、参数、环境变量、请求头、请求头透传，密文脱敏保留）、启停、重连、重载配置（热加载 `mcp.json`） | M3 ✅ / ADR-009 / ADR-018 |
 | `/settings/scenarios` | 场景列表、新建/编辑/删除（默认模型、MCP 子集、技能白名单、权限覆盖、规则） | ADR-010 |
 | `/settings/api-server` | API Server 访问密钥：认证状态、脱敏预览、来源（`AGENT_TOKEN` 只读优先 / `config.json` / 未设置）、设置自定义密钥、生成新密钥（仅显示一次 + 复制）、关闭认证、Base URL 与 `curl` 示例 | ADR-012 ✅ |
 | `/memory` | 记忆浏览、搜索、新建/编辑/删除（来源徽标、标签） | M4 ✅ |
-| `/evals` | 黄金任务集、评测运行与结果、进化提案创建/评测/审批/晋升；场景筛选、从场景对话记录导入（离线 MCP 回放）、场景徽标与场景晋升提示 | M5 ✅ / ADR-013 ✅ |
+| `/evals`、`/evals/cycles/:id/:stage`、`/evals/runs`、`/evals/diagnoses` | 评测与自进化一级入口：`/evals` 改进循环列表与新建 / 历史区；`/evals/cycles/:cycleId/:stage` 循环工作区（分析对话 / 确认任务集 / 生成与演化 / 审批与建议，未指定 stage 按循环状态推荐阶段；工作区头部支持重命名 / 归档 / 放弃 / 重开 / 删除 / 运行基线）；`/evals/runs` 运行记录；`/evals/diagnoses` 诊断管理（含关联循环链接） | M5 ✅ / ADR-013 ✅ / ADR-022 ✅ |
 
 ### 7.3 聊天页布局
 
@@ -736,10 +751,17 @@ $AGENT_HOME（默认 ~/.reprise-lab）          # 运行时数据，跨项目共
 ├─ artifacts/<sha256>                       # 大输出、原始 payload 外置
 ├─ memory/<workspaceId>/<id>.md             # 工作区级记忆（事实来源，frontmatter 元数据 + 正文；M4）
 ├─ index.sqlite                             # 记忆检索索引（memories 表按 workspace_id 隔离，可从 Markdown 重建；M4）
-├─ evals/                                   # 评测与自进化（M5 / ADR-013）
-│  ├─ suites/<id>.json                      # 黄金任务集（可绑定 scenarioId 并携带 mcpReplay 离线回放夹具）
-│  ├─ runs/<runId>.json                     # 评测运行结果（分数、检查明细、轨迹、scenarioId；含 candidateContent 以便审批核对）
-│  ├─ proposals/<propId>.json               # 进化提案（状态、基线/候选分数、门禁、晋升路径、previousContent、scenarioId）
+├─ evals/                                   # 评测与自进化（M5 / ADR-013 / ADR-022）
+│  ├─ suites/<id>.json                      # 黄金任务集（scenarioId、mcpReplay、split / rootCause / expectations / mcpReplaySelection）
+│  ├─ runs/<runId>.json                     # 评测运行结果（分数、scoreVector、editableScore、usage、replay、fixtureSetIds、capturedMcpReplay、candidateContent）
+│  ├─ proposals/<propId>.json               # 进化提案（target、状态含 checks_failed、门禁与 gateReasons、mechanicalChecks、晋升路径、previousContent）
+│  ├─ analyses/<diagId>.json                # 链路诊断（findings、taskDrafts、adviceIds、generationStage）
+│  ├─ evolutions/<evoId>.json               # GEPA 演化运行（候选池、谱系、前沿、成本、stage、stopReason）
+│  ├─ fixtures/<fixtureSetId>.json          # MCP 回放夹具集（session_recorded / baseline，人工选择与确认状态）
+│  ├─ advice/<adviceId>.json                # MCP 调整建议（source.analysisId + findingId、状态、安全 configPatch）
+│  ├─ jobs/<jobId>.json                     # 异步作业（eval_run / proposal_evaluate / evolution_run / cycle_post_check）
+│  ├─ artifacts/<runId>/task-<n>.json       # 完整轨迹与 grader 反馈 artifact
+│  ├─ cycles/<cycId>.json                   # 显式改进循环（标题 / 目标 / 来源 / 关联实体 / 状态 / 事件时间线 / 基线锁定 / 复测）
 │  └─ sandbox/<runId>/task-<n>/             # 一次性评测沙箱（运行结束即删除）
 ├─ scenarios/<id>/scenario.json             # 场景定义（model / mcpServers / skills 白名单 / permissions / systemPrompt；ADR-010）
 ├─ scenarios/<id>/skills/<name>/SKILL.md    # 场景专属技能（ADR-010；场景内提案晋升目标，ADR-013）
@@ -820,6 +842,14 @@ $AGENT_WORKSPACE（默认进程 cwd）             # 项目目录，随 git 管�
 3. `POST /api/evals/runs` 在隔离沙箱中按场景模型、技能白名单/场景技能目录、场景规则与提示词片段运行；桩工具离线回放 `mcpReplay`，不访问真实业务系统。
 4. 提交技能/提示词提案 → `.../evaluate` 在同一场景任务集上对比基线/候选 → `.../approve` 写入 `$AGENT_HOME/scenarios/<id>/skills/` 或 `prompts/`（有限白名单自动追加技能并重建空闲场景会话），新场景会话下一轮即生效。
 
+### 9.7.1 RSI v2 与显式改进循环（ADR-022）
+
+1. **新建改进循环**：在 `/evals` 选择场景与会话并填写标题 / 目标 → `POST /api/evals/cycles` → 进入 `/evals/cycles/:id/analyze`；循环有独立标题、目标、状态与事件时间线，后续操作都限定在该循环内（分析 / 建任务集不会隐式创建循环）。
+2. **分析对话**：在循环内「开始链路分析」（或重新分析）→ 生成并关联 `EvalDiagnosis`（findings、任务草稿、MCP 建议）；用任务草稿创建唯一任务集，或无诊断时直接把来源会话导入为任务集；诊断管理页可查看 / 删除诊断（删除只清除循环引用）。
+3. **确认任务集**：查看循环绑定的任务集、确认期望检查项、选择 MCP 回放条目；运行 / 切换基线，查看基线指标与逐任务表。
+4. **生成与演化**：生成单候选并评测（先做机械检查，阻断则不消耗评测运行）或启动 GEPA 演化（实时阶段进度、候选池、Pareto 前沿、成本、取消 / 恢复）；候选矩阵 + 回测对比（按夹具集分组）+ Pareto（可从前沿继续演化）+ 确定性推荐。
+5. **审批与建议**：候选详情（相对当前生效内容的 diff、机械检查、门禁原因、逐任务得分）→ 批准 / 驳回（批准前复核机械检查与评测记录）；上线后运行复测（保留上线前基线，对比分数 / 通过率 / 延迟 / 工具调用 / Tokens）；处理本循环诊断关联的 MCP 建议（安全子集可应用，连接 / 凭证类仅建议）；所有操作进入循环时间线。终态（已归档 / 已放弃）只读，可在列表页或工作区重新打开、归档、放弃或删除循环。
+
 ### 9.8 模型检测 / 获取模型 / 上下文默认值（ADR-014）
 
 1. 在 `/settings/models` 的 Provider 卡片或 Provider 表单点「检测」/「获取模型」→ `POST /api/models/probe`：服务端解析有效端点、密钥与请求头（可复用已保存配置或表单覆盖值），请求上游 `GET /models`，返回连通结果、耗时、模型数量与归一化模型列表（含上下文/最大输出/推理/图片/费用与来源 `provider | catalog | default`）。
@@ -860,6 +890,7 @@ $AGENT_WORKSPACE（默认进程 cwd）             # 项目目录，随 git 管�
 | **M3 · 回放与控制面 v1** ✅ 已完成（2026-12-27） | `/replay/:id` 只读时间线、逐条分叉（`POST /api/sessions/:id/fork`）、导出 JSONL/Markdown、Skills 页（列表/查看/启停/`/skill:<name>` 触发）、MCP 状态页（stdio/HTTP、状态、工具清单与权限、启停写回 `mcp.json`、重连） | 全部达成：单元测试 41 项通过；e2e 111/111 通过；浏览器实测通过（MCP 工具权限流/回放页/导出/从条目分叉并继续对话/Skills 查看与启停/MCP 重连与启停）。实现说明、差异与限制见 [ADR-004](adr-004-m3-implementation-notes.md) |
 | **M4 · 记忆 v1** ✅ 已完成（2026-12-27） | 记忆工具（`memory_write/search/read`）、Markdown 存储（按工作区）+ SQLite 索引、`pi.on("context")` 自动召回注入、会话结束反思（显式「记住 X」规则抽取）、`/memory` 页（搜索/新建/编辑/删除）、REST `/api/memory` | 全部达成：明确"记住 X"后新会话可检索到（工具 + 上下文注入双路径）；记忆可查看/编辑/删除；项目间互不泄漏（同 `AGENT_HOME` 双工作区 e2e 验证）。单元测试 55 项通过；e2e 138/138 通过；浏览器实测通过。实现说明、差异与限制见 [ADR-005](adr-005-m4-implementation-notes.md) |
 | **M5 · 评测与自进化** ✅ 已完成（2026-12-27） | 黄金任务集与确定性评分器（contains/not_contains/regex/tool_called/tool_not_called）、技能/提示词候选的沙箱隔离评测（`kernel.runIsolated`）、提案 → 同套件基线/候选对比评测 → 人工审批 → 写入生效目录 + git 提交、活跃提示词追加、`/evals` 页与 REST `/api/evals/*` | 全部达成：同一任务集上两版技能/提示词给出可对比分数（如基线 0.5 → 候选 1.0 / 回归 1.0 → 0）；未通过门禁或未经评测的提案无法进入生效技能目录（e2e 验证 409 且文件保持不变）。单元测试 67 项通过；e2e 165/165 通过；浏览器实测通过。实现说明、差异与限制见 [ADR-006](adr-006-m5-implementation-notes.md) |
+| **M6 · 评测 RSI v2 与改进循环** ✅ 已完成（2026-12-29） | 链路分析 / 单候选反思 / GEPA 演化（Pareto、预算、取消与恢复）/ MCP 建议 / 异步作业 / 机械检查 / 候选 target 槽位与场景 systemPrompt 晋升 / 任务 split·context·expectations / MCP 回放夹具与 mock / 显式改进循环 EvalCycle（新建 / 列表 / 重命名 / 归档 / 放弃 / 重开 / 删除、`/evals/cycles/:id/:stage` 四阶段工作区、一循环一任务集、只读终态、报告聚合、上线后复测、时间线）/ `/evals` 一级入口 | 全部达成：类型检查、构建、单测（protocol 23 / runtime 161 / web 13）与 e2e 冒烟 325/325 通过；实现细节、偏差与限制见 [ADR-022](adr-022-eval-rsi-v2.md) |
 
 ---
 

@@ -75,11 +75,15 @@ Reprise Lab 把编码 Agent 的内核（`@earendil-works/pi-coding-agent`）包�
 - `/memory` 页面支持搜索、按场景筛选、新建 / 编辑 / 删除与归属调整
 
 ### 🧪 评测与自进化
-- 黄金任务集与确定性评分器：`contains` / `not_contains` / `regex` / `tool_called` / `tool_not_called`
-- 技能 / 提示词候选在隔离沙箱中评测（独立会话与工作区，运行结束清理）
-- 提案流程：创建 → 基线 / 候选对比评测 → 人工审批 → 写入生效目录（工作区 git 仓库自动提交）
-- 场景任务集：在场景上下文中评测；可从绑定场景的会话导入任务，录制的 MCP 返回值作为 `mcpReplay` 夹具离线回放，不访问真实业务系统
-- `/evals` 管理页与完整 REST API
+- 黄金任务集与确定性评分器：`contains` / `not_contains` / `regex` / `tool_called` / `tool_not_called`；任务支持前序上下文、target / regression / holdout 划分、根因分类与人工确认的期望检查项
+- 技能 / 提示词候选在隔离沙箱中评测（独立会话与工作区，运行结束清理）；候选支持场景技能 / 场景提示词 / 场景 `systemPrompt` / 全局技能 / 全局提示词槽位，同名场景技能覆盖用户级技能并保留脚本等同级资源
+- 链路分析：选取场景会话轮次范围或时间段 → 结构化 `EvalDiagnosis`（findings、任务草稿、MCP 建议）；单候选反思生成并评测；MCP 问题只生成建议、不进评测门禁
+- GEPA 演化：候选池 / 谱系 / 反思变异与合并 / Pareto 前沿 / 预算硬上限 / 取消与检查点恢复（异步作业，实时阶段进度）
+- 机械检查：正文非空、长度限制、与当前生效版本去空白后不同、SKILL.md frontmatter 合法为阻断项（不消耗评测运行，审批前复核）；章节保留率为警告
+- 改进循环（EvalCycle）：显式创建工作流（选场景会话、填写目标），独立标题 / 状态 / 时间线；四阶段工作区 `/evals/cycles/:id/:stage` 内完成分析、任务集、演化与审批；支持重命名、归档、放弃、重新打开、删除与只读保护；循环报告含基线指标（含 tokens）/ 问题清单 / 候选矩阵 A·B·C / 回测对比（通过率、逐任务、成本、按夹具集分组）/ Pareto / 确定性推荐 / 候选 diff / 上线后复测 / 版本时间线；晋升后锁定上线前基线
+- 提案流程：创建 → 基线 / 候选对比评测 → 人工审批 → 写入生效目录（`$AGENT_HOME` 下，不做工作区 git 提交）；上线后复测对比上线前后指标
+- 场景任务集：在场景上下文中评测；可从绑定场景的会话导入任务，录制的 MCP 返回值作为 `mcpReplay` 夹具离线回放（支持人工勾选回放条目与 MCP mock 基线夹具）
+- `/evals` 一级入口（改进循环列表与新建；循环工作区 `/evals/cycles/:id/:stage` 四阶段：分析对话 / 确认任务集 / 生成与演化 / 审批与建议；记录与管理：运行记录 / 诊断管理）与平台端内部 REST API
 
 ### 🛠 Skills 与 MCP
 - Skills：`$AGENT_HOME/agent/skills/`（用户级）与 `$AGENT_HOME/workspaces/<workspaceId>/skills/`（项目级，按工作区隔离，不写入工作区），支持查看、启停与 `/skill:<name>` 触发
@@ -321,6 +325,7 @@ pnpm e2e       # 276 项端到端检查（离线 mock LLM / MCP）
 | [ADR-019](docs/adr-019-dotenv-and-reprise-lab-home.md) | 默认数据目录改为 `~/.reprise-lab` 与 `.env` 密钥加载 |
 | [ADR-020](docs/adr-020-project-skills-in-agent-home.md) | 项目级技能迁移到 `$AGENT_HOME/workspaces/<workspaceId>/skills` |
 | [ADR-021](docs/adr-021-project-mcp-config-in-agent-home.md) | 项目级 MCP 配置迁移到 `$AGENT_HOME/workspaces/<workspaceId>/mcp.json`，停止读取工作区 `.pi/` |
+| [ADR-022](docs/adr-022-eval-rsi-v2.md) | 评测 RSI v2（链路分析 / 候选槽位 / 机械检查 / GEPA 演化 / MCP 建议）与显式改进循环（EvalCycle） |
 
 </details>
 
@@ -341,7 +346,9 @@ pnpm e2e       # 276 项端到端检查（离线 mock LLM / MCP）
 - [x] 前端 HeroUI v3 统一组件与样式
 - [x] 页面内直接配置 MCP 与 Skills（拖拽上传）
 - [x] 默认数据目录迁移到 `~/.reprise-lab`，支持 `.env` 密钥加载
-- [ ] 轨迹挖掘自动生成提案、LLM 评审等演进项
+- [x] M6 评测 RSI v2：链路分析、候选 target 槽位、机械检查、多轮选区任务、逐任务 Pareto 门禁、MCP 回放夹具与 MCP mock、异步作业
+- [x] 显式改进循环（EvalCycle）：新建 / 列表（进行中与历史）/ 重命名 / 归档 / 放弃 / 重开 / 删除；循环工作区四阶段与报告（基线指标、问题清单、候选矩阵、回测对比、Pareto、综合推荐、上线后复测、版本时间线）
+- [ ] 可选演进项：LLM-as-judge 检查、线上采样反馈、MCP 建议自动应用
 
 ## 参与贡献
 

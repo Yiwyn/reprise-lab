@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { Button, Card, Chip, Input, Label, TextArea } from "@heroui/react";
 import { RefreshCw } from "lucide-react";
 import type {
@@ -9,6 +10,8 @@ import type {
     EvalCandidateTarget,
     EvalCheck,
     EvalContextMessage,
+    EvalCycle,
+    EvalCycleReport,
     EvalDiagnosis,
     EvalProposal,
     EvalProposalStatus,
@@ -21,11 +24,27 @@ import type {
     EvalTaskSplit,
     EvolutionCandidate,
     EvolutionRun,
+    EvolutionSeedCandidate,
+    EvolutionStagePhase,
     Scenario,
     SessionSummary,
 } from "@reprise-lab/protocol";
 import { api } from "../api";
-import { SettingsLayout } from "../components/SettingsLayout";
+import { EvalsLayout, cycleNavGroups } from "../components/EvalsLayout";
+import {
+    BaselineMetricsPanel,
+    CandidateDetailPanel,
+    CandidateMatrix,
+    ComparisonTable,
+    CycleTimeline,
+    ParetoPanel,
+    PostCheckPanel,
+    RecommendationCard,
+    ReportIssuesPanel,
+    cycleStatusColor,
+    cycleStatusLabel,
+    type CycleStage,
+} from "../components/EvalReport";
 import { AlertBox, CheckboxField, SelectField } from "../components/ui";
 import { zh } from "../i18n/zh";
 const EMPTY_IMPORT_FORM: ImportFormState = {
@@ -209,6 +228,8 @@ function proposalStatusLabel(status: EvalProposalStatus): string {
             return zh.evalsProposalStatusPassed;
         case "failed":
             return zh.evalsProposalStatusFailed;
+        case "checks_failed":
+            return zh.evalsProposalStatusChecksFailed;
         case "promoted":
             return zh.evalsProposalStatusPromoted;
         case "rejected":
@@ -222,6 +243,7 @@ function proposalStatusColor(status: EvalProposalStatus): "success" | "danger" |
         case "passed":
             return "success";
         case "failed":
+        case "checks_failed":
             return "danger";
         case "promoted":
             return "success";
@@ -266,1378 +288,94 @@ function evolutionOriginLabel(origin: EvolutionCandidate["origin"]): string {
             return zh.evalsEvolutionOriginReflection;
     }
 }
+function evolutionPhaseLabel(phase: EvolutionStagePhase): string {
+    switch (phase) {
+        case "baseline":
+            return zh.evalsEvolutionStageBaseline;
+        case "seed":
+            return zh.evalsEvolutionStageSeed;
+        case "reflection":
+            return zh.evalsEvolutionStageReflection;
+        case "evaluation":
+            return zh.evalsEvolutionStageEvaluation;
+        default:
+            return zh.evalsEvolutionStageFinalizing;
+    }
+}
+function diagnosisStageLabel(phase: NonNullable<EvalDiagnosis["generationStage"]>["phase"]): string {
+    switch (phase) {
+        case "baseline":
+            return zh.evalsEvolutionStageBaseline;
+        case "reflection":
+            return zh.evalsEvolutionStageReflection;
+        default:
+            return zh.evalsEvolutionStageEvaluation;
+    }
+}
 
 interface ProposalFormState {
     kind: EvalCandidateKind;
     target: string;
     name: string;
-    suiteId: string;
     content: string;
     rationale: string;
 }
-const EMPTY_FORM: ProposalFormState = { kind: "skill", target: "", name: "", suiteId: "", content: "", rationale: "" };
-type EvalWorkflowTab = "analyze" | "tasks" | "evolve" | "approve";
-export function EvalsPage({ onToggleSidebar }: {
-    onToggleSidebar: () => void;
+const EMPTY_FORM: ProposalFormState = { kind: "skill", target: "", name: "", content: "", rationale: "" };
+type EvalsView = "cycles" | "runs" | "diagnoses" | "workspace";
+const STAGE_LABEL: Record<CycleStage, string> = {
+    analyze: zh.evalsStepAnalyze,
+    tasks: zh.evalsStepTasks,
+    evolve: zh.evalsStepEvolve,
+    approve: zh.evalsStepApprove,
+};
+function isCycleStage(value: string | undefined): value is CycleStage {
+    return value === "analyze" || value === "tasks" || value === "evolve" || value === "approve";
+}
+function parseEvalsPath(pathname: string): { view: EvalsView; cycleId: string; stage: CycleStage | null } {
+    const segs = pathname.split("/").filter(Boolean);
+    if (segs[1] === "runs")
+        return { view: "runs", cycleId: "", stage: null };
+    if (segs[1] === "diagnoses")
+        return { view: "diagnoses", cycleId: "", stage: null };
+    if (segs[1] === "cycles" && segs[2]) {
+        let cycleId = segs[2];
+        try {
+            cycleId = decodeURIComponent(segs[2]);
+        }
+        catch {
+            // keep raw segment
+        }
+        return { view: "workspace", cycleId, stage: isCycleStage(segs[3]) ? segs[3] : null };
+    }
+    return { view: "cycles", cycleId: "", stage: null };
+}
+function suggestedStage(cycle: EvalCycle): CycleStage {
+    if (cycle.status === "promoted" || cycle.status === "awaiting_approval")
+        return "approve";
+    if (cycle.status === "evolving")
+        return "evolve";
+    if (!cycle.suiteId)
+        return "analyze";
+    if (!cycle.baselineRunId)
+        return "tasks";
+    if (cycle.proposalIds.length > 0 || cycle.promotedProposalId)
+        return "approve";
+    return "evolve";
+}
+interface NewCycleFormState {
+    scenarioId: string;
+    sessionId: string;
+    title: string;
+    goal: string;
+}
+const EMPTY_NEW_CYCLE_FORM: NewCycleFormState = { scenarioId: "", sessionId: "", title: "", goal: "" };
+function EvalRunCards({ runs, visibleRuns, scenarioName }: {
+    runs: EvalRun[] | null;
+    visibleRuns: EvalRun[];
+    scenarioName: (id: string) => string;
 }) {
-    const [suites, setSuites] = useState<EvalSuite[] | null>(null);
-    const [runs, setRuns] = useState<EvalRun[] | null>(null);
-    const [proposals, setProposals] = useState<EvalProposal[] | null>(null);
-    const [advice, setAdvice] = useState<EvalAdvice[] | null>(null);
-    const [diagnoses, setDiagnoses] = useState<EvalDiagnosis[] | null>(null);
-    const [evolutions, setEvolutions] = useState<EvolutionRun[] | null>(null);
-    const [evolutionMaxGenerations, setEvolutionMaxGenerations] = useState("3");
-    const [evolutionMaxEvalRuns, setEvolutionMaxEvalRuns] = useState("12");
-    const [evolutionMcpMock, setEvolutionMcpMock] = useState(false);
-    const [scenarios, setScenarios] = useState<Scenario[]>([]);
-    const [sessions, setSessions] = useState<SessionSummary[]>([]);
-    const [scenarioFilter, setScenarioFilter] = useState("");
-    const [activeTab, setActiveTab] = useState<EvalWorkflowTab>("analyze");
-    const [importForm, setImportForm] = useState<ImportFormState>(EMPTY_IMPORT_FORM);
-    const [importError, setImportError] = useState<string | null>(null);
-    const [importBusy, setImportBusy] = useState(false);
-    const [error, setError] = useState<string | null>(null);
-    const [formError, setFormError] = useState<string | null>(null);
-    const [busy, setBusy] = useState<string | null>(null);
-    const [creating, setCreating] = useState(false);
-    const [openSuite, setOpenSuite] = useState<string | null>(null);
-    const [form, setForm] = useState<ProposalFormState>(EMPTY_FORM);
-    const [replayDraft, setReplayDraft] = useState<Record<string, string[]>>({});
-    const [mcpMockEval, setMcpMockEval] = useState(false);
-    const [analysisBusy, setAnalysisBusy] = useState(false);
-    const [analysisError, setAnalysisError] = useState<string | null>(null);
-    const [candidateSuiteByDiagnosis, setCandidateSuiteByDiagnosis] = useState<Record<string, string>>({});
-    const load = useCallback(async (silent = false) => {
-        try {
-            const [suiteList, runList, proposalList, adviceList, diagnosisList, evolutionList, scenarioList, sessionList] = await Promise.all([
-                api.listEvalSuites(),
-                api.listEvalRuns(),
-                api.listEvalProposals(),
-                api.listEvalAdvice(),
-                api.listEvalDiagnoses(),
-                api.listEvalEvolutions(),
-                api.listScenarios(),
-                api.listSessions(),
-            ]);
-            setSuites(suiteList);
-            setRuns(runList);
-            setProposals(proposalList);
-            setAdvice(adviceList);
-            setDiagnoses(diagnosisList);
-            setEvolutions(evolutionList);
-            setScenarios(scenarioList);
-            setSessions(sessionList);
-            setForm((prev) => (prev.suiteId || suiteList.length === 0 ? prev : { ...prev, suiteId: suiteList[0].id }));
-            // Keep the import form pointed at a valid scenario/session without clobbering user edits while polling.
-            setImportForm((prev) => {
-                const scenarioId = scenarioList.some((s) => s.id === prev.scenarioId) ? prev.scenarioId : (scenarioList[0]?.id ?? "");
-                const scenarioSessions = sessionList.filter((s) => s.scenarioId === scenarioId);
-                const targetChanged = scenarioId !== prev.scenarioId;
-                const sessionValid = scenarioSessions.some((s) => s.id === prev.sessionId);
-                const sessionId = sessionValid ? prev.sessionId : (scenarioSessions[0]?.id ?? "");
-                if (!targetChanged && sessionId === prev.sessionId)
-                    return prev;
-                const suggestion = suggestImportFields(scenarioId, sessionId, scenarioList, sessionList);
-                const autoFields = targetChanged || !prev.suiteId.trim() || !prev.name.trim();
-                return {
-                    ...prev,
-                    scenarioId,
-                    sessionId,
-                    ...(autoFields ? suggestion : {}),
-                };
-            });
-            if (!silent)
-                setError(null);
-        }
-        catch (err) {
-            if (!silent)
-                setError(err instanceof Error ? err.message : String(err));
-        }
-    }, []);
-    useEffect(() => {
-        void load();
-    }, [load]);
-    useEffect(() => {
-        const timer = window.setInterval(() => void load(true), 2500);
-        return () => window.clearInterval(timer);
-    }, [load]);
-    const runBaseline = async (suite: EvalSuite) => {
-        if (busy)
-            return;
-        setBusy(`suite:${suite.id}`);
-        setError(null);
-        try {
-            const run = await api.runEval({ suiteId: suite.id });
-            setRuns((prev) => [run, ...(prev ?? []).filter((r) => r.id !== run.id)]);
-            await load(true);
-        }
-        catch (err) {
-            setError(err instanceof Error ? err.message : String(err));
-        }
-        finally {
-            setBusy(null);
-        }
-    };
-    const createProposal = async (event: FormEvent) => {
-        event.preventDefault();
-        if (creating)
-            return;
-        const name = form.name.trim();
-        if (!form.content.trim() || !form.suiteId || (!name && form.target !== "scenario_system_prompt")) {
-            setFormError(zh.evalsProposalNeedContent);
-            return;
-        }
-        setCreating(true);
-        setFormError(null);
-        try {
-            const created = await api.createEvalProposal({
-                kind: form.kind,
-                ...(form.target ? { target: form.target as EvalCandidateTarget } : {}),
-                ...(name ? { name } : {}),
-                content: form.content,
-                suiteId: form.suiteId,
-                ...(form.rationale.trim() ? { rationale: form.rationale.trim() } : {}),
-            });
-            setProposals((prev) => [created, ...(prev ?? []).filter((p) => p.id !== created.id)]);
-            setForm({ ...EMPTY_FORM, kind: form.kind, suiteId: form.suiteId, target: form.target });
-            await load(true);
-        }
-        catch (err) {
-            setFormError(err instanceof Error ? err.message : String(err));
-        }
-        finally {
-            setCreating(false);
-        }
-    };
-    const replaceProposal = (updated: EvalProposal) => {
-        setProposals((prev) => (prev ? prev.map((p) => (p.id === updated.id ? updated : p)) : prev));
-    };
-    const evaluateProposal = async (proposal: EvalProposal) => {
-        if (busy)
-            return;
-        setBusy(`prop:${proposal.id}:evaluate`);
-        setError(null);
-        try {
-            replaceProposal(await api.evaluateEvalProposal(proposal.id, mcpMockEval ? { mcpMock: true } : {}));
-            await load(true);
-        }
-        catch (err) {
-            setError(err instanceof Error ? err.message : String(err));
-        }
-        finally {
-            setBusy(null);
-        }
-    };
-    const approveProposal = async (proposal: EvalProposal) => {
-        if (busy)
-            return;
-        setBusy(`prop:${proposal.id}:approve`);
-        setError(null);
-        try {
-            replaceProposal(await api.approveEvalProposal(proposal.id));
-            await load(true);
-        }
-        catch (err) {
-            setError(err instanceof Error ? err.message : String(err));
-        }
-        finally {
-            setBusy(null);
-        }
-    };
-    const rejectProposal = async (proposal: EvalProposal) => {
-        if (busy)
-            return;
-        if (!window.confirm(zh.evalsRejectConfirm))
-            return;
-        setBusy(`prop:${proposal.id}:reject`);
-        setError(null);
-        try {
-            replaceProposal(await api.rejectEvalProposal(proposal.id));
-            await load(true);
-        }
-        catch (err) {
-            setError(err instanceof Error ? err.message : String(err));
-        }
-        finally {
-            setBusy(null);
-        }
-    };
-    const scenarioName = (id: string) => scenarios.find((s) => s.id === id)?.name ?? id;
-    const replaceSuite = (updated: EvalSuite) => {
-        setSuites((prev) => (prev ? prev.map((s) => (s.id === updated.id ? updated : s)) : prev));
-    };
-    const confirmExpectations = async (suiteId: string, taskId: string) => {
-        if (busy)
-            return;
-        setBusy(`task:${suiteId}:${taskId}:expectations`);
-        setError(null);
-        try {
-            replaceSuite(await api.confirmEvalTaskExpectations(suiteId, taskId, {}));
-            await load(true);
-        }
-        catch (err) {
-            setError(err instanceof Error ? err.message : String(err));
-        }
-        finally {
-            setBusy(null);
-        }
-    };
-    const toggleReplayCall = (key: string, callId: string, allIds: string[]) => {
-        setReplayDraft((prev) => {
-            const current = prev[key] ?? allIds;
-            const next = current.includes(callId) ? current.filter((id) => id !== callId) : [...current, callId];
-            return { ...prev, [key]: next };
-        });
-    };
-    const confirmReplaySelection = async (suite: EvalSuite, task: EvalTask) => {
-        if (busy)
-            return;
-        const entries = task.mcpReplay ?? [];
-        const callIds = entries.map((entry) => entry.callId).filter((id): id is string => Boolean(id));
-        const allHaveCallId = entries.length > 0 && callIds.length === entries.length;
-        const key = replayKeyFor(suite.id, task.id);
-        const selected = allHaveCallId ? (replayDraft[key] ?? callIds) : undefined;
-        if (allHaveCallId && selected && selected.length === 0) {
-            setError(zh.evalsReplayPickerNeedOne);
-            return;
-        }
-        setBusy(`task:${suite.id}:${task.id}:replay`);
-        setError(null);
-        try {
-            await api.confirmRecordedMcpReplay(suite.id, task.id, allHaveCallId ? selected : undefined);
-            setReplayDraft((prev) => {
-                const next = { ...prev };
-                delete next[key];
-                return next;
-            });
-            await load(true);
-        }
-        catch (err) {
-            setError(err instanceof Error ? err.message : String(err));
-        }
-        finally {
-            setBusy(null);
-        }
-    };
-    const replaceAdvice = (updated: EvalAdvice) => {
-        setAdvice((prev) => (prev ? prev.map((a) => (a.id === updated.id ? updated : a)) : prev));
-    };
-    const updateAdviceStatus = async (item: EvalAdvice, status: "accepted" | "dismissed") => {
-        if (busy)
-            return;
-        setBusy(`advice:${item.id}:${status}`);
-        setError(null);
-        try {
-            replaceAdvice(await api.updateEvalAdviceStatus(item.id, { status }));
-            await load(true);
-        }
-        catch (err) {
-            setError(err instanceof Error ? err.message : String(err));
-        }
-        finally {
-            setBusy(null);
-        }
-    };
-    const applyAdvice = async (item: EvalAdvice) => {
-        if (busy)
-            return;
-        if (!window.confirm(zh.evalsAdviceApplyConfirm))
-            return;
-        setBusy(`advice:${item.id}:apply`);
-        setError(null);
-        try {
-            replaceAdvice(await api.applyEvalAdvice(item.id));
-            await load(true);
-        }
-        catch (err) {
-            setError(err instanceof Error ? err.message : String(err));
-        }
-        finally {
-            setBusy(null);
-        }
-    };
-    const replaceEvolution = (updated: EvolutionRun) => {
-        setEvolutions((prev) => (prev ? prev.map((e) => (e.id === updated.id ? updated : e)) : prev));
-    };
-    const parseEvolutionBudget = (): { budget?: { maxGenerations: number; maxEvalRuns: number }; error?: string } => {
-        const maxGenerations = Number(evolutionMaxGenerations.trim());
-        const maxEvalRuns = Number(evolutionMaxEvalRuns.trim());
-        if (!Number.isInteger(maxGenerations) || maxGenerations < 0 || !Number.isInteger(maxEvalRuns) || maxEvalRuns < 1)
-            return { error: zh.evalsEvolutionBudgetInvalid };
-        return { budget: { maxGenerations, maxEvalRuns } };
-    };
-    const startEvolution = async (diagnosis: EvalDiagnosis, suiteId: string) => {
-        if (busy || !suiteId)
-            return;
-        const parsedBudget = parseEvolutionBudget();
-        if (parsedBudget.error) {
-            setError(parsedBudget.error);
-            return;
-        }
-        setBusy(`diagnosis:${diagnosis.id}:evolution`);
-        setError(null);
-        try {
-            const started = await api.startEvalEvolution({
-                suiteId,
-                analysisId: diagnosis.id,
-                ...(evolutionMcpMock ? { mcpMock: true } : {}),
-                ...(parsedBudget.budget ? { budget: parsedBudget.budget } : {}),
-            });
-            setEvolutions((prev) => [started.evolution, ...(prev ?? []).filter((e) => e.id !== started.evolution.id)]);
-            await load(true);
-            setActiveTab("evolve");
-        }
-        catch (err) {
-            setError(err instanceof Error ? err.message : String(err));
-        }
-        finally {
-            setBusy(null);
-        }
-    };
-    const cancelEvolution = async (evolution: EvolutionRun) => {
-        if (busy)
-            return;
-        setBusy(`evolution:${evolution.id}:cancel`);
-        setError(null);
-        try {
-            replaceEvolution(await api.cancelEvalEvolution(evolution.id));
-            await load(true);
-        }
-        catch (err) {
-            setError(err instanceof Error ? err.message : String(err));
-        }
-        finally {
-            setBusy(null);
-        }
-    };
-    const resumeEvolution = async (evolution: EvolutionRun) => {
-        if (busy)
-            return;
-        setBusy(`evolution:${evolution.id}:resume`);
-        setError(null);
-        try {
-            const resumed = await api.resumeEvalEvolution(evolution.id);
-            replaceEvolution(resumed.evolution);
-            await load(true);
-        }
-        catch (err) {
-            setError(err instanceof Error ? err.message : String(err));
-        }
-        finally {
-            setBusy(null);
-        }
-    };
-    const materializeEvolutionCandidate = async (evolution: EvolutionRun, candidate: EvolutionCandidate) => {
-        if (busy)
-            return;
-        setBusy(`evolution:${evolution.id}:${candidate.id}:materialize`);
-        setError(null);
-        try {
-            const proposal = await api.materializeEvalEvolutionCandidate(evolution.id, candidate.id);
-            replaceProposal(proposal);
-            await load(true);
-            setActiveTab("approve");
-        }
-        catch (err) {
-            setError(err instanceof Error ? err.message : String(err));
-        }
-        finally {
-            setBusy(null);
-        }
-    };
-    const matchesScenarioFilter = (scenarioId: string | null | undefined): boolean => {
-        if (!scenarioFilter)
-            return true;
-        if (scenarioFilter === "__global__")
-            return !scenarioId;
-        return scenarioId === scenarioFilter;
-    };
-    const visibleSuites = (suites ?? []).filter((s) => matchesScenarioFilter(s.scenarioId));
-    const visibleRuns = (runs ?? []).filter((r) => matchesScenarioFilter(r.scenarioId));
-    const visibleProposals = (proposals ?? []).filter((p) => matchesScenarioFilter(p.scenarioId));
-    const visibleAdvice = (advice ?? []).filter((a) => matchesScenarioFilter(a.scenarioId));
-    const visibleDiagnoses = (diagnoses ?? []).filter((d) => matchesScenarioFilter(d.scenarioId));
-    const visibleEvolutions = (evolutions ?? []).filter((e) => matchesScenarioFilter(e.scenarioId));
-    const pendingProposals = visibleProposals.filter((p) => p.status === "draft" || p.status === "passed").length;
-    const openAdvice = visibleAdvice.filter((a) => a.status === "open").length;
-    const runningEvolutions = visibleEvolutions.filter((e) => e.status === "running" || e.status === "queued").length;
-    const workflowSteps: Array<{
-        id: EvalWorkflowTab;
-        index: number;
-        title: string;
-        desc: string;
-        hint: string;
-    }> = [
-        {
-            id: "analyze",
-            index: 1,
-            title: zh.evalsStepAnalyze,
-            desc: zh.evalsStepAnalyzeDesc,
-            hint: `${visibleDiagnoses.length} ${zh.evalsStepCountDiagnoses}`,
-        },
-        {
-            id: "tasks",
-            index: 2,
-            title: zh.evalsStepTasks,
-            desc: zh.evalsStepTasksDesc,
-            hint: `${visibleSuites.length} ${zh.evalsStepCountSuites}`,
-        },
-        {
-            id: "evolve",
-            index: 3,
-            title: zh.evalsStepEvolve,
-            desc: zh.evalsStepEvolveDesc,
-            hint: `${visibleEvolutions.length} ${zh.evalsStepCountEvolutions}${runningEvolutions > 0 ? ` · ${runningEvolutions} ${zh.evalsStepCountRunning}` : ""}`,
-        },
-        {
-            id: "approve",
-            index: 4,
-            title: zh.evalsStepApprove,
-            desc: zh.evalsStepApproveDesc,
-            hint: `${pendingProposals} ${zh.evalsStepCountPendingApprovals}${openAdvice > 0 ? ` · ${openAdvice} ${zh.evalsStepCountOpenAdvice}` : ""}`,
-        },
-    ];
-    const importSessions = sessions.filter((s) => s.scenarioId === importForm.scenarioId);
-    const changeImportScenario = (scenarioId: string) => {
-        setImportError(null);
-        setImportForm((prev) => {
-            const sessionId = sessions.find((s) => s.scenarioId === scenarioId)?.id ?? "";
-            return { ...prev, scenarioId, sessionId, ...suggestImportFields(scenarioId, sessionId, scenarios, sessions) };
-        });
-    };
-    const changeImportSession = (sessionId: string) => {
-        setImportError(null);
-        setImportForm((prev) => ({
-            ...prev,
-            sessionId,
-            ...suggestImportFields(prev.scenarioId, sessionId, scenarios, sessions),
-        }));
-    };
-    const runImport = async (event?: FormEvent) => {
-        event?.preventDefault();
-        if (importBusy)
-            return;
-        const sessionId = importForm.sessionId.trim();
-        const suiteId = importForm.suiteId.trim();
-        const name = importForm.name.trim();
-        if (!sessionId || !suiteId || !name) {
-            setImportError(zh.evalsImportNeedFields);
-            return;
-        }
-        const checks: EvalCheck[] = importForm.checksText
-            .split("\n")
-            .map((line) => line.trim())
-            .filter(Boolean)
-            .map((value) => ({ type: "contains" as const, value, caseSensitive: false }));
-        const turnFromRaw = importForm.turnFrom.trim();
-        const turnToRaw = importForm.turnTo.trim();
-        let turnRange: { from: number; to: number } | undefined;
-        if (turnFromRaw || turnToRaw) {
-            const from = Number(turnFromRaw);
-            const to = Number(turnToRaw);
-            if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < from) {
-                setImportError(zh.evalsImportTurnRangeInvalid);
-                return;
-            }
-            turnRange = { from, to };
-        }
-        setImportBusy(true);
-        setImportError(null);
-        try {
-            await api.createEvalSuiteFromSession({
-                sessionId,
-                suiteId,
-                name,
-                ...(checks.length > 0 ? { checks } : {}),
-                ...(importForm.includeAllTurns ? { includeAllTurns: true } : {}),
-                ...(turnRange ? { turnRange } : {}),
-                ...(importForm.problematic ? { split: "target" as const } : {}),
-            });
-            setImportForm((prev) => ({ ...prev, suiteId: "", name: "" }));
-            await load(true);
-        }
-        catch (err) {
-            setImportError(err instanceof Error ? err.message : String(err));
-        }
-        finally {
-            setImportBusy(false);
-        }
-    };
-    const parseImportTurnRange = (): { range?: { from: number; to: number }; error?: string } => {
-        const turnFromRaw = importForm.turnFrom.trim();
-        const turnToRaw = importForm.turnTo.trim();
-        if (!turnFromRaw && !turnToRaw)
-            return {};
-        const from = Number(turnFromRaw);
-        const to = Number(turnToRaw);
-        if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < from)
-            return { error: zh.evalsImportTurnRangeInvalid };
-        return { range: { from, to } };
-    };
-    const runAnalysis = async () => {
-        if (analysisBusy)
-            return;
-        const sessionId = importForm.sessionId.trim();
-        if (!sessionId) {
-            setAnalysisError(zh.evalsImportNeedFields);
-            return;
-        }
-        const parsedRange = parseImportTurnRange();
-        if (parsedRange.error) {
-            setAnalysisError(parsedRange.error);
-            return;
-        }
-        setAnalysisBusy(true);
-        setAnalysisError(null);
-        try {
-            await api.analyzeEvalSession({
-                sessionId,
-                ...(parsedRange.range ? { turnRange: parsedRange.range } : {}),
-                ...(importForm.problemNote.trim() ? { problemNote: importForm.problemNote.trim() } : {}),
-            });
-            await load(true);
-        }
-        catch (err) {
-            setAnalysisError(err instanceof Error ? err.message : String(err));
-        }
-        finally {
-            setAnalysisBusy(false);
-        }
-    };
-    const createSuiteFromDiagnosis = async (diagnosis: EvalDiagnosis) => {
-        if (busy)
-            return;
-        const short = diagnosis.id.replace(/^diag_/, "").replace(/[^A-Za-z0-9._-]/g, "");
-        const suiteId = `analysis-${short}`.slice(0, 60);
-        setBusy(`diagnosis:${diagnosis.id}:suite`);
-        setError(null);
-        try {
-            const suite = await api.createEvalSuiteFromDiagnosis(diagnosis.id, {
-                suiteId,
-                name: `链路诊断 ${diagnosis.id}`,
-            });
-            setCandidateSuiteByDiagnosis((prev) => ({ ...prev, [diagnosis.id]: suite.id }));
-            setOpenSuite(suite.id);
-            await load(true);
-            setActiveTab("tasks");
-        }
-        catch (err) {
-            setError(err instanceof Error ? err.message : String(err));
-        }
-        finally {
-            setBusy(null);
-        }
-    };
-    const generateCandidate = async (diagnosis: EvalDiagnosis, suiteId: string) => {
-        if (busy || !suiteId)
-            return;
-        setBusy(`diagnosis:${diagnosis.id}:candidate`);
-        setError(null);
-        try {
-            const proposal = await api.generateEvalCandidate(diagnosis.id, { suiteId });
-            replaceProposal(proposal);
-            await load(true);
-            setActiveTab("approve");
-        }
-        catch (err) {
-            setError(err instanceof Error ? err.message : String(err));
-        }
-        finally {
-            setBusy(null);
-        }
-    };
     return (
-      <SettingsLayout
-        testId="evals-page"
-        title={zh.evalsTitle}
-        onToggleSidebar={onToggleSidebar}
-        maxWidth="max-w-4xl"
-        actions={
-          <Button type="button" size="sm" variant="ghost" data-testid="evals-refresh" onPress={() => void load()} className="gap-1.5">
-            <RefreshCw size={14} />
-            {zh.evalsRefresh}
-          </Button>
-        }
-      >
-        <div className="flex flex-col gap-1">
-          <p className="text-xs leading-relaxed text-muted">{zh.evalsWorkflowHint}</p>
-          <details className="text-[11px] text-muted">
-            <summary className="cursor-pointer select-none">{zh.evalsHintDetails}</summary>
-            <p className="mt-1 leading-relaxed">{zh.evalsHint}</p>
-          </details>
-        </div>
-        {error && <AlertBox status="danger" testId="evals-error">{error}</AlertBox>}
-        <div className="flex flex-wrap gap-2" data-testid="eval-workflow-steps">
-          {workflowSteps.map((step) => {
-            const active = activeTab === step.id;
-            return (
-              <button
-                key={step.id}
-                type="button"
-                data-testid={`eval-step-${step.id}`}
-                aria-current={active ? "step" : undefined}
-                onClick={() => setActiveTab(step.id)}
-                className={`flex min-w-[180px] flex-1 basis-[180px] items-start gap-2.5 rounded-2xl border px-3 py-2.5 text-left transition ${
-                  active ? "border-accent bg-accent-soft" : "border-border bg-surface hover:bg-surface-secondary"
-                }`}
-              >
-                <span
-                  className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-semibold ${
-                    active ? "bg-accent text-accent-foreground" : "bg-surface-secondary text-muted"
-                  }`}
-                >
-                  {step.index}
-                </span>
-                <span className="min-w-0">
-                  <span className="block text-xs font-semibold text-foreground">{step.title}</span>
-                  <span className="mt-0.5 block text-[11px] leading-snug text-muted">{step.desc}</span>
-                  <span className="mt-1 block text-[11px] text-muted">{step.hint}</span>
-                </span>
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <Label htmlFor="evals-scenario-filter" className="text-xs text-muted">{zh.evalsImportScenario}</Label>
-          <SelectField
-            id="evals-scenario-filter"
-            testId="evals-scenario-filter"
-            ariaLabel={zh.evalsImportScenario}
-            value={scenarioFilter}
-            onChange={setScenarioFilter}
-            className="w-52 [&_[data-slot=select-trigger]]:h-8 [&_[data-slot=select-trigger]]:px-2.5 [&_[data-slot=select-trigger]]:text-xs"
-            options={[
-              { value: "", label: zh.evalsScenarioFilterAll },
-              ...scenarios.map((s) => ({ value: s.id, label: `${s.name}（${s.id}）` })),
-              { value: "__global__", label: zh.evalsScenarioFilterGlobal },
-            ]}
-          />
-        </div>
-
-        {activeTab === "analyze" && (
-          <>
-        <Card data-testid="eval-import-section" className="gap-4 p-5">
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-accent-soft text-xs font-semibold text-accent-soft-foreground">1</span>
-              <h2 className="text-sm font-semibold text-foreground">{zh.evalsAnalyzeTitle}</h2>
-            </div>
-            <p className="mt-1.5 text-xs leading-relaxed text-muted">{zh.evalsAnalyzeHint}</p>
-          </div>
-          {scenarios.length === 0 ? (
-            <div data-testid="eval-import-no-scenarios" className="text-xs text-muted">{zh.evalsImportNoScenarios}</div>
-          ) : (
-            <form
-              data-testid="eval-import-form"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void runAnalysis();
-              }}
-              className="flex flex-col gap-3"
-            >
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div className="flex flex-col gap-1.5">
-                  <Label className="text-xs text-muted">{zh.evalsImportScenario}</Label>
-                  <SelectField
-                    testId="eval-import-scenario"
-                    ariaLabel={zh.evalsImportScenario}
-                    value={importForm.scenarioId}
-                    onChange={changeImportScenario}
-                    options={scenarios.map((s) => ({ value: s.id, label: `${s.name}（${s.id}）` }))}
-                  />
-                </div>
-                <div className="flex flex-col gap-1.5">
-                  <Label className="text-xs text-muted">{zh.evalsImportSession}</Label>
-                  <SelectField
-                    testId="eval-import-session"
-                    ariaLabel={zh.evalsImportSession}
-                    value={importForm.sessionId}
-                    onChange={changeImportSession}
-                    options={
-                      importSessions.length === 0
-                        ? [{ value: "", label: zh.evalsImportNoSessions }]
-                        : importSessions.map((s) => ({
-                            value: s.id,
-                            label: `${s.title?.trim() || "未命名会话"} · ${s.id.slice(0, 12)}`,
-                          }))
-                    }
-                  />
-                </div>
-              </div>
-              {importSessions.length === 0 && (
-                <div data-testid="eval-import-no-sessions" className="text-xs text-muted">{zh.evalsImportNoSessionsHint}</div>
-              )}
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div className="flex flex-col gap-1.5">
-                  <Label className="text-xs text-muted">{zh.evalsImportTurnFrom}</Label>
-                  <Input
-                    data-testid="eval-import-turn-from"
-                    type="number"
-                    min={1}
-                    variant="secondary"
-                    fullWidth
-                    value={importForm.turnFrom}
-                    onChange={(e) => setImportForm({ ...importForm, turnFrom: e.target.value })}
-                    placeholder={zh.evalsImportTurnRangePlaceholder}
-                  />
-                </div>
-                <div className="flex flex-col gap-1.5">
-                  <Label className="text-xs text-muted">{zh.evalsImportTurnTo}</Label>
-                  <Input
-                    data-testid="eval-import-turn-to"
-                    type="number"
-                    min={1}
-                    variant="secondary"
-                    fullWidth
-                    value={importForm.turnTo}
-                    onChange={(e) => setImportForm({ ...importForm, turnTo: e.target.value })}
-                    placeholder={zh.evalsImportTurnRangePlaceholder}
-                  />
-                </div>
-              </div>
-              <div className="text-[11px] text-muted">{zh.evalsImportTurnRangeHint}</div>
-              <div className="flex flex-col gap-1.5">
-                <Label className="text-xs text-muted">{zh.evalsDiagnosisProblemNote}</Label>
-                <TextArea
-                  data-testid="eval-analysis-problem-note"
-                  variant="secondary"
-                  fullWidth
-                  value={importForm.problemNote}
-                  onChange={(e) => setImportForm({ ...importForm, problemNote: e.target.value })}
-                  placeholder={zh.evalsDiagnosisProblemNotePlaceholder}
-                  rows={2}
-                  className="resize-y"
-                />
-              </div>
-              {analysisError && <AlertBox status="danger" testId="eval-analysis-error">{analysisError}</AlertBox>}
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  type="submit"
-                  size="sm"
-                  variant="primary"
-                  data-testid="eval-analysis-start"
-                  isDisabled={analysisBusy || importBusy || !importForm.sessionId}
-                >
-                  {analysisBusy ? zh.evalsDiagnosisStarting : zh.evalsDiagnosisStart}
-                </Button>
-                <span className="text-[11px] text-muted">{zh.evalsAnalyzeButtonHint}</span>
-              </div>
-              <details data-testid="eval-import-advanced" className="rounded-xl border border-border px-3 py-2">
-                <summary className="cursor-pointer select-none text-xs font-medium text-foreground">
-                  {zh.evalsImportAdvancedToggle}
-                </summary>
-                <div className="mt-3 flex flex-col gap-3">
-                  <div className="text-[11px] text-muted">{zh.evalsImportAdvancedHint}</div>
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div className="flex flex-col gap-1.5">
-                      <Label className="text-xs text-muted">{zh.evalsImportSuiteId}</Label>
-                      <Input
-                        data-testid="eval-import-suite-id"
-                        type="text"
-                        variant="secondary"
-                        fullWidth
-                        value={importForm.suiteId}
-                        onChange={(e) => setImportForm({ ...importForm, suiteId: e.target.value })}
-                        className="font-mono text-sm"
-                      />
-                    </div>
-                    <div className="flex flex-col gap-1.5">
-                      <Label className="text-xs text-muted">{zh.evalsImportName}</Label>
-                      <Input
-                        data-testid="eval-import-name"
-                        type="text"
-                        variant="secondary"
-                        fullWidth
-                        value={importForm.name}
-                        onChange={(e) => setImportForm({ ...importForm, name: e.target.value })}
-                      />
-                    </div>
-                  </div>
-                  <div className="flex flex-col gap-1.5">
-                    <Label className="text-xs text-muted">{zh.evalsImportChecks}</Label>
-                    <TextArea
-                      data-testid="eval-import-checks"
-                      variant="secondary"
-                      fullWidth
-                      value={importForm.checksText}
-                      onChange={(e) => setImportForm({ ...importForm, checksText: e.target.value })}
-                      placeholder={zh.evalsImportChecksPlaceholder}
-                      rows={2}
-                      className="resize-y"
-                    />
-                  </div>
-                  <CheckboxField
-                    testId="eval-import-all-turns"
-                    isSelected={importForm.includeAllTurns}
-                    onChange={(selected) => setImportForm({ ...importForm, includeAllTurns: selected })}
-                  >
-                    <span className="text-xs text-foreground">{zh.evalsImportAllTurns}</span>
-                  </CheckboxField>
-                  <CheckboxField
-                    testId="eval-import-problematic"
-                    isSelected={importForm.problematic}
-                    onChange={(selected) => setImportForm({ ...importForm, problematic: selected })}
-                  >
-                    <span className="text-xs text-foreground">{zh.evalsImportProblematic}</span>
-                  </CheckboxField>
-                  {importError && <AlertBox status="danger" testId="eval-import-error">{importError}</AlertBox>}
-                  <div>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      data-testid="eval-import-submit"
-                      isDisabled={importBusy || importSessions.length === 0}
-                      onPress={() => void runImport()}
-                    >
-                      {importBusy ? zh.evalsImportSubmitting : zh.evalsImportSubmit}
-                    </Button>
-                  </div>
-                </div>
-              </details>
-            </form>
-          )}
-        </Card>
-
-        <section className="flex flex-col gap-2.5" data-testid="eval-diagnosis-section">
-          <div>
-            <h2 className="text-sm font-semibold text-foreground">{zh.evalsDiagnosisTitle}</h2>
-            <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsDiagnosisHint}</p>
-          </div>
-          {diagnoses && visibleDiagnoses.length === 0 && (
-            <div
-              data-testid="evals-diagnosis-empty"
-              className="rounded-2xl border border-dashed border-border bg-surface px-4 py-8 text-center text-sm text-muted"
-            >
-              {zh.evalsDiagnosisEmpty}
-            </div>
-          )}
-          {visibleDiagnoses.map((diagnosis) => {
-            const matchingSuites = (suites ?? []).filter((s) => s.scenarioId === diagnosis.scenarioId);
-            const chosen = candidateSuiteByDiagnosis[diagnosis.id];
-            const candidateSuiteId = chosen && matchingSuites.some((s) => s.id === chosen) ? chosen : (matchingSuites[0]?.id ?? "");
-            const draftCount = diagnosis.taskDrafts?.length ?? 0;
-            const pendingExpectations = (diagnosis.taskDrafts ?? []).some((t) => (t.expectations ?? []).some((e) => !e.confirmed));
-            const suiteBusy = busy === `diagnosis:${diagnosis.id}:suite`;
-            const candidateBusy = busy === `diagnosis:${diagnosis.id}:candidate`;
-            const evolutionBusy = busy === `diagnosis:${diagnosis.id}:evolution`;
-            return (
-              <Card key={diagnosis.id} data-testid="eval-diagnosis-card" data-diagnosis={diagnosis.id} className="gap-2 p-4">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="font-mono text-xs text-muted">{diagnosis.id}</span>
-                  <Chip color="accent" variant="soft" size="sm">{`${zh.evalsScenarioBadgePrefix}${scenarioName(diagnosis.scenarioId)}`}</Chip>
-                  {diagnosis.model && <Chip color="default" variant="soft" size="sm" className="font-mono">{diagnosis.model}</Chip>}
-                </div>
-                <div data-testid="diagnosis-summary" className="text-xs text-foreground">
-                  <span className="text-muted">{`${zh.evalsDiagnosisSummaryPrefix}：`}</span>
-                  {diagnosis.summary}
-                </div>
-                <div className="text-[11px] text-muted">
-                  {`${zh.evalsDiagnosisSourcePrefix}：${diagnosis.source.sessionId}`}
-                  {diagnosis.source.turnRange
-                    ? ` · ${zh.evalsDiagnosisTurnPrefix} ${diagnosis.source.turnRange.from}-${diagnosis.source.turnRange.to} ${zh.evalsDiagnosisTurnSuffix}`
-                    : ""}
-                  {diagnosis.source.problemNote ? ` · ${zh.evalsDiagnosisProblemPrefix}：${diagnosis.source.problemNote}` : ""}
-                </div>
-                <div>
-                  <div className="text-[11px] font-medium text-muted">{zh.evalsDiagnosisFindingsPrefix}</div>
-                  {diagnosis.findings.length === 0 ? (
-                    <div className="text-xs text-muted">{zh.evalsDiagnosisNoFindings}</div>
-                  ) : (
-                    <ul className="mt-1 flex flex-col gap-1.5">
-                      {diagnosis.findings.map((finding) => (
-                        <li key={finding.id} data-testid="diagnosis-finding" className="rounded-xl bg-surface-secondary px-2.5 py-1.5 text-xs">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <Chip color={finding.category === "mcp" ? "warning" : finding.category === "unactionable" ? "default" : "accent"} variant="soft" size="sm">
-                              {rootCauseLabel(finding.category)}
-                            </Chip>
-                            <span className="text-muted">{`${zh.evalsDiagnosisTurnPrefix} ${finding.turnIndex} ${zh.evalsDiagnosisTurnSuffix}`}</span>
-                            <span className="text-[11px] text-muted">{`${Math.round(finding.confidence * 100)}%`}</span>
-                            {finding.expectation && (
-                              <Chip color="default" variant="soft" size="sm">
-                                {`${zh.evalsDiagnosisExpectationPrefix}：${finding.expectation}`}
-                              </Chip>
-                            )}
-                          </div>
-                          <div className="mt-1 text-foreground">{finding.rootCause}</div>
-                          {finding.suggestion && (
-                            <div className="mt-0.5 text-muted">{`${zh.evalsDiagnosisSuggestionPrefix}：${finding.suggestion}`}</div>
-                          )}
-                          {finding.evidence.length > 0 && (
-                            <ul className="mt-0.5 flex flex-col gap-0.5 text-[11px] text-muted">
-                              {finding.evidence.map((ev, i) => (
-                                <li key={i} className="break-words">
-                                  {`${zh.evalsDiagnosisEvidencePrefix}：${ev.excerpt}${ev.entryId ? `（${ev.entryId}）` : ""}`}
-                                </li>
-                              ))}
-                            </ul>
-                          )}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-                <div data-testid="diagnosis-task-drafts" className="text-[11px] text-muted">
-                  {draftCount > 0 ? (
-                    <>
-                      <span>{`${zh.evalsDiagnosisTaskDraftsPrefix}：${diagnosis.taskDrafts!.map((t) => t.id).join(", ")}`}</span>
-                      {pendingExpectations && <span className="ml-1">{zh.evalsDiagnosisTaskDraftsPending}</span>}
-                    </>
-                  ) : (
-                    <span>{zh.evalsDiagnosisNoTaskDrafts}</span>
-                  )}
-                  {diagnosis.adviceIds && diagnosis.adviceIds.length > 0 && (
-                    <span className="ml-2">{`${zh.evalsDiagnosisAdvicePrefix}：${diagnosis.adviceIds.length}`}</span>
-                  )}
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    data-testid="diagnosis-create-suite"
-                    isDisabled={busy !== null || draftCount === 0}
-                    onPress={() => void createSuiteFromDiagnosis(diagnosis)}
-                  >
-                    {suiteBusy ? zh.evalsDiagnosisCreatingSuite : zh.evalsDiagnosisCreateSuite}
-                  </Button>
-                  {matchingSuites.length > 0 && draftCount > 0 ? (
-                    <>
-                      <SelectField
-                        testId="diagnosis-candidate-suite"
-                        ariaLabel={zh.evalsDiagnosisCandidateSuite}
-                        value={candidateSuiteId}
-                        onChange={(value) => setCandidateSuiteByDiagnosis((prev) => ({ ...prev, [diagnosis.id]: value }))}
-                        options={matchingSuites.map((s) => ({ value: s.id, label: `${s.name}（${s.id}）` }))}
-                      />
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="primary"
-                        data-testid="diagnosis-generate-candidate"
-                        isDisabled={busy !== null || !candidateSuiteId}
-                        onPress={() => void generateCandidate(diagnosis, candidateSuiteId)}
-                      >
-                        {candidateBusy ? zh.evalsDiagnosisGeneratingCandidate : zh.evalsDiagnosisGenerateCandidate}
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        data-testid="diagnosis-start-evolution"
-                        isDisabled={busy !== null || !candidateSuiteId}
-                        onPress={() => void startEvolution(diagnosis, candidateSuiteId)}
-                      >
-                        {evolutionBusy ? zh.evalsEvolutionStarting : zh.evalsEvolutionStart}
-                      </Button>
-                    </>
-                  ) : (
-                    <span className="text-[11px] text-muted">{zh.evalsDiagnosisNeedSuite}</span>
-                  )}
-                </div>
-              </Card>
-            );
-          })}
-        </section>
-          </>
-        )}
-
-        {activeTab === "tasks" && (
-          <>
-        <section className="flex flex-col gap-2.5" data-testid="eval-suites-section">
-          <div>
-            <h2 className="text-sm font-semibold text-foreground">{zh.evalsSuitesTitle}</h2>
-            <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsSuitesStepHint}</p>
-          </div>
-          {suites && visibleSuites.length === 0 && (
-            <div
-              data-testid="evals-suites-empty"
-              className="flex flex-col items-center gap-2 rounded-2xl border border-dashed border-border bg-surface px-4 py-8 text-center text-sm text-muted"
-            >
-              <span>{zh.evalsSuitesEmpty}</span>
-              <Button type="button" size="sm" variant="outline" data-testid="eval-empty-go-analyze" onPress={() => setActiveTab("analyze")}>
-                {zh.evalsGoToAnalyze}
-              </Button>
-            </div>
-          )}
-          {visibleSuites.map((suite) => (
-            <Card key={suite.id} data-testid="eval-suite-card" data-suite={suite.id} className="gap-3 p-4">
-              <div className="flex flex-wrap items-start gap-2">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="mr-1 text-sm font-semibold text-foreground">{suite.name}</span>
-                    <Chip color="default" variant="soft" size="sm" className="font-mono">{suite.id}</Chip>
-                    {suite.scenarioId && (
-                      <span data-testid="eval-suite-scenario">
-                        <Chip color="accent" variant="soft" size="sm">{`${zh.evalsScenarioBadgePrefix}${scenarioName(suite.scenarioId)}`}</Chip>
-                      </span>
-                    )}
-                    <Chip color="default" variant="soft" size="sm">{`${suite.tasks.length} 个任务`}</Chip>
-                    <Chip color="default" variant="soft" size="sm">{`${zh.evalsSuiteThreshold} ${suite.passThreshold}`}</Chip>
-                  </div>
-                  {suite.description && <div className="mt-1.5 text-xs text-muted">{suite.description}</div>}
-                </div>
-                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    data-testid="eval-suite-toggle"
-                    onPress={() => setOpenSuite(openSuite === suite.id ? null : suite.id)}
-                  >
-                    {openSuite === suite.id ? zh.evalsSuiteHideTasks : zh.evalsSuiteTasks}
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="primary"
-                    data-testid="eval-run-baseline"
-                    isDisabled={busy !== null}
-                    onPress={() => void runBaseline(suite)}
-                  >
-                    {busy === `suite:${suite.id}` ? zh.evalsRunning : zh.evalsRunBaseline}
-                  </Button>
-                </div>
-              </div>
-              {openSuite === suite.id && (
-                <ul className="flex flex-col gap-1.5">
-                  {suite.tasks.map((task) => {
-                    const replayEntries = task.mcpReplay ?? [];
-                    const replayCallIds = replayEntries.map((entry) => entry.callId).filter((id): id is string => Boolean(id));
-                    const replayAllHaveCallId = replayEntries.length > 0 && replayCallIds.length === replayEntries.length;
-                    const replayKey = replayKeyFor(suite.id, task.id);
-                    const replaySelected =
-                      replayDraft[replayKey] ??
-                      (task.mcpReplaySelection?.mode === "recorded" ? (task.mcpReplaySelection.includeCallIds ?? replayCallIds) : replayCallIds);
-                    const needsExpectationConfirm = Boolean(task.expectations?.some((e) => !e.confirmed));
-                    return (
-                    <li key={task.id} data-testid="eval-suite-task" className="rounded-xl bg-surface-secondary px-3 py-2 text-xs">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono font-medium text-foreground">{task.id}</span>
-                        {task.name && <span className="text-foreground">{task.name}</span>}
-                        {task.skill && <span className="font-mono text-muted">{`/skill:${task.skill}`}</span>}
-                        {task.split && (
-                          <span data-testid="eval-task-split">
-                            <Chip color="accent" variant="soft" size="sm">{`${zh.evalsTaskSplitPrefix}${splitLabel(task.split)}`}</Chip>
-                          </span>
-                        )}
-                        {task.rootCause && (
-                          <span data-testid="eval-task-root-cause">
-                            <Chip color={task.rootCause === "mcp" ? "warning" : "default"} variant="soft" size="sm">
-                              {`${zh.evalsRootCausePrefix}${rootCauseLabel(task.rootCause)}`}
-                            </Chip>
-                          </span>
-                        )}
-                        {contextSummary(task.context) && (
-                          <span data-testid="eval-task-context" className="text-[11px] text-muted">{contextSummary(task.context)}</span>
-                        )}
-                        {expectationsSummary(task.expectations) && (
-                          <span data-testid="eval-task-expectations" className="text-[11px] text-muted">
-                            {expectationsSummary(task.expectations)}
-                          </span>
-                        )}
-                        {task.mcpReplaySelection && (
-                          <span data-testid="eval-task-replay-selection" className="text-[11px] text-muted">
-                            {`${task.mcpReplaySelection.mode === "baseline_mock" ? zh.evalsReplaySelectionBaseline : zh.evalsReplaySelectionRecorded} · ${task.mcpReplaySelection.confirmed ? zh.evalsReplaySelectionConfirmed : zh.evalsReplaySelectionUnconfirmed}`}
-                          </span>
-                        )}
-                      </div>
-                      <div className="mt-0.5 break-words text-muted">{task.prompt}</div>
-                      <div className="mt-0.5 break-words text-[11px] text-muted">
-                        {task.checks.map((check) => checkLabel(check)).join("；")}
-                      </div>
-                      {task.mcpReplay && task.mcpReplay.length > 0 && (
-                        <div data-testid="eval-task-mcp-replay" className="mt-0.5 break-words text-[11px] text-muted">
-                          {`${zh.evalsReplaySummary}：${[...new Set(task.mcpReplay.map((r) => r.tool))].join("、")}（${task.mcpReplay.length} ${zh.evalsReplayCalls}）`}
-                        </div>
-                      )}
-                      {needsExpectationConfirm && (
-                        <div className="mt-1">
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            data-testid="eval-task-confirm-expectations"
-                            isDisabled={busy !== null}
-                            onPress={() => void confirmExpectations(suite.id, task.id)}
-                          >
-                            {zh.evalsTaskConfirmExpectations}
-                          </Button>
-                        </div>
-                      )}
-                      {replayEntries.length > 0 && (
-                        <details data-testid="eval-replay-picker" className="mt-1">
-                          <summary className="cursor-pointer text-[11px] text-muted">{zh.evalsReplayPickerTitle}</summary>
-                          <div className="mt-1 flex flex-col gap-1">
-                            <div className="text-[11px] text-muted">{zh.evalsReplayPickerHint}</div>
-                            {replayAllHaveCallId ? (
-                              replayEntries.map((entry) => (
-                                <CheckboxField
-                                  key={entry.callId}
-                                  testId={`eval-replay-call-${entry.callId}`}
-                                  isSelected={replaySelected.includes(entry.callId!)}
-                                  onChange={() => toggleReplayCall(replayKey, entry.callId!, replayCallIds)}
-                                >
-                                  <span className="break-words text-[11px] text-foreground">{replayEntrySummary(entry)}</span>
-                                </CheckboxField>
-                              ))
-                            ) : (
-                              <div className="text-[11px] text-muted">{zh.evalsReplayPickerNoCallId}</div>
-                            )}
-                            <div>
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="outline"
-                                data-testid="eval-replay-confirm"
-                                isDisabled={busy !== null}
-                                onPress={() => void confirmReplaySelection(suite, task)}
-                              >
-                                {busy === `task:${suite.id}:${task.id}:replay`
-                                  ? zh.evalsReplayPickerConfirming
-                                  : replayAllHaveCallId
-                                    ? zh.evalsReplayPickerConfirm
-                                    : zh.evalsReplayPickerConfirmAll}
-                              </Button>
-                            </div>
-                          </div>
-                        </details>
-                      )}
-                    </li>
-                    );
-                  })}
-                </ul>
-              )}
-            </Card>
-          ))}
-        </section>
-          </>
-        )}
-
-        {activeTab === "evolve" && (
-          <>
-        <section className="flex flex-col gap-2.5" data-testid="eval-evolution-section">
-          <div>
-            <h2 className="text-sm font-semibold text-foreground">{zh.evalsEvolutionTitle}</h2>
-            <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsEvolutionHint}</p>
-            <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsEvolutionNextHint}</p>
-          </div>
-          <Card data-testid="eval-evolution-config" className="gap-2 p-4">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="flex flex-col gap-1.5">
-                <Label className="text-xs text-muted">{zh.evalsEvolutionMaxGenerations}</Label>
-                <Input
-                  data-testid="evolution-max-generations"
-                  type="number"
-                  min={0}
-                  variant="secondary"
-                  fullWidth
-                  value={evolutionMaxGenerations}
-                  onChange={(e) => setEvolutionMaxGenerations(e.target.value)}
-                />
-              </div>
-              <div className="flex flex-col gap-1.5">
-                <Label className="text-xs text-muted">{zh.evalsEvolutionMaxEvalRuns}</Label>
-                <Input
-                  data-testid="evolution-max-eval-runs"
-                  type="number"
-                  min={1}
-                  variant="secondary"
-                  fullWidth
-                  value={evolutionMaxEvalRuns}
-                  onChange={(e) => setEvolutionMaxEvalRuns(e.target.value)}
-                />
-              </div>
-            </div>
-            <CheckboxField
-              testId="evolution-mcp-mock"
-              isSelected={evolutionMcpMock}
-              onChange={setEvolutionMcpMock}
-            >
-              <span className="text-xs text-foreground">{zh.evalsEvolutionMcpMock}</span>
-            </CheckboxField>
-            <div className="text-[11px] text-muted">{zh.evalsEvolutionConfigHint}</div>
-          </Card>
-          {evolutions && visibleEvolutions.length === 0 && (
-            <div
-              data-testid="evals-evolutions-empty"
-              className="flex flex-col items-center gap-2 rounded-2xl border border-dashed border-border bg-surface px-4 py-8 text-center text-sm text-muted"
-            >
-              <span>{zh.evalsEvolutionEmpty}</span>
-              <Button type="button" size="sm" variant="outline" data-testid="eval-evolution-go-analyze" onPress={() => setActiveTab("analyze")}>
-                {zh.evalsGoToAnalyze}
-              </Button>
-            </div>
-          )}
-          {visibleEvolutions.map((evolution) => {
-            const canCancel = evolution.status === "queued" || evolution.status === "running";
-            const canResume = (evolution.status === "failed" || evolution.status === "cancelled") && evolution.candidates.length > 0;
-            return (
-              <Card
-                key={evolution.id}
-                data-testid="eval-evolution-card"
-                data-evolution={evolution.id}
-                data-status={evolution.status}
-                className="gap-2 p-4"
-              >
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="font-mono text-xs text-muted">{evolution.id}</span>
-                  {evolution.scenarioId && (
-                    <Chip color="accent" variant="soft" size="sm">{`${zh.evalsScenarioBadgePrefix}${scenarioName(evolution.scenarioId)}`}</Chip>
-                  )}
-                  <Chip color="default" variant="soft" size="sm" className="font-mono">{evolution.suiteId}</Chip>
-                  <span data-testid="evolution-status">
-                    <Chip color={evolutionStatusColor(evolution.status)} variant="soft" size="sm">
-                      {evolutionStatusLabel(evolution.status)}
-                    </Chip>
-                  </span>
-                  <span data-testid="evolution-mcp-source">
-                    <Chip color={evolution.mcpMock ? "warning" : "default"} variant="soft" size="sm">
-                      {`${zh.evalsEvolutionMcpSourcePrefix}：${evolution.mcpMock ? zh.evalsEvolutionMcpBaseline : zh.evalsEvolutionMcpRecorded}`}
-                    </Chip>
-                  </span>
-                  <Chip color="default" variant="soft" size="sm">
-                    {`${zh.evalsEvolutionGenerationPrefix} ${evolution.generation}/${evolution.budget.maxGenerations}`}
-                  </Chip>
-                  {evolution.cost && (
-                    <span data-testid="evolution-cost" className="text-[11px] text-muted">
-                      {`${zh.evalsEvolutionCostPrefix}：评测 ${evolution.cost.evalRuns}/${evolution.budget.maxEvalRuns} · 反思 ${evolution.cost.reflectionCalls}`}
-                      {evolution.cost.wallClockMs !== undefined ? ` · ${evolution.cost.wallClockMs}ms` : ""}
-                    </span>
-                  )}
-                  {evolution.stopReason && (
-                    <span data-testid="evolution-stop-reason" className="text-[11px] text-muted">
-                      {`${zh.evalsEvolutionStopPrefix}：${evolution.stopReason}`}
-                    </span>
-                  )}
-                </div>
-                {evolution.error && <AlertBox status="danger" testId="evolution-error">{evolution.error}</AlertBox>}
-                {evolution.baselineRunId && (
-                  <div data-testid="evolution-baseline" className="break-all text-[11px] text-muted">
-                    {`${zh.evalsEvolutionBaselinePrefix}：${evolution.baselineRunId}`}
-                    {evolution.fixtureSetIds && Object.keys(evolution.fixtureSetIds).length > 0
-                      ? ` · MCP 夹具：${Object.entries(evolution.fixtureSetIds).map(([taskId, setId]) => `${taskId}=${setId}`).join(", ")}`
-                      : ""}
-                  </div>
-                )}
-                <div data-testid="evolution-frontier" className="break-all text-[11px] text-muted">
-                  {`${zh.evalsEvolutionFrontierPrefix}：${evolution.frontier.length > 0 ? evolution.frontier.join(", ") : "（空）"}`}
-                </div>
-                {evolution.bestCandidateId && (
-                  <div data-testid="evolution-best" className="break-all text-[11px] text-muted">
-                    {`${zh.evalsEvolutionBestPrefix}：${evolution.bestCandidateId}`}
-                  </div>
-                )}
-                <div>
-                  <div className="text-[11px] font-medium text-muted">{`${zh.evalsEvolutionCandidatesPrefix}（${evolution.candidates.length}）`}</div>
-                  <div className="mt-1 flex flex-col gap-1.5">
-                    {evolution.candidates.map((candidate) => {
-                      const materializeBusy = busy === `evolution:${evolution.id}:${candidate.id}:materialize`;
-                      return (
-                        <div
-                          key={candidate.id}
-                          data-testid="evolution-candidate"
-                          data-candidate={candidate.id}
-                          data-feasible={candidate.feasible ? "true" : "false"}
-                          className="rounded-xl bg-surface-secondary px-2.5 py-1.5 text-xs"
-                        >
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-mono text-muted">{candidate.id}</span>
-                            <Chip color="default" variant="soft" size="sm">{evolutionOriginLabel(candidate.origin)}</Chip>
-                            <span className="text-[11px] text-muted">{`第 ${candidate.generation} 代`}</span>
-                            <Chip color="default" variant="soft" size="sm">
-                              {candidateTargetLabel(candidate.target, candidate.kind, evolution.scenarioId)}
-                            </Chip>
-                            {candidate.name && <span className="font-mono text-[11px] text-muted">{candidate.name}</span>}
-                            <span data-testid="evolution-candidate-score" className="text-[11px] text-muted">
-                              {`可编辑均分 ${candidate.editableScore?.toFixed(2) ?? "-"}`}
-                            </span>
-                            <Chip color={candidate.feasible ? "success" : "danger"} variant="soft" size="sm">
-                              {candidate.feasible ? zh.evalsEvolutionFeasible : zh.evalsEvolutionInfeasible}
-                            </Chip>
-                            {candidate.proposalId && (
-                              <span data-testid="evolution-candidate-proposal">
-                                <Chip color="accent" variant="soft" size="sm">{`${zh.evalsEvolutionMaterialized}：${candidate.proposalId}`}</Chip>
-                              </span>
-                            )}
-                          </div>
-                          {candidate.parents.length > 0 && (
-                            <div className="mt-0.5 break-all text-[11px] text-muted">
-                              {`${zh.evalsEvolutionParentsPrefix}：${candidate.parents.join(", ")}`}
-                            </div>
-                          )}
-                          <div data-testid="evolution-candidate-per-task" className="mt-0.5 break-words text-[11px] text-muted">
-                            {Object.entries(candidate.perTask).length > 0
-                              ? Object.entries(candidate.perTask).map(([taskId, score]) => `${taskId}:${score.toFixed(2)}`).join(" · ")
-                              : "（未评测）"}
-                          </div>
-                          {candidate.rationale && (
-                            <div className="mt-0.5 break-words text-[11px] text-muted">{candidate.rationale}</div>
-                          )}
-                          {candidate.error && (
-                            <div className="mt-0.5 break-words text-[11px] text-danger">{candidate.error}</div>
-                          )}
-                          {candidate.eliminatedBy && (
-                            <div className="mt-0.5 break-words text-[11px] text-muted">
-                              {`${zh.evalsEvolutionEliminatedPrefix}：${candidate.eliminatedBy}`}
-                            </div>
-                          )}
-                          {candidate.feasible && !candidate.error && !candidate.proposalId && (
-                            <div className="mt-1">
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="outline"
-                                data-testid="evolution-materialize"
-                                isDisabled={busy !== null}
-                                onPress={() => void materializeEvolutionCandidate(evolution, candidate)}
-                              >
-                                {materializeBusy ? zh.evalsEvolutionMaterializing : zh.evalsEvolutionMaterialize}
-                              </Button>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  {canCancel && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      data-testid="evolution-cancel"
-                      isDisabled={busy !== null}
-                      onPress={() => void cancelEvolution(evolution)}
-                    >
-                      {zh.evalsEvolutionCancel}
-                    </Button>
-                  )}
-                  {canResume && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      data-testid="evolution-resume"
-                      isDisabled={busy !== null}
-                      onPress={() => void resumeEvolution(evolution)}
-                    >
-                      {zh.evalsEvolutionResume}
-                    </Button>
-                  )}
-                </div>
-              </Card>
-            );
-          })}
-        </section>
-
-        <details className="rounded-2xl border border-border bg-surface px-4 py-3" data-testid="eval-runs-history">
-          <summary className="cursor-pointer select-none text-sm font-semibold text-foreground">
-            {`${zh.evalsRunsHistoryToggle}（${visibleRuns.length}）`}
-          </summary>
-          <div className="mt-2.5 flex flex-col gap-2.5">
+        <>
           {runs && visibleRuns.length === 0 && (
             <div
               data-testid="evals-runs-empty"
@@ -1749,334 +487,2739 @@ export function EvalsPage({ onToggleSidebar }: {
               </div>
             </Card>
           ))}
-          </div>
-        </details>
-          </>
-        )}
+        </>
+    );
+}
 
-        {activeTab === "approve" && (
-          <>
-        <section className="flex flex-col gap-2.5" data-testid="eval-proposals-section">
-          <div>
-            <h2 className="text-sm font-semibold text-foreground">{zh.evalsProposalsTitle}</h2>
-            <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsProposalsHint}</p>
-          </div>
-          <CheckboxField testId="eval-proposal-mcp-mock" isSelected={mcpMockEval} onChange={setMcpMockEval}>
-            <span className="text-xs text-foreground">{zh.evalsProposalMcpMock}</span>
-          </CheckboxField>
-          <details data-testid="eval-proposal-manual" className="rounded-2xl border border-border bg-surface p-4">
-            <summary className="cursor-pointer select-none text-xs font-medium text-foreground">
-              {zh.evalsProposalManualToggle}
-            </summary>
-            <form data-testid="eval-proposal-form" onSubmit={(e) => void createProposal(e)} className="mt-3">
-            <Card className="gap-3 p-5">
-              <div className="text-xs font-medium text-muted">{zh.evalsProposalNew}</div>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                <SelectField
-                  testId="eval-proposal-kind"
-                  ariaLabel={zh.evalsProposalKindSkill}
-                  value={form.kind}
-                  onChange={(value) => setForm({ ...form, kind: value as EvalCandidateKind, target: "" })}
-                  options={[
-                    { value: "skill", label: zh.evalsProposalKindSkill },
-                    { value: "prompt", label: zh.evalsProposalKindPrompt },
-                  ]}
-                />
-                <SelectField
-                  testId="eval-proposal-target"
-                  ariaLabel={zh.evalsProposalTargetPrefix}
-                  value={form.target}
-                  onChange={(value) => setForm({ ...form, target: value })}
-                  options={
-                    form.kind === "skill"
-                      ? [
-                          { value: "", label: zh.evalsProposalTargetAuto },
-                          { value: "scenario_skill", label: zh.evalsTargetScenarioSkill },
-                          { value: "global_skill", label: zh.evalsTargetGlobalSkill },
-                        ]
-                      : [
-                          { value: "", label: zh.evalsProposalTargetAuto },
-                          { value: "scenario_prompt", label: zh.evalsTargetScenarioPrompt },
-                          { value: "scenario_system_prompt", label: zh.evalsTargetScenarioSystemPrompt },
-                          { value: "global_prompt", label: zh.evalsTargetGlobalPrompt },
-                        ]
-                  }
-                />
-                <Input
-                  data-testid="eval-proposal-name"
-                  type="text"
-                  fullWidth
-                  value={form.name}
-                  onChange={(e) => setForm({ ...form, name: e.target.value })}
-                  placeholder={form.target === "scenario_system_prompt" ? zh.evalsProposalNameOptional : zh.evalsProposalName}
-                />
-                <SelectField
-                  testId="eval-proposal-suite"
-                  ariaLabel={zh.evalsProposalSuite}
-                  value={form.suiteId}
-                  onChange={(value) => setForm({ ...form, suiteId: value })}
-                  options={
-                    (suites ?? []).length === 0
-                      ? [{ value: "", label: zh.evalsProposalSuite }]
-                      : (suites ?? []).map((suite) => ({
-                          value: suite.id,
-                          label: `${suite.scenarioId ? `[${scenarioName(suite.scenarioId)}] ` : ""}${suite.name}`,
-                        }))
-                  }
-                />
-              </div>
-              <TextArea
-                data-testid="eval-proposal-content"
-                fullWidth
-                value={form.content}
-                onChange={(e) => setForm({ ...form, content: e.target.value })}
-                placeholder={zh.evalsProposalContent}
-                rows={4}
-                className="resize-y font-mono text-xs"
-              />
-              <Input
-                data-testid="eval-proposal-rationale"
-                type="text"
-                fullWidth
-                value={form.rationale}
-                onChange={(e) => setForm({ ...form, rationale: e.target.value })}
-                placeholder={zh.evalsProposalRationale}
-              />
-              {formError && <AlertBox status="danger" testId="eval-proposal-form-error">{formError}</AlertBox>}
-              <div>
-                <Button
-                  type="submit"
-                  size="sm"
-                  variant="primary"
-                  data-testid="eval-proposal-create"
-                  isDisabled={creating || !suites || suites.length === 0}
-                >
-                  {creating ? zh.evalsProposalCreating : zh.evalsProposalCreate}
-                </Button>
-              </div>
+
+export function EvalsPage({ onToggleSidebar }: {
+    onToggleSidebar: () => void;
+}) {
+    const [suites, setSuites] = useState<EvalSuite[] | null>(null);
+    const [runs, setRuns] = useState<EvalRun[] | null>(null);
+    const [proposals, setProposals] = useState<EvalProposal[] | null>(null);
+    const [advice, setAdvice] = useState<EvalAdvice[] | null>(null);
+    const [diagnoses, setDiagnoses] = useState<EvalDiagnosis[] | null>(null);
+    const [evolutions, setEvolutions] = useState<EvolutionRun[] | null>(null);
+    const [cycles, setCycles] = useState<EvalCycle[] | null>(null);
+    const [evolutionMaxGenerations, setEvolutionMaxGenerations] = useState("3");
+    const [evolutionMaxEvalRuns, setEvolutionMaxEvalRuns] = useState("12");
+    const [evolutionMcpMock, setEvolutionMcpMock] = useState(false);
+    const [scenarios, setScenarios] = useState<Scenario[]>([]);
+    const [sessions, setSessions] = useState<SessionSummary[]>([]);
+    const [scenarioFilter, setScenarioFilter] = useState("");
+    const location = useLocation();
+    const navigate = useNavigate();
+    const route = parseEvalsPath(location.pathname);
+    const view = route.view;
+    const cycleId = route.cycleId;
+    const isWorkspace = view === "workspace";
+
+    const [importForm, setImportForm] = useState<ImportFormState>(EMPTY_IMPORT_FORM);
+    const [importError, setImportError] = useState<string | null>(null);
+    const [importBusy, setImportBusy] = useState(false);
+    const [error, setError] = useState<string | null>(null);
+    const [formError, setFormError] = useState<string | null>(null);
+    const [busy, setBusy] = useState<string | null>(null);
+    const [creating, setCreating] = useState(false);
+    const [openSuite, setOpenSuite] = useState<string | null>(null);
+    const [form, setForm] = useState<ProposalFormState>(EMPTY_FORM);
+    const [replayDraft, setReplayDraft] = useState<Record<string, string[]>>({});
+    const [mcpMockEval, setMcpMockEval] = useState(false);
+    const [analysisBusy, setAnalysisBusy] = useState(false);
+    const [analysisError, setAnalysisError] = useState<string | null>(null);
+    const [collapsedDiagnoses, setCollapsedDiagnoses] = useState<Record<string, boolean>>({});
+    const [baselineSuiteId, setBaselineSuiteId] = useState<string | null>(null);
+    const [baselineStartedAt, setBaselineStartedAt] = useState<number | null>(null);
+    const [nowTick, setNowTick] = useState<number>(() => Date.now());
+    const [report, setReport] = useState<EvalCycleReport | null>(null);
+    const [reportTick, setReportTick] = useState(0);
+    const [selectedCandidateKey, setSelectedCandidateKey] = useState<string | null>(null);
+    const [postCheckBusy, setPostCheckBusy] = useState(false);
+    const [baselineOverride, setBaselineOverride] = useState<{ cycleId: string; runId: string } | null>(null);
+    const [newCycleForm, setNewCycleForm] = useState<NewCycleFormState>(EMPTY_NEW_CYCLE_FORM);
+    const [newCycleError, setNewCycleError] = useState<string | null>(null);
+    const [newCycleBusy, setNewCycleBusy] = useState(false);
+    const [renamingCycle, setRenamingCycle] = useState(false);
+    const [cycleTitleDraft, setCycleTitleDraft] = useState("");
+
+    const matchesScenarioFilter = (scenarioId: string | null | undefined): boolean => {
+        if (!scenarioFilter)
+            return true;
+        if (scenarioFilter === "__global__")
+            return !scenarioId;
+        return scenarioId === scenarioFilter;
+    };
+    const cycle = isWorkspace
+        ? (cycles?.find((c) => c.id === cycleId) ?? (report && report.cycle.id === cycleId ? report.cycle : null))
+        : null;
+    const activeReport = isWorkspace && report && report.cycle.id === cycleId ? report : null;
+    const stage: CycleStage = route.stage ?? (cycle ? suggestedStage(cycle) : "analyze");
+    const readOnly = cycle ? cycle.status === "archived" || cycle.status === "abandoned" : false;
+    const cycleSuite = cycle?.suiteId
+        ? (activeReport?.suite ?? (suites ?? []).find((s) => s.id === cycle.suiteId) ?? null)
+        : null;
+    const cycleDiagnosis = cycle?.diagnosisId
+        ? (activeReport?.diagnosis ?? (diagnoses ?? []).find((d) => d.id === cycle.diagnosisId) ?? null)
+        : null;
+    const cycleEvolutions = cycle ? (evolutions ?? []).filter((e) => cycle.evolutionIds.includes(e.id)) : [];
+    const cycleProposals = cycle ? (proposals ?? []).filter((p) => cycle.proposalIds.includes(p.id)) : [];
+    const cycleAdvice = (advice ?? []).filter((a) => {
+        if (!cycleDiagnosis)
+            return false;
+        if (cycleDiagnosis.adviceIds?.includes(a.id))
+            return true;
+        return a.source?.analysisId === cycleDiagnosis.id;
+    });
+
+    const load = useCallback(async (silent = false) => {
+        try {
+            const [suiteList, runList, proposalList, adviceList, diagnosisList, evolutionList, scenarioList, sessionList, cycleList] = await Promise.all([
+                api.listEvalSuites(),
+                api.listEvalRuns(),
+                api.listEvalProposals(),
+                api.listEvalAdvice(),
+                api.listEvalDiagnoses(),
+                api.listEvalEvolutions(),
+                api.listScenarios(),
+                api.listSessions(),
+                api.listEvalCycles(),
+            ]);
+            setSuites(suiteList);
+            setRuns(runList);
+            setProposals(proposalList);
+            setAdvice(adviceList);
+            setDiagnoses(diagnosisList);
+            setEvolutions(evolutionList);
+            setScenarios(scenarioList);
+            setSessions(sessionList);
+            setCycles(cycleList);
+            setReportTick((v) => v + 1);
+            setNewCycleForm((prev) => {
+                const scenarioId = scenarioList.some((s) => s.id === prev.scenarioId) ? prev.scenarioId : (scenarioList[0]?.id ?? "");
+                const scenarioSessions = sessionList.filter((s) => s.scenarioId === scenarioId);
+                const sessionId = scenarioSessions.some((s) => s.id === prev.sessionId) ? prev.sessionId : (scenarioSessions[0]?.id ?? "");
+                if (scenarioId === prev.scenarioId && sessionId === prev.sessionId)
+                    return prev;
+                return { ...prev, scenarioId, sessionId };
+            });
+            if (!silent)
+                setError(null);
+        }
+        catch (err) {
+            if (!silent)
+                setError(err instanceof Error ? err.message : String(err));
+        }
+    }, []);
+    useEffect(() => {
+        void load();
+    }, [load]);
+    useEffect(() => {
+        if (!isWorkspace || !cycleId) {
+            setReport(null);
+            return;
+        }
+        const overrideRunId = baselineOverride?.cycleId === cycleId ? baselineOverride.runId || undefined : undefined;
+        let cancelled = false;
+        void (async () => {
+            try {
+                const next = await api.getEvalCycleReport(cycleId, overrideRunId);
+                if (!cancelled)
+                    setReport(next);
+            }
+            catch {
+                // report fetch failures are non-fatal; the next poll retries
+            }
+        })();
+        return () => {
+            cancelled = true;
+        };
+    }, [isWorkspace, cycleId, baselineOverride, reportTick]);
+    useEffect(() => {
+        const timer = window.setInterval(() => void load(true), 2500);
+        return () => window.clearInterval(timer);
+    }, [load]);
+    useEffect(() => {
+        const active = baselineSuiteId !== null
+            || (evolutions ?? []).some((e) => e.status === "queued" || e.status === "running")
+            || (diagnoses ?? []).some((d) => Boolean(d.generationStage));
+        if (!active)
+            return;
+        const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
+        return () => window.clearInterval(timer);
+    }, [baselineSuiteId, evolutions, diagnoses]);
+    useEffect(() => {
+        setSelectedCandidateKey(null);
+        setOpenSuite(null);
+        setBaselineOverride(null);
+        setRenamingCycle(false);
+        setImportError(null);
+        setAnalysisError(null);
+        setImportForm(EMPTY_IMPORT_FORM);
+    }, [cycleId]);
+    useEffect(() => {
+        if (!cycle)
+            return;
+        setImportForm((prev) => {
+            if (prev.scenarioId === cycle.scenarioId && prev.sessionId === cycle.source.sessionId)
+                return prev;
+            return { ...prev, scenarioId: cycle.scenarioId, sessionId: cycle.source.sessionId };
+        });
+    }, [cycle?.id, cycle?.scenarioId, cycle?.source.sessionId]);
+    useEffect(() => {
+        if (cycle && !renamingCycle)
+            setCycleTitleDraft(cycle.title);
+    }, [cycle?.id, cycle?.title, renamingCycle]);
+    useEffect(() => {
+        if (isWorkspace && route.stage === null && cycle) {
+            navigate(`/evals/cycles/${encodeURIComponent(cycle.id)}/${suggestedStage(cycle)}`, { replace: true });
+        }
+    }, [isWorkspace, route.stage, cycle, navigate]);
+
+    // --- basic helpers ---
+    const scenarioName = (id: string) => scenarios.find((s) => s.id === id)?.name ?? id;
+    const goStage = (next: CycleStage) => {
+        if (cycleId)
+            navigate(`/evals/cycles/${encodeURIComponent(cycleId)}/${next}`);
+    };
+    const patchCycleLocal = (updated: EvalCycle) => {
+        setCycles((prev) => (prev ? prev.map((c) => (c.id === updated.id ? updated : c)) : [updated]));
+    };
+    const replaceProposal = (updated: EvalProposal) => {
+        setProposals((prev) => (prev ? prev.map((p) => (p.id === updated.id ? updated : p)) : prev));
+    };
+    const replaceEvolution = (updated: EvolutionRun) => {
+        setEvolutions((prev) => (prev ? prev.map((e) => (e.id === updated.id ? updated : e)) : prev));
+    };
+    const replaceAdvice = (updated: EvalAdvice) => {
+        setAdvice((prev) => (prev ? prev.map((a) => (a.id === updated.id ? updated : a)) : prev));
+    };
+    const replaceSuite = (updated: EvalSuite) => {
+        setSuites((prev) => (prev ? prev.map((s) => (s.id === updated.id ? updated : s)) : prev));
+    };
+
+    // --- cycle lifecycle actions ---
+    const changeNewCycleScenario = (scenarioId: string) => {
+        setNewCycleError(null);
+        setNewCycleForm((prev) => ({
+            ...prev,
+            scenarioId,
+            sessionId: sessions.find((s) => s.scenarioId === scenarioId)?.id ?? "",
+        }));
+    };
+    const submitNewCycle = async (event: FormEvent) => {
+        event.preventDefault();
+        if (newCycleBusy)
+            return;
+        const scenarioId = newCycleForm.scenarioId.trim();
+        const sessionId = newCycleForm.sessionId.trim();
+        if (!scenarioId || !sessionId) {
+            setNewCycleError(zh.cycleNewNeedFields);
+            return;
+        }
+        setNewCycleBusy(true);
+        setNewCycleError(null);
+        try {
+            const session = sessions.find((s) => s.id === sessionId);
+            const created = await api.createEvalCycle({
+                scenarioId,
+                sessionId,
+                ...(session?.title?.trim() ? { sessionTitle: session.title.trim() } : {}),
+                ...(newCycleForm.title.trim() ? { title: newCycleForm.title.trim() } : {}),
+                ...(newCycleForm.goal.trim() ? { goal: newCycleForm.goal.trim() } : {}),
+            });
+            setCycles((prev) => [created, ...(prev ?? []).filter((c) => c.id !== created.id)]);
+            setNewCycleForm((prev) => ({ ...prev, title: "", goal: "" }));
+            await load(true);
+            navigate(`/evals/cycles/${encodeURIComponent(created.id)}/analyze`);
+        }
+        catch (err) {
+            setNewCycleError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setNewCycleBusy(false);
+        }
+    };
+    const cycleAction = async (action: "archive" | "abandon" | "reopen", target: EvalCycle) => {
+        if (busy)
+            return;
+        if (action === "archive" && !window.confirm(zh.cycleArchiveConfirm))
+            return;
+        if (action === "abandon" && !window.confirm(zh.cycleAbandonConfirm))
+            return;
+        setBusy(`cycle:${action}:${target.id}`);
+        setError(null);
+        try {
+            const updated = action === "archive"
+                ? await api.archiveEvalCycle(target.id)
+                : action === "abandon"
+                    ? await api.abandonEvalCycle(target.id)
+                    : await api.reopenEvalCycle(target.id);
+            patchCycleLocal(updated);
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const deleteCycleAction = async (target: EvalCycle) => {
+        if (busy)
+            return;
+        if (!window.confirm(zh.cycleDeleteConfirm))
+            return;
+        setBusy(`cycle:delete:${target.id}`);
+        setError(null);
+        try {
+            await api.deleteEvalCycle(target.id);
+            setCycles((prev) => (prev ? prev.filter((c) => c.id !== target.id) : prev));
+            if (cycleId === target.id)
+                navigate("/evals");
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const saveCycleRename = async () => {
+        if (!cycle || busy)
+            return;
+        const title = cycleTitleDraft.trim();
+        if (!title) {
+            setRenamingCycle(false);
+            setCycleTitleDraft(cycle.title);
+            return;
+        }
+        setBusy(`cycle:rename:${cycle.id}`);
+        setError(null);
+        try {
+            const updated = await api.updateEvalCycle(cycle.id, { title });
+            patchCycleLocal(updated);
+            setRenamingCycle(false);
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+
+    // --- analysis / suite / baseline ---
+    const runCycleAnalysis = async () => {
+        if (!cycle || analysisBusy || readOnly)
+            return;
+        setAnalysisBusy(true);
+        setAnalysisError(null);
+        try {
+            await api.analyzeEvalCycle(cycle.id);
+            await load(true);
+        }
+        catch (err) {
+            setAnalysisError(err instanceof Error ? err.message : String(err));
+            await load(true);
+        }
+        finally {
+            setAnalysisBusy(false);
+        }
+    };
+    const createSuiteFromCycleDiagnosis = async () => {
+        if (!cycle || !cycleDiagnosis || busy || readOnly)
+            return;
+        setBusy(`cycle:suite:${cycle.id}`);
+        setError(null);
+        try {
+            const suite = await api.createEvalCycleSuite(cycle.id, {});
+            setSuites((prev) => (prev ? [suite, ...prev.filter((s) => s.id !== suite.id)] : [suite]));
+            setOpenSuite(suite.id);
+            await load(true);
+            goStage("tasks");
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const parseImportTurnRange = (): { range?: { from: number; to: number }; error?: string } => {
+        const turnFromRaw = importForm.turnFrom.trim();
+        const turnToRaw = importForm.turnTo.trim();
+        if (!turnFromRaw && !turnToRaw)
+            return {};
+        const from = Number(turnFromRaw);
+        const to = Number(turnToRaw);
+        if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < from)
+            return { error: zh.evalsImportTurnRangeInvalid };
+        return { range: { from, to } };
+    };
+    const runCycleImport = async (event?: FormEvent) => {
+        event?.preventDefault();
+        if (importBusy || !cycle || readOnly)
+            return;
+        const parsedRange = parseImportTurnRange();
+        if (parsedRange.error) {
+            setImportError(parsedRange.error);
+            return;
+        }
+        const checks: EvalCheck[] = importForm.checksText
+            .split("\n")
+            .map((line) => line.trim())
+            .filter(Boolean)
+            .map((value) => ({ type: "contains" as const, value, caseSensitive: false }));
+        const suiteId = importForm.suiteId.trim();
+        const name = importForm.name.trim();
+        setImportBusy(true);
+        setImportError(null);
+        try {
+            const created = await api.importEvalCycleSession(cycle.id, {
+                ...(suiteId ? { suiteId } : {}),
+                ...(name ? { name } : {}),
+                ...(checks.length > 0 ? { checks } : {}),
+                ...(importForm.includeAllTurns ? { includeAllTurns: true } : {}),
+                ...(parsedRange.range ? { turnRange: parsedRange.range } : {}),
+                ...(importForm.problematic ? { split: "target" as const } : {}),
+            });
+            setSuites((prev) => (prev ? [created, ...prev.filter((s) => s.id !== created.id)] : [created]));
+            setImportForm((prev) => ({
+                ...prev,
+                suiteId: "",
+                name: "",
+                checksText: "",
+                includeAllTurns: false,
+                turnFrom: "",
+                turnTo: "",
+                problematic: false,
+            }));
+            await load(true);
+            goStage("tasks");
+        }
+        catch (err) {
+            setImportError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setImportBusy(false);
+        }
+    };
+    const runBaseline = async (suite: EvalSuite) => {
+        if (baselineSuiteId)
+            return;
+        setBaselineSuiteId(suite.id);
+        setBaselineStartedAt(Date.now());
+        setNowTick(Date.now());
+        setError(null);
+        try {
+            const run = await api.runEval({ suiteId: suite.id });
+            setRuns((prev) => [run, ...(prev ?? []).filter((r) => r.id !== run.id)]);
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBaselineSuiteId(null);
+            setBaselineStartedAt(null);
+        }
+    };
+    const confirmExpectations = async (suiteId: string, taskId: string) => {
+        if (busy)
+            return;
+        setBusy(`task:${suiteId}:${taskId}:expectations`);
+        setError(null);
+        try {
+            replaceSuite(await api.confirmEvalTaskExpectations(suiteId, taskId, {}));
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const toggleReplayCall = (key: string, callId: string, allIds: string[]) => {
+        setReplayDraft((prev) => {
+            const current = prev[key] ?? allIds;
+            const next = current.includes(callId) ? current.filter((id) => id !== callId) : [...current, callId];
+            return { ...prev, [key]: next };
+        });
+    };
+    const confirmReplaySelection = async (suite: EvalSuite, task: EvalTask) => {
+        if (busy)
+            return;
+        const entries = task.mcpReplay ?? [];
+        const callIds = entries.map((entry) => entry.callId).filter((id): id is string => Boolean(id));
+        const allHaveCallId = entries.length > 0 && callIds.length === entries.length;
+        const key = replayKeyFor(suite.id, task.id);
+        const selected = allHaveCallId ? (replayDraft[key] ?? callIds) : undefined;
+        if (allHaveCallId && selected && selected.length === 0) {
+            setError(zh.evalsReplayPickerNeedOne);
+            return;
+        }
+        setBusy(`task:${suite.id}:${task.id}:replay`);
+        setError(null);
+        try {
+            await api.confirmRecordedMcpReplay(suite.id, task.id, allHaveCallId ? selected : undefined);
+            setReplayDraft((prev) => {
+                const next = { ...prev };
+                delete next[key];
+                return next;
+            });
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+
+    // --- proposal / evolution / post-check / advice ---
+    const createProposal = async (event: FormEvent) => {
+        event.preventDefault();
+        if (creating || !cycle)
+            return;
+        const name = form.name.trim();
+        if (!form.content.trim() || (!name && form.target !== "scenario_system_prompt")) {
+            setFormError(zh.evalsProposalNeedContent);
+            return;
+        }
+        if (!cycle.suiteId) {
+            setFormError(zh.cycleNoSuiteProposal);
+            return;
+        }
+        setCreating(true);
+        setFormError(null);
+        try {
+            const created = await api.createEvalCycleProposal(cycle.id, {
+                kind: form.kind,
+                ...(form.target ? { target: form.target as EvalCandidateTarget } : {}),
+                ...(name ? { name } : {}),
+                content: form.content,
+                ...(form.rationale.trim() ? { rationale: form.rationale.trim() } : {}),
+            });
+            setProposals((prev) => [created, ...(prev ?? []).filter((p) => p.id !== created.id)]);
+            setForm({ ...EMPTY_FORM, kind: form.kind, target: form.target });
+            await load(true);
+        }
+        catch (err) {
+            setFormError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setCreating(false);
+        }
+    };
+    const evaluateProposal = async (proposal: EvalProposal) => {
+        if (busy)
+            return;
+        setBusy(`prop:${proposal.id}:evaluate`);
+        setError(null);
+        try {
+            replaceProposal(await api.evaluateEvalProposal(proposal.id, mcpMockEval ? { mcpMock: true } : {}));
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+            await load(true);
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const approveProposal = async (proposal: EvalProposal) => {
+        if (busy)
+            return;
+        setBusy(`prop:${proposal.id}:approve`);
+        setError(null);
+        try {
+            replaceProposal(await api.approveEvalProposal(proposal.id));
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const rejectProposal = async (proposal: EvalProposal) => {
+        if (busy)
+            return;
+        if (!window.confirm(zh.evalsRejectConfirm))
+            return;
+        setBusy(`prop:${proposal.id}:reject`);
+        setError(null);
+        try {
+            replaceProposal(await api.rejectEvalProposal(proposal.id));
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const parseEvolutionBudget = (): { budget?: { maxGenerations: number; maxEvalRuns: number }; error?: string } => {
+        const maxGenerations = Number(evolutionMaxGenerations.trim());
+        const maxEvalRuns = Number(evolutionMaxEvalRuns.trim());
+        if (!Number.isInteger(maxGenerations) || maxGenerations < 0 || !Number.isInteger(maxEvalRuns) || maxEvalRuns < 1)
+            return { error: zh.evalsEvolutionBudgetInvalid };
+        return { budget: { maxGenerations, maxEvalRuns } };
+    };
+    const startCycleEvolutionInternal = async (seeds: EvolutionSeedCandidate[] | undefined, busyKey: string) => {
+        if (!cycle || busy || readOnly)
+            return;
+        if (!cycle.suiteId) {
+            setError(zh.cycleNeedSuite);
+            return;
+        }
+        if (!cycle.diagnosisId && !seeds) {
+            setError(zh.cycleNeedDiagnosis);
+            return;
+        }
+        const parsedBudget = parseEvolutionBudget();
+        if (parsedBudget.error) {
+            setError(parsedBudget.error);
+            return;
+        }
+        setBusy(busyKey);
+        setError(null);
+        try {
+            const started = await api.startEvalCycleEvolution(cycle.id, {
+                ...(seeds && seeds.length > 0 ? { seeds } : {}),
+                ...(evolutionMcpMock ? { mcpMock: true } : {}),
+                ...(parsedBudget.budget ? { budget: parsedBudget.budget } : {}),
+            });
+            setEvolutions((prev) => [started.evolution, ...(prev ?? []).filter((e) => e.id !== started.evolution.id)]);
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const generateCycleCandidate = async () => {
+        if (!cycle || busy || readOnly)
+            return;
+        if (!cycle.suiteId) {
+            setError(zh.cycleNeedSuite);
+            return;
+        }
+        if (!cycle.diagnosisId) {
+            setError(zh.cycleNeedDiagnosis);
+            return;
+        }
+        setBusy("cycle:candidate");
+        setError(null);
+        try {
+            const proposal = await api.generateEvalCycleCandidate(cycle.id);
+            replaceProposal(proposal);
+            await load(true);
+            goStage("approve");
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+            await load(true);
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const continueFromFrontier = async (target: EvalCycleReport) => {
+        if (!cycle || busy || readOnly)
+            return;
+        if (!cycle.suiteId) {
+            setError(zh.evalsDiagnosisNeedSuite);
+            return;
+        }
+        const frontier = new Set(target.pareto.frontier);
+        const seeds: EvolutionSeedCandidate[] = target.candidates
+            .filter((candidate) => frontier.has(candidate.id) && candidate.content.trim().length > 0)
+            .slice(0, 20)
+            .map((candidate) => ({
+                kind: candidate.kind,
+                ...(candidate.target ? { target: candidate.target } : {}),
+                ...(candidate.name ? { name: candidate.name } : {}),
+                content: candidate.content,
+                ...(candidate.rationale ? { rationale: candidate.rationale } : {}),
+            }));
+        if (seeds.length === 0) {
+            setError(zh.campaignReportParetoEmpty);
+            return;
+        }
+        await startCycleEvolutionInternal(seeds, "evolution:continue");
+    };
+    const cancelEvolution = async (evolution: EvolutionRun) => {
+        if (busy)
+            return;
+        setBusy(`evolution:${evolution.id}:cancel`);
+        setError(null);
+        try {
+            replaceEvolution(await api.cancelEvalEvolution(evolution.id));
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const resumeEvolution = async (evolution: EvolutionRun) => {
+        if (busy)
+            return;
+        setBusy(`evolution:${evolution.id}:resume`);
+        setError(null);
+        try {
+            const resumed = await api.resumeEvalEvolution(evolution.id);
+            replaceEvolution(resumed.evolution);
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const materializeEvolutionCandidate = async (evolution: EvolutionRun, candidate: EvolutionCandidate) => {
+        if (busy)
+            return;
+        setBusy(`evolution:${evolution.id}:${candidate.id}:materialize`);
+        setError(null);
+        try {
+            const proposal = await api.materializeEvalEvolutionCandidate(evolution.id, candidate.id);
+            replaceProposal(proposal);
+            await load(true);
+            goStage("approve");
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const runCyclePostCheck = async () => {
+        if (!cycleId || postCheckBusy || readOnly)
+            return;
+        const previousRunId = activeReport?.cycle.postPromotionRunId;
+        const previousFailures = (activeReport?.timeline ?? []).filter((event) => event.kind === "post_check.failed").length;
+        const targetCycleId = cycleId;
+        setPostCheckBusy(true);
+        setError(null);
+        try {
+            await api.startEvalCyclePostCheck(targetCycleId);
+            let finished = false;
+            for (let i = 0; i < 600; i += 1) {
+                await new Promise((resolve) => window.setTimeout(resolve, 1000));
+                let next: EvalCycleReport;
+                try {
+                    const overrideRunId = baselineOverride?.cycleId === targetCycleId ? baselineOverride.runId || undefined : undefined;
+                    next = await api.getEvalCycleReport(targetCycleId, overrideRunId);
+                }
+                catch {
+                    continue;
+                }
+                setReport(next);
+                if (next.cycle.postPromotionRunId && next.cycle.postPromotionRunId !== previousRunId) {
+                    finished = true;
+                    break;
+                }
+                const failures = next.timeline.filter((event) => event.kind === "post_check.failed");
+                if (failures.length > previousFailures) {
+                    throw new Error(failures[failures.length - 1]!.message);
+                }
+            }
+            if (!finished)
+                setError(zh.campaignReportPostCheckTimeout);
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+            await load(true);
+        }
+        finally {
+            setPostCheckBusy(false);
+        }
+    };
+    const deleteDiagnosis = async (diagnosis: EvalDiagnosis) => {
+        if (busy)
+            return;
+        if (!window.confirm(zh.evalsDiagnosisDeleteConfirm))
+            return;
+        setBusy(`diagnosis:${diagnosis.id}:delete`);
+        setError(null);
+        try {
+            await api.deleteEvalDiagnosis(diagnosis.id);
+            setDiagnoses((prev) => (prev ? prev.filter((d) => d.id !== diagnosis.id) : prev));
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const updateAdviceStatus = async (item: EvalAdvice, status: "accepted" | "dismissed") => {
+        if (busy)
+            return;
+        setBusy(`advice:${item.id}:${status}`);
+        setError(null);
+        try {
+            replaceAdvice(await api.updateEvalAdviceStatus(item.id, { status }));
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const applyAdvice = async (item: EvalAdvice) => {
+        if (busy)
+            return;
+        if (!window.confirm(zh.evalsAdviceApplyConfirm))
+            return;
+        setBusy(`advice:${item.id}:apply`);
+        setError(null);
+        try {
+            replaceAdvice(await api.applyEvalAdvice(item.id));
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+
+    // --- shared render helpers ---
+    const renderDiagnosisBody = (diagnosis: EvalDiagnosis) => {
+        const draftCount = diagnosis.taskDrafts?.length ?? 0;
+        const pendingExpectations = (diagnosis.taskDrafts ?? []).some((t) => (t.expectations ?? []).some((e) => !e.confirmed));
+        return (
+            <>
+                <div data-testid="diagnosis-summary" className="text-xs text-foreground">
+                    <span className="text-muted">{`${zh.evalsDiagnosisSummaryPrefix}：`}</span>
+                    {diagnosis.summary}
+                </div>
+                <div className="text-[11px] text-muted">
+                    {`${zh.evalsDiagnosisSourcePrefix}：${diagnosis.source.sessionId}`}
+                    {diagnosis.source.turnRange
+                        ? ` · ${zh.evalsDiagnosisTurnPrefix} ${diagnosis.source.turnRange.from}-${diagnosis.source.turnRange.to} ${zh.evalsDiagnosisTurnSuffix}`
+                        : ""}
+                    {diagnosis.source.problemNote ? ` · ${zh.evalsDiagnosisProblemPrefix}：${diagnosis.source.problemNote}` : ""}
+                </div>
+                {diagnosis.generationStage && (
+                    <div data-testid="diagnosis-generation-stage" className="rounded-xl bg-accent-soft px-3 py-2 text-xs text-accent-soft-foreground">
+                        <span className="font-medium">{diagnosisStageLabel(diagnosis.generationStage.phase)}</span>
+                        <span className="ml-1 break-words">{diagnosis.generationStage.message}</span>
+                        <span className="ml-2 text-[11px]">
+                            {`本阶段已用 ${Math.max(0, Math.round((nowTick - diagnosis.generationStage.updatedAt) / 1000))}s`}
+                        </span>
+                    </div>
+                )}
+                <div>
+                    <div className="text-[11px] font-medium text-muted">{zh.evalsDiagnosisFindingsPrefix}</div>
+                    {diagnosis.findings.length === 0 ? (
+                        <div className="text-xs text-muted">{zh.evalsDiagnosisNoFindings}</div>
+                    ) : (
+                        <ul className="mt-1 flex flex-col gap-1.5">
+                            {diagnosis.findings.map((finding) => (
+                                <li key={finding.id} data-testid="diagnosis-finding" className="rounded-xl bg-surface-secondary px-2.5 py-1.5 text-xs">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                        <Chip color={finding.category === "mcp" ? "warning" : finding.category === "unactionable" ? "default" : "accent"} variant="soft" size="sm">
+                                            {rootCauseLabel(finding.category)}
+                                        </Chip>
+                                        <span className="text-muted">{`${zh.evalsDiagnosisTurnPrefix} ${finding.turnIndex} ${zh.evalsDiagnosisTurnSuffix}`}</span>
+                                        <span className="text-[11px] text-muted">{`${Math.round(finding.confidence * 100)}%`}</span>
+                                        {finding.expectation && (
+                                            <Chip color="default" variant="soft" size="sm">
+                                                {`${zh.evalsDiagnosisExpectationPrefix}：${finding.expectation}`}
+                                            </Chip>
+                                        )}
+                                    </div>
+                                    <div className="mt-1 text-foreground">{finding.rootCause}</div>
+                                    {finding.suggestion && (
+                                        <div className="mt-0.5 text-muted">{`${zh.evalsDiagnosisSuggestionPrefix}：${finding.suggestion}`}</div>
+                                    )}
+                                    {finding.evidence.length > 0 && (
+                                        <ul className="mt-0.5 flex flex-col gap-0.5 text-[11px] text-muted">
+                                            {finding.evidence.map((ev, i) => (
+                                                <li key={i} className="break-words">
+                                                    {`${zh.evalsDiagnosisEvidencePrefix}：${ev.excerpt}${ev.entryId ? `（${ev.entryId}）` : ""}`}
+                                                </li>
+                                            ))}
+                                        </ul>
+                                    )}
+                                </li>
+                            ))}
+                        </ul>
+                    )}
+                </div>
+                <div data-testid="diagnosis-task-drafts" className="text-[11px] text-muted">
+                    {draftCount > 0 ? (
+                        <>
+                            <span>{`${zh.evalsDiagnosisTaskDraftsPrefix}：${diagnosis.taskDrafts!.map((t) => t.id).join(", ")}`}</span>
+                            {pendingExpectations && <span className="ml-1">{zh.evalsDiagnosisTaskDraftsPending}</span>}
+                        </>
+                    ) : (
+                        <span>{zh.evalsDiagnosisNoTaskDrafts}</span>
+                    )}
+                    {diagnosis.adviceIds && diagnosis.adviceIds.length > 0 && (
+                        <span className="ml-2">{`${zh.evalsDiagnosisAdvicePrefix}：${diagnosis.adviceIds.length}`}</span>
+                    )}
+                </div>
+            </>
+        );
+    };
+    const renderImportSection = () => (
+        <Card data-testid="cycle-import-section" className="gap-3 p-4">
+            <details data-testid="eval-import-advanced">
+                <summary className="cursor-pointer select-none text-sm font-medium text-foreground">
+                    {zh.cycleImportToggle}
+                </summary>
+                <div className="mt-3 flex flex-col gap-3">
+                    <div className="text-[11px] text-muted">{zh.cycleImportHint}</div>
+                    <form onSubmit={(e) => void runCycleImport(e)} className="flex flex-col gap-3">
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            <div className="flex flex-col gap-1.5">
+                                <Label className="text-xs text-muted">{zh.evalsImportSuiteId}</Label>
+                                <Input
+                                    data-testid="eval-import-suite-id"
+                                    type="text"
+                                    variant="secondary"
+                                    fullWidth
+                                    value={importForm.suiteId}
+                                    onChange={(e) => setImportForm({ ...importForm, suiteId: e.target.value })}
+                                    className="font-mono text-sm"
+                                />
+                            </div>
+                            <div className="flex flex-col gap-1.5">
+                                <Label className="text-xs text-muted">{zh.evalsImportName}</Label>
+                                <Input
+                                    data-testid="eval-import-name"
+                                    type="text"
+                                    variant="secondary"
+                                    fullWidth
+                                    value={importForm.name}
+                                    onChange={(e) => setImportForm({ ...importForm, name: e.target.value })}
+                                />
+                            </div>
+                        </div>
+                        <div className="flex flex-col gap-1.5">
+                            <Label className="text-xs text-muted">{zh.evalsImportChecks}</Label>
+                            <TextArea
+                                data-testid="eval-import-checks"
+                                variant="secondary"
+                                fullWidth
+                                value={importForm.checksText}
+                                onChange={(e) => setImportForm({ ...importForm, checksText: e.target.value })}
+                                placeholder={zh.evalsImportChecksPlaceholder}
+                                rows={2}
+                                className="resize-y"
+                            />
+                        </div>
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            <div className="flex flex-col gap-1.5">
+                                <Label className="text-xs text-muted">{zh.evalsImportTurnFrom}</Label>
+                                <Input
+                                    data-testid="eval-import-turn-from"
+                                    type="number"
+                                    min={1}
+                                    variant="secondary"
+                                    fullWidth
+                                    value={importForm.turnFrom}
+                                    onChange={(e) => setImportForm({ ...importForm, turnFrom: e.target.value })}
+                                    placeholder={zh.evalsImportTurnRangePlaceholder}
+                                />
+                            </div>
+                            <div className="flex flex-col gap-1.5">
+                                <Label className="text-xs text-muted">{zh.evalsImportTurnTo}</Label>
+                                <Input
+                                    data-testid="eval-import-turn-to"
+                                    type="number"
+                                    min={1}
+                                    variant="secondary"
+                                    fullWidth
+                                    value={importForm.turnTo}
+                                    onChange={(e) => setImportForm({ ...importForm, turnTo: e.target.value })}
+                                    placeholder={zh.evalsImportTurnRangePlaceholder}
+                                />
+                            </div>
+                        </div>
+                        <div className="text-[11px] text-muted">{zh.evalsImportTurnRangeHint}</div>
+                        <CheckboxField
+                            testId="eval-import-all-turns"
+                            isSelected={importForm.includeAllTurns}
+                            onChange={(selected) => setImportForm({ ...importForm, includeAllTurns: selected })}
+                        >
+                            <span className="text-xs text-foreground">{zh.evalsImportAllTurns}</span>
+                        </CheckboxField>
+                        <CheckboxField
+                            testId="eval-import-problematic"
+                            isSelected={importForm.problematic}
+                            onChange={(selected) => setImportForm({ ...importForm, problematic: selected })}
+                        >
+                            <span className="text-xs text-foreground">{zh.evalsImportProblematic}</span>
+                        </CheckboxField>
+                        {importError && <AlertBox status="danger" testId="eval-import-error">{importError}</AlertBox>}
+                        <div>
+                            <Button
+                                type="submit"
+                                size="sm"
+                                variant="outline"
+                                data-testid="eval-import-submit"
+                                isDisabled={importBusy || readOnly}
+                            >
+                                {importBusy ? zh.cycleImportSubmitting : zh.cycleImportSubmit}
+                            </Button>
+                        </div>
+                    </form>
+                </div>
+            </details>
+        </Card>
+    );
+    const renderSuiteTasks = (suite: EvalSuite) => (
+        <ul className="flex flex-col gap-1.5">
+            {suite.tasks.map((task) => {
+                const replayEntries = task.mcpReplay ?? [];
+                const replayCallIds = replayEntries.map((entry) => entry.callId).filter((id): id is string => Boolean(id));
+                const replayAllHaveCallId = replayEntries.length > 0 && replayCallIds.length === replayEntries.length;
+                const replayKey = replayKeyFor(suite.id, task.id);
+                const replaySelected = replayDraft[replayKey]
+                    ?? (task.mcpReplaySelection?.mode === "recorded" ? (task.mcpReplaySelection.includeCallIds ?? replayCallIds) : replayCallIds);
+                const needsExpectationConfirm = Boolean(task.expectations?.some((e) => !e.confirmed));
+                return (
+                    <li key={task.id} data-testid="eval-suite-task" className="rounded-xl bg-surface-secondary px-3 py-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono font-medium text-foreground">{task.id}</span>
+                            {task.name && <span className="text-foreground">{task.name}</span>}
+                            {task.skill && <span className="font-mono text-muted">{`/skill:${task.skill}`}</span>}
+                            {task.split && (
+                                <span data-testid="eval-task-split">
+                                    <Chip color="accent" variant="soft" size="sm">{`${zh.evalsTaskSplitPrefix}${splitLabel(task.split)}`}</Chip>
+                                </span>
+                            )}
+                            {task.rootCause && (
+                                <span data-testid="eval-task-root-cause">
+                                    <Chip color={task.rootCause === "mcp" ? "warning" : "default"} variant="soft" size="sm">
+                                        {`${zh.evalsRootCausePrefix}${rootCauseLabel(task.rootCause)}`}
+                                    </Chip>
+                                </span>
+                            )}
+                            {contextSummary(task.context) && (
+                                <span data-testid="eval-task-context" className="text-[11px] text-muted">{contextSummary(task.context)}</span>
+                            )}
+                            {expectationsSummary(task.expectations) && (
+                                <span data-testid="eval-task-expectations" className="text-[11px] text-muted">
+                                    {expectationsSummary(task.expectations)}
+                                </span>
+                            )}
+                            {task.mcpReplaySelection && (
+                                <span data-testid="eval-task-replay-selection" className="text-[11px] text-muted">
+                                    {`${task.mcpReplaySelection.mode === "baseline_mock" ? zh.evalsReplaySelectionBaseline : zh.evalsReplaySelectionRecorded} · ${task.mcpReplaySelection.confirmed ? zh.evalsReplaySelectionConfirmed : zh.evalsReplaySelectionUnconfirmed}`}
+                                </span>
+                            )}
+                        </div>
+                        <div className="mt-0.5 break-words text-muted">{task.prompt}</div>
+                        <div className="mt-0.5 break-words text-[11px] text-muted">
+                            {task.checks.map((check) => checkLabel(check)).join("；")}
+                        </div>
+                        {task.mcpReplay && task.mcpReplay.length > 0 && (
+                            <div data-testid="eval-task-mcp-replay" className="mt-0.5 break-words text-[11px] text-muted">
+                                {`${zh.evalsReplaySummary}：${[...new Set(task.mcpReplay.map((r) => r.tool))].join("、")}（${task.mcpReplay.length} ${zh.evalsReplayCalls}）`}
+                            </div>
+                        )}
+                        {needsExpectationConfirm && (
+                            <div className="mt-1">
+                                <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    data-testid="eval-task-confirm-expectations"
+                                    isDisabled={busy !== null || readOnly}
+                                    onPress={() => void confirmExpectations(suite.id, task.id)}
+                                >
+                                    {zh.evalsTaskConfirmExpectations}
+                                </Button>
+                            </div>
+                        )}
+                        {replayEntries.length > 0 && (
+                            <details data-testid="eval-replay-picker" className="mt-1">
+                                <summary className="cursor-pointer text-[11px] text-muted">{zh.evalsReplayPickerTitle}</summary>
+                                <div className="mt-1 flex flex-col gap-1">
+                                    <div className="text-[11px] text-muted">{zh.evalsReplayPickerHint}</div>
+                                    {replayAllHaveCallId ? (
+                                        replayEntries.map((entry) => (
+                                            <CheckboxField
+                                                key={entry.callId}
+                                                testId={`eval-replay-call-${entry.callId}`}
+                                                isSelected={replaySelected.includes(entry.callId!)}
+                                                onChange={() => toggleReplayCall(replayKey, entry.callId!, replayCallIds)}
+                                            >
+                                                <span className="break-words text-[11px] text-foreground">{replayEntrySummary(entry)}</span>
+                                            </CheckboxField>
+                                        ))
+                                    ) : (
+                                        <div className="text-[11px] text-muted">{zh.evalsReplayPickerNoCallId}</div>
+                                    )}
+                                    <div>
+                                        <Button
+                                            type="button"
+                                            size="sm"
+                                            variant="outline"
+                                            data-testid="eval-replay-confirm"
+                                            isDisabled={busy !== null || readOnly}
+                                            onPress={() => void confirmReplaySelection(suite, task)}
+                                        >
+                                            {busy === `task:${suite.id}:${task.id}:replay`
+                                                ? zh.evalsReplayPickerConfirming
+                                                : replayAllHaveCallId
+                                                    ? zh.evalsReplayPickerConfirm
+                                                    : zh.evalsReplayPickerConfirmAll}
+                                        </Button>
+                                    </div>
+                                </div>
+                            </details>
+                        )}
+                    </li>
+                );
+            })}
+        </ul>
+    );
+    const renderDiagnosisRecord = (diagnosis: EvalDiagnosis) => {
+        const linkedCycles = (cycles ?? []).filter((c) => c.diagnosisId === diagnosis.id);
+        const draftCount = diagnosis.taskDrafts?.length ?? 0;
+        const collapsed = Boolean(collapsedDiagnoses[diagnosis.id]);
+        const deleteBusy = busy === `diagnosis:${diagnosis.id}:delete`;
+        return (
+            <Card key={diagnosis.id} data-testid="eval-diagnosis-card" data-diagnosis={diagnosis.id} className="gap-2 p-4">
+                <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-mono text-xs text-muted">{diagnosis.id}</span>
+                    <Chip color="accent" variant="soft" size="sm">{`${zh.evalsScenarioBadgePrefix}${scenarioName(diagnosis.scenarioId)}`}</Chip>
+                    {diagnosis.model && <Chip color="default" variant="soft" size="sm" className="font-mono">{diagnosis.model}</Chip>}
+                    <span data-testid="diagnosis-created" className="text-[11px] text-muted">
+                        {`${zh.evalsDiagnosisCreatedPrefix} ${new Date(diagnosis.createdAt).toLocaleString()}`}
+                    </span>
+                    <div className="ml-auto flex items-center gap-1.5">
+                        <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            data-testid="diagnosis-toggle"
+                            aria-expanded={!collapsed}
+                            onPress={() => setCollapsedDiagnoses((prev) => ({ ...prev, [diagnosis.id]: !prev[diagnosis.id] }))}
+                        >
+                            {collapsed ? zh.evalsDiagnosisExpand : zh.evalsDiagnosisCollapse}
+                        </Button>
+                        <button
+                            type="button"
+                            data-testid="diagnosis-delete"
+                            disabled={busy !== null}
+                            onClick={() => void deleteDiagnosis(diagnosis)}
+                            className="rounded-full border border-danger/40 px-2.5 py-1 text-xs font-medium text-danger transition hover:bg-danger-soft disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                            {deleteBusy ? zh.evalsDiagnosisDeleting : zh.evalsDiagnosisDelete}
+                        </button>
+                    </div>
+                </div>
+                {collapsed ? (
+                    <>
+                        <div data-testid="diagnosis-summary" className="text-xs text-foreground">
+                            <span className="text-muted">{`${zh.evalsDiagnosisSummaryPrefix}：`}</span>
+                            {diagnosis.summary}
+                        </div>
+                        <div data-testid="diagnosis-collapsed-hint" className="text-[11px] text-muted">
+                            {`${diagnosis.findings.length} ${zh.evalsDiagnosisFindingsPrefix} · ${draftCount} ${zh.evalsDiagnosisTaskDraftsPrefix}`}
+                            {diagnosis.adviceIds && diagnosis.adviceIds.length > 0 ? ` · ${diagnosis.adviceIds.length} ${zh.evalsDiagnosisAdvicePrefix}` : ""}
+                        </div>
+                    </>
+                ) : (
+                    renderDiagnosisBody(diagnosis)
+                )}
+                <div data-testid="diagnosis-linked-cycles" className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
+                    {linkedCycles.length === 0 ? (
+                        <span>{zh.cycleDiagnosisNoCycles}</span>
+                    ) : (
+                        <>
+                            <span>{`${zh.cycleDiagnosisLinkedCycles}：`}</span>
+                            {linkedCycles.map((c) => (
+                                <button
+                                    key={c.id}
+                                    type="button"
+                                    data-testid="diagnosis-linked-cycle"
+                                    onClick={() => navigate(`/evals/cycles/${encodeURIComponent(c.id)}/analyze`)}
+                                    className="rounded-full border border-border px-2.5 py-0.5 text-[11px] text-foreground transition hover:bg-surface-secondary"
+                                >
+                                    {c.title}
+                                </button>
+                            ))}
+                        </>
+                    )}
+                </div>
             </Card>
-          </form>
-          </details>
-
-          {proposals && visibleProposals.length === 0 && (
-            <div
-              data-testid="evals-proposals-empty"
-              className="flex flex-col items-center gap-2 rounded-2xl border border-dashed border-border bg-surface px-4 py-8 text-center text-sm text-muted"
+        );
+    };
+    const renderEvolutionCard = (evolution: EvolutionRun) => {
+        const canCancel = evolution.status === "queued" || evolution.status === "running";
+        const canResume = (evolution.status === "failed" || evolution.status === "cancelled") && evolution.candidates.length > 0;
+        return (
+            <Card
+                key={evolution.id}
+                data-testid="eval-evolution-card"
+                data-evolution={evolution.id}
+                data-status={evolution.status}
+                className="gap-2 p-4"
             >
-              <span>{zh.evalsProposalsEmpty}</span>
-              <Button type="button" size="sm" variant="outline" data-testid="eval-proposals-go-evolve" onPress={() => setActiveTab("evolve")}>
-                {zh.evalsGoToEvolve}
-              </Button>
-            </div>
-          )}
-          {visibleProposals.map((proposal) => {
-            const locked = proposal.status === "promoted" || proposal.status === "rejected";
-            return (
-              <Card
+                <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-mono text-xs text-muted">{evolution.id}</span>
+                    {evolution.scenarioId && (
+                        <Chip color="accent" variant="soft" size="sm">{`${zh.evalsScenarioBadgePrefix}${scenarioName(evolution.scenarioId)}`}</Chip>
+                    )}
+                    <Chip color="default" variant="soft" size="sm" className="font-mono">{evolution.suiteId}</Chip>
+                    <span data-testid="evolution-status">
+                        <Chip color={evolutionStatusColor(evolution.status)} variant="soft" size="sm">
+                            {evolutionStatusLabel(evolution.status)}
+                        </Chip>
+                    </span>
+                    <span data-testid="evolution-mcp-source">
+                        <Chip color={evolution.mcpMock ? "warning" : "default"} variant="soft" size="sm">
+                            {`${zh.evalsEvolutionMcpSourcePrefix}：${evolution.mcpMock ? zh.evalsEvolutionMcpBaseline : zh.evalsEvolutionMcpRecorded}`}
+                        </Chip>
+                    </span>
+                    <Chip color="default" variant="soft" size="sm">
+                        {`${zh.evalsEvolutionGenerationPrefix} ${evolution.generation}/${evolution.budget.maxGenerations}`}
+                    </Chip>
+                    {evolution.cost && (
+                        <span data-testid="evolution-cost" className="text-[11px] text-muted">
+                            {`${zh.evalsEvolutionCostPrefix}：评测 ${evolution.cost.evalRuns}/${evolution.budget.maxEvalRuns} · 反思 ${evolution.cost.reflectionCalls}`}
+                            {evolution.cost.wallClockMs !== undefined ? ` · ${evolution.cost.wallClockMs}ms` : ""}
+                        </span>
+                    )}
+                    {evolution.stopReason && (
+                        <span data-testid="evolution-stop-reason" className="text-[11px] text-muted">
+                            {`${zh.evalsEvolutionStopPrefix}：${evolution.stopReason}`}
+                        </span>
+                    )}
+                </div>
+                {evolution.error && <AlertBox status="danger" testId="evolution-error">{evolution.error}</AlertBox>}
+                {evolution.status === "queued" && !evolution.stage && (
+                    <div data-testid="evolution-stage" className="rounded-xl bg-surface-secondary px-3 py-2 text-xs text-muted">
+                        {zh.evalsEvolutionStatusQueued}
+                    </div>
+                )}
+                {evolution.stage && (evolution.status === "queued" || evolution.status === "running") && (() => {
+                    const done = evolution.stage!.evalRuns ?? evolution.cost?.evalRuns ?? 0;
+                    const total = Math.max(1, evolution.stage!.maxEvalRuns ?? evolution.budget.maxEvalRuns);
+                    const pct = Math.min(100, Math.round((done / total) * 100));
+                    const elapsedSec = Math.max(0, Math.round((nowTick - evolution.startedAt) / 1000));
+                    const completedCount = evolution.candidates.filter((c) => !c.evaluating).length;
+                    const evaluatingCount = evolution.candidates.filter((c) => c.evaluating).length;
+                    return (
+                        <div data-testid="evolution-stage" className="rounded-xl bg-accent-soft px-3 py-2 text-xs text-accent-soft-foreground">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-medium">{evolutionPhaseLabel(evolution.stage!.phase)}</span>
+                                <span className="break-words">{evolution.stage!.message}</span>
+                                <span className="ml-auto text-[11px]">
+                                    {`已用 ${elapsedSec}s · 更新于 ${new Date(evolution.stage!.updatedAt).toLocaleTimeString()}`}
+                                </span>
+                            </div>
+                            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-surface">
+                                <div className="h-full rounded-full bg-accent transition-all" style={{ width: `${pct}%` }} />
+                            </div>
+                            <div className="mt-1 text-[11px]">
+                                {`评测运行 ${done}/${total} · 候选 ${completedCount} 完成${evaluatingCount > 0 ? ` · ${evaluatingCount} 个评估中` : ""}`}
+                            </div>
+                        </div>
+                    );
+                })()}
+                {evolution.baselineRunId && (
+                    <div data-testid="evolution-baseline" className="break-all text-[11px] text-muted">
+                        {`${zh.evalsEvolutionBaselinePrefix}：${evolution.baselineRunId}`}
+                        {evolution.fixtureSetIds && Object.keys(evolution.fixtureSetIds).length > 0
+                            ? ` · MCP 夹具：${Object.entries(evolution.fixtureSetIds).map(([taskId, setId]) => `${taskId}=${setId}`).join(", ")}`
+                            : ""}
+                    </div>
+                )}
+                <div data-testid="evolution-frontier" className="break-all text-[11px] text-muted">
+                    {`${zh.evalsEvolutionFrontierPrefix}：${evolution.frontier.length > 0 ? evolution.frontier.join(", ") : "（空）"}`}
+                </div>
+                {evolution.bestCandidateId && (
+                    <div data-testid="evolution-best" className="break-all text-[11px] text-muted">
+                        {`${zh.evalsEvolutionBestPrefix}：${evolution.bestCandidateId}`}
+                    </div>
+                )}
+                <div>
+                    <div className="text-[11px] font-medium text-muted">{`${zh.evalsEvolutionCandidatesPrefix}（${evolution.candidates.length}）`}</div>
+                    <div className="mt-1 flex flex-col gap-1.5">
+                        {evolution.candidates.map((candidate) => {
+                            const materializeBusy = busy === `evolution:${evolution.id}:${candidate.id}:materialize`;
+                            return (
+                                <div
+                                    key={candidate.id}
+                                    data-testid="evolution-candidate"
+                                    data-candidate={candidate.id}
+                                    data-feasible={candidate.feasible ? "true" : "false"}
+                                    className="rounded-xl bg-surface-secondary px-2.5 py-1.5 text-xs"
+                                >
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                        <span className="font-mono text-muted">{candidate.id}</span>
+                                        <Chip color="default" variant="soft" size="sm">{evolutionOriginLabel(candidate.origin)}</Chip>
+                                        <span className="text-[11px] text-muted">{`第 ${candidate.generation} 代`}</span>
+                                        <Chip color="default" variant="soft" size="sm">
+                                            {candidateTargetLabel(candidate.target, candidate.kind, evolution.scenarioId)}
+                                        </Chip>
+                                        {candidate.name && <span className="font-mono text-[11px] text-muted">{candidate.name}</span>}
+                                        <span data-testid="evolution-candidate-score" className="text-[11px] text-muted">
+                                            {`可编辑均分 ${candidate.editableScore?.toFixed(2) ?? "-"}`}
+                                        </span>
+                                        {candidate.evaluating ? (
+                                            <Chip color="accent" variant="soft" size="sm">{zh.evalsEvolutionEvaluating}</Chip>
+                                        ) : (
+                                            <Chip color={candidate.feasible ? "success" : "danger"} variant="soft" size="sm">
+                                                {candidate.feasible ? zh.evalsEvolutionFeasible : zh.evalsEvolutionInfeasible}
+                                            </Chip>
+                                        )}
+                                        {candidate.proposalId && (
+                                            <span data-testid="evolution-candidate-proposal">
+                                                <Chip color="accent" variant="soft" size="sm">{`${zh.evalsEvolutionMaterialized}：${candidate.proposalId}`}</Chip>
+                                            </span>
+                                        )}
+                                    </div>
+                                    {candidate.parents.length > 0 && (
+                                        <div className="mt-0.5 break-all text-[11px] text-muted">
+                                            {`${zh.evalsEvolutionParentsPrefix}：${candidate.parents.join(", ")}`}
+                                        </div>
+                                    )}
+                                    <div data-testid="evolution-candidate-per-task" className="mt-0.5 break-words text-[11px] text-muted">
+                                        {Object.entries(candidate.perTask).length > 0
+                                            ? Object.entries(candidate.perTask).map(([taskId, score]) => `${taskId}:${score.toFixed(2)}`).join(" · ")
+                                            : candidate.evaluating ? zh.evalsEvolutionEvaluating : "（未评测）"}
+                                    </div>
+                                    <details data-testid="evolution-candidate-content" className="mt-1">
+                                        <summary className="cursor-pointer text-[11px] text-muted">{zh.evalsEvolutionCandidateContent}</summary>
+                                        <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-surface p-2 text-[11px] text-foreground">
+                                            {candidate.content}
+                                        </pre>
+                                    </details>
+                                    {candidate.rationale && (
+                                        <div className="mt-0.5 break-words text-[11px] text-muted">{candidate.rationale}</div>
+                                    )}
+                                    {candidate.error && (
+                                        <div className="mt-0.5 break-words text-[11px] text-danger">{candidate.error}</div>
+                                    )}
+                                    {candidate.eliminatedBy && (
+                                        <div className="mt-0.5 break-words text-[11px] text-muted">
+                                            {`${zh.evalsEvolutionEliminatedPrefix}：${candidate.eliminatedBy}`}
+                                        </div>
+                                    )}
+                                    {candidate.feasible && !candidate.error && !candidate.proposalId && (
+                                        <div className="mt-1">
+                                            <Button
+                                                type="button"
+                                                size="sm"
+                                                variant="outline"
+                                                data-testid="evolution-materialize"
+                                                isDisabled={busy !== null || readOnly}
+                                                onPress={() => void materializeEvolutionCandidate(evolution, candidate)}
+                                            >
+                                                {materializeBusy ? zh.evalsEvolutionMaterializing : zh.evalsEvolutionMaterialize}
+                                            </Button>
+                                        </div>
+                                    )}
+                                </div>
+                            );
+                        })}
+                    </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                    {canCancel && (
+                        <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            data-testid="evolution-cancel"
+                            isDisabled={busy !== null || readOnly}
+                            onPress={() => void cancelEvolution(evolution)}
+                        >
+                            {zh.evalsEvolutionCancel}
+                        </Button>
+                    )}
+                    {canResume && (
+                        <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            data-testid="evolution-resume"
+                            isDisabled={busy !== null || readOnly}
+                            onPress={() => void resumeEvolution(evolution)}
+                        >
+                            {zh.evalsEvolutionResume}
+                        </Button>
+                    )}
+                </div>
+            </Card>
+        );
+    };
+    const renderProposalCard = (proposal: EvalProposal) => {
+        const locked = proposal.status === "promoted" || proposal.status === "rejected";
+        return (
+            <Card
                 key={proposal.id}
                 data-testid="eval-proposal-card"
                 data-proposal={proposal.id}
                 data-status={proposal.status}
                 className="gap-3 p-4"
-              >
+            >
                 <div className="flex flex-wrap items-start gap-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="mr-1 text-sm font-semibold text-foreground">{proposal.name}</span>
-                      <Chip color="default" variant="soft" size="sm">
-                        {proposal.kind === "skill" ? zh.evalsProposalKindSkill : zh.evalsProposalKindPrompt}
-                      </Chip>
-                      <span data-testid="eval-proposal-target">
-                        <Chip color="accent" variant="soft" size="sm">
-                          {`${zh.evalsProposalTargetPrefix}${candidateTargetLabel(proposal.target, proposal.kind, proposal.scenarioId)}`}
-                        </Chip>
-                      </span>
-                      <span data-testid="proposal-status">
-                        <Chip color={proposalStatusColor(proposal.status)} variant="soft" size="sm">
-                          {proposalStatusLabel(proposal.status)}
-                        </Chip>
-                      </span>
-                      <Chip color="default" variant="soft" size="sm" className="font-mono">{proposal.suiteId}</Chip>
-                      {proposal.scenarioId && (
-                        <span data-testid="eval-proposal-scenario">
-                          <Chip color="accent" variant="soft" size="sm">{`${zh.evalsScenarioBadgePrefix}${scenarioName(proposal.scenarioId)}`}</Chip>
-                        </span>
-                      )}
+                    <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="mr-1 text-sm font-semibold text-foreground">{proposal.name}</span>
+                            <Chip color="default" variant="soft" size="sm">
+                                {proposal.kind === "skill" ? zh.evalsProposalKindSkill : zh.evalsProposalKindPrompt}
+                            </Chip>
+                            <span data-testid="eval-proposal-target">
+                                <Chip color="accent" variant="soft" size="sm">
+                                    {`${zh.evalsProposalTargetPrefix}${candidateTargetLabel(proposal.target, proposal.kind, proposal.scenarioId)}`}
+                                </Chip>
+                            </span>
+                            <span data-testid="proposal-status">
+                                <Chip color={proposalStatusColor(proposal.status)} variant="soft" size="sm">
+                                    {proposalStatusLabel(proposal.status)}
+                                </Chip>
+                            </span>
+                            <Chip color="default" variant="soft" size="sm" className="font-mono">{proposal.suiteId}</Chip>
+                            {proposal.scenarioId && (
+                                <span data-testid="eval-proposal-scenario">
+                                    <Chip color="accent" variant="soft" size="sm">{`${zh.evalsScenarioBadgePrefix}${scenarioName(proposal.scenarioId)}`}</Chip>
+                                </span>
+                            )}
+                        </div>
+                        {proposal.rationale && <div className="mt-1.5 text-xs text-muted">{proposal.rationale}</div>}
+                        {(proposal.origin?.analysisId || proposal.origin?.evolutionRunId) && (
+                            <div data-testid="proposal-origin-analysis" className="mt-1 break-all text-[11px] text-muted">
+                                {proposal.origin?.analysisId && `${zh.evalsProposalFromAnalysis}：${proposal.origin.analysisId}`}
+                                {proposal.origin?.analysisId && proposal.origin?.evolutionRunId ? " · " : ""}
+                                {proposal.origin?.evolutionRunId
+                                    && `${zh.evalsProposalFromEvolution}：${proposal.origin.evolutionRunId}${proposal.origin.candidateId ? `#${proposal.origin.candidateId}` : ""}`}
+                            </div>
+                        )}
+                        {proposal.scenarioId && (
+                            <div data-testid="eval-proposal-scenario-target" className="mt-1 text-[11px] text-muted">
+                                {(proposal.target ?? (proposal.kind === "skill" ? "scenario_skill" : "scenario_prompt")) === "scenario_system_prompt"
+                                    ? zh.evalsProposalScenarioSystemPromptTarget
+                                    : zh.evalsProposalScenarioTarget}
+                            </div>
+                        )}
                     </div>
-                    {proposal.rationale && <div className="mt-1.5 text-xs text-muted">{proposal.rationale}</div>}
-                    {(proposal.origin?.analysisId || proposal.origin?.evolutionRunId) && (
-                      <div data-testid="proposal-origin-analysis" className="mt-1 break-all text-[11px] text-muted">
-                        {proposal.origin?.analysisId && `${zh.evalsProposalFromAnalysis}：${proposal.origin.analysisId}`}
-                        {proposal.origin?.analysisId && proposal.origin?.evolutionRunId ? " · " : ""}
-                        {proposal.origin?.evolutionRunId &&
-                          `${zh.evalsProposalFromEvolution}：${proposal.origin.evolutionRunId}${proposal.origin.candidateId ? `#${proposal.origin.candidateId}` : ""}`}
-                      </div>
-                    )}
-                    {proposal.scenarioId && (
-                      <div data-testid="eval-proposal-scenario-target" className="mt-1 text-[11px] text-muted">
-                        {(proposal.target ?? (proposal.kind === "skill" ? "scenario_skill" : "scenario_prompt")) === "scenario_system_prompt"
-                          ? zh.evalsProposalScenarioSystemPromptTarget
-                          : zh.evalsProposalScenarioTarget}
-                      </div>
-                    )}
-                  </div>
-                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      data-testid="proposal-evaluate"
-                      isDisabled={busy !== null || locked}
-                      onPress={() => void evaluateProposal(proposal)}
-                    >
-                      {busy === `prop:${proposal.id}:evaluate` ? zh.evalsProposalEvaluating : zh.evalsProposalEvaluate}
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="primary"
-                      data-testid="proposal-approve"
-                      isDisabled={busy !== null || proposal.status !== "passed"}
-                      onPress={() => void approveProposal(proposal)}
-                    >
-                      {busy === `prop:${proposal.id}:approve` ? zh.evalsProposalApproving : zh.evalsProposalApprove}
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="danger-soft"
-                      data-testid="proposal-reject"
-                      isDisabled={busy !== null || locked}
-                      onPress={() => void rejectProposal(proposal)}
-                    >
-                      {zh.evalsProposalReject}
-                    </Button>
-                  </div>
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                        <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            data-testid="proposal-evaluate"
+                            isDisabled={busy !== null || locked || readOnly}
+                            onPress={() => void evaluateProposal(proposal)}
+                        >
+                            {busy === `prop:${proposal.id}:evaluate` ? zh.evalsProposalEvaluating : zh.evalsProposalEvaluate}
+                        </Button>
+                        <Button
+                            type="button"
+                            size="sm"
+                            variant="primary"
+                            data-testid="proposal-approve"
+                            isDisabled={busy !== null || proposal.status !== "passed" || readOnly}
+                            onPress={() => void approveProposal(proposal)}
+                        >
+                            {busy === `prop:${proposal.id}:approve` ? zh.evalsProposalApproving : zh.evalsProposalApprove}
+                        </Button>
+                        <Button
+                            type="button"
+                            size="sm"
+                            variant="danger-soft"
+                            data-testid="proposal-reject"
+                            isDisabled={busy !== null || locked || readOnly}
+                            onPress={() => void rejectProposal(proposal)}
+                        >
+                            {zh.evalsProposalReject}
+                        </Button>
+                    </div>
                 </div>
                 <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-xl bg-surface-secondary p-3 font-mono text-[11px] text-foreground">
-                  {proposal.content}
+                    {proposal.content}
                 </pre>
                 {(proposal.baselineScore !== undefined || proposal.evalScore !== undefined) && (
-                  <div data-testid="proposal-eval-summary" className="flex flex-wrap items-center gap-2 text-xs text-muted">
-                    <span>{`${zh.evalsProposalBaseline} ${proposal.baselineScore?.toFixed(2) ?? "-"}`}</span>
-                    <span>→</span>
-                    <span>{`${zh.evalsProposalCandidate} ${proposal.evalScore?.toFixed(2) ?? "-"}`}</span>
-                    <Chip color={proposal.gatePassed ? "success" : "danger"} variant="soft" size="sm">
-                      {`${zh.evalsProposalGate}：${proposal.gatePassed ? zh.evalsProposalGatePassed : zh.evalsProposalGateFailed}`}
-                    </Chip>
-                  </div>
+                    <div data-testid="proposal-eval-summary" className="flex flex-wrap items-center gap-2 text-xs text-muted">
+                        <span>{`${zh.evalsProposalBaseline} ${proposal.baselineScore?.toFixed(2) ?? "-"}`}</span>
+                        <span>→</span>
+                        <span>{`${zh.evalsProposalCandidate} ${proposal.evalScore?.toFixed(2) ?? "-"}`}</span>
+                        <Chip color={proposal.gatePassed ? "success" : "danger"} variant="soft" size="sm">
+                            {`${zh.evalsProposalGate}：${proposal.gatePassed ? zh.evalsProposalGatePassed : zh.evalsProposalGateFailed}`}
+                        </Chip>
+                    </div>
+                )}
+                {proposal.mechanicalChecks && proposal.mechanicalChecks.length > 0 && (
+                    <div data-testid="proposal-mechanical-checks" className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
+                        {proposal.mechanicalChecks.map((check) => (
+                            <Chip key={check.id} color={check.passed ? "success" : "danger"} variant="soft" size="sm">
+                                {`${check.passed ? "✓" : "✗"} ${check.label}`}
+                            </Chip>
+                        ))}
+                    </div>
+                )}
+                {(() => {
+                    const baseRun = proposal.baselineRunId ? (runs ?? []).find((r) => r.id === proposal.baselineRunId) : undefined;
+                    const candRun = proposal.evalRunId ? (runs ?? []).find((r) => r.id === proposal.evalRunId) : undefined;
+                    if (!baseRun && !candRun)
+                        return null;
+                    const taskIds = [...new Set([...(baseRun?.results ?? []), ...(candRun?.results ?? [])].map((r) => r.taskId))];
+                    const runSeconds = (run: EvalRun | undefined) =>
+                        run?.finishedAt && run.startedAt ? Math.max(0, Math.round((run.finishedAt - run.startedAt) / 1000)) : null;
+                    return (
+                        <details data-testid="proposal-comparison" className="mt-2 rounded-xl bg-surface-secondary px-3 py-2">
+                            <summary className="cursor-pointer select-none text-[11px] font-medium text-muted">{zh.evalsProposalComparisonToggle}</summary>
+                            <div className="mt-1.5 overflow-x-auto">
+                                <table className="w-full text-left text-[11px]">
+                                    <thead className="text-muted">
+                                        <tr>
+                                            <th className="py-1 pr-3 font-medium">任务</th>
+                                            <th className="py-1 pr-3 font-medium">基线</th>
+                                            <th className="py-1 pr-3 font-medium">候选</th>
+                                            <th className="py-1 font-medium">变化</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {taskIds.map((taskId) => {
+                                            const b = baseRun?.results.find((r) => r.taskId === taskId);
+                                            const c = candRun?.results.find((r) => r.taskId === taskId);
+                                            const delta = b && c ? (c.score > b.score ? "提升" : c.score < b.score ? "退化" : "持平") : "-";
+                                            return (
+                                                <tr key={taskId} className="border-t border-border align-top">
+                                                    <td className="py-1 pr-3 font-mono text-foreground">{taskId}</td>
+                                                    <td className={b?.passed ? "py-1 pr-3 text-success-soft-foreground" : "py-1 pr-3 text-danger"}>
+                                                        {b ? `${b.passed ? "✓" : "✗"} ${b.score.toFixed(2)}` : "-"}
+                                                    </td>
+                                                    <td className={c?.passed ? "py-1 pr-3 text-success-soft-foreground" : "py-1 pr-3 text-danger"}>
+                                                        {c ? `${c.passed ? "✓" : "✗"} ${c.score.toFixed(2)}` : "-"}
+                                                    </td>
+                                                    <td className={delta === "提升" ? "py-1 text-success-soft-foreground" : delta === "退化" ? "py-1 text-danger" : "py-1 text-muted"}>{delta}</td>
+                                                </tr>
+                                            );
+                                        })}
+                                    </tbody>
+                                </table>
+                            </div>
+                            <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted">
+                                {baseRun && (
+                                    <span>
+                                        {`${zh.evalsProposalBaseline} ${baseRun.id}：${zh.evalsRunScore} ${baseRun.score?.toFixed(2) ?? "-"} · 耗时 ${runSeconds(baseRun) ?? "-"}s · 工具调用 ${baseRun.results.reduce((sum, r) => sum + (r.toolCalls?.length ?? 0), 0)}`}
+                                    </span>
+                                )}
+                                {candRun && (
+                                    <span>
+                                        {`${zh.evalsProposalCandidate} ${candRun.id}：${zh.evalsRunScore} ${candRun.score?.toFixed(2) ?? "-"} · 耗时 ${runSeconds(candRun) ?? "-"}s · 工具调用 ${candRun.results.reduce((sum, r) => sum + (r.toolCalls?.length ?? 0), 0)}`}
+                                    </span>
+                                )}
+                            </div>
+                            {candRun?.results.map((res) => (
+                                <div key={res.taskId} className="mt-1 text-[11px]">
+                                    <span className="font-mono text-foreground">{res.taskId}</span>
+                                    <ul className="ml-2 mt-0.5 flex flex-col gap-0.5">
+                                        {res.checks.map((c, i) => (
+                                            <li key={i} className={c.passed ? "text-muted" : "text-danger"}>
+                                                {`${c.passed ? "✓" : "✗"} ${c.description}${c.detail ? ` — ${c.detail}` : ""}`}
+                                            </li>
+                                        ))}
+                                    </ul>
+                                </div>
+                            ))}
+                        </details>
+                    );
+                })()}
+                {proposal.status === "checks_failed" && proposal.mechanicalChecks && (
+                    <div data-testid="proposal-checks-failed-hint" className="text-[11px] text-danger">
+                        {zh.proposalChecksFailedBlockedHint}
+                    </div>
                 )}
                 {proposal.status === "promoted" && proposal.promotedPath && (
-                  <div data-testid="proposal-promoted" className="break-all text-xs text-muted">
-                    <span>{`${zh.evalsProposalPromotedTo} ${proposal.promotedPath}`}</span>
-                    {proposal.gitCommit && (
-                      <span className="ml-2 font-mono">{`${zh.evalsProposalGitCommit} ${proposal.gitCommit.slice(0, 10)}`}</span>
-                    )}
-                    {proposal.gitError && <div className="text-danger">{proposal.gitError}</div>}
-                  </div>
+                    <div data-testid="proposal-promoted" className="break-all text-xs text-muted">
+                        <span>{`${zh.evalsProposalPromotedTo} ${proposal.promotedPath}`}</span>
+                        {proposal.gitCommit && (
+                            <span className="ml-2 font-mono">{`${zh.evalsProposalGitCommit} ${proposal.gitCommit.slice(0, 10)}`}</span>
+                        )}
+                        {proposal.gitError && <div className="text-danger">{proposal.gitError}</div>}
+                    </div>
                 )}
                 {proposal.status === "rejected" && proposal.rejectReason && (
-                  <div className="text-xs text-muted">{`${zh.evalsProposalRejectedReason}：${proposal.rejectReason}`}</div>
+                    <div className="text-xs text-muted">{`${zh.evalsProposalRejectedReason}：${proposal.rejectReason}`}</div>
                 )}
-              </Card>
-            );
-          })}
-        </section>
-
-        <section className="flex flex-col gap-2.5" data-testid="eval-advice-section">
-          <div>
-            <h2 className="text-sm font-semibold text-foreground">{zh.evalsAdviceTitle}</h2>
-            <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsAdviceHint}</p>
-          </div>
-          {advice && visibleAdvice.length === 0 && (
-            <div
-              data-testid="evals-advice-empty"
-              className="rounded-2xl border border-dashed border-border bg-surface px-4 py-8 text-center text-sm text-muted"
-            >
-              {zh.evalsAdviceEmpty}
-            </div>
-          )}
-          {visibleAdvice.map((item) => {
-            const canApply = adviceCanApply(item);
-            const locked = item.status === "applied";
-            return (
-              <Card key={item.id} data-testid="eval-advice-card" data-advice={item.id} data-status={item.status} className="gap-2 p-4">
+                {proposal.status === "rejected" && (
+                    <div data-testid="proposal-rejected-hint" className="text-[11px] text-muted">
+                        {zh.cycleRejectedLockedHint}
+                    </div>
+                )}
+                {proposal.status === "promoted" && proposal.target?.startsWith("scenario_") && (
+                    <div data-testid="proposal-promoted-scope-note" className="text-[11px] text-muted">
+                        {zh.evalsProposalScenarioPromotedNote}
+                    </div>
+                )}
+            </Card>
+        );
+    };
+    const renderAdviceCard = (item: EvalAdvice) => {
+        const canApply = adviceCanApply(item);
+        const locked = item.status === "applied";
+        return (
+            <Card key={item.id} data-testid="eval-advice-card" data-advice={item.id} data-status={item.status} className="gap-2 p-4">
                 <div className="flex flex-wrap items-start gap-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span data-testid="eval-advice-scenario">
-                        <Chip color="accent" variant="soft" size="sm">{`${zh.evalsScenarioBadgePrefix}${scenarioName(item.scenarioId)}`}</Chip>
-                      </span>
-                      <Chip color="default" variant="soft" size="sm">{adviceLayerLabel(item.layer)}</Chip>
-                      {item.server && <Chip color="default" variant="soft" size="sm" className="font-mono">{item.server}</Chip>}
-                      {item.tool && <Chip color="default" variant="soft" size="sm" className="font-mono">{item.tool}</Chip>}
-                      <Chip color="default" variant="soft" size="sm" className="font-mono">{item.category}</Chip>
-                      <span data-testid="advice-status">
-                        <Chip color={adviceStatusColor(item.status)} variant="soft" size="sm">{adviceStatusLabel(item.status)}</Chip>
-                      </span>
+                    <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                            <span data-testid="eval-advice-scenario">
+                                <Chip color="accent" variant="soft" size="sm">{`${zh.evalsScenarioBadgePrefix}${scenarioName(item.scenarioId)}`}</Chip>
+                            </span>
+                            <Chip color="default" variant="soft" size="sm">{adviceLayerLabel(item.layer)}</Chip>
+                            {item.server && <Chip color="default" variant="soft" size="sm" className="font-mono">{item.server}</Chip>}
+                            {item.tool && <Chip color="default" variant="soft" size="sm" className="font-mono">{item.tool}</Chip>}
+                            <Chip color="default" variant="soft" size="sm" className="font-mono">{item.category}</Chip>
+                            <span data-testid="advice-status">
+                                <Chip color={adviceStatusColor(item.status)} variant="soft" size="sm">{adviceStatusLabel(item.status)}</Chip>
+                            </span>
+                        </div>
+                        <div className="mt-1 text-xs text-foreground">
+                            <span className="text-muted">{`${zh.evalsAdviceFindingPrefix}：`}</span>
+                            {item.finding}
+                        </div>
+                        <div className="mt-0.5 text-xs text-foreground">
+                            <span className="text-muted">{`${zh.evalsAdviceSuggestionPrefix}：`}</span>
+                            {item.suggestion}
+                        </div>
+                        {item.evidence.length > 0 && (
+                            <ul className="mt-1 flex flex-col gap-0.5 text-[11px] text-muted">
+                                {item.evidence.map((ev, i) => (
+                                    <li key={i} className="break-words">
+                                        {`${zh.evalsAdviceEvidencePrefix}：${ev.excerpt}${ev.entryId ? `（${ev.entryId}）` : ""}`}
+                                    </li>
+                                ))}
+                            </ul>
+                        )}
+                        {!canApply && !locked && item.status !== "dismissed" && (
+                            <div className="mt-1 text-[11px] text-muted">{zh.evalsAdviceAdviceOnly}</div>
+                        )}
                     </div>
-                    <div className="mt-1 text-xs text-foreground">
-                      <span className="text-muted">{`${zh.evalsAdviceFindingPrefix}：`}</span>
-                      {item.finding}
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                        <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            data-testid="advice-accept"
+                            isDisabled={busy !== null || locked || item.status === "accepted"}
+                            onPress={() => void updateAdviceStatus(item, "accepted")}
+                        >
+                            {zh.evalsAdviceAccept}
+                        </Button>
+                        <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            data-testid="advice-dismiss"
+                            isDisabled={busy !== null || locked || item.status === "dismissed"}
+                            onPress={() => void updateAdviceStatus(item, "dismissed")}
+                        >
+                            {zh.evalsAdviceDismiss}
+                        </Button>
+                        {canApply && (
+                            <Button
+                                type="button"
+                                size="sm"
+                                variant="primary"
+                                data-testid="advice-apply"
+                                isDisabled={busy !== null}
+                                onPress={() => void applyAdvice(item)}
+                            >
+                                {zh.evalsAdviceApply}
+                            </Button>
+                        )}
                     </div>
-                    <div className="mt-0.5 text-xs text-foreground">
-                      <span className="text-muted">{`${zh.evalsAdviceSuggestionPrefix}：`}</span>
-                      {item.suggestion}
-                    </div>
-                    {item.evidence.length > 0 && (
-                      <ul className="mt-1 flex flex-col gap-0.5 text-[11px] text-muted">
-                        {item.evidence.map((ev, i) => (
-                          <li key={i} className="break-words">
-                            {`${zh.evalsAdviceEvidencePrefix}：${ev.excerpt}${ev.entryId ? `（${ev.entryId}）` : ""}`}
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                    {!canApply && !locked && item.status !== "dismissed" && (
-                      <div className="mt-1 text-[11px] text-muted">{zh.evalsAdviceAdviceOnly}</div>
-                    )}
-                  </div>
-                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      data-testid="advice-accept"
-                      isDisabled={busy !== null || locked || item.status === "accepted"}
-                      onPress={() => void updateAdviceStatus(item, "accepted")}
-                    >
-                      {zh.evalsAdviceAccept}
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      data-testid="advice-dismiss"
-                      isDisabled={busy !== null || locked || item.status === "dismissed"}
-                      onPress={() => void updateAdviceStatus(item, "dismissed")}
-                    >
-                      {zh.evalsAdviceDismiss}
-                    </Button>
-                    {canApply && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="primary"
-                        data-testid="advice-apply"
-                        isDisabled={busy !== null}
-                        onPress={() => void applyAdvice(item)}
-                      >
-                        {zh.evalsAdviceApply}
-                      </Button>
-                    )}
-                  </div>
                 </div>
-              </Card>
-            );
-          })}
-        </section>
-          </>
-        )}
-      </SettingsLayout>
+            </Card>
+        );
+    };
+
+    // --- derived lists ---
+    const visibleRuns = (runs ?? []).filter((r) => matchesScenarioFilter(r.scenarioId));
+    const visibleDiagnoses = (diagnoses ?? []).filter((d) => matchesScenarioFilter(d.scenarioId));
+    const orderedCycles = [...(cycles ?? [])].sort((a, b) => b.updatedAt - a.updatedAt);
+    const activeCycles = orderedCycles.filter((c) => matchesScenarioFilter(c.scenarioId) && c.status !== "archived" && c.status !== "abandoned");
+    const historyCycles = orderedCycles.filter((c) => matchesScenarioFilter(c.scenarioId) && (c.status === "archived" || c.status === "abandoned"));
+    const newCycleSessions = sessions.filter((s) => s.scenarioId === newCycleForm.scenarioId);
+    const baselineOptions = (runs ?? [])
+        .filter((run) => !run.candidate && cycleSuite && run.suiteId === cycleSuite.id)
+        .slice(0, 20)
+        .map((run) => ({
+            runId: run.id,
+            label: `${run.id} · ${run.score?.toFixed(2) ?? "-"} · ${new Date(run.startedAt).toLocaleString()}`,
+        }));
+    const renderCycleCard = (item: EvalCycle, history: boolean) => {
+        const nextStage = suggestedStage(item);
+        const open = () => navigate(`/evals/cycles/${encodeURIComponent(item.id)}/${nextStage}`);
+        return (
+            <Card key={item.id} data-testid="eval-cycle-card" data-cycle={item.id} data-status={item.status} className="gap-2 p-4">
+                <div className="flex flex-wrap items-start gap-2">
+                    <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="mr-1 text-sm font-semibold text-foreground">{item.title}</span>
+                            <span data-testid="cycle-status">
+                                <Chip color={cycleStatusColor(item.status)} variant="soft" size="sm">{cycleStatusLabel(item.status)}</Chip>
+                            </span>
+                            <Chip color="accent" variant="soft" size="sm">{`${zh.evalsScenarioBadgePrefix}${scenarioName(item.scenarioId)}`}</Chip>
+                            <Chip color="default" variant="soft" size="sm" className="font-mono">{item.id}</Chip>
+                        </div>
+                        {item.goal && <div className="mt-1 text-xs text-foreground">{item.goal}</div>}
+                        <div className="mt-1 flex flex-wrap gap-x-4 gap-y-0.5 text-[11px] text-muted">
+                            <span>{`${zh.cycleSourcePrefix}：${item.source.sessionTitle ? `${item.source.sessionTitle} · ` : ""}${item.source.sessionId}`}</span>
+                            <span>{`${zh.cycleBaselineScore}：${item.baselineScore !== undefined ? item.baselineScore.toFixed(2) : "—"}`}</span>
+                            <span>{`${zh.cycleSuggestedStagePrefix}：${STAGE_LABEL[nextStage]}`}</span>
+                            {item.suiteId && <span className="font-mono">{item.suiteId}</span>}
+                            <span>{`${zh.cycleUpdatedAt} ${new Date(item.updatedAt).toLocaleString()}`}</span>
+                        </div>
+                    </div>
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                        <Button type="button" size="sm" variant="primary" data-testid="cycle-open" onPress={open}>
+                            {history ? zh.cycleOpen : zh.cycleOpenSuggested}
+                        </Button>
+                        {!history && item.status !== "abandoned" && (
+                            <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                data-testid="cycle-card-archive"
+                                isDisabled={busy !== null}
+                                onPress={() => void cycleAction("archive", item)}
+                            >
+                                {zh.cycleArchive}
+                            </Button>
+                        )}
+                        {!history && item.status !== "promoted" && item.status !== "archived" && (
+                            <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                data-testid="cycle-card-abandon"
+                                isDisabled={busy !== null}
+                                onPress={() => void cycleAction("abandon", item)}
+                            >
+                                {zh.cycleAbandon}
+                            </Button>
+                        )}
+                        {history && (
+                            <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                data-testid="cycle-card-reopen"
+                                isDisabled={busy !== null}
+                                onPress={() => void cycleAction("reopen", item)}
+                            >
+                                {zh.cycleReopen}
+                            </Button>
+                        )}
+                        <Button
+                            type="button"
+                            size="sm"
+                            variant="danger-soft"
+                            data-testid="cycle-card-delete"
+                            isDisabled={busy !== null}
+                            onPress={() => void deleteCycleAction(item)}
+                        >
+                            {zh.cycleDelete}
+                        </Button>
+                    </div>
+                </div>
+            </Card>
+        );
+    };
+
+    const layoutActions = (
+        <Button type="button" size="sm" variant="ghost" data-testid="evals-refresh" onPress={() => void load()} className="gap-1.5">
+            <RefreshCw size={14} />
+            {zh.evalsRefresh}
+        </Button>
+    );
+    const scenarioFilterRow = (
+        <div className="flex flex-wrap items-center gap-2">
+            <Label htmlFor="evals-scenario-filter" className="text-xs text-muted">{zh.evalsImportScenario}</Label>
+            <SelectField
+                id="evals-scenario-filter"
+                testId="evals-scenario-filter"
+                ariaLabel={zh.evalsImportScenario}
+                value={scenarioFilter}
+                onChange={setScenarioFilter}
+                className="w-52 [&_[data-slot=select-trigger]]:h-8 [&_[data-slot=select-trigger]]:px-2.5 [&_[data-slot=select-trigger]]:text-xs"
+                options={[
+                    { value: "", label: zh.evalsScenarioFilterAll },
+                    ...scenarios.map((s) => ({ value: s.id, label: `${s.name}（${s.id}）` })),
+                    { value: "__global__", label: zh.evalsScenarioFilterGlobal },
+                ]}
+            />
+        </div>
+    );
+
+    return (
+        <EvalsLayout
+            testId="evals-page"
+            onToggleSidebar={onToggleSidebar}
+            actions={layoutActions}
+            {...(isWorkspace
+                ? { navGroups: cycleNavGroups(cycleId), breadcrumb: [cycle?.title ?? cycleId, STAGE_LABEL[stage]] }
+                : { breadcrumb: view === "runs" ? zh.evalsNavRuns : view === "diagnoses" ? zh.evalsDiagnosesManageTitle : zh.evalsCyclesTitle })}
+        >
+            {error && <AlertBox status="danger" testId="evals-error">{error}</AlertBox>}
+
+            {isWorkspace && !cycle && cycles !== null && (
+                <Card data-testid="cycle-not-found" className="gap-3 p-4">
+                    <div className="text-sm text-foreground">{zh.cycleNotFound}</div>
+                    <div>
+                        <Button type="button" size="sm" variant="outline" data-testid="cycle-back" onPress={() => navigate("/evals")}>
+                            {zh.cycleBack}
+                        </Button>
+                    </div>
+                </Card>
+            )}
+
+            {isWorkspace && cycle && (
+                <>
+                    <div className="flex items-center">
+                        <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            data-testid="cycle-back-list"
+                            onPress={() => navigate("/evals")}
+                        >
+                            {zh.cycleBack}
+                        </Button>
+                    </div>
+                    <Card data-testid="cycle-header" className="gap-3 p-4">
+                        <div className="flex flex-wrap items-start gap-2">
+                            <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                    {renamingCycle ? (
+                                        <>
+                                            <Input
+                                                data-testid="cycle-title-input"
+                                                type="text"
+                                                variant="secondary"
+                                                value={cycleTitleDraft}
+                                                onChange={(e) => setCycleTitleDraft(e.target.value)}
+                                                className="max-w-xs"
+                                            />
+                                            <Button
+                                                type="button"
+                                                size="sm"
+                                                variant="primary"
+                                                data-testid="cycle-rename-save"
+                                                isDisabled={busy !== null}
+                                                onPress={() => void saveCycleRename()}
+                                            >
+                                                {zh.cycleRenameSave}
+                                            </Button>
+                                            <Button
+                                                type="button"
+                                                size="sm"
+                                                variant="ghost"
+                                                data-testid="cycle-rename-cancel"
+                                                onPress={() => {
+                                                    setRenamingCycle(false);
+                                                    setCycleTitleDraft(cycle.title);
+                                                }}
+                                            >
+                                                {zh.cycleRenameCancel}
+                                            </Button>
+                                        </>
+                                    ) : (
+                                        <>
+                                            <h1 className="text-base font-semibold text-foreground" data-testid="cycle-title">{cycle.title}</h1>
+                                            <span data-testid="cycle-status">
+                                                <Chip color={cycleStatusColor(cycle.status)} variant="soft" size="sm">{cycleStatusLabel(cycle.status)}</Chip>
+                                            </span>
+                                        </>
+                                    )}
+                                    <Chip color="accent" variant="soft" size="sm">{`${zh.evalsScenarioBadgePrefix}${scenarioName(cycle.scenarioId)}`}</Chip>
+                                    <Chip color="default" variant="soft" size="sm" className="font-mono">{cycle.id}</Chip>
+                                </div>
+                                {cycle.goal && <div className="mt-1.5 text-xs text-foreground">{`${zh.cycleGoalPrefix}：${cycle.goal}`}</div>}
+                                <div className="mt-1 flex flex-wrap gap-x-4 gap-y-0.5 text-[11px] text-muted">
+                                    <span>{`${zh.cycleSourcePrefix}：${cycle.source.sessionTitle ? `${cycle.source.sessionTitle} · ` : ""}${cycle.source.sessionId}`}</span>
+                                    <span>{`${zh.cycleBaselineScore}：${cycle.baselineScore !== undefined ? cycle.baselineScore.toFixed(2) : "—"}`}</span>
+                                    <span>{`${zh.cycleSuggestedStagePrefix}：${STAGE_LABEL[suggestedStage(cycle)]}`}</span>
+                                    <span>{`${zh.cycleUpdatedAt} ${new Date(cycle.updatedAt).toLocaleString()}`}</span>
+                                </div>
+                            </div>
+                            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                                {cycleSuite && !readOnly && (
+                                    <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="outline"
+                                        data-testid="cycle-run-baseline"
+                                        isDisabled={baselineSuiteId !== null}
+                                        onPress={() => void runBaseline(cycleSuite)}
+                                    >
+                                        {baselineSuiteId === cycleSuite.id ? zh.evalsRunning : zh.evalsRunBaseline}
+                                    </Button>
+                                )}
+                                {!renamingCycle && !readOnly && (
+                                    <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="outline"
+                                        data-testid="cycle-rename"
+                                        isDisabled={busy !== null}
+                                        onPress={() => {
+                                            setCycleTitleDraft(cycle.title);
+                                            setRenamingCycle(true);
+                                        }}
+                                    >
+                                        {zh.cycleRename}
+                                    </Button>
+                                )}
+                                {readOnly ? (
+                                    <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="primary"
+                                        data-testid="cycle-reopen"
+                                        isDisabled={busy !== null}
+                                        onPress={() => void cycleAction("reopen", cycle)}
+                                    >
+                                        {zh.cycleReopen}
+                                    </Button>
+                                ) : (
+                                    <>
+                                        <Button
+                                            type="button"
+                                            size="sm"
+                                            variant="outline"
+                                            data-testid="cycle-archive"
+                                            isDisabled={busy !== null}
+                                            onPress={() => void cycleAction("archive", cycle)}
+                                        >
+                                            {zh.cycleArchive}
+                                        </Button>
+                                        {cycle.status !== "promoted" && (
+                                            <Button
+                                                type="button"
+                                                size="sm"
+                                                variant="outline"
+                                                data-testid="cycle-abandon"
+                                                isDisabled={busy !== null}
+                                                onPress={() => void cycleAction("abandon", cycle)}
+                                            >
+                                                {zh.cycleAbandon}
+                                            </Button>
+                                        )}
+                                    </>
+                                )}
+                                <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="danger-soft"
+                                    data-testid="cycle-delete"
+                                    isDisabled={busy !== null}
+                                    onPress={() => void deleteCycleAction(cycle)}
+                                >
+                                    {zh.cycleDelete}
+                                </Button>
+                            </div>
+                        </div>
+                        {readOnly && (
+                            <div data-testid="cycle-terminal-banner">
+                                <AlertBox status="warning" testId="cycle-terminal-banner-inner">{zh.cycleTerminalBanner}</AlertBox>
+                            </div>
+                        )}
+                    </Card>
+
+                    {stage === "analyze" && (
+                        <>
+                            <Card data-testid="cycle-analysis-card" className="gap-3 p-4">
+                                <div className="flex flex-wrap items-start gap-2">
+                                    <div className="min-w-0 flex-1">
+                                        <h2 className="text-sm font-semibold text-foreground">{zh.cycleAnalysisTitle}</h2>
+                                        <p className="mt-1 text-xs leading-relaxed text-muted">{zh.cycleAnalysisHint}</p>
+                                    </div>
+                                    <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="primary"
+                                        data-testid="cycle-analysis-start"
+                                        isDisabled={analysisBusy || readOnly}
+                                        onPress={() => void runCycleAnalysis()}
+                                    >
+                                        {analysisBusy ? zh.evalsDiagnosisStarting : cycle.diagnosisId ? zh.cycleAnalysisRestart : zh.evalsDiagnosisStart}
+                                    </Button>
+                                </div>
+                                {analysisBusy && (
+                                    <div data-testid="cycle-analysis-running" className="rounded-xl bg-accent-soft px-3 py-2 text-xs text-accent-soft-foreground">
+                                        {zh.cycleAnalysisRunning}
+                                    </div>
+                                )}
+                                {analysisError && <AlertBox status="danger" testId="cycle-analysis-error">{analysisError}</AlertBox>}
+                            </Card>
+
+                            {cycleDiagnosis ? (
+                                <Card data-testid="cycle-diagnosis-card" data-diagnosis={cycleDiagnosis.id} className="gap-2 p-4">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                        <span className="font-mono text-xs text-muted">{cycleDiagnosis.id}</span>
+                                        {cycleDiagnosis.model && <Chip color="default" variant="soft" size="sm" className="font-mono">{cycleDiagnosis.model}</Chip>}
+                                        <span data-testid="diagnosis-created" className="text-[11px] text-muted">
+                                            {`${zh.evalsDiagnosisCreatedPrefix} ${new Date(cycleDiagnosis.createdAt).toLocaleString()}`}
+                                        </span>
+                                    </div>
+                                    {renderDiagnosisBody(cycleDiagnosis)}
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        {cycle.suiteId ? (
+                                            <Button
+                                                type="button"
+                                                size="sm"
+                                                variant="outline"
+                                                data-testid="diagnosis-create-suite"
+                                                onPress={() => goStage("tasks")}
+                                            >
+                                                {zh.cycleGoTasks}
+                                            </Button>
+                                        ) : (
+                                            <Button
+                                                type="button"
+                                                size="sm"
+                                                variant="outline"
+                                                data-testid="diagnosis-create-suite"
+                                                isDisabled={busy !== null || readOnly || (cycleDiagnosis.taskDrafts?.length ?? 0) === 0}
+                                                onPress={() => void createSuiteFromCycleDiagnosis()}
+                                            >
+                                                {busy === `cycle:suite:${cycle.id}` ? zh.cycleCreateSuiteBusy : zh.evalsDiagnosisCreateSuite}
+                                            </Button>
+                                        )}
+                                    </div>
+                                </Card>
+                            ) : (
+                                <Card data-testid="cycle-diagnosis-empty" className="gap-2 p-4">
+                                    <div className="text-sm font-semibold text-foreground">{zh.cycleDiagnosisTitle}</div>
+                                    <div className="text-xs text-muted">{zh.cycleDiagnosisEmpty}</div>
+                                </Card>
+                            )}
+
+                            {!cycle.suiteId && renderImportSection()}
+
+                            {activeReport && <ReportIssuesPanel report={activeReport} />}
+
+                            <Card data-testid="cycle-next-step" className="gap-3 border border-accent/30 p-4">
+                                <div>
+                                    <h3 className="text-sm font-semibold text-foreground">{zh.cycleNextStepTitle}</h3>
+                                    <p className="mt-1 text-xs leading-relaxed text-muted">
+                                        {cycle.suiteId ? zh.cycleNextAnalyzeReadyHint : zh.cycleNextAnalyzeNoSuiteHint}
+                                    </p>
+                                </div>
+                                {cycle.suiteId && (
+                                    <div>
+                                        <Button
+                                            type="button"
+                                            size="sm"
+                                            variant="primary"
+                                            data-testid="cycle-next-tasks"
+                                            onPress={() => goStage("tasks")}
+                                        >
+                                            {zh.cycleNextGoTasks}
+                                        </Button>
+                                    </div>
+                                )}
+                            </Card>
+                        </>
+                    )}
+
+                    {stage === "tasks" && (
+                        <>
+                            {!cycleSuite ? (
+                                <Card data-testid="cycle-no-suite" className="flex flex-col items-start gap-2 p-4">
+                                    <div className="text-sm text-muted">{zh.cycleNoSuiteHint}</div>
+                                    <Button type="button" size="sm" variant="outline" data-testid="cycle-go-analyze" onPress={() => goStage("analyze")}>
+                                        {zh.cycleGoAnalyze}
+                                    </Button>
+                                </Card>
+                            ) : (
+                                <>
+                                    <section className="flex flex-col gap-2.5" data-testid="eval-suites-section">
+                                        <div>
+                                            <h2 className="text-sm font-semibold text-foreground">{zh.cycleSuiteTasksTitle}</h2>
+                                            <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsSuitesStepHint}</p>
+                                        </div>
+                                        {(() => {
+                                            const suite = cycleSuite;
+                                            const suiteBaselineRunning = baselineSuiteId === suite.id;
+                                            const anyBaselineRunning = baselineSuiteId !== null;
+                                            const latestBaseline = (runs ?? []).find((r) => r.suiteId === suite.id && !r.candidate);
+                                            const baselineElapsed = suiteBaselineRunning && baselineStartedAt ? Math.max(0, Math.floor((nowTick - baselineStartedAt) / 1000)) : 0;
+                                            return (
+                                                <Card data-testid="eval-suite-card" data-suite={suite.id} className="gap-3 p-4">
+                                                    <div className="flex flex-wrap items-start gap-2">
+                                                        <div className="min-w-0 flex-1">
+                                                            <div className="flex flex-wrap items-center gap-1.5">
+                                                                <span className="mr-1 text-sm font-semibold text-foreground">{suite.name}</span>
+                                                                <Chip color="default" variant="soft" size="sm" className="font-mono">{suite.id}</Chip>
+                                                                {suite.scenarioId && (
+                                                                    <span data-testid="eval-suite-scenario">
+                                                                        <Chip color="accent" variant="soft" size="sm">{`${zh.evalsScenarioBadgePrefix}${scenarioName(suite.scenarioId)}`}</Chip>
+                                                                    </span>
+                                                                )}
+                                                                <Chip color="default" variant="soft" size="sm">{`${suite.tasks.length} 个任务`}</Chip>
+                                                                <Chip color="default" variant="soft" size="sm">{`${zh.evalsSuiteThreshold} ${suite.passThreshold}`}</Chip>
+                                                            </div>
+                                                            {suite.description && <div className="mt-1.5 text-xs text-muted">{suite.description}</div>}
+                                                        </div>
+                                                        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                                                            <button
+                                                                type="button"
+                                                                data-testid="eval-suite-toggle"
+                                                                aria-expanded={openSuite === suite.id}
+                                                                onClick={() => setOpenSuite(openSuite === suite.id ? null : suite.id)}
+                                                                className="rounded-full border border-border px-2.5 py-1 text-xs font-medium text-foreground transition hover:bg-surface-secondary"
+                                                            >
+                                                                {openSuite === suite.id ? zh.evalsSuiteHideTasks : zh.evalsSuiteTasks}
+                                                            </button>
+                                                            <Button
+                                                                type="button"
+                                                                size="sm"
+                                                                variant="primary"
+                                                                data-testid="eval-run-baseline"
+                                                                isDisabled={anyBaselineRunning || readOnly}
+                                                                onPress={() => void runBaseline(suite)}
+                                                            >
+                                                                {suiteBaselineRunning ? zh.evalsRunning : zh.evalsRunBaseline}
+                                                            </Button>
+                                                        </div>
+                                                    </div>
+                                                    {suiteBaselineRunning && (
+                                                        <div data-testid="eval-suite-baseline-running" className="rounded-xl bg-accent-soft px-3 py-2 text-xs text-accent-soft-foreground">
+                                                            {`${zh.evalsBaselineRunningHint}（${baselineElapsed}s）`}
+                                                        </div>
+                                                    )}
+                                                    {latestBaseline && !suiteBaselineRunning && (
+                                                        <div data-testid="eval-suite-latest-baseline" className="rounded-xl bg-surface-secondary px-3 py-2 text-xs">
+                                                            <div className="flex flex-wrap items-center gap-1.5">
+                                                                <span className="text-muted">{`${zh.evalsSuiteLatestBaseline}：`}</span>
+                                                                <span className="font-mono text-[11px] text-muted">{latestBaseline.id}</span>
+                                                                <Chip color={runStatusColor(latestBaseline.status)} variant="soft" size="sm">{runStatusLabel(latestBaseline.status)}</Chip>
+                                                                {latestBaseline.score !== undefined && (
+                                                                    <Chip color="accent" variant="soft" size="sm">{`${zh.evalsRunScore} ${latestBaseline.score.toFixed(2)}`}</Chip>
+                                                                )}
+                                                                {latestBaseline.passed !== undefined && (
+                                                                    <Chip color={latestBaseline.passed ? "success" : "danger"} variant="soft" size="sm">
+                                                                        {latestBaseline.passed ? zh.evalsRunPassed : zh.evalsRunFailed}
+                                                                    </Chip>
+                                                                )}
+                                                                <span className="text-[11px] text-muted">
+                                                                    {`${new Date(latestBaseline.startedAt).toLocaleString()}${latestBaseline.finishedAt ? ` · ${Math.max(0, Math.round((latestBaseline.finishedAt - latestBaseline.startedAt) / 1000))}s` : ""}`}
+                                                                </span>
+                                                            </div>
+                                                            {latestBaseline.error && <div className="mt-1 break-words text-danger">{latestBaseline.error}</div>}
+                                                            {latestBaseline.results.length > 0 && (
+                                                                <details data-testid="eval-suite-baseline-results" className="mt-1">
+                                                                    <summary className="cursor-pointer text-[11px] text-muted">{zh.evalsSuiteBaselineResultsToggle}</summary>
+                                                                    <ul className="mt-1 flex flex-col gap-1">
+                                                                        {latestBaseline.results.map((res) => (
+                                                                            <li key={res.taskId} className="text-[11px]">
+                                                                                <span className="font-mono text-foreground">{res.taskId}</span>
+                                                                                <span className={res.passed ? "ml-1 text-success-soft-foreground" : "ml-1 text-danger"}>
+                                                                                    {`${res.passed ? zh.evalsRunPassed : zh.evalsRunFailed} · ${res.score.toFixed(2)}`}
+                                                                                </span>
+                                                                                {res.error && <span className="ml-1 break-words text-danger">{`（${res.error}）`}</span>}
+                                                                                <ul className="mt-0.5 ml-3 flex flex-col gap-0.5">
+                                                                                    {res.checks.map((c, i) => (
+                                                                                        <li key={i} className={c.passed ? "text-muted" : "text-danger"}>
+                                                                                            {`${c.passed ? "✓" : "✗"} ${c.description}${c.detail ? ` — ${c.detail}` : ""}`}
+                                                                                        </li>
+                                                                                    ))}
+                                                                                </ul>
+                                                                            </li>
+                                                                        ))}
+                                                                    </ul>
+                                                                </details>
+                                                            )}
+                                                        </div>
+                                                    )}
+                                                    {openSuite === suite.id && renderSuiteTasks(suite)}
+                                                </Card>
+                                            );
+                                        })()}
+                                    </section>
+                                    {activeReport && (
+                                        <>
+                                            <BaselineMetricsPanel
+                                                report={activeReport}
+                                                baselineOptions={baselineOptions}
+                                                selectedBaselineRunId={baselineOverride?.cycleId === cycleId ? baselineOverride.runId : ""}
+                                                onSelectBaselineRunId={(runId) => setBaselineOverride(runId ? { cycleId, runId } : null)}
+                                            />
+                                            <RecommendationCard
+                                                report={activeReport}
+                                                onSelect={(key) => {
+                                                    setSelectedCandidateKey(key);
+                                                    goStage("approve");
+                                                }}
+                                            />
+                                        </>
+                                    )}
+                                    {!cycle.baselineRunId ? (
+                                        <Card data-testid="cycle-next-step" className="gap-3 border border-accent/30 p-4">
+                                            <div>
+                                                <h3 className="text-sm font-semibold text-foreground">{zh.cycleNextStepTitle}</h3>
+                                                <p className="mt-1 text-xs leading-relaxed text-muted">{zh.cycleNextBaselineHint}</p>
+                                            </div>
+                                            <div>
+                                                <Button
+                                                    type="button"
+                                                    size="sm"
+                                                    variant="primary"
+                                                    data-testid="cycle-next-run-baseline"
+                                                    isDisabled={readOnly || baselineSuiteId !== null}
+                                                    onPress={() => void runBaseline(cycleSuite)}
+                                                >
+                                                    {baselineSuiteId === cycleSuite.id ? zh.evalsRunning : zh.cycleNextRunBaseline}
+                                                </Button>
+                                            </div>
+                                        </Card>
+                                    ) : cycle.proposalIds.length === 0 ? (
+                                        <Card data-testid="cycle-next-step" className="gap-3 border border-accent/30 p-4">
+                                            <div>
+                                                <h3 className="text-sm font-semibold text-foreground">
+                                                    {cycle.evolutionIds.length > 0 ? zh.cycleNextTasksEvolveMoreHint : zh.cycleNextTasksEvolveTitle}
+                                                </h3>
+                                                <p className="mt-1 text-xs leading-relaxed text-muted">{zh.cycleNextTasksEvolveHint}</p>
+                                            </div>
+                                            <div className="flex flex-wrap items-center gap-2">
+                                                <Button
+                                                    type="button"
+                                                    size="sm"
+                                                    variant="primary"
+                                                    data-testid="cycle-next-evolve"
+                                                    onPress={() => goStage("evolve")}
+                                                >
+                                                    {zh.cycleNextGoEvolve}
+                                                </Button>
+                                                {cycle.diagnosisId && cycle.evolutionIds.length === 0 && (
+                                                    <Button
+                                                        type="button"
+                                                        size="sm"
+                                                        variant="outline"
+                                                        data-testid="cycle-next-candidate"
+                                                        isDisabled={busy !== null || readOnly}
+                                                        onPress={() => void generateCycleCandidate()}
+                                                    >
+                                                        {busy === "cycle:candidate"
+                                                            ? zh.evalsDiagnosisGeneratingCandidate
+                                                            : zh.evalsDiagnosisGenerateCandidate}
+                                                    </Button>
+                                                )}
+                                            </div>
+                                        </Card>
+                                    ) : (
+                                        <Card data-testid="cycle-next-step" className="gap-3 border border-accent/30 p-4">
+                                            <div>
+                                                <h3 className="text-sm font-semibold text-foreground">{zh.cycleNextStepTitle}</h3>
+                                                <p className="mt-1 text-xs leading-relaxed text-muted">{zh.cycleNextTasksApproveHint}</p>
+                                            </div>
+                                            <div>
+                                                <Button
+                                                    type="button"
+                                                    size="sm"
+                                                    variant="primary"
+                                                    data-testid="cycle-next-approve"
+                                                    onPress={() => goStage("approve")}
+                                                >
+                                                    {zh.cycleNextGoApprove}
+                                                </Button>
+                                            </div>
+                                        </Card>
+                                    )}
+                                </>
+                            )}
+                        </>
+                    )}
+
+                    {stage === "evolve" && (
+                        <>
+                            <section className="flex flex-col gap-2.5" data-testid="eval-evolution-section">
+                                <div>
+                                    <h2 className="text-sm font-semibold text-foreground">{zh.evalsEvolutionTitle}</h2>
+                                    <p className="mt-1 text-xs leading-relaxed text-muted">{zh.cycleEvolutionStartHint}</p>
+                                </div>
+                                {!cycle.diagnosisId || !cycle.suiteId ? (
+                                    <Card data-testid="eval-evolution-start" className="gap-3 p-4">
+                                        {!cycle.diagnosisId && (
+                                            <div data-testid="evolve-start-need-diagnosis" className="rounded-xl border border-dashed border-border px-3 py-3 text-xs text-muted">
+                                                {zh.cycleNeedDiagnosis}
+                                            </div>
+                                        )}
+                                        {!cycle.suiteId && (
+                                            <div data-testid="evolve-start-need-suite" className="rounded-xl border border-dashed border-border px-3 py-3 text-xs text-muted">
+                                                {zh.cycleNeedSuite}
+                                            </div>
+                                        )}
+                                        <div className="flex flex-wrap items-center gap-2">
+                                            {!cycle.diagnosisId && (
+                                                <Button type="button" size="sm" variant="outline" data-testid="evolution-go-analyze" onPress={() => goStage("analyze")}>
+                                                    {zh.cycleGoAnalyze}
+                                                </Button>
+                                            )}
+                                            {cycle.diagnosisId && !cycle.suiteId && (
+                                                <Button type="button" size="sm" variant="outline" data-testid="evolution-go-tasks" onPress={() => goStage("tasks")}>
+                                                    {zh.cycleGoTasks}
+                                                </Button>
+                                            )}
+                                        </div>
+                                    </Card>
+                                ) : (
+                                    <Card data-testid="eval-evolution-start" className="gap-3 p-4">
+                                        <div>
+                                            <h3 className="text-xs font-semibold text-foreground">{zh.evalsEvolutionStartTitle}</h3>
+                                            <p className="mt-1 text-[11px] leading-relaxed text-muted">{zh.cycleEvolutionStartHint}</p>
+                                        </div>
+                                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
+                                            <Chip color="default" variant="soft" size="sm" className="font-mono">{cycle.diagnosisId}</Chip>
+                                            <Chip color="default" variant="soft" size="sm" className="font-mono">{cycle.suiteId}</Chip>
+                                        </div>
+                                        <div className="flex flex-wrap items-center gap-2">
+                                            <Button
+                                                type="button"
+                                                size="sm"
+                                                variant="primary"
+                                                data-testid="evolution-start"
+                                                isDisabled={busy !== null || readOnly}
+                                                onPress={() => void startCycleEvolutionInternal(undefined, "evolve:start")}
+                                            >
+                                                {busy === "evolve:start" ? zh.evalsEvolutionStarting : zh.evalsEvolutionStart}
+                                            </Button>
+                                            <Button
+                                                type="button"
+                                                size="sm"
+                                                variant="outline"
+                                                data-testid="evolution-start-candidate"
+                                                isDisabled={busy !== null || readOnly}
+                                                onPress={() => void generateCycleCandidate()}
+                                            >
+                                                {busy === "cycle:candidate" ? zh.evalsDiagnosisGeneratingCandidate : zh.evalsEvolutionStartCandidate}
+                                            </Button>
+                                            <span className="text-[11px] text-muted">{zh.evalsEvolutionStartBudgetHint}</span>
+                                        </div>
+                                    </Card>
+                                )}
+                                {cycleDiagnosis?.generationStage && (
+                                    <div data-testid="evolve-generation-stage" className="rounded-xl bg-accent-soft px-3 py-2 text-xs text-accent-soft-foreground">
+                                        <span className="font-medium">{diagnosisStageLabel(cycleDiagnosis.generationStage.phase)}</span>
+                                        <span className="ml-1 break-words">{cycleDiagnosis.generationStage.message}</span>
+                                        <span className="ml-2 text-[11px]">
+                                            {`本阶段已用 ${Math.max(0, Math.round((nowTick - cycleDiagnosis.generationStage.updatedAt) / 1000))}s`}
+                                        </span>
+                                    </div>
+                                )}
+                                <Card data-testid="eval-evolution-config" className="gap-2 p-4">
+                                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                                        <div className="flex flex-col gap-1.5">
+                                            <Label className="text-xs text-muted">{zh.evalsEvolutionMaxGenerations}</Label>
+                                            <Input
+                                                data-testid="evolution-max-generations"
+                                                type="number"
+                                                min={0}
+                                                variant="secondary"
+                                                fullWidth
+                                                value={evolutionMaxGenerations}
+                                                onChange={(e) => setEvolutionMaxGenerations(e.target.value)}
+                                            />
+                                        </div>
+                                        <div className="flex flex-col gap-1.5">
+                                            <Label className="text-xs text-muted">{zh.evalsEvolutionMaxEvalRuns}</Label>
+                                            <Input
+                                                data-testid="evolution-max-eval-runs"
+                                                type="number"
+                                                min={1}
+                                                variant="secondary"
+                                                fullWidth
+                                                value={evolutionMaxEvalRuns}
+                                                onChange={(e) => setEvolutionMaxEvalRuns(e.target.value)}
+                                            />
+                                        </div>
+                                    </div>
+                                    <CheckboxField
+                                        testId="evolution-mcp-mock"
+                                        isSelected={evolutionMcpMock}
+                                        onChange={setEvolutionMcpMock}
+                                    >
+                                        <span className="text-xs text-foreground">{zh.evalsEvolutionMcpMock}</span>
+                                    </CheckboxField>
+                                    <div className="text-[11px] text-muted">{zh.evalsEvolutionConfigHint}</div>
+                                </Card>
+                                {evolutions && cycleEvolutions.length === 0 && (
+                                    <div
+                                        data-testid="evals-evolutions-empty"
+                                        className="flex flex-col items-center gap-2 rounded-2xl border border-dashed border-border bg-surface px-4 py-8 text-center text-sm text-muted"
+                                    >
+                                        <span>{zh.evalsEvolutionEmpty}</span>
+                                    </div>
+                                )}
+                                {cycleEvolutions.map(renderEvolutionCard)}
+                            </section>
+                            {activeReport && (
+                                <>
+                                    <CandidateMatrix report={activeReport} selectedKey={selectedCandidateKey} onSelect={setSelectedCandidateKey} />
+                                    <ParetoPanel
+                                        report={activeReport}
+                                        selectedKey={selectedCandidateKey}
+                                        onSelect={setSelectedCandidateKey}
+                                        onContinueEvolution={() => void continueFromFrontier(activeReport)}
+                                        continueBusy={busy === "evolution:continue"}
+                                    />
+                                    <ComparisonTable report={activeReport} selectedKey={selectedCandidateKey} onSelect={setSelectedCandidateKey} />
+                                    <RecommendationCard report={activeReport} onSelect={setSelectedCandidateKey} />
+                                </>
+                            )}
+                            {(cycle.evolutionIds.length > 0 || cycle.proposalIds.length > 0) && (
+                                <Card data-testid="cycle-next-step" className="gap-3 border border-accent/30 p-4">
+                                    <div>
+                                        <h3 className="text-sm font-semibold text-foreground">{zh.cycleNextStepTitle}</h3>
+                                        <p className="mt-1 text-xs leading-relaxed text-muted">
+                                            {cycle.proposalIds.length > 0 ? zh.cycleNextEvolveHint : zh.cycleNextEvolveNoProposalHint}
+                                        </p>
+                                    </div>
+                                    <div>
+                                        <Button
+                                            type="button"
+                                            size="sm"
+                                            variant="primary"
+                                            data-testid="cycle-next-approve"
+                                            onPress={() => goStage("approve")}
+                                        >
+                                            {zh.cycleNextGoApprove}
+                                        </Button>
+                                    </div>
+                                </Card>
+                            )}
+                            <div className="flex items-center justify-between gap-2 rounded-2xl border border-border bg-surface px-4 py-3">
+                                <span className="text-sm font-semibold text-foreground">{zh.evalsRunsTitle}</span>
+                                <Button type="button" size="sm" variant="outline" data-testid="eval-runs-history-link" onPress={() => navigate("/evals/runs")}>
+                                    {`${zh.evalsRunsHistoryToggle}（${(runs ?? []).length}）`}
+                                </Button>
+                            </div>
+                        </>
+                    )}
+
+                    {stage === "approve" && (
+                        <>
+                            <section className="flex flex-col gap-2.5" data-testid="eval-proposals-section">
+                                <div>
+                                    <h2 className="text-sm font-semibold text-foreground">{zh.evalsProposalsTitle}</h2>
+                                    <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsProposalsHint}</p>
+                                </div>
+                                <CheckboxField testId="eval-proposal-mcp-mock" isSelected={mcpMockEval} onChange={setMcpMockEval}>
+                                    <span className="text-xs text-foreground">{zh.evalsProposalMcpMock}</span>
+                                </CheckboxField>
+                                <details data-testid="eval-proposal-manual" className="rounded-2xl border border-border bg-surface p-4">
+                                    <summary className="cursor-pointer select-none text-xs font-medium text-foreground">
+                                        {zh.cycleProposalManualTitle}
+                                    </summary>
+                                    <form data-testid="eval-proposal-form" onSubmit={(e) => void createProposal(e)} className="mt-3">
+                                        <Card className="gap-3 p-5">
+                                            <div className="text-xs font-medium text-muted">{zh.evalsProposalNew}</div>
+                                            {!cycle.suiteId && (
+                                                <div data-testid="eval-proposal-no-suite" className="text-xs text-muted">{zh.cycleNoSuiteProposal}</div>
+                                            )}
+                                            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                                                <SelectField
+                                                    testId="eval-proposal-kind"
+                                                    ariaLabel={zh.evalsProposalKindSkill}
+                                                    value={form.kind}
+                                                    onChange={(value) => setForm({ ...form, kind: value as EvalCandidateKind, target: "" })}
+                                                    options={[
+                                                        { value: "skill", label: zh.evalsProposalKindSkill },
+                                                        { value: "prompt", label: zh.evalsProposalKindPrompt },
+                                                    ]}
+                                                />
+                                                <SelectField
+                                                    testId="eval-proposal-target"
+                                                    ariaLabel={zh.evalsProposalTargetPrefix}
+                                                    value={form.target}
+                                                    onChange={(value) => setForm({ ...form, target: value })}
+                                                    options={
+                                                        form.kind === "skill"
+                                                            ? [
+                                                                { value: "", label: zh.evalsProposalTargetAuto },
+                                                                { value: "scenario_skill", label: zh.evalsTargetScenarioSkill },
+                                                                { value: "global_skill", label: zh.evalsTargetGlobalSkill },
+                                                            ]
+                                                            : [
+                                                                { value: "", label: zh.evalsProposalTargetAuto },
+                                                                { value: "scenario_prompt", label: zh.evalsTargetScenarioPrompt },
+                                                                { value: "scenario_system_prompt", label: zh.evalsTargetScenarioSystemPrompt },
+                                                                { value: "global_prompt", label: zh.evalsTargetGlobalPrompt },
+                                                            ]
+                                                    }
+                                                />
+                                                <Input
+                                                    data-testid="eval-proposal-name"
+                                                    type="text"
+                                                    fullWidth
+                                                    value={form.name}
+                                                    onChange={(e) => setForm({ ...form, name: e.target.value })}
+                                                    placeholder={form.target === "scenario_system_prompt" ? zh.evalsProposalNameOptional : zh.evalsProposalName}
+                                                />
+                                            </div>
+                                            <TextArea
+                                                data-testid="eval-proposal-content"
+                                                fullWidth
+                                                value={form.content}
+                                                onChange={(e) => setForm({ ...form, content: e.target.value })}
+                                                placeholder={zh.evalsProposalContent}
+                                                rows={4}
+                                                className="resize-y font-mono text-xs"
+                                            />
+                                            <Input
+                                                data-testid="eval-proposal-rationale"
+                                                type="text"
+                                                fullWidth
+                                                value={form.rationale}
+                                                onChange={(e) => setForm({ ...form, rationale: e.target.value })}
+                                                placeholder={zh.evalsProposalRationale}
+                                            />
+                                            {formError && <AlertBox status="danger" testId="eval-proposal-form-error">{formError}</AlertBox>}
+                                            <div>
+                                                <Button
+                                                    type="submit"
+                                                    size="sm"
+                                                    variant="primary"
+                                                    data-testid="eval-proposal-create"
+                                                    isDisabled={creating || !cycle.suiteId || readOnly}
+                                                >
+                                                    {creating ? zh.evalsProposalCreating : zh.evalsProposalCreate}
+                                                </Button>
+                                            </div>
+                                        </Card>
+                                    </form>
+                                </details>
+                                {proposals && cycleProposals.length === 0 && (
+                                    <div
+                                        data-testid="evals-proposals-empty"
+                                        className="flex flex-col items-center gap-2 rounded-2xl border border-dashed border-border bg-surface px-4 py-8 text-center text-sm text-muted"
+                                    >
+                                        <span>{zh.evalsProposalsEmpty}</span>
+                                        <Button type="button" size="sm" variant="outline" data-testid="eval-proposals-go-evolve" onPress={() => goStage("evolve")}>
+                                            {zh.evalsGoToEvolve}
+                                        </Button>
+                                    </div>
+                                )}
+                                {cycleProposals.map(renderProposalCard)}
+                                {cycleProposals.length > 0 && cycleProposals.every((p) => p.status === "rejected") && !readOnly && (
+                                    <Card data-testid="cycle-rejected-next-step" className="gap-3 border border-accent/30 p-4">
+                                        <div>
+                                            <h3 className="text-sm font-semibold text-foreground">{zh.cycleRejectedNextTitle}</h3>
+                                            <p className="mt-1 text-xs leading-relaxed text-muted">{zh.cycleRejectedHint}</p>
+                                        </div>
+                                        <div>
+                                            <Button
+                                                type="button"
+                                                size="sm"
+                                                variant="primary"
+                                                data-testid="cycle-rejected-go-evolve"
+                                                onPress={() => goStage("evolve")}
+                                            >
+                                                {zh.cycleRejectedGoEvolve}
+                                            </Button>
+                                        </div>
+                                    </Card>
+                                )}
+                            </section>
+                            {activeReport && (
+                                <>
+                                    <RecommendationCard report={activeReport} onSelect={setSelectedCandidateKey} />
+                                    <CandidateDetailPanel report={activeReport} selectedKey={selectedCandidateKey} onSelect={setSelectedCandidateKey} />
+                                    <PostCheckPanel report={activeReport} busy={postCheckBusy} disabled={readOnly} onPostCheck={() => void runCyclePostCheck()} />
+                                    <CycleTimeline report={activeReport} />
+                                </>
+                            )}
+                            <section className="flex flex-col gap-2.5" data-testid="eval-advice-section">
+                                <div>
+                                    <h2 className="text-sm font-semibold text-foreground">{zh.cycleAdviceTitle}</h2>
+                                    <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsAdviceHint}</p>
+                                </div>
+                                {advice && cycleAdvice.length === 0 && (
+                                    <div
+                                        data-testid="evals-advice-empty"
+                                        className="rounded-2xl border border-dashed border-border bg-surface px-4 py-8 text-center text-sm text-muted"
+                                    >
+                                        {zh.cycleAdviceEmpty}
+                                    </div>
+                                )}
+                                {cycleAdvice.map(renderAdviceCard)}
+                            </section>
+                        </>
+                    )}
+                </>
+            )}
+
+            {view === "cycles" && (
+                <section className="flex flex-col gap-2.5" data-testid="evals-cycles-section">
+                    <div>
+                        <h2 className="text-sm font-semibold text-foreground">{zh.evalsCyclesTitle}</h2>
+                        <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsCyclesHint}</p>
+                    </div>
+                    {scenarioFilterRow}
+                    <Card data-testid="cycle-new-card" className="gap-4 p-5">
+                        <div>
+                            <h3 className="text-sm font-semibold text-foreground">{zh.cycleNewTitle}</h3>
+                            <p className="mt-1 text-xs leading-relaxed text-muted">{zh.cycleNewHint}</p>
+                        </div>
+                        {scenarios.length === 0 ? (
+                            <div data-testid="cycle-new-no-scenarios" className="text-xs text-muted">{zh.evalsImportNoScenarios}</div>
+                        ) : (
+                            <form data-testid="cycle-new-form" onSubmit={(e) => void submitNewCycle(e)} className="flex flex-col gap-3">
+                                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                                    <div className="flex flex-col gap-1.5">
+                                        <Label className="text-xs text-muted">{zh.evalsImportScenario}</Label>
+                                        <SelectField
+                                            testId="cycle-new-scenario"
+                                            ariaLabel={zh.evalsImportScenario}
+                                            value={newCycleForm.scenarioId}
+                                            onChange={changeNewCycleScenario}
+                                            options={scenarios.map((s) => ({ value: s.id, label: `${s.name}（${s.id}）` }))}
+                                        />
+                                    </div>
+                                    <div className="flex flex-col gap-1.5">
+                                        <Label className="text-xs text-muted">{zh.evalsImportSession}</Label>
+                                        <SelectField
+                                            testId="cycle-new-session"
+                                            ariaLabel={zh.evalsImportSession}
+                                            value={newCycleForm.sessionId}
+                                            onChange={(value) => { setNewCycleError(null); setNewCycleForm((prev) => ({ ...prev, sessionId: value })); }}
+                                            options={
+                                                newCycleSessions.length === 0
+                                                    ? [{ value: "", label: zh.evalsImportNoSessions }]
+                                                    : newCycleSessions.map((s) => ({
+                                                        value: s.id,
+                                                        label: `${s.title?.trim() || "未命名会话"} · ${s.id.slice(0, 12)}`,
+                                                    }))
+                                            }
+                                        />
+                                    </div>
+                                </div>
+                                {newCycleSessions.length === 0 && (
+                                    <div data-testid="cycle-new-no-sessions" className="text-xs text-muted">{zh.evalsImportNoSessionsHint}</div>
+                                )}
+                                <div className="flex flex-col gap-1.5">
+                                    <Label className="text-xs text-muted">{zh.cycleNewTitleLabel}</Label>
+                                    <Input
+                                        data-testid="cycle-new-title"
+                                        type="text"
+                                        variant="secondary"
+                                        fullWidth
+                                        value={newCycleForm.title}
+                                        onChange={(e) => setNewCycleForm((prev) => ({ ...prev, title: e.target.value }))}
+                                        placeholder={zh.cycleNewTitlePlaceholder}
+                                    />
+                                </div>
+                                <div className="flex flex-col gap-1.5">
+                                    <Label className="text-xs text-muted">{zh.cycleNewGoal}</Label>
+                                    <TextArea
+                                        data-testid="cycle-new-goal"
+                                        variant="secondary"
+                                        fullWidth
+                                        value={newCycleForm.goal}
+                                        onChange={(e) => setNewCycleForm((prev) => ({ ...prev, goal: e.target.value }))}
+                                        placeholder={zh.cycleNewGoalPlaceholder}
+                                        rows={2}
+                                        className="resize-y"
+                                    />
+                                </div>
+                                {newCycleError && <AlertBox status="danger" testId="cycle-new-error">{newCycleError}</AlertBox>}
+                                <div>
+                                    <Button
+                                        type="submit"
+                                        size="sm"
+                                        variant="primary"
+                                        data-testid="cycle-new-submit"
+                                        isDisabled={newCycleBusy || !newCycleForm.sessionId}
+                                    >
+                                        {newCycleBusy ? zh.cycleNewCreating : zh.cycleNewSubmit}
+                                    </Button>
+                                </div>
+                            </form>
+                        )}
+                    </Card>
+                    <div className="pt-1">
+                        <h3 className="text-sm font-semibold text-foreground">{zh.cyclesActiveTitle}</h3>
+                    </div>
+                    {cycles && activeCycles.length === 0 && (
+                        <div
+                            data-testid="evals-cycles-empty"
+                            className="rounded-2xl border border-dashed border-border bg-surface px-4 py-8 text-center text-sm text-muted"
+                        >
+                            {zh.cyclesEmpty}
+                        </div>
+                    )}
+                    {activeCycles.map((item) => renderCycleCard(item, false))}
+                    {historyCycles.length > 0 && (
+                        <>
+                            <div className="pt-2">
+                                <h3 className="text-sm font-semibold text-foreground">{zh.cyclesHistoryTitle}</h3>
+                            </div>
+                            {historyCycles.map((item) => renderCycleCard(item, true))}
+                        </>
+                    )}
+                </section>
+            )}
+
+            {view === "runs" && (
+                <section className="flex flex-col gap-2.5" data-testid="eval-runs-section">
+                    <div>
+                        <h2 className="text-sm font-semibold text-foreground">{zh.evalsRunsTitle}</h2>
+                        <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsRunsHint}</p>
+                    </div>
+                    {scenarioFilterRow}
+                    {error && <AlertBox status="danger" testId="eval-runs-error">{error}</AlertBox>}
+                    <EvalRunCards runs={runs} visibleRuns={visibleRuns} scenarioName={scenarioName} />
+                </section>
+            )}
+
+            {view === "diagnoses" && (
+                <section className="flex flex-col gap-2.5" data-testid="eval-diagnoses-section">
+                    <div>
+                        <h2 className="text-sm font-semibold text-foreground">{zh.evalsDiagnosesManageTitle}</h2>
+                        <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsDiagnosesManageHint}</p>
+                    </div>
+                    {scenarioFilterRow}
+                    {error && <AlertBox status="danger" testId="eval-diagnoses-error">{error}</AlertBox>}
+                    {diagnoses && visibleDiagnoses.length === 0 && (
+                        <div
+                            data-testid="evals-diagnoses-empty"
+                            className="rounded-2xl border border-dashed border-border bg-surface px-4 py-8 text-center text-sm text-muted"
+                        >
+                            {zh.evalsDiagnosisEmpty}
+                        </div>
+                    )}
+                    {visibleDiagnoses.map(renderDiagnosisRecord)}
+                </section>
+            )}
+        </EvalsLayout>
     );
 }

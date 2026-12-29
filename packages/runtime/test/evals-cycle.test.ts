@@ -1,0 +1,567 @@
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { EvalDiagnosis, EvalJob, EvalSuiteInput } from "@reprise-lab/protocol";
+import {
+  EvalCenter,
+  EvalStore,
+  ScenarioStore,
+  blockingMechanicalFailures,
+  runMechanicalChecks,
+  type EvalCenterKernel,
+} from "../src/index.js";
+import type { KernelIsolatedRunResult } from "../src/kernel/sdk.js";
+
+function trajectory(partial: Partial<KernelIsolatedRunResult>): KernelIsolatedRunResult {
+  return { stopReason: "completed", finalText: "", toolCalls: [], ...partial };
+}
+
+let tmp: string;
+let agentHome: string;
+let workspace: string;
+
+beforeEach(() => {
+  tmp = mkdtempSync(path.join(os.tmpdir(), "evals-cycle-test-"));
+  agentHome = path.join(tmp, "agent-home");
+  workspace = path.join(tmp, "workspace");
+  mkdirSync(path.join(agentHome, "agent"), { recursive: true });
+});
+
+afterEach(() => {
+  rmSync(tmp, { recursive: true, force: true });
+});
+
+const diagId = "diag_cycle0000001";
+const tasks: EvalSuiteInput["tasks"] = [
+  {
+    id: "target",
+    prompt: "T_QUESTION",
+    split: "target",
+    checks: [{ type: "contains", value: "GOOD" }],
+    source: { sessionId: "s_cycle", importedAt: 10, analysisId: diagId },
+  },
+];
+
+function diagnosis(partial: Partial<EvalDiagnosis> = {}): EvalDiagnosis {
+  return {
+    id: diagId,
+    scenarioId: "camp",
+    source: { sessionId: "s_cycle" },
+    summary: "回答缺少 GOOD 结论",
+    findings: [
+      {
+        id: "f1",
+        turnIndex: 1,
+        category: "prompt",
+        rootCause: "输出不符合要求",
+        evidence: [],
+        confidence: 0.9,
+        suggestion: "要求输出 GOOD",
+        expectation: "GOOD",
+      },
+    ],
+    taskDrafts: tasks,
+    createdAt: 10,
+    ...partial,
+  };
+}
+
+interface SetupOptions {
+  replies?: string[];
+  seedReply?: string;
+}
+
+function setup(options: SetupOptions = {}) {
+  const store = new EvalStore({ agentHome, workspace });
+  store.init();
+  const scenarios = new ScenarioStore({ agentHome });
+  scenarios.init();
+  scenarios.create({ id: "camp", name: "循环场景", model: "mock/mock-1", systemPrompt: "SCN_SYS" });
+  scenarios.create({ id: "other", name: "其他场景", model: "mock/mock-1", systemPrompt: "OTHER_SYS" });
+  let replyIndex = 0;
+  const kernel: EvalCenterKernel = {
+    workspace,
+    agentHome,
+    defaultModel: "mock/mock-1",
+    async runIsolated(input) {
+      const prompt = input.prompt ?? "";
+      if (prompt.includes("EVAL_REFLECT_REQUEST")) {
+        return trajectory({
+          finalText: options.seedReply ?? JSON.stringify({ kind: "prompt", target: "scenario_prompt", name: "style", content: "CAND_GOOD", rationale: "seed" }),
+          usage: { totalTokens: 40 },
+        });
+      }
+      if (prompt.includes("EVOLUTION_REFLECT_REQUEST")) {
+        const reply = options.replies?.[replyIndex++];
+        if (!reply) return trajectory({ stopReason: "error", error: "no scripted reply" });
+        return trajectory({ finalText: reply, usage: { totalTokens: 50 } });
+      }
+      if (prompt === "T_QUESTION") {
+        const sys = input.promptAppend ?? "";
+        return trajectory({
+          finalText: sys.includes("CAND") || sys.includes("GOOD_EDIT") ? "GOOD" : "BAD",
+          toolCalls: [{ name: "read", args: {}, content: "x", isError: false }],
+          usage: { totalTokens: 100 },
+        });
+      }
+      return trajectory({ finalText: prompt, usage: { totalTokens: 10 } });
+    },
+  };
+  const center = new EvalCenter({
+    kernel,
+    store,
+    scenarios,
+    reloadLiveSessions: async () => {},
+    refreshScenarioSessions: async () => {},
+    resolveModel: (scenario) => scenario?.model ?? "mock/mock-1",
+  });
+  return { store, scenarios, center };
+}
+
+async function waitUntil(condition: () => boolean, timeoutMs = 3000): Promise<void> {
+  const start = Date.now();
+  while (!condition()) {
+    if (Date.now() - start > timeoutMs) throw new Error("waitUntil timeout");
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+async function waitJob(center: EvalCenter, job: EvalJob): Promise<void> {
+  await waitUntil(() => {
+    const current = center.getJob(job.id);
+    return current.status === "completed" || current.status === "failed" || current.status === "cancelled";
+  });
+}
+
+function createCycleWithSuite(center: EvalCenter, store: EvalStore, suiteId: string, suiteName = "循环任务集") {
+  store.saveDiagnosis(diagnosis());
+  const cycle = center.createCycle({
+    scenarioId: "camp",
+    sessionId: "s_cycle",
+    sessionTitle: "退款咨询",
+    goal: "修复输出",
+  });
+  center.linkCycleDiagnosis(cycle.id, diagId);
+  center.createCycleSuiteFromDiagnosis(cycle.id, { suiteId, name: suiteName });
+  return { cycle: center.getCycle(cycle.id), suiteId };
+}
+
+describe("mechanical candidate checks", () => {
+  it("blocks empty, oversized, unchanged and invalid skill candidates; warns on section loss", () => {
+    expect(blockingMechanicalFailures(runMechanicalChecks({ kind: "prompt", target: "global_prompt", name: "style", content: "   ", activeContent: "old" })).map((c) => c.id)).toContain("content_nonempty");
+    expect(blockingMechanicalFailures(runMechanicalChecks({ kind: "prompt", target: "global_prompt", name: "style", content: "x".repeat(8001), activeContent: null })).map((c) => c.id)).toContain("content_length");
+    expect(blockingMechanicalFailures(runMechanicalChecks({ kind: "prompt", target: "global_prompt", name: "style", content: "same\n", activeContent: "same" })).map((c) => c.id)).toContain("changed_from_active");
+    const badSkill = runMechanicalChecks({ kind: "skill", target: "global_skill", name: "demo", content: "no frontmatter", activeContent: null });
+    expect(blockingMechanicalFailures(badSkill).map((c) => c.id)).toContain("skill_frontmatter");
+    const checks = runMechanicalChecks({
+      kind: "prompt",
+      target: "global_prompt",
+      name: "style",
+      content: "## Keep\nnew",
+      activeContent: "## Keep\n## A\n## B\nold",
+    });
+    const warn = checks.find((c) => c.id === "preserves_sections");
+    expect(warn).toMatchObject({ level: "warn", passed: false });
+    expect(blockingMechanicalFailures(checks).filter((c) => c.id === "preserves_section" || c.id === "changed_from_active")).toHaveLength(0);
+  });
+});
+
+describe("explicit improvement cycles", () => {
+  it("creates a cycle only explicitly and runs diagnosis -> suite -> baseline -> candidate -> promote -> post-check", async () => {
+    const { store, center } = setup();
+    store.saveDiagnosis(diagnosis());
+    expect(center.listCycles()).toHaveLength(0);
+    // Analyzing or creating a suite outside a cycle never creates a cycle implicitly.
+    const orphan = center.createSuiteFromDiagnosis(diagId, { suiteId: "orphan-suite", name: "无循环任务集" });
+    expect(orphan.cycleId).toBeUndefined();
+    expect(center.listCycles()).toHaveLength(0);
+
+    const cycle = center.createCycle({
+      scenarioId: "camp",
+      sessionId: "s_cycle",
+      sessionTitle: "退款咨询",
+      goal: "修复输出",
+    });
+    expect(cycle.status).toBe("draft");
+    expect(cycle.title).toBe("循环场景 · 修复输出");
+    expect(cycle.goal).toBe("修复输出");
+    expect(cycle.events.map((e) => e.kind)).toEqual(["cycle.created"]);
+    expect(center.listCycles().map((c) => c.id)).toEqual([cycle.id]);
+
+    const analyzing = center.beginCycleAnalysis(cycle.id);
+    expect(analyzing.status).toBe("analyzing");
+    center.abortCycleAnalysis(cycle.id);
+    expect(center.getCycle(cycle.id).status).toBe("draft");
+
+    const linked = center.linkCycleDiagnosis(cycle.id, diagId);
+    expect(linked.diagnosisId).toBe(diagId);
+    expect(linked.status).toBe("draft");
+
+    const suite = center.createCycleSuiteFromDiagnosis(cycle.id, { suiteId: "cycle-suite", name: "循环任务集" });
+    expect(suite.scenarioId).toBe("camp");
+    expect(suite.cycleId).toBe(cycle.id);
+    let current = center.getCycle(cycle.id);
+    expect(current.suiteId).toBe("cycle-suite");
+    expect(current.status).toBe("ready");
+    expect(current.events.map((e) => e.kind)).toEqual(expect.arrayContaining(["analysis.started", "diagnosis.linked", "suite.created"]));
+
+    const baseline = await center.runEval({ suiteId: "cycle-suite" });
+    expect(baseline.status).toBe("completed");
+    expect(baseline.passed).toBe(false);
+    expect(baseline.usage).toEqual({ totalTokens: 100, avgTokensPerTask: 100 });
+    current = center.getCycle(cycle.id);
+    expect(current.baselineRunId).toBe(baseline.id);
+    expect(current.baselineScore).toBe(0);
+
+    let report = center.getCycleReport(cycle.id);
+    expect(report.cycle.id).toBe(cycle.id);
+    expect(report.diagnosis?.id).toBe(diagId);
+    expect(report.suite?.id).toBe("cycle-suite");
+    expect(report.baselineRun?.id).toBe(baseline.id);
+    expect(report.baselineMetrics).toMatchObject({ taskCount: 1, passRate: 0, avgScore: 0, avgTokens: 100, avgToolCalls: 1 });
+    expect(report.baselineMetrics?.avgLatencyMs).toBeGreaterThanOrEqual(0);
+    expect(report.issues[0]).toMatchObject({ id: "f1", baselineHits: { failed: 1, total: 1 }, adviceCount: 0 });
+    expect(report.candidates).toHaveLength(0);
+    expect(report.recommendation.text).toContain("还没有候选");
+    expect(report.timeline.map((e) => e.kind)).toContain("baseline.run");
+
+    const proposal = center.createCycleProposal(cycle.id, {
+      kind: "prompt",
+      target: "scenario_prompt",
+      name: "style",
+      content: "CAND_GOOD",
+      rationale: "manual fix",
+    });
+    expect(proposal.cycleId).toBe(cycle.id);
+    const evaluated = await center.evaluateProposal(proposal.id);
+    expect(evaluated.status).toBe("passed");
+    expect(evaluated.mechanicalChecks?.every((c) => c.passed)).toBe(true);
+
+    report = center.getCycleReport(cycle.id);
+    expect(report.cycle.status).toBe("awaiting_approval");
+    expect(report.cycle.proposalIds).toEqual([proposal.id]);
+    expect(report.candidates).toHaveLength(1);
+    const candidate = report.candidates[0]!;
+    expect(candidate).toMatchObject({ label: "A", source: "manual", status: "feasible", gatePassed: true, target: "scenario_prompt" });
+    expect(candidate.editableScore).toBe(1);
+    expect(candidate.gateReasons).toBeUndefined();
+    expect(candidate.mechanicalChecks.length).toBeGreaterThan(0);
+    expect(candidate.perTask).toEqual({ target: 1 });
+    expect(report.recommendation.candidateKey).toBe(candidate.key);
+    expect(report.recommendation.label).toBe("A");
+    expect(report.pareto.frontier).toEqual([]);
+
+    const promoted = await center.approveProposal(proposal.id);
+    expect(promoted.status).toBe("promoted");
+    report = center.getCycleReport(cycle.id);
+    expect(report.cycle.status).toBe("promoted");
+    expect(report.cycle.promotedProposalId).toBe(proposal.id);
+    expect(report.candidates[0]!.status).toBe("promoted");
+    expect(report.timeline.map((e) => e.kind)).toEqual(
+      expect.arrayContaining(["candidate.created", "proposal.evaluated", "proposal.promoted"]),
+    );
+
+    const baselineIdBefore = report.cycle.baselineRunId;
+    const started = center.startCyclePostCheck(cycle.id);
+    expect(started.job.kind).toBe("cycle_post_check");
+    await waitJob(center, started.job);
+    report = center.getCycleReport(cycle.id);
+    expect(report.postCheckRun?.status).toBe("completed");
+    expect(report.postCheckRun?.passed).toBe(true);
+    expect(report.postCheckRun?.score).toBe(1);
+    expect(report.cycle.postPromotionRunId).toBe(report.postCheckRun?.id);
+    expect(report.cycle.baselineRunId).toBe(baselineIdBefore);
+    expect(report.baselineMetrics?.avgScore).toBe(0);
+    expect(report.timeline.map((e) => e.kind)).toContain("post_check.run");
+  });
+
+  it("links evolution runs to the cycle and reports evolution candidates with labels and Pareto frontier", async () => {
+    const { store, center } = setup({
+      seedReply: JSON.stringify({ kind: "prompt", target: "scenario_prompt", name: "style", content: "CAND_GOOD", rationale: "seed" }),
+      replies: [JSON.stringify({ kind: "prompt", target: "scenario_prompt", name: "style", content: "CAND_GOOD", rationale: "same" })],
+    });
+    const { cycle, suiteId } = createCycleWithSuite(center, store, "evo-cycle-suite", "演化任务集");
+
+    const { job, evolution: started } = center.startCycleEvolution(cycle.id, {
+      budget: { maxGenerations: 1, maxEvalRuns: 6, maxReflectionCalls: 6 },
+    });
+    expect(started.cycleId).toBe(cycle.id);
+    await waitJob(center, job);
+    const evolution = center.getEvolution(started.id);
+    expect(evolution.status).toBe("completed");
+    expect(center.getCycle(cycle.id).evolutionIds).toEqual([evolution.id]);
+
+    const report = center.getCycleReport(cycle.id);
+    expect(report.cycle.status).toBe("awaiting_approval");
+    expect(report.candidates.length).toBeGreaterThanOrEqual(2);
+    expect(report.candidates.map((c) => c.label).slice(0, 2)).toEqual(["A", "B"]);
+    const feasible = report.candidates.filter((c) => c.status === "feasible");
+    expect(feasible.length).toBeGreaterThanOrEqual(1);
+    expect(feasible[0]!.mechanicalChecks.every((c) => c.passed)).toBe(true);
+    expect(feasible[0]!.avgTokens).toBe(100);
+    expect(report.pareto.evolutionId).toBe(evolution.id);
+    expect(report.pareto.frontier.length).toBeGreaterThanOrEqual(1);
+    expect(report.recommendation.candidateKey).toBe(feasible.sort((a, b) => a.createdAt - b.createdAt)[0]!.key);
+    expect(report.timeline.map((e) => e.kind)).toEqual(
+      expect.arrayContaining(["evolution.started", "evolution.finished"]),
+    );
+
+    // Materializing an evolution candidate creates a cycle proposal and is visible in the report.
+    const materialized = center.materializeEvolutionCandidate(evolution.id, feasible.sort((a, b) => a.createdAt - b.createdAt)[0]!.id);
+    expect(materialized.cycleId).toBe(cycle.id);
+    expect(center.getCycle(cycle.id).proposalIds).toContain(materialized.id);
+    expect(center.getCycleReport(cycle.id).candidates.some((c) => c.proposalId === materialized.id)).toBe(true);
+    expect(center.getRun(evolution.baselineRunId ?? "")).toBeDefined();
+  });
+
+  it("rejects a generated candidate that fails mechanical checks and records the cycle event", async () => {
+    const { store, center } = setup({
+      seedReply: JSON.stringify({ kind: "prompt", target: "scenario_prompt", name: "style", content: "   ", rationale: "empty" }),
+    });
+    const { cycle } = createCycleWithSuite(center, store, "mech-suite", "机械检查任务集");
+    const runsBefore = store.listRuns().length;
+    await expect(center.generateCycleCandidate(cycle.id)).rejects.toThrow(/机械检查未通过/);
+    // Only the internal baseline ran; the blocked candidate consumed no evaluation run.
+    expect(store.listRuns().length).toBe(runsBefore + 1);
+    const events = center.getCycleReport(cycle.id).timeline;
+    expect(events.map((e) => e.kind)).toContain("candidate.rejected_by_checks");
+    expect(center.getCycle(cycle.id).baselineRunId).toBeDefined();
+  });
+
+  it("blocks manual proposals with failing mechanical checks without consuming evaluation runs", async () => {
+    const { store, center } = setup();
+    const { cycle } = createCycleWithSuite(center, store, "mech-manual", "机械检查任务集");
+    const runsBefore = store.listRuns().length;
+    const proposal = center.createCycleProposal(cycle.id, {
+      kind: "prompt",
+      target: "scenario_system_prompt",
+      content: "SCN_SYS",
+      rationale: "unchanged",
+    });
+    const evaluated = await center.evaluateProposal(proposal.id);
+    expect(evaluated.status).toBe("checks_failed");
+    expect(evaluated.gatePassed).toBe(false);
+    expect(evaluated.evalRunId).toBeUndefined();
+    expect(evaluated.baselineRunId).toBeUndefined();
+    expect(evaluated.gateReasons?.[0]).toContain("机械检查未通过");
+    expect(store.listRuns().length).toBe(runsBefore);
+    const report = center.getCycleReport(cycle.id);
+    expect(report.candidates[0]).toMatchObject({ status: "checks_failed" });
+    expect(report.candidates[0]!.gatePassed).toBe(false);
+    expect(report.recommendation.candidateKey).toBeUndefined();
+    expect(report.timeline.map((e) => e.kind)).toContain("candidate.rejected_by_checks");
+    await expect(center.approveProposal(proposal.id)).rejects.toMatchObject({ code: "INVALID_STATE" });
+  });
+
+  it("pins the pre-promotion baseline, exposes pass rate / editable score / active content and supports baseline override", async () => {
+    const { store, center } = setup();
+    const { cycle } = createCycleWithSuite(center, store, "pinned-suite", "基线保护任务集");
+    const firstBaseline = await center.runEval({ suiteId: "pinned-suite" });
+    expect(firstBaseline.score).toBe(0);
+    expect(center.getCycle(cycle.id).baselineRunId).toBe(firstBaseline.id);
+
+    const proposal = center.createCycleProposal(cycle.id, {
+      kind: "prompt",
+      target: "scenario_prompt",
+      name: "style",
+      content: "CAND_GOOD",
+      rationale: "fix",
+    });
+    const evaluated = await center.evaluateProposal(proposal.id);
+    expect(evaluated.status).toBe("passed");
+
+    let report = center.getCycleReport(cycle.id);
+    expect(report.cycle.baselineRunId).toBe(firstBaseline.id);
+    expect(report.baselineMetrics).toMatchObject({ avgScore: 0, editableScore: 0, passRate: 0, fixtureKey: "recorded" });
+    const candidate = report.candidates[0]!;
+    expect(candidate).toMatchObject({ passRate: 1, fixtureKey: "recorded", activeContent: null, status: "feasible" });
+    expect(candidate.editableScore).toBe(1);
+    expect(report.issues[0]!.relatedCandidateKeys).toEqual([candidate.key]);
+
+    await center.approveProposal(proposal.id);
+    // A baseline run after promotion must not overwrite the pre-promotion baseline.
+    const postBaseline = await center.runEval({ suiteId: "pinned-suite" });
+    expect(postBaseline.score).toBe(1);
+    report = center.getCycleReport(cycle.id);
+    expect(report.cycle.baselineRunId).toBe(firstBaseline.id);
+    expect(report.baselineMetrics).toMatchObject({ avgScore: 0, editableScore: 0 });
+    expect(report.timeline.some((e) => e.kind === "baseline.run" && e.message.includes("保留上线前基线"))).toBe(true);
+
+    // Historical / alternative baseline can be selected for comparison.
+    const overridden = center.getCycleReport(cycle.id, { baselineRunId: postBaseline.id });
+    expect(overridden.baselineMetrics).toMatchObject({ avgScore: 1, editableScore: 1, passRate: 1 });
+    expect(overridden.issues[0]!.baselineHits).toEqual({ failed: 0, total: 1 });
+    expect(() => center.getCycleReport(cycle.id, { baselineRunId: "run_missing" })).toThrow(/基线运行不存在/);
+  });
+
+  it("resets cycle status after rejecting a proposal and clears the diagnosis link when deleting a diagnosis", async () => {
+    const { store, center } = setup();
+    const { cycle } = createCycleWithSuite(center, store, "reject-suite", "驳回任务集");
+    const proposal = center.createCycleProposal(cycle.id, {
+      kind: "prompt",
+      target: "scenario_prompt",
+      name: "style",
+      content: "CAND_GOOD",
+    });
+    await center.evaluateProposal(proposal.id);
+    expect(center.getCycle(cycle.id).status).toBe("awaiting_approval");
+    center.rejectProposal(proposal.id, { reason: "not now" });
+    expect(center.getCycle(cycle.id).status).toBe("ready");
+
+    center.deleteDiagnosis(diagId);
+    const kept = center.getCycle(cycle.id);
+    expect(kept.id).toBe(cycle.id);
+    expect(kept.diagnosisId).toBeUndefined();
+    expect(kept.suiteId).toBe("reject-suite");
+    expect(kept.status).toBe("ready");
+    const report = center.getCycleReport(cycle.id);
+    expect(report.diagnosis).toBeNull();
+    expect(report.suite?.id).toBe("reject-suite");
+  });
+
+  it("enforces one suite per cycle, rejects mismatched scenarios and rejects a second suite", () => {
+    const { store, center } = setup();
+    store.saveDiagnosis(diagnosis());
+    const cycle = center.createCycle({ scenarioId: "camp", sessionId: "s_cycle" });
+    center.linkCycleDiagnosis(cycle.id, diagId);
+    const suite = center.createCycleSuiteFromDiagnosis(cycle.id, { suiteId: "only-suite", name: "唯一任务集" });
+    expect(suite.cycleId).toBe(cycle.id);
+    expect(() => center.createCycleSuiteFromDiagnosis(cycle.id, { suiteId: "second-suite", name: "第二个" })).toThrow(/已绑定任务集/);
+    expect(() =>
+      center.createCycleSuiteFromTasks(cycle.id, {
+        id: "second-tasks",
+        name: "第二任务集",
+        scenarioId: "camp",
+        tasks,
+      }),
+    ).toThrow(/已绑定任务集/);
+
+    const cycle2 = center.createCycle({ scenarioId: "camp", sessionId: "s_cycle" });
+    expect(() =>
+      center.createCycleSuiteFromTasks(cycle2.id, {
+        id: "wrong-scenario",
+        name: "错场景任务集",
+        scenarioId: "other",
+        tasks,
+      }),
+    ).toThrow(/场景与改进循环不一致/);
+
+    // Diagnoses from another scenario cannot be linked to a cycle.
+    store.saveDiagnosis(diagnosis({ id: "diag_other", scenarioId: "other" }));
+    expect(() => center.linkCycleDiagnosis(cycle2.id, "diag_other")).toThrow(/场景不一致/);
+    expect(() => center.createCycle({ scenarioId: "missing", sessionId: "s_cycle" })).toThrow(/场景不存在/);
+  });
+
+  it("supports rename, archive, abandon, reopen and delete lifecycle transitions", async () => {
+    const { store, center } = setup();
+    const { cycle } = createCycleWithSuite(center, store, "life-suite", "生命周期任务集");
+
+    const renamed = center.updateCycleFields(cycle.id, { title: "新标题", goal: "新目标" });
+    expect(renamed.title).toBe("新标题");
+    expect(renamed.goal).toBe("新目标");
+    expect(renamed.events.map((e) => e.kind)).toContain("cycle.updated");
+
+    const proposal = center.createCycleProposal(cycle.id, {
+      kind: "prompt",
+      target: "scenario_prompt",
+      name: "style",
+      content: "CAND_GOOD",
+    });
+    await center.evaluateProposal(proposal.id);
+    expect(center.getCycle(cycle.id).status).toBe("awaiting_approval");
+
+    const archived = center.archiveCycle(cycle.id);
+    expect(archived.status).toBe("archived");
+    expect(archived.events.map((e) => e.kind)).toContain("cycle.archived");
+    expect(() => center.createCycleSuiteFromDiagnosis(cycle.id)).toThrow(/归档/);
+    expect(() => center.createCycleProposal(cycle.id, { kind: "prompt", content: "CAND_GOOD", target: "scenario_prompt", name: "style" })).toThrow(/归档/);
+    await expect(center.evaluateProposal(proposal.id)).rejects.toThrow(/归档/);
+    await expect(center.approveProposal(proposal.id)).rejects.toThrow(/归档/);
+    expect(() => center.rejectProposal(proposal.id)).toThrow(/归档/);
+    expect(() => center.startCyclePostCheck(cycle.id)).toThrow(/归档/);
+
+    // Reopening recomputes the status from existing proposals.
+    const reopened = center.reopenCycle(cycle.id);
+    expect(reopened.status).toBe("awaiting_approval");
+    expect(reopened.events.map((e) => e.kind)).toContain("cycle.reopened");
+
+    const abandoned = center.abandonCycle(cycle.id);
+    expect(abandoned.status).toBe("abandoned");
+    expect(abandoned.events.map((e) => e.kind)).toContain("cycle.abandoned");
+    expect(() => center.createCycleProposal(cycle.id, { kind: "prompt", content: "CAND_GOOD", target: "scenario_prompt", name: "style" })).toThrow(/放弃/);
+    expect(center.reopenCycle(cycle.id).status).toBe("awaiting_approval");
+
+    // Rejecting the passed proposal brings the open cycle back to ready.
+    center.rejectProposal(proposal.id, { reason: "later" });
+    expect(center.getCycle(cycle.id).status).toBe("ready");
+
+    center.deleteCycle(cycle.id);
+    expect(center.listCycles().map((c) => c.id)).not.toContain(cycle.id);
+    expect(() => center.getCycle(cycle.id)).toThrow(/不存在/);
+    // Deleting a cycle leaves the diagnosis and suite records intact.
+    expect(store.getSuite("life-suite")).toBeDefined();
+    expect(store.getDiagnosis(diagId)).toBeDefined();
+  });
+
+  it("counts advice per finding and rejects post-check on an unpromoted or missing-suite cycle", async () => {
+    const { store, center } = setup();
+    const baseFinding = diagnosis().findings[0]!;
+    const baseAdvice = {
+      id: "adv_1",
+      scenarioId: "camp",
+      source: { analysisId: diagId, findingId: "f1" },
+      layer: "tool" as const,
+      category: "mcp_issue",
+      finding: "工具参数错误",
+      suggestion: "调整工具说明",
+      evidence: [],
+      status: "open" as const,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    store.saveAdvice(baseAdvice);
+    store.saveAdvice({ ...baseAdvice, id: "adv_2", source: { analysisId: diagId } });
+    store.saveDiagnosis(
+      diagnosis({
+        findings: [{ ...baseFinding, category: "mcp" }],
+        adviceIds: ["adv_1", "adv_2"],
+      }),
+    );
+    const cycle = center.createCycle({ scenarioId: "camp", sessionId: "s_cycle" });
+    center.linkCycleDiagnosis(cycle.id, diagId);
+    center.createCycleSuiteFromDiagnosis(cycle.id, { suiteId: "advice-suite", name: "建议任务集" });
+    let report = center.getCycleReport(cycle.id);
+    expect(report.issues[0]!.adviceCount).toBe(1);
+    expect(() => center.startCyclePostCheck(cycle.id)).toThrow(/尚无已晋升提案/);
+
+    // A finding without its own advice link does not inherit the total count.
+    store.saveDiagnosis(
+      diagnosis({
+        id: "diag_cycle0000002",
+        findings: [{ ...baseFinding, category: "mcp" }],
+        adviceIds: ["adv_2"],
+        taskDrafts: tasks.map((task) => ({
+          ...task,
+          source: { ...task.source!, analysisId: "diag_cycle0000002" },
+        })),
+      }),
+    );
+    const cycle2 = center.createCycle({ scenarioId: "camp", sessionId: "s_cycle" });
+    center.linkCycleDiagnosis(cycle2.id, "diag_cycle0000002");
+    center.createCycleSuiteFromDiagnosis(cycle2.id, { suiteId: "advice-suite-2", name: "建议任务集 2" });
+    report = center.getCycleReport(cycle2.id);
+    expect(report.issues[0]!.adviceCount).toBe(0);
+
+    const proposal = center.createCycleProposal(cycle.id, {
+      kind: "prompt",
+      target: "scenario_prompt",
+      name: "style",
+      content: "CAND_GOOD",
+    });
+    await center.evaluateProposal(proposal.id);
+    await center.approveProposal(proposal.id);
+    center.deleteSuite("advice-suite");
+    expect(() => center.startCyclePostCheck(cycle.id)).toThrow(/任务集不存在/);
+  });
+});

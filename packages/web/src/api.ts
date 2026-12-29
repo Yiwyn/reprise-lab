@@ -17,6 +17,14 @@ import type {
   CreateSessionInput,
   CreateSkillInput,
   EvalAdvice,
+  CreateEvalCycleInput,
+  CreateEvalCycleProposalInput,
+  CreateEvalCycleSuiteInput,
+  EvalCycle,
+  EvalCycleReport,
+  ImportEvalCycleSessionInput,
+  StartEvalCycleEvolutionInput,
+  UpdateEvalCycleInput,
   EvalCandidateKind,
   EvalCheck,
   EvalDiagnosis,
@@ -192,7 +200,10 @@ export const api = {
   exportSession: (id: string, format: ExportFormat) =>
     apiFetchText(`/api/sessions/${encodeURIComponent(id)}/export?format=${encodeURIComponent(format)}`),
   getSkills: () => apiFetch<SkillInfo[]>("/api/skills"),
-  getSkill: (name: string) => apiFetch<SkillDetail>(`/api/skills/${encodeURIComponent(name)}`),
+  getSkill: (name: string, scenarioId?: string) =>
+    apiFetch<SkillDetail>(
+      `/api/skills/${encodeURIComponent(name)}${scenarioId ? `?scenarioId=${encodeURIComponent(scenarioId)}` : ""}`,
+    ),
   updateSkillEnabled: (name: string, enabled: boolean) =>
     apiFetch<SkillInfo>(`/api/skills/${encodeURIComponent(name)}`, {
       method: "PATCH",
@@ -315,7 +326,58 @@ export const api = {
   analyzeEvalSession: (input: CreateEvalDiagnosisInput) =>
     apiFetch<EvalDiagnosis>("/api/evals/analyses", { method: "POST", body: JSON.stringify(input) }),
   listEvalDiagnoses: () => apiFetch<EvalDiagnosis[]>("/api/evals/analyses"),
+  listEvalCycles: () => apiFetch<EvalCycle[]>("/api/evals/cycles"),
+  getEvalCycle: (id: string) => apiFetch<EvalCycle>(`/api/evals/cycles/${encodeURIComponent(id)}`),
+  createEvalCycle: (input: CreateEvalCycleInput) =>
+    apiFetch<EvalCycle>("/api/evals/cycles", { method: "POST", body: JSON.stringify(input) }),
+  updateEvalCycle: (id: string, input: UpdateEvalCycleInput) =>
+    apiFetch<EvalCycle>(`/api/evals/cycles/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    }),
+  deleteEvalCycle: (id: string) =>
+    apiFetch<{ ok: true }>(`/api/evals/cycles/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  archiveEvalCycle: (id: string) =>
+    apiFetch<EvalCycle>(`/api/evals/cycles/${encodeURIComponent(id)}/archive`, { method: "POST" }),
+  abandonEvalCycle: (id: string) =>
+    apiFetch<EvalCycle>(`/api/evals/cycles/${encodeURIComponent(id)}/abandon`, { method: "POST" }),
+  reopenEvalCycle: (id: string) =>
+    apiFetch<EvalCycle>(`/api/evals/cycles/${encodeURIComponent(id)}/reopen`, { method: "POST" }),
+  analyzeEvalCycle: (id: string) =>
+    apiFetch<EvalDiagnosis>(`/api/evals/cycles/${encodeURIComponent(id)}/analyze`, { method: "POST" }),
+  createEvalCycleSuite: (id: string, input: CreateEvalCycleSuiteInput = {}) =>
+    apiFetch<EvalSuite>(`/api/evals/cycles/${encodeURIComponent(id)}/suite`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  importEvalCycleSession: (id: string, input: ImportEvalCycleSessionInput) =>
+    apiFetch<EvalSuite>(`/api/evals/cycles/${encodeURIComponent(id)}/import`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  createEvalCycleProposal: (id: string, input: CreateEvalCycleProposalInput) =>
+    apiFetch<EvalProposal>(`/api/evals/cycles/${encodeURIComponent(id)}/proposals`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  generateEvalCycleCandidate: (id: string) =>
+    apiFetch<EvalProposal>(`/api/evals/cycles/${encodeURIComponent(id)}/candidates`, { method: "POST" }),
+  startEvalCycleEvolution: (id: string, input: StartEvalCycleEvolutionInput) =>
+    apiFetch<{ job: EvalJob; evolution: EvolutionRun }>(`/api/evals/cycles/${encodeURIComponent(id)}/evolutions`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  getEvalCycleReport: (id: string, baselineRunId?: string) =>
+    apiFetch<EvalCycleReport>(
+      `/api/evals/cycles/${encodeURIComponent(id)}/report${baselineRunId ? `?baselineRunId=${encodeURIComponent(baselineRunId)}` : ""}`,
+    ),
+  startEvalCyclePostCheck: (id: string) =>
+    apiFetch<{ job: EvalJob; cycle: EvalCycle }>(`/api/evals/cycles/${encodeURIComponent(id)}/post-check`, {
+      method: "POST",
+    }),
   getEvalDiagnosis: (id: string) => apiFetch<EvalDiagnosis>(`/api/evals/analyses/${encodeURIComponent(id)}`),
+  deleteEvalDiagnosis: (id: string) =>
+    apiFetch<{ ok: true }>(`/api/evals/analyses/${encodeURIComponent(id)}`, { method: "DELETE" }),
   createEvalSuiteFromDiagnosis: (diagnosisId: string, input: CreateEvalSuiteFromDiagnosisInput) =>
     apiFetch<EvalSuite>(`/api/evals/analyses/${encodeURIComponent(diagnosisId)}/suites`, {
       method: "POST",

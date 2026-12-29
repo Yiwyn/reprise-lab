@@ -240,7 +240,7 @@ export type ForkSessionInput = z.infer<typeof ForkSessionInputSchema>;
 export const ExportFormatSchema = z.enum(["jsonl", "md"]);
 export type ExportFormat = z.infer<typeof ExportFormatSchema>;
 
-export const SkillSourceSchema = z.enum(["project", "global", "other"]);
+export const SkillSourceSchema = z.enum(["project", "global", "scenario", "other"]);
 export const SkillScopeSchema = z.enum(["project", "global"]);
 export type SkillScope = z.infer<typeof SkillScopeSchema>;
 
@@ -260,6 +260,9 @@ export const SkillInfoSchema = z.object({
   filePath: z.string(),
   enabled: z.boolean(),
   disableModelInvocation: z.boolean(),
+  /** Present when source === "scenario": owning scenario id / display name (ADR-013 scenario skill directory). */
+  scenarioId: z.string().optional(),
+  scenarioName: z.string().optional(),
 });
 export type SkillInfo = z.infer<typeof SkillInfoSchema>;
 
@@ -616,6 +619,8 @@ export const EvalSuiteSchema = z.object({
   description: z.string().optional(),
   passThreshold: z.number().min(0).max(1),
   scenarioId: z.string().regex(SCENARIO_ID_PATTERN).nullable().optional(),
+  /** Owning improvement cycle (set when the suite is created inside a cycle). */
+  cycleId: z.string().optional(),
   tasks: z.array(EvalTaskSchema),
   createdAt: z.number(),
   updatedAt: z.number(),
@@ -716,6 +721,23 @@ export const EvalCheckResultSchema = z.object({
 });
 export type EvalCheckResult = z.infer<typeof EvalCheckResultSchema>;
 
+export const EvalUsageSchema = z.object({
+  inputTokens: z.number().nonnegative().optional(),
+  outputTokens: z.number().nonnegative().optional(),
+  totalTokens: z.number().nonnegative().optional(),
+  cost: z.number().nonnegative().optional(),
+});
+export type EvalUsage = z.infer<typeof EvalUsageSchema>;
+
+export const MechanicalCheckResultSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  level: z.enum(["block", "warn"]),
+  passed: z.boolean(),
+  detail: z.string().optional(),
+});
+export type MechanicalCheckResult = z.infer<typeof MechanicalCheckResultSchema>;
+
 export const EvalTaskResultSchema = z.object({
   taskId: z.string(),
   taskName: z.string().optional(),
@@ -735,6 +757,8 @@ export const EvalTaskResultSchema = z.object({
   traceRef: z.string().optional(),
   /** MCP tool calls and returns captured during this task (used as baseline MCP mock fixtures). */
   capturedMcpReplay: z.array(EvalMcpReplaySchema).optional(),
+  /** Token usage of the isolated run for this task (when the model reports usage). */
+  usage: EvalUsageSchema.optional(),
 });
 export type EvalTaskResult = z.infer<typeof EvalTaskResultSchema>;
 
@@ -779,6 +803,13 @@ export const EvalRunSchema = z.object({
   evolutionRunId: z.string().optional(),
   /** Evolution candidate id that produced this run (Phase 3). */
   candidateId: z.string().optional(),
+  /** Aggregated token usage across tasks (present when the model reports usage). */
+  usage: z
+    .object({
+      totalTokens: z.number().nonnegative(),
+      avgTokensPerTask: z.number().nonnegative(),
+    })
+    .optional(),
 });
 export type EvalRun = z.infer<typeof EvalRunSchema>;
 
@@ -790,7 +821,7 @@ export const CreateEvalRunInputSchema = z.object({
 });
 export type CreateEvalRunInput = z.infer<typeof CreateEvalRunInputSchema>;
 
-export const EvalProposalStatusSchema = z.enum(["draft", "passed", "failed", "promoted", "rejected"]);
+export const EvalProposalStatusSchema = z.enum(["draft", "checks_failed", "passed", "failed", "promoted", "rejected"]);
 export type EvalProposalStatus = z.infer<typeof EvalProposalStatusSchema>;
 
 export const EvalProposalOriginSchema = z.object({
@@ -830,6 +861,8 @@ export const EvalProposalSchema = z.object({
   content: z.string(),
   rationale: z.string().optional(),
   suiteId: z.string(),
+  /** Owning improvement cycle. */
+  cycleId: z.string().optional(),
   scenarioId: z.string().regex(SCENARIO_ID_PATTERN).nullable().optional(),
   origin: EvalProposalOriginSchema.optional(),
   status: EvalProposalStatusSchema,
@@ -838,6 +871,10 @@ export const EvalProposalSchema = z.object({
   baselineScore: z.number().optional(),
   evalScore: z.number().optional(),
   gatePassed: z.boolean().optional(),
+  /** Gate failure reasons recorded at evaluation time (empty/undefined when passed). */
+  gateReasons: z.array(z.string()).optional(),
+  /** Deterministic mechanical checks run before evaluation. */
+  mechanicalChecks: z.array(MechanicalCheckResultSchema).optional(),
   createdAt: z.number(),
   updatedAt: z.number(),
   evaluatedAt: z.number().optional(),
@@ -896,6 +933,8 @@ export const EvalAdviceSourceSchema = z.object({
   sessionId: z.string().optional(),
   entryIds: z.array(z.string()).optional(),
   analysisId: z.string().optional(),
+  /** Diagnosis finding that produced this advice (for per-finding advice counts in reports). */
+  findingId: z.string().optional(),
   evolutionRunId: z.string().optional(),
 });
 export type EvalAdviceSource = z.infer<typeof EvalAdviceSourceSchema>;
@@ -945,7 +984,7 @@ export const UpdateEvalAdviceStatusInputSchema = z.object({
 });
 export type UpdateEvalAdviceStatusInput = z.infer<typeof UpdateEvalAdviceStatusInputSchema>;
 
-export const EvalJobKindSchema = z.enum(["eval_run", "proposal_evaluate", "evolution_run"]);
+export const EvalJobKindSchema = z.enum(["eval_run", "proposal_evaluate", "evolution_run", "cycle_post_check"]);
 export type EvalJobKind = z.infer<typeof EvalJobKindSchema>;
 
 export const EvalJobStatusSchema = z.enum(["queued", "running", "completed", "failed", "cancelled"]);
@@ -1012,6 +1051,13 @@ export const EvalDiagnosisSourceSchema = z.object({
 });
 export type EvalDiagnosisSource = z.infer<typeof EvalDiagnosisSourceSchema>;
 
+export const EvalDiagnosisStageSchema = z.object({
+  phase: z.enum(["baseline", "reflection", "evaluation"]),
+  message: z.string(),
+  updatedAt: z.number(),
+});
+export type EvalDiagnosisStage = z.infer<typeof EvalDiagnosisStageSchema>;
+
 export const EvalDiagnosisSchema = z.object({
   id: z.string(),
   scenarioId: z.string().regex(SCENARIO_ID_PATTERN),
@@ -1023,6 +1069,8 @@ export const EvalDiagnosisSchema = z.object({
   taskDrafts: z.array(EvalTaskSchema).optional(),
   /** MCP advice records created from mcp/mixed findings. */
   adviceIds: z.array(z.string()).optional(),
+  /** Live stage while single-candidate generation is running (cleared when it finishes). */
+  generationStage: EvalDiagnosisStageSchema.optional(),
   createdAt: z.number(),
 });
 export type EvalDiagnosis = z.infer<typeof EvalDiagnosisSchema>;
@@ -1106,6 +1154,10 @@ export const EvolutionCandidateSchema = z.object({
   runId: z.string().optional(),
   proposalId: z.string().optional(),
   replay: EvalReplayStatsSchema.optional(),
+  /** Deterministic mechanical checks computed before evaluation. */
+  mechanicalChecks: z.array(MechanicalCheckResultSchema).optional(),
+  /** True while this candidate is being generated/evaluated (checkpoint written before evaluation starts). */
+  evaluating: z.boolean().optional(),
   createdAt: z.number(),
 });
 export type EvolutionCandidate = z.infer<typeof EvolutionCandidateSchema>;
@@ -1126,6 +1178,26 @@ export const EvolutionStopReasonSchema = z.enum([
 ]);
 export type EvolutionStopReason = z.infer<typeof EvolutionStopReasonSchema>;
 
+export const EvolutionStagePhaseSchema = z.enum([
+  "baseline",
+  "seed",
+  "reflection",
+  "evaluation",
+  "finalizing",
+]);
+export type EvolutionStagePhase = z.infer<typeof EvolutionStagePhaseSchema>;
+
+export const EvolutionStageSchema = z.object({
+  phase: EvolutionStagePhaseSchema,
+  message: z.string(),
+  updatedAt: z.number(),
+  generation: z.number().int().min(0).optional(),
+  candidateId: z.string().optional(),
+  evalRuns: z.number().int().nonnegative().optional(),
+  maxEvalRuns: z.number().int().nonnegative().optional(),
+});
+export type EvolutionStage = z.infer<typeof EvolutionStageSchema>;
+
 export const EvolutionCostSchema = z.object({
   evalRuns: z.number().int().nonnegative(),
   reflectionCalls: z.number().int().nonnegative(),
@@ -1139,6 +1211,8 @@ export const EvolutionRunSchema = z.object({
   id: z.string(),
   scenarioId: z.string().regex(SCENARIO_ID_PATTERN).nullable().optional(),
   suiteId: z.string(),
+  /** Owning improvement cycle. */
+  cycleId: z.string().optional(),
   analysisId: z.string().optional(),
   mcpMock: z.boolean(),
   baselineRunId: z.string().optional(),
@@ -1152,6 +1226,8 @@ export const EvolutionRunSchema = z.object({
   frontier: z.array(z.string()),
   bestCandidateId: z.string().optional(),
   cost: EvolutionCostSchema.optional(),
+  /** Live phase of the currently running step (cleared once the evolution reaches a terminal status). */
+  stage: EvolutionStageSchema.optional(),
   stopReason: EvolutionStopReasonSchema.optional(),
   jobId: z.string().optional(),
   startedAt: z.number(),
@@ -1195,6 +1271,258 @@ export const CreateEvolutionRunInputSchema = z
     }
   });
 export type CreateEvolutionRunInput = z.infer<typeof CreateEvolutionRunInputSchema>;
+
+// ---------------------------------------------------------------------------
+// Eval cycles (explicit improvement-loop workflow objects)
+// ---------------------------------------------------------------------------
+
+export const EvalCycleStatusSchema = z.enum([
+  "draft",
+  "analyzing",
+  "ready",
+  "evolving",
+  "awaiting_approval",
+  "promoted",
+  "abandoned",
+  "archived",
+]);
+export type EvalCycleStatus = z.infer<typeof EvalCycleStatusSchema>;
+
+export const EvalCycleActiveStatuses: EvalCycleStatus[] = [
+  "draft",
+  "analyzing",
+  "ready",
+  "evolving",
+  "awaiting_approval",
+  "promoted",
+];
+
+export const EvalCycleEventActorSchema = z.enum(["user", "system", "model"]);
+export type EvalCycleEventActor = z.infer<typeof EvalCycleEventActorSchema>;
+
+export const EvalCycleEventSchema = z.object({
+  id: z.string(),
+  ts: z.number(),
+  kind: z.string(),
+  actor: EvalCycleEventActorSchema,
+  message: z.string(),
+  ref: z
+    .object({
+      type: z.string(),
+      id: z.string(),
+    })
+    .optional(),
+});
+export type EvalCycleEvent = z.infer<typeof EvalCycleEventSchema>;
+
+export const EvalCycleSourceSchema = z.object({
+  sessionId: z.string().trim().min(1).max(120),
+  sessionTitle: z.string().optional(),
+  turnRange: z.object({ from: z.number().int().min(1), to: z.number().int().min(1) }).optional(),
+  timeRange: z.object({ from: z.number(), to: z.number() }).optional(),
+});
+export type EvalCycleSource = z.infer<typeof EvalCycleSourceSchema>;
+
+export const CreateEvalCycleInputSchema = z.object({
+  scenarioId: z.string().trim().regex(SCENARIO_ID_PATTERN, "无效的场景 ID"),
+  sessionId: z.string().trim().min(1).max(120),
+  sessionTitle: z.string().trim().max(200).optional(),
+  title: z.string().trim().min(1).max(120).optional(),
+  /** Goal / problem statement; also used as the analysis problem note. */
+  goal: z.string().trim().max(4000).optional(),
+  turnRange: z.object({ from: z.number().int().min(1), to: z.number().int().min(1) }).optional(),
+  timeRange: z.object({ from: z.number(), to: z.number() }).optional(),
+});
+export type CreateEvalCycleInput = z.infer<typeof CreateEvalCycleInputSchema>;
+
+export const UpdateEvalCycleInputSchema = z.object({
+  title: z.string().trim().min(1).max(120).optional(),
+  goal: z.string().trim().max(4000).optional(),
+});
+export type UpdateEvalCycleInput = z.infer<typeof UpdateEvalCycleInputSchema>;
+
+export const EvalCycleSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  goal: z.string().optional(),
+  scenarioId: z.string().regex(SCENARIO_ID_PATTERN),
+  source: EvalCycleSourceSchema,
+  /** Latest diagnosis produced inside this cycle (diagnoses themselves live in 诊断管理 and can be reused). */
+  diagnosisId: z.string().optional(),
+  /** The cycle's task suite (one suite belongs to at most one cycle). */
+  suiteId: z.string().optional(),
+  baselineRunId: z.string().optional(),
+  baselineScore: z.number().optional(),
+  evolutionIds: z.array(z.string()),
+  proposalIds: z.array(z.string()),
+  promotedProposalId: z.string().optional(),
+  postPromotionRunId: z.string().optional(),
+  status: EvalCycleStatusSchema,
+  events: z.array(EvalCycleEventSchema),
+  latestActivityAt: z.number().optional(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+export type EvalCycle = z.infer<typeof EvalCycleSchema>;
+
+export const CreateEvalCycleSuiteInputSchema = z.object({
+  suiteId: EvalSuiteIdSchema.optional(),
+  name: z.string().trim().min(1).max(120).optional(),
+  description: z.string().trim().max(1000).optional(),
+  passThreshold: z.number().min(0).max(1).optional(),
+});
+export type CreateEvalCycleSuiteInput = z.infer<typeof CreateEvalCycleSuiteInputSchema>;
+
+export const ImportEvalCycleSessionInputSchema = CreateEvalSuiteFromSessionInputSchema.omit({
+  sessionId: true,
+  suiteId: true,
+  name: true,
+}).extend({
+  sessionId: z.string().trim().min(1).max(120).optional(),
+  suiteId: EvalSuiteIdSchema.optional(),
+  name: z.string().trim().min(1).max(120).optional(),
+});
+export type ImportEvalCycleSessionInput = z.infer<typeof ImportEvalCycleSessionInputSchema>;
+
+export const CreateEvalCycleProposalInputSchema = z
+  .object({
+    kind: EvalCandidateKindSchema,
+    target: EvalCandidateTargetSchema.optional(),
+    name: EvalCandidateNameSchema.optional(),
+    content: z.string().min(1).max(100_000),
+    rationale: z.string().trim().max(4000).optional(),
+  })
+  .superRefine(refineCandidateShape);
+export type CreateEvalCycleProposalInput = z.infer<typeof CreateEvalCycleProposalInputSchema>;
+
+export const StartEvalCycleEvolutionInputSchema = z.object({
+  seeds: z.array(EvolutionSeedCandidateSchema).min(1).max(20).optional(),
+  mcpMock: z.boolean().optional(),
+  objective: z
+    .object({
+      metrics: z.array(EvolutionObjectiveMetricSchema).min(1).max(3).optional(),
+      epsilon: z.number().min(0).max(1).optional(),
+    })
+    .optional(),
+  budget: EvolutionBudgetInputSchema.optional(),
+});
+export type StartEvalCycleEvolutionInput = z.infer<typeof StartEvalCycleEvolutionInputSchema>;
+
+export const EvalBaselineMetricsSchema = z.object({
+  runId: z.string().optional(),
+  taskCount: z.number().int().nonnegative(),
+  passRate: z.number(),
+  /** Suite mean over all tasks (run.score). */
+  avgScore: z.number(),
+  /** Suite mean over editable tasks (excludes rootCause=mcp tasks); equals avgScore when none are excluded. */
+  editableScore: z.number().optional(),
+  /** Replay fixture grouping key (recorded / baseline_mock / fixture-set ids). */
+  fixtureKey: z.string().optional(),
+  avgLatencyMs: z.number().nonnegative().optional(),
+  avgToolCalls: z.number().nonnegative().optional(),
+  avgTokens: z.number().nonnegative().optional(),
+  totalTokens: z.number().nonnegative().optional(),
+});
+export type EvalBaselineMetrics = z.infer<typeof EvalBaselineMetricsSchema>;
+
+export const EvalReportIssueSchema = z.object({
+  id: z.string(),
+  category: EvalTaskRootCauseSchema,
+  turnIndex: z.number().int().min(1),
+  rootCause: z.string(),
+  suggestion: z.string().optional(),
+  evidence: z.array(z.object({ entryId: z.string().optional(), excerpt: z.string() })),
+  confidence: z.number(),
+  expectation: z.string().optional(),
+  baselineHits: z.object({ failed: z.number().int().nonnegative(), total: z.number().int().nonnegative() }).optional(),
+  adviceCount: z.number().int().nonnegative(),
+  /** Report candidate keys whose kind/target matches this finding category. */
+  relatedCandidateKeys: z.array(z.string()).optional(),
+});
+export type EvalReportIssue = z.infer<typeof EvalReportIssueSchema>;
+
+export const EvalReportCandidateStatusSchema = z.enum([
+  "draft",
+  "checks_failed",
+  "evaluating",
+  "feasible",
+  "infeasible",
+  "promoted",
+  "rejected",
+]);
+export type EvalReportCandidateStatus = z.infer<typeof EvalReportCandidateStatusSchema>;
+
+export const EvalReportCandidateSourceSchema = z.enum(["manual", "analysis", "seed", "reflection", "merge"]);
+export type EvalReportCandidateSource = z.infer<typeof EvalReportCandidateSourceSchema>;
+
+export const EvalReportCandidateSchema = z.object({
+  key: z.string(),
+  id: z.string(),
+  label: z.string(),
+  source: EvalReportCandidateSourceSchema,
+  kind: EvalCandidateKindSchema,
+  target: EvalCandidateTargetSchema,
+  name: z.string(),
+  content: z.string(),
+  rationale: z.string().optional(),
+  status: EvalReportCandidateStatusSchema,
+  generation: z.number().int().min(0).optional(),
+  parents: z.array(z.string()).optional(),
+  evolutionId: z.string().optional(),
+  proposalId: z.string().optional(),
+  editableScore: z.number().optional(),
+  evalScore: z.number().optional(),
+  baselineScore: z.number().optional(),
+  /** Fraction of tasks whose result passed (when an evaluation run exists). */
+  passRate: z.number().optional(),
+  perTask: z.record(z.string(), z.number()).optional(),
+  gatePassed: z.boolean().optional(),
+  gateReasons: z.array(z.string()).optional(),
+  runId: z.string().optional(),
+  baselineRunId: z.string().optional(),
+  avgLatencyMs: z.number().nonnegative().optional(),
+  avgToolCalls: z.number().nonnegative().optional(),
+  avgTokens: z.number().nonnegative().optional(),
+  mechanicalChecks: z.array(MechanicalCheckResultSchema),
+  /** Replay fixture grouping key of the candidate run (absent when not evaluated). */
+  fixtureKey: z.string().optional(),
+  /** Currently effective content for the same target slot (null when there is none). */
+  activeContent: z.string().nullable().optional(),
+  evaluating: z.boolean().optional(),
+  error: z.string().optional(),
+  createdAt: z.number(),
+});
+export type EvalReportCandidate = z.infer<typeof EvalReportCandidateSchema>;
+
+export const EvalReportParetoSchema = z.object({
+  evolutionId: z.string().optional(),
+  frontier: z.array(z.string()),
+  bestCandidateId: z.string().optional(),
+});
+export type EvalReportPareto = z.infer<typeof EvalReportParetoSchema>;
+
+export const EvalReportRecommendationSchema = z.object({
+  candidateKey: z.string().optional(),
+  label: z.string().optional(),
+  text: z.string(),
+  reasons: z.array(z.string()),
+});
+export type EvalReportRecommendation = z.infer<typeof EvalReportRecommendationSchema>;
+
+export const EvalCycleReportSchema = z.object({
+  cycle: EvalCycleSchema,
+  diagnosis: EvalDiagnosisSchema.nullable(),
+  suite: EvalSuiteSchema.nullable(),
+  baselineRun: EvalRunSchema.nullable(),
+  baselineMetrics: EvalBaselineMetricsSchema.nullable(),
+  issues: z.array(EvalReportIssueSchema),
+  candidates: z.array(EvalReportCandidateSchema),
+  pareto: EvalReportParetoSchema,
+  recommendation: EvalReportRecommendationSchema,
+  postCheckRun: EvalRunSchema.nullable(),
+  timeline: z.array(EvalCycleEventSchema),
+});
+export type EvalCycleReport = z.infer<typeof EvalCycleReportSchema>;
 
 // ---------------------------------------------------------------------------
 // OpenAI-compatible API (Hermes-style /v1/chat/completions, ADR-007)

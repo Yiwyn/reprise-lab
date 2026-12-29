@@ -14,6 +14,14 @@ import type {
   CreateSessionInput,
   CreateSkillInput,
   EvalAdvice,
+  CreateEvalCycleInput,
+  CreateEvalCycleProposalInput,
+  CreateEvalCycleSuiteInput,
+  EvalCycle,
+  EvalCycleReport,
+  ImportEvalCycleSessionInput,
+  StartEvalCycleEvolutionInput,
+  UpdateEvalCycleInput,
   EvalCheck,
   EvalDiagnosis,
   EvalJob,
@@ -102,7 +110,7 @@ export interface AgentService {
   updateSettings(input: UpdateSettingsInput): Promise<RuntimeConfig>;
   listCommands(): Promise<SlashCommandInfo[]>;
   getSkills(): Promise<SkillInfo[]>;
-  getSkill(name: string): Promise<SkillDetail>;
+  getSkill(name: string, scenarioId?: string): Promise<SkillDetail>;
   setSkillEnabled(name: string, enabled: boolean): Promise<SkillInfo>;
   createSkill(input: CreateSkillInput): Promise<SkillDetail>;
   updateSkillContent(name: string, content: string): Promise<SkillDetail>;
@@ -169,8 +177,25 @@ export interface AgentService {
   analyzeEvalSession(input: CreateEvalDiagnosisInput): Promise<EvalDiagnosis>;
   listEvalDiagnoses(): Promise<EvalDiagnosis[]>;
   getEvalDiagnosis(id: string): Promise<EvalDiagnosis>;
+  deleteEvalDiagnosis(id: string): Promise<void>;
   createEvalSuiteFromDiagnosis(diagnosisId: string, input: CreateEvalSuiteFromDiagnosisInput): Promise<EvalSuite>;
   generateEvalCandidate(diagnosisId: string, input: GenerateEvalCandidateInput): Promise<EvalProposal>;
+  listEvalCycles(): Promise<EvalCycle[]>;
+  getEvalCycle(id: string): Promise<EvalCycle>;
+  createEvalCycle(input: CreateEvalCycleInput): Promise<EvalCycle>;
+  updateEvalCycle(id: string, input: UpdateEvalCycleInput): Promise<EvalCycle>;
+  archiveEvalCycle(id: string): Promise<EvalCycle>;
+  abandonEvalCycle(id: string): Promise<EvalCycle>;
+  reopenEvalCycle(id: string): Promise<EvalCycle>;
+  deleteEvalCycle(id: string): Promise<void>;
+  analyzeEvalCycle(id: string): Promise<EvalDiagnosis>;
+  createEvalCycleSuite(cycleId: string, input?: CreateEvalCycleSuiteInput): Promise<EvalSuite>;
+  importEvalCycleSession(cycleId: string, input: ImportEvalCycleSessionInput): Promise<EvalSuite>;
+  createEvalCycleProposal(cycleId: string, input: CreateEvalCycleProposalInput): Promise<EvalProposal>;
+  generateEvalCycleCandidate(cycleId: string): Promise<EvalProposal>;
+  startEvalCycleEvolution(cycleId: string, input: StartEvalCycleEvolutionInput): Promise<{ job: EvalJob; evolution: EvolutionRun }>;
+  getEvalCycleReport(id: string, options?: { baselineRunId?: string }): Promise<EvalCycleReport>;
+  startEvalCyclePostCheck(id: string): Promise<{ job: EvalJob; cycle: EvalCycle }>;
   startEvalEvolution(input: CreateEvolutionRunInput): Promise<{ job: EvalJob; evolution: EvolutionRun }>;
   listEvalEvolutions(): Promise<EvolutionRun[]>;
   getEvalEvolution(id: string): Promise<EvolutionRun>;

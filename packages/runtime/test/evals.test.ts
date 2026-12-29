@@ -6,6 +6,7 @@ import type { EvalCheck, EvalSuiteInput, EvalTask } from "@reprise-lab/protocol"
 import {
   EvalCenter,
   EvalStore,
+  ScenarioStore,
   describeCheck,
   gradeTask,
   isSafeRelativePath,
@@ -309,11 +310,18 @@ describe("EvalCenter", () => {
   it("blocks approving drafts without evaluation and resets evaluation after edits", async () => {
     const { center } = setup();
     center.createSuite(skillSuite());
-    const draft = center.createProposal({ kind: "skill", name: "eval-skill", suiteId: "golden", content: "GOOD_SKILL" });
+    const draft = center.createProposal({
+      kind: "skill",
+      name: "eval-skill",
+      suiteId: "golden",
+      content: "---\nname: eval-skill\ndescription: v1\n---\n\nGOOD_SKILL\n",
+    });
     await expect(center.approveProposal(draft.id)).rejects.toMatchObject({ code: "INVALID_STATE" });
     const passed = await center.evaluateProposal(draft.id);
     expect(passed.status).toBe("passed");
-    const edited = center.updateProposal(draft.id, { content: "GOOD_SKILL v2" });
+    const edited = center.updateProposal(draft.id, {
+      content: "---\nname: eval-skill\ndescription: v1\n---\n\nGOOD_SKILL v2\n",
+    });
     expect(edited.status).toBe("draft");
     expect(edited.evalScore).toBeUndefined();
     expect(edited.gatePassed).toBeUndefined();
@@ -398,5 +406,66 @@ describe("EvalCenter", () => {
     expect(() => center.getRun("run_missing")).toThrow(/不存在/);
     expect(() => center.getProposal("prop_missing")).toThrow(/不存在/);
     expect(() => center.createProposal({ kind: "skill", name: "x", suiteId: "missing", content: "c" })).toThrow(/不存在/);
+  });
+});
+
+describe("skill candidates shadowing same-named user skills", () => {
+  function setupScenarioEval() {
+    const store = new EvalStore({ agentHome, workspace });
+    store.init();
+    const scenarios = new ScenarioStore({ agentHome });
+    scenarios.init();
+    scenarios.create({ id: "sc", name: "场景", model: "mock/mock-1", skills: ["user-skill"], systemPrompt: "" });
+    const agentSkillDir = path.join(agentHome, "agent", "skills", "user-skill");
+    mkdirSync(path.join(agentSkillDir, "scripts"), { recursive: true });
+    writeFileSync(path.join(agentSkillDir, "SKILL.md"), "---\nname: user-skill\ndescription: d\n---\n\nORIGINAL\n");
+    writeFileSync(path.join(agentSkillDir, "scripts", "run.py"), "print('ok')\n");
+    const observations: Array<{ content: string; hasScript: boolean }> = [];
+    const kernel: EvalCenterKernel = {
+      workspace,
+      agentHome,
+      defaultModel: "mock/mock-1",
+      async runIsolated(input) {
+        const dir = path.join(input.workspace, "skills", "user-skill");
+        const skillFile = path.join(dir, "SKILL.md");
+        if (!existsSync(skillFile)) return trajectory({ finalText: "BASE: not overridden" });
+        const content = readFileSync(skillFile, "utf8");
+        observations.push({ content, hasScript: existsSync(path.join(dir, "scripts", "run.py")) });
+        return trajectory({ finalText: content.includes("CANDIDATE") ? "FIXED" : "BASE" });
+      },
+    };
+    const center = new EvalCenter({
+      kernel,
+      store,
+      scenarios,
+      reloadLiveSessions: async () => {},
+      refreshScenarioSessions: async () => {},
+    });
+    return { store, scenarios, center, observations };
+  }
+
+  it("evaluates the candidate SKILL.md with the base skill's scripts copied into the sandbox and promotion", async () => {
+    const { store, scenarios, center, observations } = setupScenarioEval();
+    center.createSuite({
+      id: "sc-suite",
+      name: "场景任务集",
+      scenarioId: "sc",
+      tasks: [{ id: "t", prompt: "p", checks: [{ type: "contains", value: "FIXED" }] }],
+    });
+    const candidateContent = "---\nname: user-skill\ndescription: d\n---\n\nCANDIDATE\n";
+    const proposal = center.createProposal({ kind: "skill", name: "user-skill", content: candidateContent, suiteId: "sc-suite" });
+    expect(proposal.target).toBe("scenario_skill");
+    const evaluated = await center.evaluateProposal(proposal.id);
+    expect(evaluated.baselineScore).toBe(0);
+    expect(evaluated.evalScore).toBe(1);
+    expect(evaluated.gatePassed).toBe(true);
+    expect(observations).toContainEqual({ content: candidateContent, hasScript: true });
+
+    const promoted = await center.approveProposal(proposal.id);
+    expect(promoted.status).toBe("promoted");
+    expect(readFileSync(promoted.promotedPath!, "utf8")).toBe(candidateContent);
+    // Scripts from the user-level skill are carried over so the scenario override keeps working.
+    expect(existsSync(path.join(scenarios.skillDir("sc"), "user-skill", "scripts", "run.py"))).toBe(true);
+    expect(existsSync(path.join(store.skillsDir, "user-skill"))).toBe(false);
   });
 });

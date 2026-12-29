@@ -41,7 +41,6 @@ const NAV_GROUPS: SettingsNavGroup[] = [
     label: zh.settingsNavGroupData,
     items: [
       { to: "/memory", label: zh.memoryTitle, icon: "memory", testId: "settings-tab-memory" },
-      { to: "/evals", label: zh.evalsTitle, icon: "evals", testId: "settings-tab-evals" },
       { to: "/settings/archive", label: zh.archiveTitle, icon: "archive", testId: "settings-tab-archive" },
     ],
   },
