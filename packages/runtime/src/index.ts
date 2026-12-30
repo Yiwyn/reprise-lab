@@ -102,6 +102,7 @@ export {
   parseAnalysisResponse,
   parseReflectionResponse,
   selectAnalysisEntryIds,
+  suggestedTargetsForFinding,
 } from "./evals/analyze.js";
 export type {
   AnalysisLlmAdvice,

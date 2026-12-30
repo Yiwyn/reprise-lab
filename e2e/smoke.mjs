@@ -5338,6 +5338,9 @@ try {
       p3Evo?.cost?.evalRuns === 4 &&
       p3Evo?.cost?.reflectionCalls === 2 &&
       typeof p3Evo?.cost?.wallClockMs === "number" &&
+      Array.isArray(p3Evo?.events) &&
+      p3Evo.events.some((event) => event.phase === "evaluation" && event.taskId === "target") &&
+      p3Evo.events.some((event) => event.phase === "finalizing" && event.message.includes("演化完成")) &&
       p3Evo?.baselineRunId &&
       p3Seed?.generation === 0 &&
       p3Seed?.feasible === true &&
@@ -5769,6 +5772,16 @@ try {
       cyclePostCheckEarly.json?.code === "INVALID_STATE",
     JSON.stringify({ suite: cycleSuiteCreate.status, id: cycleSuiteId, second: cycleSuiteSecond.status, status: cycleAfterSuite.json?.status, post: cyclePostCheckEarly.status }),
   );
+  if (cycleSuiteCreate.json?.tasks?.length) {
+    const suite = cycleSuiteCreate.json;
+    const confirmation = await http(baseUrl, `/api/evals/suites/${suite.id}/tasks/${suite.tasks[0].id}/expectations`, {
+      method: "PATCH", body: {},
+    });
+    const confirmed = (confirmation.json?.tasks ?? []).some((task) => task.expectations?.length > 0)
+      && (confirmation.json?.tasks ?? []).every((task) => (task.expectations ?? []).every((e) => e.confirmed === true));
+    check("cycle analysis expectations are confirmed before baseline", confirmation.status === 200 && confirmed,
+      JSON.stringify({ status: confirmation.status, expectations: confirmation.json?.tasks?.[0]?.expectations }));
+  }
   const cycleBaselineRun = cycleSuiteId ? await evalJobRequest("/api/evals/runs", { method: "POST", body: { suiteId: cycleSuiteId } }) : { status: 0, json: null };
   const cycleAfterBaseline = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}`) : { status: 0, json: null };
   const cycleReportBaseline = cycleId ? await http(baseUrl, `/api/evals/cycles/${cycleId}/report`) : { status: 0, json: null };
@@ -5888,6 +5901,16 @@ try {
   const asyncSuite = asyncCycleId
     ? await http(baseUrl, `/api/evals/cycles/${asyncCycleId}/suite`, { method: "POST", body: {} })
     : { status: 0, json: null };
+  if (asyncSuite.json?.tasks?.length) {
+    const suite = asyncSuite.json;
+    const confirmation = await http(baseUrl, `/api/evals/suites/${suite.id}/tasks/${suite.tasks[0].id}/expectations`, {
+      method: "PATCH", body: {},
+    });
+    const confirmed = (confirmation.json?.tasks ?? []).some((task) => task.expectations?.length > 0)
+      && (confirmation.json?.tasks ?? []).every((task) => (task.expectations ?? []).every((e) => e.confirmed === true));
+    check("async cycle analysis expectations are confirmed before baseline", confirmation.status === 200 && confirmed,
+      JSON.stringify({ status: confirmation.status }));
+  }
   const asyncBaselineStart = asyncSuite.json?.id
     ? await http(baseUrl, "/api/evals/runs", { method: "POST", body: { suiteId: asyncSuite.json.id } })
     : { status: 0, json: null };

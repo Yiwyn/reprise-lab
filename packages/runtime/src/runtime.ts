@@ -93,6 +93,7 @@ import {
 } from "@reprise-lab/protocol";
 import { RuntimeError } from "./errors.js";
 import { AttachmentStore } from "./attachments/store.js";
+import { DiscoveryRun } from "./evals/discovery.js";
 import { EvalCenter } from "./evals/center.js";
 import { extractEvalTasksFromSession } from "./evals/from-session.js";
 import { EvalStore } from "./evals/store.js";
@@ -139,6 +140,7 @@ interface QueuedInput {
 }
 
 interface LiveSession {
+  discoveryRun?: DiscoveryRun;
   kernel: KernelSession;
   running: boolean;
   compacting: boolean;
@@ -345,12 +347,34 @@ export class Runtime implements AgentService {
     let reflectionScenarioId: string | null = null;
     let staleLive: LiveSession | null = null;
     let nextQueued: QueuedInput | null = null;
+    const active = this.live.get(sessionId);
+    if (active && draft.type === "run.started") {
+      delete active.discoveryRun;
+      if (active.scenarioId && this.scenarios.get(active.scenarioId)?.discoveryEnabled) {
+        active.discoveryRun = new DiscoveryRun(draft.payload.runId);
+      }
+    } else if (draft.type === "tool.completed" && draft.payload.isError) {
+      active?.discoveryRun?.recordFailure(draft.payload.tool, draft.payload.callId);
+    }
     if (draft.type === "run.completed") {
       const live = this.live.get(sessionId);
       if (live) {
         live.running = false;
         const texts = live.userTexts;
         live.userTexts = [];
+        const observation = live.discoveryRun;
+        delete live.discoveryRun;
+        if (live.scenarioId && observation?.runId === draft.payload.runId && draft.payload.stopReason !== "aborted") {
+          try {
+            const evidence = observation.evidence(texts);
+            if (evidence) {
+              // Pilot scope: record a draft cycle with its source; the user starts analysis from the cycle.
+              this.evals.createDiscoveredCycle(live.scenarioId, sessionId, evidence);
+            }
+          } catch {
+            // Discovery storage failures must never interrupt the user's session.
+          }
+        }
         // Steering inputs still in the queue were never delivered into the run; drop them and
         // clear the SDK-side queue so nothing leaks into the next run.
         const leftoverSteer = live.queue.some((q) => q.mode === "steer");
@@ -2138,7 +2162,7 @@ export class Runtime implements AgentService {
       ...(options.split ? { split: options.split } : {}),
     });
     if (tasks.length === 0) {
-      throw new RuntimeError("INVALID_COMMAND", "会话中没有可用的用户消息，无法生成评测任务");
+      throw new RuntimeError("INVALID_COMMAND", "没有可验证的评测任务：请选择包含可观察结果（例如成功工具调用）的一轮，或提供明确的验收条件");
     }
     const replayCount = tasks.reduce((n, t) => n + (t.mcpReplay?.length ?? 0), 0);
     const description = options.description?.trim()

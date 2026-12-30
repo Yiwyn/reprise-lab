@@ -1,8 +1,8 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { EvalSuiteInput, EvolutionCandidate, EvolutionRun } from "@reprise-lab/protocol";
+import type { EvalDiagnosis, EvalSuiteInput, EvolutionCandidate, EvolutionRun } from "@reprise-lab/protocol";
 import {
   EvalCenter,
   EvalStore,
@@ -65,6 +65,9 @@ interface SetupOptions {
   evalMode?: "normal" | "baseline-error";
   evolutionReplies?: string[];
   seedReply?: string;
+  seedReplyFor?: (prompt: string) => string;
+  diagnosisFindings?: EvalDiagnosis["findings"];
+  scenarioSkills?: Array<{ name: string; content: string }>;
   onRun?: (input: KernelIsolatedRunInput) => void;
   withDiagnosis?: boolean;
 }
@@ -76,6 +79,9 @@ async function setup(options: SetupOptions = {}) {
   const scenarios = new ScenarioStore({ agentHome });
   scenarios.init();
   scenarios.create({ id: scenarioId, name: "GEPA 场景", model: "mock/mock-1", systemPrompt: options.scenarioSystemPrompt ?? "EVO_RULE" });
+  for (const skill of options.scenarioSkills ?? []) {
+    scenarios.writeSkill(scenarioId, skill.name, skill.content);
+  }
   const calls: KernelIsolatedRunInput[] = [];
   let evolutionIndex = 0;
   const kernel: EvalCenterKernel = {
@@ -92,6 +98,7 @@ async function setup(options: SetupOptions = {}) {
       if (prompt.includes("EVAL_REFLECT_REQUEST")) {
         return trajectory({
           finalText:
+            options.seedReplyFor?.(prompt) ??
             options.seedReply ??
             candJson("CAND_FIX seed"),
         });
@@ -105,7 +112,13 @@ async function setup(options: SetupOptions = {}) {
         return trajectory({ stopReason: "error", error: "kernel boom" });
       }
       const sys = input.promptAppend ?? "";
-      if (prompt === "T_QUESTION") return trajectory({ finalText: sys.includes("CAND_FIX") ? "TARGET_GOOD" : "TARGET_BAD" });
+      if (prompt === "T_QUESTION") {
+        const skillFile = path.join(input.workspace, "skills", "evo-flow", "SKILL.md");
+        const skillContent = existsSync(skillFile) ? readFileSync(skillFile, "utf8") : "";
+        return trajectory({
+          finalText: sys.includes("CAND_FIX") || skillContent.includes("SKILL_FIX") ? "TARGET_GOOD" : "TARGET_BAD",
+        });
+      }
       if (prompt === "R_QUESTION") return trajectory({ finalText: sys.includes("BREAK_REG") ? "REG_BAD" : "REG_GOOD" });
       if (prompt === "H_QUESTION") return trajectory({ finalText: sys.includes("BREAK_HOLD") ? "HOLD_BAD" : "HOLD_OK" });
       if (prompt === "M_QUESTION") return trajectory({ finalText: "MCP_BAD" });
@@ -139,7 +152,7 @@ async function setup(options: SetupOptions = {}) {
       scenarioId,
       source: { sessionId: "s_evo" },
       summary: "提示词缺少 CAND_FIX 输出约束",
-      findings: [
+      findings: options.diagnosisFindings ?? [
         {
           id: "f1",
           turnIndex: 1,
@@ -311,6 +324,194 @@ describe("GEPA evolution engine (Phase 3)", () => {
     expect(scenarios.readPrompt("evo", "evo-style")).toBe("CAND_FIX seed");
   });
 
+  it("stops before reflection when the baseline already scores full marks on the target", async () => {
+    const { center, calls } = await setup({ withDiagnosis: true, scenarioSystemPrompt: "CAND_FIX" });
+    center.createSuite(evoSuite());
+    await expect(center.generateCandidateFromDiagnosis("diag_evo00000001", { suiteId: "evo-suite" }))
+      .rejects.toThrow(/未复现/);
+    const evo = await center.runEvolution({ suiteId: "evo-suite", analysisId: "diag_evo00000001" });
+    expect(evo.status).toBe("completed");
+    expect(evo.candidates).toHaveLength(0);
+    expect(evo.events?.some(e => e.message.includes("未复现"))).toBe(true);
+    expect(calls.every(call => !call.prompt?.includes("REFLECT_REQUEST"))).toBe(true);
+  });
+
+  it("pauses after distinct seeds fail the same target check", async () => {
+    const { center } = await setup();
+    center.createSuite(evoSuite());
+    const evo = await center.runEvolution({ suiteId: "evo-suite",
+      seeds: ["bad one", "bad two", "CAND_FIX"].map(content => ({
+        kind: "prompt", target: "scenario_prompt", name: "evo-style", content,
+      })),
+    });
+    expect(evo.candidates).toHaveLength(2);
+    expect(evo.status).toBe("paused");
+    expect(evo.stopReason).toBe("needs_review");
+    expect(evo.events?.some(e => e.message.includes("同一目标检查"))).toBe(true);
+    const resumed = center.resumeEvolution(evo.id);
+    expect(resumed.evolution.status).toBe("queued");
+    expect((await center.waitForJob(resumed.job.id)).status).toBe("completed");
+    expect(center.getEvolution(evo.id).status).toBe("completed");
+  });
+
+  it("reuses the reflection baseline and pauses the third single candidate before the model call", async () => {
+    let revision = 0;
+    const { center, calls } = await setup({ withDiagnosis: true, seedReplyFor: () => candJson(`bad ${++revision}`) });
+    center.createSuite(evoSuite());
+    const generate = () => center.generateCandidateFromDiagnosis("diag_evo00000001", { suiteId: "evo-suite" });
+    const first = await generate();
+    const second = await generate();
+    expect(second.baselineRunId).toBe(first.baselineRunId);
+    expect(center.listRuns().filter(run => !run.candidate)).toHaveLength(1);
+    const before = calls.length;
+    await expect(generate()).rejects.toThrow(/同一目标检查/);
+    expect(calls).toHaveLength(before);
+  });
+
+  it("rejects an assignment-only suite at generation and run entry points before any model call", async () => {
+    const { center, calls } = await setup({ withDiagnosis: true });
+    center.createSuite(evoSuite("evo-suite", "evo", [{
+      id: "logs", prompt: "Diagnose the incident", split: "target",
+      checks: [{ type: "tool_succeeded", name: "bash", args: { command: "page=2" } }],
+    }]));
+    const seed = { kind: "prompt", target: "scenario_prompt", name: "style", content: "candidate" } as const;
+    const proposal = center.createProposal({ suiteId: "evo-suite", ...seed });
+    await expect(center.generateCandidateFromDiagnosis("diag_evo00000001", { suiteId: "evo-suite" })).rejects.toThrow(/变量赋值/);
+    expect(() => center.startEvolution({ suiteId: "evo-suite", seeds: [seed] })).toThrow(/变量赋值/);
+    await expect(center.evaluateProposal(proposal.id)).rejects.toThrow(/变量赋值/);
+    await expect(center.runEval({ suiteId: "evo-suite", candidate: seed })).rejects.toThrow(/变量赋值/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("isolates holdout prompts, checks, shared diagnoses and scores from every reflection path", async () => {
+    const { center, calls } = await setup({
+      withDiagnosis: true,
+      evolutionReplies: [candJson("CAND_FIX child"), candJson("CAND_FIX merged")],
+    });
+    const tasks = baseTasks.map(task => task.split === "holdout"
+      ? { ...task, source: { sessionId: "s_evo", importedAt: 1 } }
+      : task);
+    center.createSuite(evoSuite("evo-suite", "evo", tasks));
+    await center.generateCandidateFromDiagnosis("diag_evo00000001", { suiteId: "evo-suite" });
+    const evo = await center.runEvolution({
+      analysisId: "diag_evo00000001",
+      suiteId: "evo-suite",
+      seeds: [{ kind: "prompt", target: "scenario_prompt", name: "evo-style", content: "CAND_FIX BREAK_HOLD" }],
+      budget: { maxGenerations: 2, maxEvalRuns: 10, maxReflectionCalls: 10 },
+    });
+    expect(evo.status).toBe("completed");
+    const broken = evo.candidates.find(c => c.content.includes("BREAK_HOLD"))!;
+    expect(broken.feasible).toBe(false);
+    expect(broken.eliminatedBy).toContain("任务 hold 退化");
+    expect(() => center.materializeEvolutionCandidate(evo.id, broken.id)).toThrow();
+    const prompts = calls.map(c => c.prompt ?? "").filter(p => /(?:EVAL|EVOLUTION)_REFLECT_REQUEST/.test(p));
+    expect(prompts).toHaveLength(4);
+    for (const prompt of prompts) {
+      expect(prompt).toContain("T_QUESTION");
+      expect(prompt).not.toMatch(/H_QUESTION|HOLD_(OK|BAD)|"hold":|提示词缺少 CAND_FIX 输出约束/);
+    }
+  });
+
+  it("uses only visible tasks for parent selection even when one seed fails the approval gate", async () => {
+    const { center } = await setup({ evolutionReplies: [candJson("CAND_FIX"), candJson("CAND_FIX merged")] });
+    center.createSuite(evoSuite());
+    const evo = await center.runEvolution({
+      suiteId: "evo-suite",
+      seeds: ["CAND_FIX", "CAND_FIX BREAK_HOLD"].map(content => ({
+        kind: "prompt", target: "scenario_prompt", name: "evo-style", content,
+      })),
+      budget: { maxGenerations: 2, maxEvalRuns: 10 },
+    });
+    expect(evo.status).toBe("completed");
+    expect(evo.candidates[1]!.feasible).toBe(false);
+    expect(evo.candidates[3]!.parents).toHaveLength(2);
+  });
+
+  it("builds multi-slot seeds from mixed diagnoses and allows cross-slot mutation", async () => {
+    const oldSkill = "---\nname: evo-flow\ndescription: old flow\n---\nOLD_SKILL_BODY";
+    const seedSkill = "---\nname: evo-flow\ndescription: seed flow\n---\nSKILL_SEED_BODY";
+    const fixedSkill = "---\nname: evo-flow\ndescription: fixed flow\n---\nSKILL_FIX_BODY";
+    const { center, calls } = await setup({
+      withDiagnosis: true,
+      scenarioSkills: [{ name: "evo-flow", content: oldSkill }],
+      diagnosisFindings: [
+        {
+          id: "f1",
+          turnIndex: 1,
+          category: "mixed",
+          rootCause: "流程与输出约束都缺失",
+          evidence: [],
+          confidence: 0.9,
+          suggestion: "补充流程技能和输出约束",
+          suggestedTargets: [
+            { target: "scenario_skill", name: "evo-flow" },
+            { target: "scenario_prompt", name: "evo-style" },
+          ],
+        },
+      ],
+      seedReplyFor: (prompt) => {
+        if (prompt.includes("target=scenario_skill")) {
+          // Deliberately wrong kind/target/name: the seed must be coerced into the requested slot.
+          return JSON.stringify({ kind: "prompt", target: "scenario_prompt", name: "wrong-name", content: seedSkill, rationale: "skill seed" });
+        }
+        return JSON.stringify({ kind: "prompt", target: "scenario_prompt", name: "wrong-name", content: "CAND_FIX prompt seed", rationale: "prompt seed" });
+      },
+      evolutionReplies: [
+        JSON.stringify({ kind: "skill", target: "scenario_skill", name: "evo-flow", content: fixedSkill, rationale: "cross-slot skill mutation" }),
+      ],
+    });
+    center.createSuite(evoSuite());
+    const evolution = await center.runEvolution({
+      suiteId: "evo-suite",
+      analysisId: "diag_evo00000001",
+      budget: { maxGenerations: 1, maxEvalRuns: 20, maxReflectionCalls: 5, maxCandidates: 10 },
+    });
+    expect(evolution.status).toBe("completed");
+    expect(evolution.stopReason).toBe("max_generations");
+    expect(evolution.candidates).toHaveLength(3);
+    const [skillSeed, promptSeed, child] = evolution.candidates;
+    expect(skillSeed).toMatchObject({
+      kind: "skill",
+      target: "scenario_skill",
+      name: "evo-flow",
+      origin: "analysis",
+      generation: 0,
+      feasible: false,
+    });
+    expect(skillSeed!.content).toContain("SKILL_SEED_BODY");
+    expect(promptSeed).toMatchObject({
+      kind: "prompt",
+      target: "scenario_prompt",
+      name: "evo-style",
+      origin: "analysis",
+      generation: 0,
+      feasible: true,
+    });
+    expect(child).toMatchObject({
+      kind: "skill",
+      target: "scenario_skill",
+      name: "evo-flow",
+      origin: "reflection",
+      generation: 1,
+      feasible: true,
+    });
+    expect(child!.parents).toEqual([promptSeed!.id]);
+    expect(child!.content).toContain("SKILL_FIX_BODY");
+
+    const reflectCalls = calls.filter((c) => (c.prompt ?? "").includes("EVAL_REFLECT_REQUEST"));
+    expect(reflectCalls).toHaveLength(2);
+    expect(reflectCalls[0]!.prompt).toContain("### evo-flow（场景技能）");
+    expect(reflectCalls[0]!.prompt).toContain("OLD_SKILL_BODY");
+    expect(reflectCalls[0]!.prompt).toContain("建议槽位：scenario_skill/evo-flow, scenario_prompt/evo-style");
+    expect(reflectCalls[0]!.prompt).toContain("必须输出 kind=skill、target=scenario_skill、name=evo-flow");
+    expect(reflectCalls[1]!.prompt).toContain("必须输出 kind=prompt、target=scenario_prompt、name=evo-style");
+    const evoCall = calls.find((c) => (c.prompt ?? "").includes("EVOLUTION_REFLECT_REQUEST"))!;
+    expect(evoCall.prompt).toContain("### evo-flow（场景技能）");
+    expect(evoCall.prompt).toContain("OLD_SKILL_BODY");
+    expect(evoCall.prompt).toContain("建议槽位：scenario_skill/evo-flow, scenario_prompt/evo-style");
+    expect(evoCall.promptAppend).toContain("不要被父代槽位锁死");
+  });
+
   it("enforces the eval-run hard budget and records the stop reason", async () => {
     const { center, calls } = await setup({
       evolutionReplies: [candJson("CAND_FIX child1"), candJson("CAND_FIX child2")],
@@ -467,7 +668,7 @@ describe("GEPA evolution engine (Phase 3)", () => {
     let evoId = "";
     let hook: ((input: KernelIsolatedRunInput) => void) | null = null;
     const { store, center } = await setup({
-      evolutionReplies: [candJson("CAND_FIX resumed-child")],
+      evolutionReplies: [candJson("CAND_FIX cancelled-child"), candJson("CAND_FIX resumed-child")],
       onRun: (input) => hook?.(input),
     });
     center.createSuite(evoSuite());
@@ -481,7 +682,7 @@ describe("GEPA evolution engine (Phase 3)", () => {
     expect(started.evolution.jobId).toBe(started.job.id);
     evoId = started.evolution.id;
     hook = (input) => {
-      if (input.prompt === "T_QUESTION" && (input.promptAppend ?? "").includes("CAND_FIX seed")) {
+      if ((input.prompt ?? "").includes("EVOLUTION_REFLECT_REQUEST")) {
         center.cancelEvolution(evoId);
       }
     };
@@ -517,9 +718,99 @@ describe("GEPA evolution engine (Phase 3)", () => {
     expect(done.candidates[1]!.parents).toEqual([seed.id]);
     expect(done.candidates[1]!.feasible).toBe(true);
     expect(done.cost?.evalRuns).toBe(3);
-    expect(done.cost?.reflectionCalls).toBe(1);
+    expect(done.cost?.reflectionCalls).toBe(2); // one cancelled reflection call + one resumed call
     expect(store.listRuns()).toHaveLength(3); // baseline not re-evaluated on resume
     expect(() => center.resumeEvolution(evoId)).toThrow(/已完成的演化不能恢复/);
+  });
+
+  it("marks evolutions left queued or running by a previous process as failed on startup", () => {
+    const store = new EvalStore({ agentHome, workspace });
+    store.init();
+    const scenarios = new ScenarioStore({ agentHome });
+    scenarios.init();
+    const stale: EvolutionRun = {
+      id: "evo_stale000001",
+      suiteId: "evo-suite",
+      mcpMock: false,
+      status: "running",
+      objective: { metrics: ["task_score"], epsilon: 0.02 },
+      budget: { maxGenerations: 1, maxEvalRuns: 5 },
+      generation: 0,
+      candidates: [],
+      frontier: [],
+      jobId: "job_stale000001",
+      startedAt: 1,
+      stage: { phase: "baseline", message: "运行演化基线（隔离评测中）", updatedAt: 1, evalRuns: 0, maxEvalRuns: 5 },
+      events: [{ id: "evt_old", ts: 1, phase: "baseline", message: "演化开始" }],
+    };
+    store.saveEvolution(stale);
+    new EvalCenter({
+      kernel: {
+        workspace,
+        agentHome,
+        defaultModel: "mock/mock-1",
+        async runIsolated() {
+          return trajectory({});
+        },
+      },
+      store,
+      scenarios,
+      reloadLiveSessions: async () => {},
+      refreshScenarioSessions: async () => {},
+    });
+    const reconciled = store.getEvolution(stale.id)!;
+    expect(reconciled.status).toBe("failed");
+    expect(reconciled.stopReason).toBe("failed");
+    expect(reconciled.error).toContain("进程中断");
+    expect(reconciled.stage).toBeUndefined();
+    expect(typeof reconciled.finishedAt).toBe("number");
+    expect(reconciled.events).toHaveLength(2);
+    expect(reconciled.events![0]!.message).toBe("演化开始");
+    expect(reconciled.events![1]!.phase).toBe("finalizing");
+    expect(reconciled.events![1]!.message).toContain("演化中断");
+  });
+
+  it("keeps evaluating from the frozen environment when a live skill changes during evolution", async () => {
+    let changedLive = false;
+    let candidateUsedSandboxPath = false;
+    const siblingPath = `${agentHome}/scenarios/evo/skills-old/keep`;
+    const { store, scenarios, center } = await setup({
+      scenarioSkills: [{ name: "evo-flow", content: `---\nname: evo-flow\ndescription: old\n---\nOLD_SKILL\nRuntime: ${agentHome}/scenarios/evo/skills\nSibling: ${siblingPath}` }],
+      onRun: (input) => {
+        const file = path.join(input.workspace, "skills", "evo-flow", "SKILL.md");
+        if (input.prompt === "T_QUESTION" && existsSync(file)) {
+          const content = readFileSync(file, "utf8");
+          if (content.includes("SKILL_FIX") && content.includes(`Runtime: ${path.join(input.workspace, "skills")}`)
+            && content.includes(`Sibling: ${siblingPath}`)) {
+            candidateUsedSandboxPath = true;
+          }
+        }
+        if (input.prompt !== "M_QUESTION" || changedLive) return;
+        if (existsSync(file) && readFileSync(file, "utf8").includes("OLD_SKILL")) {
+          changedLive = true;
+          scenarios.writeSkill("evo", "evo-flow", "---\nname: evo-flow\ndescription: changed live\n---\nLIVE_CHANGED");
+        }
+      },
+    });
+    center.createSuite(evoSuite());
+    const evolution = await center.runEvolution({
+      suiteId: "evo-suite",
+      seeds: [{ kind: "skill", target: "scenario_skill", name: "evo-flow", content: `---\nname: evo-flow\ndescription: fix\n---\nSKILL_FIX\nRuntime: ${agentHome}/scenarios/evo/skills\nSibling: ${siblingPath}` }],
+      budget: { maxGenerations: 0, maxEvalRuns: 4 },
+    });
+    expect(changedLive).toBe(true);
+    expect(candidateUsedSandboxPath).toBe(true);
+    expect(evolution.status).toBe("completed");
+    expect(evolution.candidates).toHaveLength(1);
+    expect(evolution.candidates[0]!.feasible).toBe(true);
+    const baseline = store.getRun(evolution.baselineRunId!)!;
+    const candidateRun = store.getRun(evolution.candidates[0]!.runId!)!;
+    expect(candidateRun.environmentDigest).toBe(baseline.environmentDigest);
+    expect(scenarios.readSkill("evo", "evo-flow")).toContain("LIVE_CHANGED");
+    const frozen = JSON.parse(readFileSync(path.join(store.snapshotsDir, evolution.id, "snapshot.json"), "utf8")) as {
+      skills: Array<{ name: string; content: string }>;
+    };
+    expect(frozen.skills.find((skill) => skill.name === "evo-flow")?.content).toContain("OLD_SKILL");
   });
 
   it("runs an async evolution job to completion", async () => {
@@ -561,12 +852,24 @@ describe("GEPA evolution engine (Phase 3)", () => {
     evoId = started.evolution.id;
     const job = await center.waitForJob(started.job.id);
     expect(job.status).toBe("completed");
-    expect(snapshots.some((s) => s.stage?.phase === "baseline" && typeof s.stage?.message === "string")).toBe(true);
+    expect(
+      snapshots.some(
+        (s) =>
+          s.stage?.phase === "baseline" &&
+          typeof s.stage?.message === "string" &&
+          s.stage?.taskId === "target" &&
+          s.stage?.taskIndex === 0 &&
+          s.stage?.taskTotal === 4 &&
+          typeof s.stage?.stepStartedAt === "number",
+      ),
+    ).toBe(true);
     expect(
       snapshots.some(
         (s) =>
           s.stage?.phase === "evaluation" &&
           typeof s.stage?.candidateId === "string" &&
+          s.stage?.taskId === "target" &&
+          s.stage?.taskTotal === 4 &&
           s.candidates.some((c) => c.id === s.stage?.candidateId && c.evaluating === true),
       ),
     ).toBe(true);
@@ -574,5 +877,12 @@ describe("GEPA evolution engine (Phase 3)", () => {
     expect(done.status).toBe("completed");
     expect(done.stage).toBeUndefined();
     expect(done.candidates.every((c) => c.evaluating === undefined)).toBe(true);
+    const eventMessages = (done.events ?? []).map((event) => event.message);
+    expect(done.events?.length).toBeGreaterThan(0);
+    expect(done.events?.every((event) => typeof event.id === "string" && typeof event.ts === "number")).toBe(true);
+    expect(eventMessages.some((message) => message.includes("演化基线：任务 target 完成（1/4）"))).toBe(true);
+    expect(eventMessages.some((message) => message.includes("候选") && message.includes("任务 target 完成（1/4）"))).toBe(true);
+    expect(eventMessages.some((message) => message.includes("评估完成"))).toBe(true);
+    expect(eventMessages.some((message) => message.includes("演化完成（max_generations）"))).toBe(true);
   });
 });

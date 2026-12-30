@@ -56,6 +56,7 @@ export class EvalStore {
   readonly evolutionsDir: string;
   readonly cyclesDir: string;
   readonly artifactsDir: string;
+  readonly snapshotsDir: string;
   readonly promptsDir: string;
   readonly workspace: string;
   readonly skillsDir: string;
@@ -76,6 +77,7 @@ export class EvalStore {
     this.evolutionsDir = path.join(this.root, "evolutions");
     this.cyclesDir = path.join(this.root, "cycles");
     this.artifactsDir = path.join(this.root, "artifacts");
+    this.snapshotsDir = path.join(this.root, "snapshots");
     this.promptsDir = path.join(agentHome, "agent", "prompts");
     this.skillsDir = projectSkillsDirFor(agentHome, workspaceIdFor(this.workspace));
     this.maxRuns =
@@ -98,6 +100,7 @@ export class EvalStore {
       this.evolutionsDir,
       this.cyclesDir,
       this.artifactsDir,
+      this.snapshotsDir,
       this.promptsDir,
     ]) {
       mkdirSync(dir, { recursive: true });

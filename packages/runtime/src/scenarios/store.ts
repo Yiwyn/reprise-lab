@@ -27,6 +27,7 @@ function normalizeScenario(id: string, input: ScenarioInput, createdAt: number, 
   return {
     id,
     name: input.name.trim(),
+    discoveryEnabled: input.discoveryEnabled ?? false,
     description: (input.description ?? "").trim(),
     model: input.model ?? null,
     mcpServers: input.mcpServers === undefined || input.mcpServers === null ? null : [...new Set(input.mcpServers)],
@@ -210,7 +211,7 @@ export class ScenarioStore {
     if (!isSafeScenarioId(id)) throw new RuntimeError("INVALID_COMMAND", `非法的场景 id：${id}`);
     const existing = this.get(id);
     if (!existing) throw new RuntimeError("NOT_FOUND", `场景不存在：${id}`);
-    const parsed = ScenarioInputSchema.safeParse({ ...input, id });
+    const parsed = ScenarioInputSchema.safeParse({ ...input, id, discoveryEnabled: input.discoveryEnabled ?? existing.discoveryEnabled });
     if (!parsed.success) {
       throw new RuntimeError("INVALID_COMMAND", parsed.error.issues[0]?.message ?? "无效的场景配置");
     }

@@ -4,7 +4,8 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { EventHub } from "../src/events/event-hub.js";
 import { PermissionBroker } from "../src/permissions/broker.js";
-import { RuntimeError, ScenarioStore } from "../src/index.js";
+import { DiscoveryRun } from "../src/evals/discovery.js";
+import { EvalCenter, EvalStore, RuntimeError, ScenarioStore } from "../src/index.js";
 
 describe("ScenarioStore", () => {
   let tmp: string;
@@ -79,6 +80,42 @@ describe("ScenarioStore", () => {
     expect(store.delete("crm")).toBe(false);
     expect(store.get("crm")).toBeNull();
     expect(existsSync(path.join(tmp, "scenarios", "crm"))).toBe(false);
+  });
+
+  it("creates opt-in discovery drafts once per problem within the scenario's UTC daily limit", () => {
+    const evalStore = new EvalStore({ agentHome: tmp, workspace: tmp });
+    evalStore.init();
+    const center = new EvalCenter({
+      kernel: { agentHome: tmp, workspace: tmp, defaultModel: null, runIsolated: async () => { throw new Error("unexpected inference"); } },
+      store: evalStore, scenarios: store, resolveModel: () => null,
+      reloadLiveSessions: async () => {}, refreshScenarioSessions: async () => {},
+    });
+    const scenario = store.create({ id: "pilot", name: "测试" });
+    const observed = new DiscoveryRun("run_1");
+    expect(observed.evidence(["普通问题"])).toBeUndefined();
+    observed.recordFailure("list", "a");
+    observed.recordFailure("list", "a");
+    expect(observed.evidence([])).toBeUndefined();
+    observed.recordFailure("list", "b");
+    const evidence = observed.evidence([])!;
+    expect(center.createDiscoveredCycle("pilot", "s1", evidence)).toBeUndefined();
+    store.update("pilot", { ...scenario, discoveryEnabled: true });
+    expect(store.update("pilot", { id: "pilot", name: "renamed" }).discoveryEnabled).toBe(true);
+    const created = center.createDiscoveredCycle("pilot", "s1", evidence)!;
+    expect(evalStore.getCycle(created.id)).toMatchObject({
+      status: "draft", proposalIds: [], evolutionIds: [], events: [{ actor: "system" }],
+      source: { sessionId: "s1", discovery: { kind: "tool_failures", callIds: ["a", "b"] } },
+    });
+    expect(center.createDiscoveredCycle("pilot", "s1", { ...evidence, runId: "run_2" })).toBeUndefined();
+    const correction = observed.evidence(["不对，我问的是第二页"])!;
+    expect(correction.kind).toBe("correction");
+    expect(new DiscoveryRun("run_1").evidence(["不是这样，应该看第二页"])?.kind).toBe("correction");
+    expect(new DiscoveryRun("run_1").evidence(["You're wrong about the page"])?.kind).toBe("correction");
+    expect(new DiscoveryRun("run_1").evidence(["不需要，谢谢"])).toBeUndefined();
+    expect(center.createDiscoveredCycle("pilot", "s1", correction)).toBeDefined();
+    expect(center.createDiscoveredCycle("pilot", "s2", correction)).toBeDefined();
+    expect(center.createDiscoveredCycle("pilot", "s3", correction)).toBeUndefined();
+    expect(center.createCycle({ scenarioId: "pilot", sessionId: "s3" }).events[0]?.actor).toBe("user");
   });
 
   it("rejects duplicate ids, invalid ids and missing scenarios", () => {

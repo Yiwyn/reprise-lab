@@ -16,6 +16,7 @@ import { AlertBox, CheckboxField, LoadingState, SelectField } from "../component
 import { zh } from "../i18n/zh";
 
 interface FormState {
+  discoveryEnabled: boolean;
   id: string;
   name: string;
   description: string;
@@ -30,6 +31,7 @@ interface FormState {
 }
 
 const EMPTY_FORM: FormState = {
+  discoveryEnabled: false,
   id: "",
   name: "",
   description: "",
@@ -45,6 +47,7 @@ const EMPTY_FORM: FormState = {
 
 function toForm(s: Scenario): FormState {
   return {
+    discoveryEnabled: s.discoveryEnabled === true,
     id: s.id,
     name: s.name,
     description: s.description,
@@ -239,6 +242,14 @@ function ScenarioFormModal({
           options={[{ value: "", label: zh.scenarioModelDefault }, ...modelOptions]}
         />
       </div>
+
+      <CheckboxField
+        testId="scenario-discovery"
+        isSelected={form.discoveryEnabled}
+        onChange={(selected) => onChange({ discoveryEnabled: selected })}
+      >
+        {zh.scenarioDiscoveryLabel}
+      </CheckboxField>
 
       <div className="flex flex-col gap-2">
         <CheckboxField
@@ -1174,6 +1185,7 @@ export function ScenariosPage({ onToggleSidebar }: { onToggleSidebar: () => void
       id,
       name,
       description: form.description.trim(),
+      discoveryEnabled: form.discoveryEnabled,
       model: form.model ? form.model : null,
       mcpServers: form.mcpAll ? null : form.mcpServers,
       skills: form.skillsAll ? null : form.skills,

@@ -1,5 +1,5 @@
-import type { EvalCycle, EvalDiagnosis, EvalProposal, EvalSuite, EvolutionRun } from "@reprise-lab/protocol";
-import { isPlaceholderEvalCheck } from "@reprise-lab/protocol";
+import type { EvalCycle, EvalDiagnosis, EvalProposal, EvalRun, EvalSuite, EvolutionRun } from "@reprise-lab/protocol";
+import { evalCriteriaIssue } from "@reprise-lab/protocol";
 import type { CycleStage } from "../components/EvalReport";
 import { zh } from "../i18n/zh";
 
@@ -33,6 +33,7 @@ export interface NextAction {
 }
 
 export interface NextActionContext {
+  baseline?: EvalRun;
   diagnosis: EvalDiagnosis | null;
   suite: EvalSuite | null;
   proposals: EvalProposal[];
@@ -40,6 +41,7 @@ export interface NextActionContext {
 }
 
 export interface NextActionSources {
+  runs: EvalRun[];
   diagnoses: EvalDiagnosis[];
   suites: EvalSuite[];
   proposals: EvalProposal[];
@@ -51,6 +53,7 @@ export function buildNextActionContext(cycle: EvalCycle, sources: NextActionSour
   const proposalSet = new Set(cycle.proposalIds);
   const evolutionSet = new Set(cycle.evolutionIds);
   return {
+    baseline: sources.runs.find(run => run.id === cycle.baselineRunId),
     diagnosis: cycle.diagnosisId ? (sources.diagnoses.find((d) => d.id === cycle.diagnosisId) ?? null) : null,
     suite: cycle.suiteId ? (sources.suites.find((s) => s.id === cycle.suiteId) ?? null) : null,
     proposals: sources.proposals.filter((p) => proposalSet.has(p.id)),
@@ -62,8 +65,34 @@ export function pendingExpectationTaskCount(suite: EvalSuite): number {
   return suite.tasks.filter((task) => (task.expectations ?? []).some((e) => !e.confirmed)).length;
 }
 
-export function placeholderCheckTaskCount(suite: EvalSuite): number {
-  return suite.tasks.filter((task) => task.checks.every((check) => isPlaceholderEvalCheck(check))).length;
+export function baselineTargetSaturated(suite: EvalSuite, baseline?: EvalRun): boolean {
+  if (!baseline || baseline.status !== "completed" || baseline.suiteUpdatedAt !== suite.updatedAt || baseline.results.some(result => result.error)) return false;
+  const targets = suite.tasks.filter(task => task.split === "target" && task.rootCause !== "mcp");
+  return targets.length > 0 && targets.every(task => baseline.results.some(result => result.taskId === task.id && result.score === 1));
+}
+
+export interface CycleOutcome {
+  label: string;
+  color: "success" | "warning" | "danger" | "default" | "accent";
+}
+
+/** Product language for a cycle: reproduce → fix → decide → released, or an explicit stop reason. */
+export function cycleOutcome(cycle: EvalCycle, ctx: NextActionContext): CycleOutcome {
+  if (cycle.status === "archived") return { label: zh.cycleStatusArchived, color: "default" };
+  if (cycle.status === "abandoned") return { label: zh.cycleStatusAbandoned, color: "danger" };
+  if (cycle.status === "promoted") return { label: zh.cycleStatusPromoted, color: "success" };
+  if (cycle.status === "analyzing" || ctx.evolutions.some((e) => e.status === "queued" || e.status === "running")) {
+    return { label: zh.cycleOutcomeFixing, color: "warning" };
+  }
+  if (ctx.proposals.some((p) => p.status === "passed") ||
+    ctx.evolutions.some((e) => e.candidates.some((c) => c.feasible && !c.error && !c.proposalId))) {
+    return { label: zh.cycleOutcomeDecision, color: "accent" };
+  }
+  if (ctx.evolutions.some((e) => e.status === "paused")) return { label: zh.cycleOutcomeNeedsReview, color: "warning" };
+  if (ctx.suite && evalCriteriaIssue(ctx.suite)) return { label: zh.cycleOutcomeInvalidCriteria, color: "warning" };
+  if (ctx.suite && baselineTargetSaturated(ctx.suite, ctx.baseline)) return { label: zh.cycleOutcomeNotReproduced, color: "warning" };
+  if (!ctx.suite || !cycle.baselineRunId || cycle.baselineStale) return { label: zh.cycleOutcomeWaiting, color: "default" };
+  return { label: zh.cycleOutcomeFixing, color: "warning" };
 }
 
 /**
@@ -159,28 +188,24 @@ export function getNextAction(cycle: EvalCycle, ctx: NextActionContext): NextAct
   }
 
   const suite = ctx.suite;
+  const criteriaIssue = evalCriteriaIssue(suite);
+  if (criteriaIssue) {
+    return {
+      stage: "tasks",
+      kind: "confirm-tasks",
+      label: zh.evalsReviewCriteria,
+      hint: criteriaIssue,
+      secondary: [],
+    };
+  }
   const pendingExpectations = pendingExpectationTaskCount(suite);
-  const placeholderOnly = placeholderCheckTaskCount(suite);
-
-  // --- Step 2: confirm / fix evaluation criteria ----------------------------
-  if ((pendingExpectations > 0 || placeholderOnly > 0) && (!cycle.baselineRunId || cycle.baselineStale)) {
-    if (pendingExpectations === 0) {
-      return {
-        stage: "tasks",
-        kind: "confirm-tasks",
-        label: zh.nextActionFixPlaceholder.replace("{n}", String(placeholderOnly)),
-        hint: zh.nextActionPlaceholderHint,
-        secondary: [],
-      };
-    }
+  if (pendingExpectations > 0 && (!cycle.baselineRunId || cycle.baselineStale)) {
     return {
       stage: "tasks",
       kind: "confirm-tasks",
       label: zh.nextActionConfirmTasks.replace("{n}", String(pendingExpectations)),
       hint: zh.nextActionConfirmTasksHint,
-      secondary: [
-        { kind: "run-baseline", label: zh.nextActionSkipConfirmRunBaseline, stage: "tasks" },
-      ],
+      secondary: [{ kind: "run-baseline", label: zh.nextActionSkipConfirmRunBaseline, stage: "tasks" }],
     };
   }
 
@@ -236,6 +261,10 @@ export function getNextAction(cycle: EvalCycle, ctx: NextActionContext): NextAct
         ? [{ kind: "generate-candidate", label: zh.nextActionGenerateCandidate, stage: "evolve" }]
         : [],
     };
+  }
+
+  if (baselineTargetSaturated(suite, ctx.baseline)) {
+    return { stage: "tasks", kind: "confirm-tasks", label: zh.evalsReviewTargets, hint: zh.evalsBaselineSaturated, secondary: [] };
   }
 
   if (hasCandidates) {

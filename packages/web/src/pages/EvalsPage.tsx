@@ -33,7 +33,7 @@ import type {
     SessionSummary,
     UpdateEvalProposalInput,
 } from "@reprise-lab/protocol";
-import { dropPlaceholderEvalChecks, isPlaceholderEvalCheck } from "@reprise-lab/protocol";
+import { EvalToolSucceededCheckSchema, evalCriteriaIssue, dropPlaceholderEvalChecks, isPlaceholderEvalCheck } from "@reprise-lab/protocol";
 import { api } from "../api";
 import { EvalsLayout, cycleStepperItems } from "../components/EvalsLayout";
 import {
@@ -56,7 +56,7 @@ import {
     type CycleStage,
 } from "../components/EvalReport";
 import { AlertBox, CheckboxField, SelectField } from "../components/ui";
-import { buildNextActionContext, getNextAction, type NextActionKind } from "../evals/nextAction";
+import { baselineTargetSaturated, buildNextActionContext, cycleOutcome, getNextAction, type NextActionKind } from "../evals/nextAction";
 import {
     evalJobBusyKey,
     evalJobKindLabel,
@@ -114,6 +114,8 @@ function checkLabel(check: EvalCheck): string {
             return `不包含「${check.value}」`;
         case "regex":
             return `匹配 /${check.pattern}/${check.flags ?? ""}`;
+        case "tool_succeeded":
+          return `成功调用工具 ${check.name}${check.args ? " " + JSON.stringify(check.args) : ""}`;
         case "tool_called":
             return `调用工具 ${check.name}`;
         case "tool_not_called":
@@ -281,6 +283,8 @@ function evolutionStatusLabel(status: EvolutionRun["status"]): string {
             return zh.evalsEvolutionStatusRunning;
         case "completed":
             return zh.evalsEvolutionStatusCompleted;
+        case "paused":
+            return zh.evalsEvolutionStatusPaused;
         case "failed":
             return zh.evalsEvolutionStatusFailed;
         case "cancelled":
@@ -292,7 +296,7 @@ function evolutionStatusColor(status: EvolutionRun["status"]): "success" | "dang
         return "success";
     if (status === "failed")
         return "danger";
-    if (status === "running" || status === "queued")
+    if (status === "running" || status === "queued" || status === "paused")
         return "warning";
     return "default";
 }
@@ -321,6 +325,17 @@ function evolutionPhaseLabel(phase: EvolutionStagePhase): string {
         default:
             return zh.evalsEvolutionStageFinalizing;
     }
+}
+function evolutionEventItems(events: NonNullable<EvolutionRun["events"]>, limit?: number) {
+    const list = [...events].reverse();
+    const shown = limit !== undefined ? list.slice(0, limit) : list;
+    return shown.map((event) => (
+        <li key={event.id} data-testid="evolution-event" className="flex gap-1.5">
+            <span className="shrink-0 font-mono text-muted">{new Date(event.ts).toLocaleTimeString()}</span>
+            <span className="shrink-0 text-muted">{evolutionPhaseLabel(event.phase)}</span>
+            <span className="break-words text-foreground">{event.message}</span>
+        </li>
+    ));
 }
 function diagnosisStageLabel(phase: NonNullable<EvalDiagnosis["generationStage"]>["phase"]): string {
     switch (phase) {
@@ -375,10 +390,13 @@ function parseEvalsPath(pathname: string): { view: EvalsView; cycleId: string; s
     return { view: "cycles", cycleId: "", stage: null };
 }
 
+type CheckDraft = EvalCheck & { argsText?: string };
+
 const CHECK_TYPE_OPTIONS: EvalCheck["type"][] = [
     "contains",
     "not_contains",
     "regex",
+    "tool_succeeded",
     "tool_called",
     "tool_not_called",
 ];
@@ -391,6 +409,8 @@ function checkTypeLabel(type: EvalCheck["type"]): string {
             return zh.taskCheckTypeNotContains;
         case "regex":
             return zh.taskCheckTypeRegex;
+        case "tool_succeeded":
+            return zh.taskCheckTypeToolSucceeded;
         case "tool_called":
             return zh.taskCheckTypeToolCalled;
         case "tool_not_called":
@@ -441,13 +461,14 @@ function convertCheckType(check: EvalCheck, nextType: EvalCheck["type"]): EvalCh
             return { type: nextType, value: text, caseSensitive: false };
         case "regex":
             return { type: "regex", pattern: text };
+        case "tool_succeeded":
         case "tool_called":
         case "tool_not_called":
             return { type: nextType, name: text };
     }
 }
 
-function validateCheckDrafts(checks: EvalCheck[]): { checks?: EvalCheck[]; error?: string } {
+function validateCheckDrafts(checks: CheckDraft[]): { checks?: EvalCheck[]; error?: string } {
     const cleaned: EvalCheck[] = [];
     for (const check of checks) {
         if (check.type === "contains" || check.type === "not_contains") {
@@ -469,7 +490,19 @@ function validateCheckDrafts(checks: EvalCheck[]): { checks?: EvalCheck[]; error
         else {
             if (!check.name.trim())
                 return { error: zh.taskCheckEmptyValue };
-            cleaned.push({ ...check, name: check.name.trim() });
+            if (check.type === "tool_succeeded") {
+                try {
+                    const args = check.argsText === undefined ? check.args :
+                        check.argsText.trim() ? JSON.parse(check.argsText) : undefined;
+                    const parsed = EvalToolSucceededCheckSchema.safeParse({ type: check.type, name: check.name, args });
+                    if (!parsed.success) return { error: zh.taskCheckArgsInvalid };
+                    cleaned.push(parsed.data);
+                } catch {
+                    return { error: zh.taskCheckArgsInvalid };
+                }
+            } else {
+                cleaned.push({ ...check, name: check.name.trim() });
+            }
         }
     }
     return { checks: cleaned };
@@ -570,7 +603,7 @@ function EvalRunCards({ runs, visibleRuns, scenarioName }: {
                 {run.passed !== undefined && (
                   <span data-testid="eval-run-passed">
                     <Chip color={run.passed ? "success" : "danger"} variant="soft" size="sm">
-                      {run.passed ? zh.evalsRunPassed : zh.evalsRunFailed}
+                      {run.results.some(res => res.error) ? zh.evalsExecutionError : run.passed ? zh.evalsRunPassed : zh.evalsRunFailed}
                     </Chip>
                   </span>
                 )}
@@ -588,7 +621,7 @@ function EvalRunCards({ runs, visibleRuns, scenarioName }: {
                       <span className="font-mono font-medium text-foreground">{res.taskId}</span>
                       {res.taskName && <span className="text-foreground">{res.taskName}</span>}
                       <span className={res.passed ? "text-success-soft-foreground" : "text-danger"}>
-                        {`${res.passed ? zh.evalsRunPassed : zh.evalsRunFailed} · ${res.score.toFixed(2)}`}
+                        {res.error ? zh.evalsExecutionError : `${res.passed ? zh.evalsRunPassed : zh.evalsRunFailed} · ${res.score.toFixed(2)}`}
                       </span>
                       {res.rootCause && (
                         <span data-testid="eval-task-result-root-cause">
@@ -681,7 +714,7 @@ export function EvalsPage({ onToggleSidebar }: {
     const [importOpen, setImportOpen] = useState(false);
     const [manualProposalOpen, setManualProposalOpen] = useState(false);
     const [editingTaskKey, setEditingTaskKey] = useState<string | null>(null);
-    const [taskDraft, setTaskDraft] = useState<{ split: EvalTaskSplit | ""; rootCause: EvalTaskRootCause | ""; checks: EvalCheck[] } | null>(null);
+    const [taskDraft, setTaskDraft] = useState<{ split: EvalTaskSplit | ""; rootCause: EvalTaskRootCause | ""; checks: CheckDraft[] } | null>(null);
     const [taskEditError, setTaskEditError] = useState<string | null>(null);
     const [baselineOverride, setBaselineOverride] = useState<{ cycleId: string; runId: string } | null>(null);
     const [newCycleForm, setNewCycleForm] = useState<NewCycleFormState>(EMPTY_NEW_CYCLE_FORM);
@@ -709,6 +742,11 @@ export function EvalsPage({ onToggleSidebar }: {
     const cycleSuite = cycle?.suiteId
         ? (activeReport?.suite ?? (suites ?? []).find((s) => s.id === cycle.suiteId) ?? null)
         : null;
+    const criteriaIssue = cycleSuite ? evalCriteriaIssue(cycleSuite) : undefined;
+    const lockedBaseline = (runs ?? []).find(run => run.id === cycle?.baselineRunId);
+    const saturated = Boolean(cycleSuite && !cycle?.baselineStale && baselineTargetSaturated(cycleSuite, lockedBaseline));
+    const evolutionBlocked = Boolean(criteriaIssue || saturated);
+    const executionErrors = new Set((runs ?? []).filter(run => run.results.some(result => result.error)).map(run => run.id));
     const cycleDiagnosis = cycle?.diagnosisId
         ? (activeReport?.diagnosis ?? (diagnoses ?? []).find((d) => d.id === cycle.diagnosisId) ?? null)
         : null;
@@ -721,15 +759,18 @@ export function EvalsPage({ onToggleSidebar }: {
             return true;
         return a.source?.analysisId === cycleDiagnosis.id;
     });
-    const cycleNextAction = cycle
-        ? getNextAction(cycle, buildNextActionContext(cycle, {
+    const cycleContext = cycle
+        ? buildNextActionContext(cycle, {
+            runs: runs ?? [],
             diagnoses: diagnoses ?? [],
             suites: suites ?? [],
             proposals: proposals ?? [],
             evolutions: evolutions ?? [],
-        }))
+        })
         : null;
+    const cycleNextAction = cycle && cycleContext ? getNextAction(cycle, cycleContext) : null;
     const stage: CycleStage = route.stage ?? (cycleNextAction?.stage ?? "analyze");
+    const cycleOutcomeView = cycle && cycleContext ? cycleOutcome(cycle, cycleContext) : null;
 
     const activeJobs = jobs.filter((job) => !isTerminalEvalJob(job.status));
     const cycleJobs = cycleId ? activeJobs.filter((job) => job.cycleId === cycleId) : [];
@@ -881,7 +922,7 @@ export function EvalsPage({ onToggleSidebar }: {
         setDetailKey(null);
         setPendingApprove(null);
         setNotice(null);
-        setOpenSuite(null);
+        setOpenSuite(location.state?.openSuite ?? null);
         setEditingTaskKey(null);
         setTaskDraft(null);
         setTaskEditError(null);
@@ -1349,6 +1390,35 @@ export function EvalsPage({ onToggleSidebar }: {
             setTaskEditError(message);
             setError(message);
             await load(true);
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const removeUnverifiableTask = async (suite: EvalSuite, task: EvalTask) => {
+        if (busy || readOnly || suite.tasks.length <= 1)
+            return;
+        setBusy(`task:${suite.id}:${task.id}:remove`);
+        setError(null);
+        try {
+            const updated = await api.updateEvalSuite(suite.id, {
+                id: suite.id,
+                name: suite.name,
+                ...(suite.description ? { description: suite.description } : {}),
+                passThreshold: suite.passThreshold,
+                scenarioId: suite.scenarioId ?? null,
+                tasks: suite.tasks.filter((item) => item.id !== task.id),
+            });
+            replaceSuite(updated);
+            if (editingTaskKey === task.id) {
+                setEditingTaskKey(null);
+                setTaskDraft(null);
+            }
+            setNotice(zh.cycleNoticeSaved);
+            await load(true);
+        }
+        catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
         }
         finally {
             setBusy(null);
@@ -1825,7 +1895,7 @@ export function EvalsPage({ onToggleSidebar }: {
                 goStage("tasks");
                 if (cycle.suiteId)
                     setOpenSuite(cycle.suiteId);
-                scrollToTestId("eval-suites-section");
+                scrollToTestId(criteriaIssue ? "eval-suite-card" : "eval-suites-section");
                 break;
             case "run-baseline":
                 goStage("tasks");
@@ -1871,6 +1941,8 @@ export function EvalsPage({ onToggleSidebar }: {
     const candidateHandlers: CandidateHandlers = {
         busy: effectiveBusy,
         readOnly,
+        invalidCriteria: Boolean(criteriaIssue),
+        executionErrors,
         onOpenDetail: (key) => setDetailKey(key),
         onEvaluateProposal: (proposal) => void evaluateProposal(proposal),
         onRejectProposal: (proposal) => void rejectProposal(proposal),
@@ -1955,11 +2027,16 @@ export function EvalsPage({ onToggleSidebar }: {
                                         </Chip>
                                         <span className="text-muted">{`${zh.evalsDiagnosisTurnPrefix} ${finding.turnIndex} ${zh.evalsDiagnosisTurnSuffix}`}</span>
                                         <span className="text-[11px] text-muted">{`${Math.round(finding.confidence * 100)}%`}</span>
-                                        {finding.expectation && (
+                                        {(finding.observableCheck || finding.expectation) && (
                                             <Chip color="default" variant="soft" size="sm">
-                                                {`${zh.evalsDiagnosisExpectationPrefix}：${finding.expectation}`}
+                                                {`${zh.evalsDiagnosisExpectationPrefix}：${finding.observableCheck ? checkLabel(finding.observableCheck) : finding.expectation}`}
                                             </Chip>
                                         )}
+                                        {(finding.suggestedTargets ?? []).map((slot, i) => (
+                                            <Chip key={`${slot.target}-${slot.name ?? i}`} color="default" variant="soft" size="sm">
+                                                {`${zh.evalsDiagnosisSuggestedTargetsPrefix}：${candidateTargetLabel(slot.target, slot.target.endsWith("_skill") ? "skill" : "prompt", undefined)}${slot.name ? `「${slot.name}」` : ""}`}
+                                            </Chip>
+                                        ))}
                                     </div>
                                     <div className="mt-1 text-foreground">{finding.rootCause}</div>
                                     {finding.suggestion && (
@@ -2168,10 +2245,24 @@ export function EvalsPage({ onToggleSidebar }: {
                                     )}
                                 </div>
                                 {hasOnlyPlaceholder && (
-                                    <div className="mt-0.5 text-[11px] text-warning-soft-foreground">{zh.taskCheckPlaceholderHint}</div>
+                                    <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-warning-soft-foreground">
+                                        <span>{zh.taskCheckPlaceholderHint}</span>
+                                        {!readOnly && suite.tasks.length > 1 && (
+                                            <Button
+                                                type="button"
+                                                size="sm"
+                                                variant="outline"
+                                                data-testid="eval-task-remove-unverifiable"
+                                                isDisabled={busy !== null}
+                                                onPress={() => void removeUnverifiableTask(suite, task)}
+                                            >
+                                                {zh.taskRemove}
+                                            </Button>
+                                        )}
+                                    </div>
                                 )}
                             </div>
-                            {!readOnly && !editing && (
+                            {!readOnly && !editing && !hasOnlyPlaceholder && (
                                 <Button
                                     type="button"
                                     size="sm"
@@ -2269,12 +2360,24 @@ export function EvalsPage({ onToggleSidebar }: {
                                                 placeholder={
                                                     check.type === "regex"
                                                         ? zh.taskCheckPatternLabel
-                                                        : check.type === "tool_called" || check.type === "tool_not_called"
+                                                        : check.type === "tool_succeeded" || check.type === "tool_called" || check.type === "tool_not_called"
                                                             ? zh.taskCheckToolNameLabel
                                                             : zh.taskCheckValueLabel
                                                 }
                                                 className="min-w-[160px] flex-1 text-xs"
                                             />
+                                            {check.type === "tool_succeeded" && (
+                                                <Input
+                                                    aria-label={zh.taskCheckArgsLabel}
+                                                    placeholder={zh.taskCheckArgsPlaceholder}
+                                                    value={check.argsText ?? (check.args ? JSON.stringify(check.args) : "")}
+                                                    onChange={(e) => {
+                                                        const next = [...taskDraft.checks];
+                                                        next[index] = { ...check, argsText: e.target.value };
+                                                        setTaskDraft({ ...taskDraft, checks: next });
+                                                    }}
+                                                />
+                                            )}
                                             {check.type === "regex" && (
                                                 <Input
                                                     data-testid={`eval-task-check-flags-${index}`}
@@ -2487,8 +2590,10 @@ export function EvalsPage({ onToggleSidebar }: {
         );
     };
     const renderEvolutionCard = (evolution: EvolutionRun) => {
-        const canCancel = evolution.status === "queued" || evolution.status === "running";
-        const canResume = (evolution.status === "failed" || evolution.status === "cancelled") && evolution.candidates.length > 0;
+        const isActive = evolution.status === "queued" || evolution.status === "running";
+        const events = evolution.events ?? [];
+        const canCancel = isActive;
+        const canResume = (evolution.status === "failed" || evolution.status === "cancelled" || evolution.status === "paused") && evolution.candidates.length > 0;
         return (
             <Card
                 key={evolution.id}
@@ -2534,41 +2639,74 @@ export function EvalsPage({ onToggleSidebar }: {
                         {zh.evalsEvolutionStatusQueued}
                     </div>
                 )}
-                {evolution.stage && (evolution.status === "queued" || evolution.status === "running") && (() => {
-                    const done = evolution.stage!.evalRuns ?? evolution.cost?.evalRuns ?? 0;
-                    const total = Math.max(1, evolution.stage!.maxEvalRuns ?? evolution.budget.maxEvalRuns);
+                {evolution.stage && isActive && (() => {
+                    const stage = evolution.stage!;
+                    const done = stage.evalRuns ?? evolution.cost?.evalRuns ?? 0;
+                    const total = Math.max(1, stage.maxEvalRuns ?? evolution.budget.maxEvalRuns);
                     const pct = Math.min(100, Math.round((done / total) * 100));
                     const elapsedSec = Math.max(0, Math.round((nowTick - evolution.startedAt) / 1000));
+                    const stepStart = stage.stepStartedAt ?? stage.updatedAt;
+                    const stepElapsedSec = Math.max(0, Math.round((nowTick - stepStart) / 1000));
+                    const sinceUpdateSec = Math.max(0, Math.round((nowTick - stage.updatedAt) / 1000));
                     const completedCount = evolution.candidates.filter((c) => !c.evaluating).length;
                     const evaluatingCount = evolution.candidates.filter((c) => c.evaluating).length;
+                    const currentCandidate = stage.candidateId ? evolution.candidates.find((c) => c.id === stage.candidateId) : null;
+                    const showWaitingHint = sinceUpdateSec >= 10;
+                    const candidateName = currentCandidate?.name ? `「${currentCandidate.name}」` : "";
                     return (
                         <div data-testid="evolution-stage" className="rounded-xl bg-accent-soft px-3 py-2 text-xs text-accent-soft-foreground">
                             <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="font-medium">{evolutionPhaseLabel(evolution.stage!.phase)}</span>
-                                <span className="break-words">{evolution.stage!.message}</span>
+                                <span className="font-medium">{evolutionPhaseLabel(stage.phase)}</span>
+                                <span className="break-words">{stage.message}</span>
                                 <span className="ml-auto text-[11px]">
-                                    {`已用 ${elapsedSec}s · 更新于 ${new Date(evolution.stage!.updatedAt).toLocaleTimeString()}`}
+                                    {`${zh.evalsEvolutionStepElapsedPrefix} ${stepElapsedSec}s · ${zh.evalsEvolutionTotalElapsedPrefix} ${elapsedSec}s`}
                                 </span>
                             </div>
                             <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-surface">
                                 <div className="h-full rounded-full bg-accent transition-all" style={{ width: `${pct}%` }} />
                             </div>
-                            <div className="mt-1 text-[11px]">
-                                {`评测运行 ${done}/${total} · 候选 ${completedCount} 完成${evaluatingCount > 0 ? ` · ${evaluatingCount} 个评估中` : ""}`}
+                            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px]">
+                                <span>
+                                    {`评测运行 ${done}/${total} · 候选 ${completedCount} 完成${evaluatingCount > 0 ? ` · ${evaluatingCount} 个评估中` : ""}`}
+                                </span>
+                                {currentCandidate && (
+                                    <span data-testid="evolution-stage-candidate">
+                                        {`${zh.evalsEvolutionCurrentCandidate}：${currentCandidate.id} · ${evolutionOriginLabel(currentCandidate.origin)} · ${candidateTargetLabel(currentCandidate.target, currentCandidate.kind, evolution.scenarioId)}${candidateName}`}
+                                    </span>
+                                )}
+                                {stage.taskId && (
+                                    <span data-testid="evolution-stage-task">
+                                        {`${zh.evalsEvolutionCurrentTask}：${stage.taskId}${stage.taskIndex !== undefined && stage.taskTotal !== undefined ? `（${Math.min(stage.taskTotal, stage.taskIndex + 1)}/${stage.taskTotal}）` : ""}`}
+                                    </span>
+                                )}
+                            </div>
+                            <div className="mt-1 text-[11px] opacity-80">
+                                {`${zh.evalsEvolutionLastUpdatePrefix} ${new Date(stage.updatedAt).toLocaleTimeString()}（${sinceUpdateSec}${zh.evalsEvolutionSecondsAgoSuffix}）${showWaitingHint ? ` · ${zh.evalsEvolutionWaitingModelHint}` : ""}`}
                             </div>
                         </div>
                     );
                 })()}
+                {isActive && events.length > 0 && (
+                    <div data-testid="evolution-event-log" className="rounded-xl border border-border bg-surface-secondary px-3 py-2 text-[11px]">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-medium text-muted">{`${zh.evalsEvolutionLiveLog}（${events.length}）`}</span>
+                            <span className="text-muted">{zh.evalsEvolutionLiveLogHint}</span>
+                        </div>
+                        <ul className="mt-1 flex max-h-40 flex-col gap-1 overflow-auto">
+                            {evolutionEventItems(events, 40)}
+                        </ul>
+                    </div>
+                )}
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
                     <span>
                         {`${zh.evalsEvolutionCandidatesPrefix} ${evolution.candidates.length} 个（${zh.evalsEvolutionFeasible} ${evolution.candidates.filter((c) => c.feasible).length} 个）`}
                     </span>
-                    {evolution.status === "completed" && evolution.candidates.some((c) => c.feasible) && (
+                    {(evolution.status === "completed" || evolution.status === "paused") && evolution.candidates.some((c) => c.feasible) && (
                         <span>{`· 可在下方「${zh.candidateWorkbenchTitle}」查看详情并批准上线`}</span>
                     )}
                 </div>
                 <details data-testid="evolution-details" className="rounded-xl bg-surface-secondary px-3 py-2 text-[11px] text-muted">
-                    <summary className="cursor-pointer select-none">演化明细（基线 / 夹具 / Pareto 前沿 / 候选池）</summary>
+                    <summary className="cursor-pointer select-none">{zh.evalsEvolutionDetailsSummary}</summary>
                     <div className="mt-2 flex flex-col gap-1.5">
                         {evolution.baselineRunId && (
                             <div data-testid="evolution-baseline" className="break-all">
@@ -2601,16 +2739,25 @@ export function EvalsPage({ onToggleSidebar }: {
                                         <span>{`第 ${candidate.generation} 代`}</span>
                                         <span>{candidateTargetLabel(candidate.target, candidate.kind, evolution.scenarioId)}</span>
                                         {candidate.name && <span className="font-mono">{candidate.name}</span>}
-                                        <span data-testid="evolution-candidate-score">{`可编辑均分 ${candidate.editableScore?.toFixed(2) ?? "-"}`}</span>
-                                        <Chip color={candidate.feasible ? "success" : "danger"} variant="soft" size="sm">
-                                            {candidate.feasible ? zh.evalsEvolutionFeasible : zh.evalsEvolutionInfeasible}
-                                        </Chip>
+                                        <span data-testid="evolution-candidate-score">{`可编辑均分 ${candidate.evaluating ? "-" : candidate.editableScore?.toFixed(2) ?? "-"}`}</span>
+                                        {candidate.evaluating ? (
+                                            <Chip color="warning" variant="soft" size="sm">
+                                                {zh.evalsEvolutionEvaluating}
+                                            </Chip>
+                                        ) : (
+                                            <Chip color={candidate.feasible ? "success" : "danger"} variant="soft" size="sm">
+                                                {candidate.runId && executionErrors.has(candidate.runId) ? zh.evalsExecutionError : candidate.feasible ? zh.evalsEvolutionFeasible : zh.evalsEvolutionInfeasible}
+                                            </Chip>
+                                        )}
                                         {candidate.proposalId && (
                                             <span data-testid="evolution-candidate-proposal">
                                                 <Chip color="accent" variant="soft" size="sm">{zh.evalsEvolutionMaterialized}</Chip>
                                             </span>
                                         )}
                                     </div>
+                                    {candidate.parents.length > 0 && (
+                                        <div className="break-words font-mono">{`${zh.evalsEvolutionParentsPrefix}：${candidate.parents.join(", ")}`}</div>
+                                    )}
                                     {candidate.error && <div className="break-words text-danger">{candidate.error}</div>}
                                     {candidate.eliminatedBy && (
                                         <div className="break-words">{`${zh.evalsEvolutionEliminatedPrefix}：${candidate.eliminatedBy}`}</div>
@@ -2618,6 +2765,14 @@ export function EvalsPage({ onToggleSidebar }: {
                                 </div>
                             ))}
                         </div>
+                        {!isActive && events.length > 0 && (
+                            <div data-testid="evolution-event-log-history">
+                                <div className="font-medium">{`${zh.evalsEvolutionLiveLog}（${events.length}）`}</div>
+                                <ul className="mt-1 flex max-h-48 flex-col gap-1 overflow-auto">
+                                    {evolutionEventItems(events)}
+                                </ul>
+                            </div>
+                        )}
                     </div>
                 </details>
                 <div className="flex flex-wrap items-center gap-2">
@@ -2639,7 +2794,7 @@ export function EvalsPage({ onToggleSidebar }: {
                             size="sm"
                             variant="outline"
                             data-testid="evolution-resume"
-                            isDisabled={busy !== null || readOnly}
+                            isDisabled={busy !== null || readOnly || evolutionBlocked}
                             onPress={() => void resumeEvolution(evolution)}
                         >
                             {zh.evalsEvolutionResume}
@@ -2757,12 +2912,15 @@ export function EvalsPage({ onToggleSidebar }: {
             label: `${run.id} · ${run.score?.toFixed(2) ?? "-"} · ${new Date(run.startedAt).toLocaleString()}`,
         }));
     const renderCycleCard = (item: EvalCycle, history: boolean) => {
-        const next = getNextAction(item, buildNextActionContext(item, {
+        const cardContext = buildNextActionContext(item, {
+            runs: runs ?? [],
             diagnoses: diagnoses ?? [],
             suites: suites ?? [],
             proposals: proposals ?? [],
             evolutions: evolutions ?? [],
-        }));
+        });
+        const next = getNextAction(item, cardContext);
+        const outcome = cycleOutcome(item, cardContext);
         const nextStage = next.stage;
         const open = () => navigate(`/evals/cycles/${encodeURIComponent(item.id)}/${nextStage}`);
         return (
@@ -2772,7 +2930,7 @@ export function EvalsPage({ onToggleSidebar }: {
                         <div className="flex flex-wrap items-center gap-1.5">
                             <span className="mr-1 text-sm font-semibold text-foreground">{item.title}</span>
                             <span data-testid="cycle-status">
-                                <Chip color={cycleStatusColor(item.status)} variant="soft" size="sm">{cycleStatusLabel(item.status)}</Chip>
+                                <Chip color={outcome.color} variant="soft" size="sm">{outcome.label}</Chip>
                             </span>
                             <Chip color="accent" variant="soft" size="sm">{`${zh.evalsScenarioBadgePrefix}${scenarioName(item.scenarioId)}`}</Chip>
                             <Chip color="default" variant="soft" size="sm" className="font-mono">{item.id}</Chip>
@@ -2976,7 +3134,7 @@ export function EvalsPage({ onToggleSidebar }: {
                                         <>
                                             <h1 className="text-base font-semibold text-foreground" data-testid="cycle-title">{cycle.title}</h1>
                                             <span data-testid="cycle-status">
-                                                <Chip color={cycleStatusColor(cycle.status)} variant="soft" size="sm">{cycleStatusLabel(cycle.status)}</Chip>
+                                                <Chip color={cycleOutcomeView?.color ?? cycleStatusColor(cycle.status)} variant="soft" size="sm">{cycleOutcomeView?.label ?? cycleStatusLabel(cycle.status)}</Chip>
                                             </span>
                                         </>
                                     )}
@@ -3080,19 +3238,6 @@ export function EvalsPage({ onToggleSidebar }: {
                                     <div className="mt-0.5 text-xs leading-relaxed text-foreground">{cycleNextAction.hint}</div>
                                 </div>
                                 <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
-                                    {cycleNextAction.secondary.map((option) => (
-                                        <Button
-                                            key={`${option.kind}-${option.label}`}
-                                            type="button"
-                                            size="sm"
-                                            variant="ghost"
-                                            data-testid={`cycle-secondary-action-${option.kind}`}
-                                            isDisabled={effectiveBusy !== null || cycleJobActive || (option.kind === "run-baseline" && baselineSuiteId !== null)}
-                                            onPress={() => executeNextAction(option.kind, option.stage ?? cycleNextAction.stage)}
-                                        >
-                                            {option.label}
-                                        </Button>
-                                    ))}
                                     <Button
                                         type="button"
                                         size="sm"
@@ -3116,6 +3261,19 @@ export function EvalsPage({ onToggleSidebar }: {
                                                         ? zh.evalsRunning
                                                         : cycleNextAction.label}
                                     </Button>
+                                    {cycleNextAction.secondary.map((option) => (
+                                        <Button
+                                            key={`${option.kind}-${option.label}`}
+                                            type="button"
+                                            size="sm"
+                                            variant="secondary"
+                                            data-testid={`cycle-secondary-action-${option.kind}`}
+                                            isDisabled={effectiveBusy !== null || cycleJobActive || (option.kind === "run-baseline" && baselineSuiteId !== null)}
+                                            onPress={() => executeNextAction(option.kind, option.stage ?? cycleNextAction.stage)}
+                                        >
+                                            {option.label}
+                                        </Button>
+                                    ))}
                                 </div>
                             </div>
                         </Card>
@@ -3171,6 +3329,14 @@ export function EvalsPage({ onToggleSidebar }: {
                     )}
                     {notice && <AlertBox status="success" testId="cycle-notice">{notice}</AlertBox>}
 
+                    {stage !== "analyze" && evolutionBlocked && (
+                        <div data-testid="eval-criteria-notice" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/40 bg-warning-soft px-3 py-2 text-xs text-warning-soft-foreground">
+                            <span>{criteriaIssue ? `${criteriaIssue} ${zh.evalsCriteriaHistory}` : zh.evalsBaselineSaturated}</span>
+                            <Button size="sm" variant="outline" onPress={() => executeNextAction("confirm-tasks")}>
+                                {criteriaIssue ? zh.evalsReviewCriteria : zh.evalsReviewTargets}
+                            </Button>
+                        </div>
+                    )}
                     {stage === "analyze" && (
                         <>
                             <Card data-testid="cycle-analysis-card" className="gap-2 p-4">
@@ -3299,7 +3465,7 @@ export function EvalsPage({ onToggleSidebar }: {
                                                                 size="sm"
                                                                 variant="outline"
                                                                 data-testid="eval-run-baseline"
-                                                                isDisabled={anyBaselineRunning || cycleJobActive || readOnly}
+                                                                isDisabled={anyBaselineRunning || cycleJobActive || readOnly || Boolean(criteriaIssue)}
                                                                 onPress={() => void runBaseline(suite)}
                                                             >
                                                                 {suiteBaselineRunning ? zh.evalsRunning : zh.evalsRunBaseline}
@@ -3330,7 +3496,7 @@ export function EvalsPage({ onToggleSidebar }: {
                                                                 )}
                                                                 {latestBaseline.passed !== undefined && (
                                                                     <Chip color={latestBaseline.passed ? "success" : "danger"} variant="soft" size="sm">
-                                                                        {latestBaseline.passed ? zh.evalsRunPassed : zh.evalsRunFailed}
+                                                                        {executionErrors.has(latestBaseline.id) ? zh.evalsExecutionError : latestBaseline.passed ? zh.evalsRunPassed : zh.evalsRunFailed}
                                                                     </Chip>
                                                                 )}
                                                                 <span className="text-[11px] text-muted">
@@ -3346,7 +3512,7 @@ export function EvalsPage({ onToggleSidebar }: {
                                                                             <li key={res.taskId} className="text-[11px]">
                                                                                 <span className="font-mono text-foreground">{res.taskId}</span>
                                                                                 <span className={res.passed ? "ml-1 text-success-soft-foreground" : "ml-1 text-danger"}>
-                                                                                    {`${res.passed ? zh.evalsRunPassed : zh.evalsRunFailed} · ${res.score.toFixed(2)}`}
+                                                                                    {res.error ? zh.evalsExecutionError : `${res.passed ? zh.evalsRunPassed : zh.evalsRunFailed} · ${res.score.toFixed(2)}`}
                                                                                 </span>
                                                                                 {res.error && <span className="ml-1 break-words text-danger">{`（${res.error}）`}</span>}
                                                                                 <ul className="mt-0.5 ml-3 flex flex-col gap-0.5">
@@ -3429,20 +3595,10 @@ export function EvalsPage({ onToggleSidebar }: {
                                                 size="sm"
                                                 variant="primary"
                                                 data-testid="evolution-start-candidate"
-                                                isDisabled={effectiveBusy !== null || cycleJobActive || readOnly}
+                                                isDisabled={effectiveBusy !== null || cycleJobActive || readOnly || evolutionBlocked}
                                                 onPress={() => void generateCycleCandidate()}
                                             >
                                                 {effectiveBusy === "cycle:candidate" ? zh.evalsDiagnosisGeneratingCandidate : zh.evalsEvolutionStartCandidate}
-                                            </Button>
-                                            <Button
-                                                type="button"
-                                                size="sm"
-                                                variant="outline"
-                                                data-testid="evolution-start"
-                                                isDisabled={effectiveBusy !== null || cycleJobActive || readOnly}
-                                                onPress={() => void startCycleEvolutionInternal(undefined, "evolve:start")}
-                                            >
-                                                {effectiveBusy === "evolve:start" ? zh.evalsEvolutionStarting : zh.evalsEvolutionStart}
                                             </Button>
                                         </div>
                                         <details data-testid="eval-evolution-advanced" className="rounded-xl border border-border bg-surface-secondary px-3 py-2">
@@ -3450,6 +3606,19 @@ export function EvalsPage({ onToggleSidebar }: {
                                                 {zh.evolutionAdvanced}
                                             </summary>
                                             <div data-testid="eval-evolution-config" className="mt-2 flex flex-col gap-2">
+                                                <div className="flex flex-wrap items-center gap-2">
+                                                    <Button
+                                                        type="button"
+                                                        size="sm"
+                                                        variant="outline"
+                                                        data-testid="evolution-start"
+                                                        isDisabled={effectiveBusy !== null || cycleJobActive || readOnly || evolutionBlocked}
+                                                        onPress={() => void startCycleEvolutionInternal(undefined, "evolve:start")}
+                                                    >
+                                                        {effectiveBusy === "evolve:start" ? zh.evalsEvolutionStarting : zh.evalsEvolutionStart}
+                                                    </Button>
+                                                    <span className="text-[11px] text-muted">{zh.evalsEvolutionMoreAttemptsHint}</span>
+                                                </div>
                                                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                                                     <div className="flex flex-col gap-1.5">
                                                         <Label className="text-xs text-muted">{zh.evalsEvolutionMaxGenerations}</Label>
@@ -3526,7 +3695,7 @@ export function EvalsPage({ onToggleSidebar }: {
                                                 report={activeReport}
                                                 selectedKey={detailKey}
                                                 onSelect={setDetailKey}
-                                                onContinueEvolution={() => void continueFromFrontier(activeReport)}
+                                                onContinueEvolution={readOnly || evolutionBlocked ? undefined : () => void continueFromFrontier(activeReport)}
                                                 continueBusy={busy === "evolution:continue"}
                                             />
                                             <ComparisonTable report={activeReport} selectedKey={detailKey} onSelect={setDetailKey} />
@@ -3569,7 +3738,7 @@ export function EvalsPage({ onToggleSidebar }: {
                                                             size="sm"
                                                             variant="primary"
                                                             data-testid="eval-proposals-generate"
-                                                            isDisabled={effectiveBusy !== null || cycleJobActive}
+                                                            isDisabled={effectiveBusy !== null || cycleJobActive || evolutionBlocked}
                                                             onPress={() => executeNextAction("generate-candidate", "evolve")}
                                                         >
                                                             {zh.nextActionGenerateCandidate}
@@ -3990,6 +4159,17 @@ export function EvalsPage({ onToggleSidebar }: {
                         </div>
                     )}
                     {error && <AlertBox status="danger" testId="eval-runs-error">{error}</AlertBox>}
+                    {(suites ?? []).filter(suite => visibleRuns.some(run => run.suiteId === suite.id)).map(suite => {
+                        const issue = evalCriteriaIssue(suite);
+                        if (!issue) return null;
+                        const owner = runsFilterCycle ?? cycles?.find(item => item.suiteId === suite.id);
+                        return (
+                            <div key={suite.id} data-testid="history-criteria-notice" className="rounded-xl border border-warning/40 bg-warning-soft px-3 py-2 text-xs text-warning-soft-foreground">
+                                <span>{`${suite.name} · ${issue} ${zh.evalsCriteriaHistory}`}</span>
+                                {owner && <Link className="ml-2 underline" state={{ openSuite: suite.id }} to={`/evals/cycles/${encodeURIComponent(owner.id)}/tasks`}>{zh.evalsReviewCriteria}</Link>}
+                            </div>
+                        );
+                    })}
                     <EvalRunCards runs={runs} visibleRuns={visibleRuns} scenarioName={scenarioName} />
                 </section>
             )}

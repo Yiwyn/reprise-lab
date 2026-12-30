@@ -139,6 +139,7 @@ export const ScenarioPermissionsSchema = z.object({
 export type ScenarioPermissions = z.infer<typeof ScenarioPermissionsSchema>;
 
 export const ScenarioInputSchema = z.object({
+  discoveryEnabled: z.boolean().optional(),
   id: z.string().trim().regex(SCENARIO_ID_PATTERN, "场景 id 只能包含字母、数字、._-，且以字母或数字开头（最长 60）"),
   name: z.string().trim().min(1).max(80),
   description: z.string().max(500).optional(),
@@ -154,6 +155,7 @@ export const ScenarioInputSchema = z.object({
 export type ScenarioInput = z.infer<typeof ScenarioInputSchema>;
 
 export const ScenarioSchema = z.object({
+  discoveryEnabled: z.boolean().optional(),
   id: z.string().regex(SCENARIO_ID_PATTERN),
   name: z.string(),
   description: z.string(),
@@ -554,10 +556,18 @@ export type UpdateMemoryInput = z.infer<typeof UpdateMemoryInputSchema>;
 // Evals & self-evolution (M5)
 // ---------------------------------------------------------------------------
 
+/** Required top-level arguments are compared as JSON values on the same successful call. */
+export const EvalToolSucceededCheckSchema = z.strictObject({
+  type: z.literal("tool_succeeded"),
+  name: z.string().trim().min(1),
+  args: z.record(z.string(), z.json()).optional(),
+});
+
 export const EvalCheckSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("contains"), value: z.string().min(1), caseSensitive: z.boolean().optional() }),
   z.object({ type: z.literal("not_contains"), value: z.string().min(1), caseSensitive: z.boolean().optional() }),
   z.object({ type: z.literal("regex"), pattern: z.string().min(1), flags: z.string().max(10).optional() }),
+  EvalToolSucceededCheckSchema,
   z.object({ type: z.literal("tool_called"), name: z.string().min(1) }),
   z.object({ type: z.literal("tool_not_called"), name: z.string().min(1) }),
 ]);
@@ -641,6 +651,17 @@ export const EvalTaskSourceSchema = z.object({
 });
 export type EvalTaskSource = z.infer<typeof EvalTaskSourceSchema>;
 
+export const EvalExampleSchema = z.object({
+  finalText: z.string().max(20000),
+  toolCalls: z.array(z.object({
+    name: z.string().min(1), args: z.unknown(), isError: z.boolean(),
+    verifiedResult: z.boolean().optional(),
+  })).max(100),
+});
+export type EvalExample = z.infer<typeof EvalExampleSchema>;
+
+/** Witnesses describe expected behavior and never execute example commands. */
+export const EvalCalibrationSchema = z.object({ positive: EvalExampleSchema, negative: EvalExampleSchema });
 export const EvalTaskSchema = z.object({
   id: z.string().trim().min(1).max(60),
   name: z.string().trim().max(120).optional(),
@@ -658,12 +679,126 @@ export const EvalTaskSchema = z.object({
   /** Case split: target = problematic cases, regression = keep-old guard, holdout = gate/confirm only. */
   split: EvalTaskSplitSchema.optional(),
   rootCause: EvalTaskRootCauseSchema.optional(),
+  calibration: EvalCalibrationSchema.optional(),
   /** Expected-check provenance and human confirmation state. */
   expectations: z.array(EvalTaskExpectationSchema).max(50).optional(),
   /** MCP replay selection confirmed before rerun. */
   mcpReplaySelection: EvalMcpReplaySelectionSchema.optional(),
 });
 export type EvalTask = z.infer<typeof EvalTaskSchema>;
+
+/**
+ * A shell command made only of literal assignments performs no business work.
+ * Matches one or more assignments (`page=2`, `a=1 b=2`); command substitutions and a
+ * following executable may do real work, even though the command starts with an assignment.
+ */
+const INERT_ASSIGNMENTS =
+  /^(?:[A-Za-z_][A-Za-z0-9_]*=(?:[A-Za-z0-9_./:@%+,=-]*|'[^']*'|"[^"$`\\]*"))(?:\s+(?:[A-Za-z_][A-Za-z0-9_]*=(?:[A-Za-z0-9_./:@%+,=-]*|'[^']*'|"[^"$`\\]*")))*$/;
+
+/** Recognize standalone literal assignments without evaluating any shell input. */
+export function evalCheckIssue(check: EvalCheck): string | undefined {
+  if (check.type !== "tool_succeeded" || check.name !== "bash") return undefined;
+  const command = check.args?.command;
+  if (typeof command !== "string") return undefined;
+  if (INERT_ASSIGNMENTS.test(command.trim().replace(/;+$/, "").trim())) {
+    return "仅执行 Shell 变量赋值即可通过，无法验证业务结果。请改为检查实际取得的数据或结论。";
+  }
+  return undefined;
+}
+
+/** Shared preflight for both stored suites and new candidate jobs. */
+export function evalCriteriaIssue(suite: Pick<EvalSuite, "tasks">): string | undefined {
+  for (const task of suite.tasks) {
+    if (task.rootCause === "mcp") continue;
+    for (const check of task.checks) {
+      const issue = evalCheckIssue(check);
+      if (issue) return `任务 ${task.id}：${issue}`;
+    }
+    // Calibration validates every real check, including analysis expectations that are
+    // still awaiting confirmation, so a bad draft check is reported instead of silently ignored.
+    if (task.calibration) {
+      const calibrated = task.checks.filter(check => !isPlaceholderEvalCheck(check));
+      const accepts = (sample: EvalExample) =>
+        calibrated.every(check => evaluateCheck(check, sample.finalText, sample.toolCalls).passed);
+      if (calibrated.length > 0 && accepts(task.calibration.negative)) return `任务 ${task.id}：已知失败样本也能通过，请修订评分条件。`;
+      if (calibrated.length > 0 && !accepts(task.calibration.positive)) return `任务 ${task.id}：可接受样本未通过，请核对评分条件和样本。`;
+    }
+    const checks = task.checks.filter(check => countsForScore(task, check));
+    if (!checks.length) return `任务 ${task.id}：没有可验证的完成标准，不能用来判断修改是否有效。`;
+  }
+  return undefined;
+}
+
+function equalJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const left = Object.entries(a);
+  return left.length === Object.keys(b).length && left.every(([key, value]) =>
+    Object.hasOwn(b, key) && equalJson(value, (b as Record<string, unknown>)[key])
+  );
+}
+
+function truncateText(text: string, max: number): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  return clean.length > max ? `${clean.slice(0, max)}…` : clean;
+}
+
+export function evaluateCheck(check: EvalCheck, finalText: string, toolCalls: EvalExample["toolCalls"]): { passed: boolean; detail?: string } {
+  const issue = evalCheckIssue(check);
+  if (issue) return { passed: false, detail: issue };
+  switch (check.type) {
+    case "contains": {
+      const haystack = check.caseSensitive === false ? finalText.toLowerCase() : finalText;
+      const needle = check.caseSensitive === false ? check.value.toLowerCase() : check.value;
+      const passed = haystack.includes(needle);
+      return passed ? { passed } : { passed, detail: `实际输出：${truncateText(finalText, 120) || "（空）"}` };
+    }
+    case "not_contains": {
+      const haystack = check.caseSensitive === false ? finalText.toLowerCase() : finalText;
+      const needle = check.caseSensitive === false ? check.value.toLowerCase() : check.value;
+      const passed = !haystack.includes(needle);
+      return passed ? { passed } : { passed, detail: "输出包含被禁止的内容" };
+    }
+    case "regex": {
+      let re: RegExp;
+      try {
+        re = new RegExp(check.pattern, check.flags);
+      } catch (err) {
+        return { passed: false, detail: `正则无效：${err instanceof Error ? err.message : String(err)}` };
+      }
+      const passed = re.test(finalText);
+      return passed ? { passed } : { passed, detail: `实际输出：${truncateText(finalText, 120) || "（空）"}` };
+    }
+    case "tool_succeeded": {
+      const passed = toolCalls.some((call) => {
+        if (call.name !== check.name || call.isError || call.verifiedResult === false) return false;
+        const actual = call.args;
+        return Object.entries(check.args ?? {}).every(([key, value]) =>
+          actual !== null && typeof actual === "object" && Object.hasOwn(actual, key)
+          && equalJson((actual as Record<string, unknown>)[key], value)
+        );
+      });
+      return passed ? { passed } : { passed, detail: "没有成功且参数匹配的工具调用" };
+    }
+    case "tool_called": {
+      const toolNames = toolCalls.map((call) => call.name);
+      const passed = toolNames.includes(check.name);
+      return passed ? { passed } : { passed, detail: `实际调用：${toolNames.join(", ") || "无"}` };
+    }
+    case "tool_not_called": {
+      const passed = !toolCalls.some((call) => call.name === check.name);
+      return passed ? { passed } : { passed, detail: `实际调用了 ${check.name}` };
+    }
+  }
+}
+
+/** Placeholders never score; analysis-derived expectations must be confirmed before they count. */
+export function countsForScore(task: EvalTask, check: EvalCheck): boolean {
+  if (isPlaceholderEvalCheck(check)) return false;
+  const matching = task.expectations?.filter((e) => equalJson(e.check, check));
+  return !matching?.length || matching.some((e) => e.confirmed || e.source !== "analysis");
+}
 
 const EvalSuiteIdSchema = z
   .string()
@@ -810,6 +945,8 @@ export const EvalTaskResultSchema = z.object({
   checks: z.array(EvalCheckResultSchema),
   finalText: z.string().optional(),
   toolCalls: z.array(z.string()).optional(),
+  /** True when at least one tool call in this task reported an error. */
+  toolError: z.boolean().optional(),
   error: z.string().optional(),
   durationMs: z.number().optional(),
   rootCause: EvalTaskRootCauseSchema.optional(),
@@ -832,6 +969,9 @@ export const EvalRunCandidateRefSchema = z.object({
   name: z.string(),
 });
 export type EvalRunCandidateRef = z.infer<typeof EvalRunCandidateRefSchema>;
+
+/** Grading semantics version recorded on each run; runs without it must be evaluated again. */
+export const EVAL_GRADING_VERSION = 2 as const;
 
 export const EvalRunSchema = z.object({
   id: z.string(),
@@ -869,6 +1009,8 @@ export const EvalRunSchema = z.object({
   candidateId: z.string().optional(),
   /** Suite `updatedAt` revision at the time this run started; used to detect stale baselines after task edits. */
   suiteUpdatedAt: z.number(),
+  gradingVersion: z.literal(EVAL_GRADING_VERSION).optional(),
+  environmentDigest: z.string().optional(),
   /** Aggregated token usage across tasks (present when the model reports usage). */
   usage: z
     .object({
@@ -1096,6 +1238,13 @@ export type ConfirmRecordedMcpReplayInput = z.infer<typeof ConfirmRecordedMcpRep
 // Evals v2 — Phase 2: chain analysis (diagnosis) and single-candidate drafts
 // ---------------------------------------------------------------------------
 
+export const EvalDiagnosisSuggestedTargetSchema = z.object({
+  target: EvalCandidateTargetSchema,
+  /** Existing or new skill / prompt snippet name (omitted for systemPrompt targets). */
+  name: EvalCandidateNameSchema.optional(),
+});
+export type EvalDiagnosisSuggestedTarget = z.infer<typeof EvalDiagnosisSuggestedTargetSchema>;
+
 export const EvalDiagnosisFindingSchema = z.object({
   id: z.string(),
   /** 1-based user turn ordinal the finding refers to. */
@@ -1107,8 +1256,13 @@ export const EvalDiagnosisFindingSchema = z.object({
     .max(50),
   confidence: z.number().min(0).max(1),
   suggestion: z.string().optional(),
-  /** Expected-output keyword draft (becomes an unconfirmed `contains` expectation on task drafts). */
+  observableCheck: EvalToolSucceededCheckSchema.optional(),
+  /** A reference acceptable response for this turn, written from cited evidence. */
+  positiveExample: EvalExampleSchema.optional(),
+  /** Short literal expected-output keyword draft (becomes an unconfirmed `contains` expectation on task drafts). */
   expectation: z.string().optional(),
+  /** Recommended candidate slot(s) for fixing this finding (skill vs prompt/systemPrompt). */
+  suggestedTargets: z.array(EvalDiagnosisSuggestedTargetSchema).max(5).optional(),
 });
 export type EvalDiagnosisFinding = z.infer<typeof EvalDiagnosisFindingSchema>;
 
@@ -1232,7 +1386,7 @@ export const EvolutionCandidateSchema = z.object({
 });
 export type EvolutionCandidate = z.infer<typeof EvolutionCandidateSchema>;
 
-export const EvolutionStatusSchema = z.enum(["queued", "running", "completed", "failed", "cancelled"]);
+export const EvolutionStatusSchema = z.enum(["queued", "running", "completed", "paused", "failed", "cancelled"]);
 export type EvolutionStatus = z.infer<typeof EvolutionStatusSchema>;
 
 export const EvolutionStopReasonSchema = z.enum([
@@ -1242,6 +1396,7 @@ export const EvolutionStopReasonSchema = z.enum([
   "candidate_budget",
   "wall_clock",
   "plateau",
+  "needs_review",
   "cancelled",
   "failed",
   "completed",
@@ -1261,12 +1416,29 @@ export const EvolutionStageSchema = z.object({
   phase: EvolutionStagePhaseSchema,
   message: z.string(),
   updatedAt: z.number(),
+  /** When the current step (phase + candidate/step message) started; task progress updates preserve it. */
+  stepStartedAt: z.number().optional(),
   generation: z.number().int().min(0).optional(),
   candidateId: z.string().optional(),
+  /** Task the current isolated evaluation is executing (0-based taskIndex). */
+  taskId: z.string().optional(),
+  taskIndex: z.number().int().min(0).optional(),
+  taskTotal: z.number().int().min(1).optional(),
   evalRuns: z.number().int().nonnegative().optional(),
   maxEvalRuns: z.number().int().nonnegative().optional(),
 });
 export type EvolutionStage = z.infer<typeof EvolutionStageSchema>;
+
+export const EvolutionEventSchema = z.object({
+  id: z.string(),
+  ts: z.number(),
+  phase: EvolutionStagePhaseSchema,
+  message: z.string(),
+  generation: z.number().int().min(0).optional(),
+  candidateId: z.string().optional(),
+  taskId: z.string().optional(),
+});
+export type EvolutionEvent = z.infer<typeof EvolutionEventSchema>;
 
 export const EvolutionCostSchema = z.object({
   evalRuns: z.number().int().nonnegative(),
@@ -1298,6 +1470,8 @@ export const EvolutionRunSchema = z.object({
   cost: EvolutionCostSchema.optional(),
   /** Live phase of the currently running step (cleared once the evolution reaches a terminal status). */
   stage: EvolutionStageSchema.optional(),
+  /** Chronological activity log (stages, model calls, task starts/completions, candidate results). */
+  events: z.array(EvolutionEventSchema).optional(),
   stopReason: EvolutionStopReasonSchema.optional(),
   jobId: z.string().optional(),
   startedAt: z.number(),
@@ -1385,7 +1559,18 @@ export const EvalCycleEventSchema = z.object({
 });
 export type EvalCycleEvent = z.infer<typeof EvalCycleEventSchema>;
 
+const EvalDiscoveryEvidenceSchema = z.object({
+  observedAt: z.number(),
+  runId: z.string(),
+  kind: z.enum(["correction", "tool_failures"]),
+  fingerprint: z.string(),
+  tool: z.string().optional(),
+  callIds: z.array(z.string()).max(2).optional(),
+});
+export type EvalDiscoveryEvidence = z.infer<typeof EvalDiscoveryEvidenceSchema>;
+
 export const EvalCycleSourceSchema = z.object({
+  discovery: EvalDiscoveryEvidenceSchema.optional(),
   sessionId: z.string().trim().min(1).max(120),
   sessionTitle: z.string().optional(),
   turnRange: z.object({ from: z.number().int().min(1), to: z.number().int().min(1) }).optional(),

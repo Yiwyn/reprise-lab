@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { EvalCycle, EvalDiagnosis, EvalProposal, EvalSuite, EvolutionRun } from "@reprise-lab/protocol";
-import { getNextAction, type NextActionContext } from "./nextAction";
+import type { EvalCycle, EvalDiagnosis, EvalProposal, EvalRun, EvalSuite, EvolutionRun } from "@reprise-lab/protocol";
+import { cycleOutcome, getNextAction, type NextActionContext } from "./nextAction";
 
 function cycle(partial: Partial<EvalCycle> = {}): EvalCycle {
   return {
@@ -128,8 +128,29 @@ describe("getNextAction", () => {
     });
     const action = getNextAction(cycle({ suiteId: "suite_1", status: "ready" }), ctx({ suite: placeholder }));
     expect(action).toMatchObject({ stage: "tasks", kind: "confirm-tasks" });
-    expect(action.label).toContain("1");
+    expect(action.hint).toContain("t1");
     expect(action.secondary).toEqual([]);
+  });
+
+  it("routes historical runs with a shell-assignment criterion back to the task editor", () => {
+    const invalid = suite({ tasks: [{
+      id: "logs", prompt: "查找最新报错", split: "target",
+      checks: [{ type: "tool_succeeded", name: "bash", args: { command: "page=2" } }],
+    }] });
+    const action = getNextAction(cycle({ suiteId: invalid.id, baselineRunId: "old", status: "ready" }),
+      ctx({ suite: invalid, proposals: [proposal({ status: "failed" })] }));
+    expect(action).toMatchObject({ stage: "tasks", kind: "confirm-tasks", secondary: [] });
+    expect(action.hint).toContain("logs");
+  });
+
+  it("requires a completed current target baseline before reporting saturation", () => {
+    const tasks = suite();
+    const base = cycle({ suiteId: tasks.id, diagnosisId: "d", baselineRunId: "baseline" });
+    const baseline: EvalRun = { id: "baseline", suiteId: tasks.id, candidate: null,
+      suiteUpdatedAt: tasks.updatedAt, startedAt: 1, status: "completed",
+      results: [{ taskId: "t1", passed: true, score: 1, checks: [] }] };
+    expect(getNextAction(base, ctx({ suite: tasks, baseline })).kind).toBe("confirm-tasks");
+    expect(getNextAction(base, ctx({ suite: tasks, baseline: { ...baseline, suiteUpdatedAt: 0 } })).kind).toBe("generate-candidate");
   });
 
   it("runs the baseline before generating candidates, and reruns it when stale", () => {
@@ -262,5 +283,32 @@ describe("getNextAction", () => {
 
   it("returns no action for archived cycles", () => {
     expect(getNextAction(cycle({ status: "archived" }), ctx())).toMatchObject({ kind: "none" });
+  });
+});
+
+describe("cycleOutcome", () => {
+  it("uses four plain steps and explicit stop reasons", () => {
+    expect(cycleOutcome(cycle(), ctx()).label).toBe("待复现");
+    const ready = cycle({ suiteId: "suite_1", baselineRunId: "run_1", status: "ready" });
+    expect(cycleOutcome(ready, ctx({ suite: suite() })).label).toBe("修复中");
+    expect(cycleOutcome(cycle({ suiteId: "suite_1", proposalIds: ["prop_1"], status: "awaiting_approval" }),
+      ctx({ suite: suite(), proposals: [proposal()] })).label).toBe("待决策");
+    expect(cycleOutcome(cycle({ suiteId: "suite_1", status: "promoted" }), ctx({ suite: suite() })).label).toBe("已上线");
+  });
+
+  it("shows a paused evolution as needing review", () => {
+    const paused = { ...evolution(), status: "paused" as const, candidates: [] };
+    expect(cycleOutcome(cycle({ suiteId: "suite_1", baselineRunId: "run_1", status: "ready" }),
+      ctx({ suite: suite(), baseline: { id: "run_1", suiteId: "suite_1", candidate: null, suiteUpdatedAt: 1, startedAt: 1, status: "completed", results: [] }, evolutions: [paused] })).label)
+      .toBe("待复查");
+  });
+
+  it("reports invalid cases and unreproduced failures separately", () => {
+    const invalid = suite({ tasks: [{ id: "logs", prompt: "p", checks: [{ type: "tool_succeeded", name: "bash", args: { command: "page=2" } }] }] });
+    expect(cycleOutcome(cycle({ suiteId: invalid.id }), ctx({ suite: invalid })).label).toBe("题目无法验证");
+    const tasks = suite();
+    const baseline: EvalRun = { id: "base", suiteId: tasks.id, candidate: null, suiteUpdatedAt: tasks.updatedAt,
+      startedAt: 1, status: "completed", results: [{ taskId: "t1", passed: true, score: 1, checks: [] }] };
+    expect(cycleOutcome(cycle({ suiteId: tasks.id, baselineRunId: "base" }), ctx({ suite: tasks, baseline })).label).toBe("未复现");
   });
 });

@@ -182,6 +182,8 @@ export interface KernelIsolatedRunInput {
 }
 
 export interface KernelIsolatedToolCall {
+  /** False for incomplete calls and replay responses without matching recorded arguments. */
+  verifiedResult?: boolean;
   name: string;
   args: unknown;
   content: string;
@@ -2517,6 +2519,7 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
       // Offline MCP replay (ADR-013): recorded results are served by stub tools; live MCP is never connected here.
       const replay = input.mcpReplay && input.mcpReplay.length > 0 ? new McpReplaySession(input.mcpReplay) : null;
       const replaySpecs = replay ? replay.toolSpecs() : [];
+      const replayOutcomes = new Map<string, { exact: boolean; isError: boolean }>();
       const isolatedFactory = (pi: ExtensionAPI): void => {
         if (promptAppend) {
           pi.on("before_agent_start", async (event) => {
@@ -2533,8 +2536,9 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
             description: spec.description,
             parameters: spec.parameters,
             exposure: "direct",
-            async execute(_toolCallId: string, params: unknown) {
+            async execute(toolCallId: string, params: unknown) {
               const result = dispatcher.call(spec.tool, params);
+              replayOutcomes.set(toolCallId, { exact: result.exact, isError: result.isError });
               return {
                 content: [{ type: "text", text: result.text }],
                 details: { replay: true, tool: spec.tool, matched: result.matched },
@@ -2613,6 +2617,7 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
           const call: KernelIsolatedToolCall = {
             name: draft.payload.tool,
             args: draft.payload.args,
+            verifiedResult: false,
             content: "",
             isError: false,
           };
@@ -2621,12 +2626,15 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
         } else if (draft.type === "tool.completed") {
           const call = byCallId.get(draft.payload.callId);
           if (call) {
+            const outcome = replayOutcomes.get(draft.payload.callId);
+            call.verifiedResult = outcome?.exact ?? true;
             call.content = draft.payload.content;
-            call.isError = draft.payload.isError;
+            call.isError = draft.payload.isError || Boolean(outcome?.isError);
           } else {
             toolCalls.push({
               name: draft.payload.tool,
               args: undefined,
+              verifiedResult: false,
               content: draft.payload.content,
               isError: draft.payload.isError,
             });

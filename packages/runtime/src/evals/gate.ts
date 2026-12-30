@@ -6,6 +6,8 @@
 // ---------------------------------------------------------------------------
 import type { EvalRun, EvalSuite, EvalTask } from "@reprise-lab/protocol";
 
+import { gradingIsCurrent } from "./grader.js";
+
 /** Regression tolerance ε used to compare per-task scores (noise allowance). */
 export const EVAL_GATE_EPSILON = 0.02;
 
@@ -25,6 +27,9 @@ export function evaluateGate(
   epsilon: number = EVAL_GATE_EPSILON,
 ): EvalGateResult {
   const reasons: string[] = [];
+  if (!gradingIsCurrent(baselineRun) || !gradingIsCurrent(candidateRun)) {
+    return { passed: false, reasons: ["评分规则已更新，请重新运行评测"] };
+  }
   if (candidateRun.status !== "completed") {
     return { passed: false, reasons: [`候选运行未完成（${candidateRun.status}）`] };
   }

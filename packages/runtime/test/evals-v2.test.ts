@@ -150,10 +150,9 @@ describe("extractEvalTasksFromSession — multi-turn selection (Phase 1)", () =>
     ]);
   });
 
-  it("falls back to a non-empty check for target imports without checks, and validates ranges", () => {
+  it("skips target imports without a verifiable success condition, and validates ranges", () => {
     const none = extractEvalTasksFromSession(entries, { turnRange: { from: 2, to: 2 }, split: "target", now: 7 });
-    expect(none[0]!.checks).toEqual([{ type: "regex", pattern: "[\\s\\S]+" }]);
-    expect(none[0]!.expectations?.[0]).toMatchObject({ source: "import", confirmed: true });
+    expect(none).toEqual([]);
     expect(() => extractEvalTasksFromSession(entries, { turnRange: { from: 3, to: 2 } })).toThrow(/轮次范围/);
     expect(() =>
       extractEvalTasksFromSession(entries, { turnRange: { from: 1, to: 2 }, timeRange: { from: 0, to: 1 } }),
@@ -279,8 +278,8 @@ describe("evals v2 run vectors, artifacts, replay stats and MCP root-cause isola
     session.call("mcp__crm__get_order", { id: "other" }); // fallback (different args)
     session.call("mcp__crm__missing", {}); // miss
     expect(session.stats()).toEqual({ calls: 4, exact: 1, noArgs: 1, fallback: 1, misses: 1 });
-    // Existing call() return shape is unchanged.
-    expect(session.call("mcp__crm__get_order", { id: "A-1" })).toEqual({ text: "r1", isError: false, matched: true });
+    // Replay results expose whether the arguments matched a recorded entry exactly.
+    expect(session.call("mcp__crm__get_order", { id: "A-1" })).toEqual({ text: "r1", isError: false, matched: true, exact: true });
   });
 });
 
@@ -309,6 +308,7 @@ describe("evaluateGate (per-task no-regression + target improvement)", () => {
     status: "completed",
     startedAt: 1,
     suiteUpdatedAt: 1,
+    gradingVersion: 2,
     results: Object.entries(scores).map(([taskId, score]) => ({ taskId, score, passed: score >= 1, checks: [] })),
     ...extra,
   });
@@ -343,6 +343,13 @@ describe("evaluateGate (per-task no-regression + target improvement)", () => {
 
     const onlyMcp: EvalSuite = { ...suite, tasks: [suite.tasks[3]!] };
     expect(evaluateGate(run({ m: 0 }), run({ m: 0 }), onlyMcp).passed).toBe(false);
+  });
+
+  it("rejects runs recorded under an older grading version", () => {
+    const legacy = { ...run({ t: 0, r: 1, h: 1, m: 0 }), gradingVersion: undefined };
+    const gate = evaluateGate(legacy, run({ t: 1, r: 1, h: 1, m: 0 }), suite);
+    expect(gate.passed).toBe(false);
+    expect(gate.reasons.join()).toContain("评分规则已更新");
   });
 });
 

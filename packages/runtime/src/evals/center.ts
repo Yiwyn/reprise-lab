@@ -9,8 +9,9 @@
 // ---------------------------------------------------------------------------
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type {
   CreateEvalAdviceInput,
   CreateEvalDiagnosisInput,
@@ -27,6 +28,7 @@ import type {
   EvalCycle,
   EvalCycleEvent,
   EvalCycleEventActor,
+  EvalDiscoveryEvidence,
   EvalCycleReport,
   EvalCycleStatus,
   StartEvalCycleEvolutionInput,
@@ -55,8 +57,10 @@ import type {
   EvaluateProposalInput,
   EvolutionCandidate,
   EvolutionCandidateOrigin,
+  EvolutionEvent,
   EvolutionRun,
   EvolutionSeedCandidate,
+  EvolutionStage,
   EvolutionStagePhase,
   EvolutionStopReason,
   GenerateEvalCandidateInput,
@@ -68,20 +72,25 @@ import type {
   UpdateEvalAdviceStatusInput,
   UpdateEvalProposalInput,
 } from "@reprise-lab/protocol";
-import { EVAL_MCP_REPLAY_TOOL_PATTERN, EVAL_NAME_PATTERN, dropPlaceholderEvalChecks } from "@reprise-lab/protocol";
+import { EVAL_GRADING_VERSION, EVAL_MCP_REPLAY_TOOL_PATTERN, EVAL_NAME_PATTERN, evalCriteriaIssue, dropPlaceholderEvalChecks } from "@reprise-lab/protocol";
 import { RuntimeError } from "../errors.js";
 import type { KernelIsolatedRunInput, KernelIsolatedRunResult } from "../kernel/sdk.js";
 import type { ScenarioStore } from "../scenarios/store.js";
 import { EvalAdviceManager } from "./advice.js";
 import {
+  type AnalysisLlmAdvice,
+  type SkillPromptContent,
   buildAnalysisSystemPrompt,
   buildAnalysisUserPrompt,
   buildDiagnosisTaskDrafts,
   buildReflectionSystemPrompt,
   buildReflectionUserPrompt,
+  canUseReflectionDiagnosis,
+  reflectionSuite,
   parseAnalysisResponse,
   parseReflectionResponse,
   selectAnalysisEntryIds,
+  suggestedTargetsForFinding,
 } from "./analyze.js";
 import { extractEvalTasksFromSession } from "./from-session.js";
 import {
@@ -96,10 +105,10 @@ import {
   type ResolvedEvolutionChild,
 } from "./evolution.js";
 import { evaluateGate } from "./gate.js";
-import { gradeTask } from "./grader.js";
+import { describeCheck, gradeTask, gradingIsCurrent } from "./grader.js";
 import { blockingMechanicalFailures, formatMechanicalFailures, runMechanicalChecks } from "./mechanical.js";
 import { EvalJobManager, type EvalJobContext, type EvalJobResultRef } from "./jobs.js";
-import { EvalStore } from "./store.js";
+import { EvalStore, isSafeEvalId } from "./store.js";
 
 export interface EvalCenterKernel {
   workspace: string;
@@ -126,6 +135,21 @@ export interface EvalCenterOptions {
 
 function genId(prefix: string): string {
   return `${prefix}_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+}
+
+function formatEvolutionCandidateRef(candidate: {
+  kind: EvalCandidateKind;
+  target: EvalCandidateTarget;
+  name?: string;
+}): string {
+  return `${candidate.kind === "skill" ? "技能" : "提示词"} ${candidate.target}${candidate.name ? `「${candidate.name}」` : ""}`;
+}
+
+function evolutionStatusText(status: EvolutionRun["status"]): string {
+  if (status === "completed") return "完成";
+  if (status === "cancelled") return "已取消";
+  if (status === "paused") return "已暂停（待复查）";
+  return "失败";
 }
 
 function round4(value: number): number {
@@ -251,7 +275,7 @@ function filterReplayEntries(entries: EvalMcpReplay[] | undefined, includeCallId
 function captureMcpReplay(toolCalls: KernelIsolatedRunResult["toolCalls"]): EvalMcpReplay[] {
   const out: EvalMcpReplay[] = [];
   for (const call of toolCalls) {
-    if (!call.name.startsWith("mcp__")) continue;
+    if (!call.name.startsWith("mcp__") || call.verifiedResult === false) continue;
     out.push({
       tool: call.name,
       ...(call.args !== undefined ? { args: call.args } : {}),
@@ -270,6 +294,10 @@ function addReplayStats(target: EvalReplayStats, stats: EvalReplayStats): void {
   target.misses += stats.misses;
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function errorText(err: unknown): string {
   if (err && typeof err === "object") {
     const e = err as { stderr?: unknown; stdout?: unknown; message?: unknown };
@@ -278,6 +306,29 @@ function errorText(err: unknown): string {
     if (typeof e.message === "string") return e.message;
   }
   return String(err);
+}
+
+/** Mixed findings only produce an MCP advice record when the structured advice targets MCP config. */
+function isMcpAdvice(advice: AnalysisLlmAdvice): boolean {
+  if (advice.layer === "server" || advice.layer === "tool" || advice.layer === "permission") return true;
+  if (advice.server || advice.tool) return true;
+  const patch = advice.configPatch;
+  if (patch && typeof patch === "object" && !Array.isArray(patch)) {
+    const keys = Object.keys(patch as Record<string, unknown>);
+    if (keys.some((key) => key === "mcpServers" || key === "permissions")) return true;
+  }
+  return false;
+}
+
+interface EvolutionEnvironmentSnapshot {
+  dir: string;
+  skillsDir: string;
+  digest: string;
+  model: string | null;
+  scenario: Scenario | null;
+  scenarioPrompts: Array<{ name: string; content: string }>;
+  globalPrompts: Array<{ name: string; content: string }>;
+  skills: SkillPromptContent[];
 }
 
 export class EvalCenter {
@@ -307,6 +358,43 @@ export class EvalCenter {
       refreshScenarioSessions: options.refreshScenarioSessions,
     });
     this.jobs = new EvalJobManager(options.store);
+    this.reconcileInterruptedEvolutions();
+  }
+
+  /**
+   * Evolutions persisted as queued/running belong to a previous process (the in-memory runner
+   * cannot survive a restart). Mark them failed with an explicit stage-free record so the UI
+   * never shows a dead run as eternally active; candidates checkpointed before the crash stay
+   * available for explicit resume.
+   */
+  private reconcileInterruptedEvolutions(): void {
+    for (const evolution of this.store.listEvolutions()) {
+      if (evolution.status !== "queued" && evolution.status !== "running") continue;
+      const now = this.now();
+      const message = "服务端重启或上次进程中断，演化未完成";
+      const event: EvolutionEvent = {
+        id: genId("evt"),
+        ts: now,
+        phase: "finalizing",
+        message: `演化中断：${message}（候选 ${evolution.candidates.length} 个，可行 ${evolution.candidates.filter((c) => c.feasible).length} 个）`,
+      };
+      const events = [...(evolution.events ?? []), event].slice(-200);
+      const updated: EvolutionRun = {
+        ...evolution,
+        status: "failed",
+        stopReason: "failed",
+        error: message,
+        finishedAt: now,
+        events,
+      };
+      delete updated.stage;
+      this.store.saveEvolution(updated);
+      this.attachEvolutionToCycle(updated, {
+        kind: "evolution.finished",
+        actor: "system",
+        message: `演化失败（failed）：${message}；候选 ${updated.candidates.length} 个，可行 ${updated.candidates.filter((c) => c.feasible).length} 个`,
+      });
+    }
   }
 
   private now(): number {
@@ -321,6 +409,43 @@ export class EvalCenter {
 
   private scenarioPrompts(scenarioId: string): Array<{ name: string; content: string }> {
     return this.scenarios ? this.scenarios.listPrompts(scenarioId) : [];
+  }
+
+  /** Current skill contents visible to the scenario / global suite, used by reflection and evolution prompts. */
+  private skillContentsFor(scenario: Scenario | null): SkillPromptContent[] {
+    const result: SkillPromptContent[] = [];
+    const seen = new Set<string>();
+    const allowed = scenario && scenario.skills !== null ? new Set(scenario.skills) : null;
+    const loadDir = (dir: string, scope: SkillPromptContent["scope"]) => {
+      if (!existsSync(dir)) return;
+      let names: string[] = [];
+      try {
+        names = readdirSync(dir, { withFileTypes: true })
+          .filter((entry) => entry.isDirectory())
+          .map((entry) => entry.name)
+          .sort();
+      } catch {
+        return;
+      }
+      for (const name of names) {
+        if (seen.has(name) || (allowed && !allowed.has(name))) continue;
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$/.test(name) || name.includes("..")) continue;
+        const file = path.join(dir, name, "SKILL.md");
+        if (!existsSync(file)) continue;
+        try {
+          const content = readFileSync(file, "utf8").trim();
+          if (!content) continue;
+          seen.add(name);
+          result.push({ name, scope, content });
+        } catch {
+          // skip unreadable skill
+        }
+      }
+    };
+    if (scenario && this.scenarios) loadDir(this.scenarios.skillDir(scenario.id), "scenario");
+    loadDir(this.store.skillsDir, "project");
+    loadDir(path.join(this.kernel.agentHome, "agent", "skills"), "user");
+    return result;
   }
 
   // -------------------------------------------------------------------------
@@ -369,10 +494,168 @@ export class EvalCenter {
     return now > previous ? now : previous + 1;
   }
 
-  /** A run is fresh for the suite when it was captured at the suite's current revision. */
+  private assertCriteria(suite: EvalSuite): void {
+    const issue = evalCriteriaIssue(suite);
+    if (issue) throw new RuntimeError("INVALID_STATE", issue);
+  }
+
+  private computeEnvironmentDigest(
+    scenario: Scenario | null,
+    scenarioPrompts: Array<{ name: string; content: string }>,
+    globalPrompts: Array<{ name: string; content: string }>,
+    skills: SkillPromptContent[],
+    model: string | null,
+  ): string {
+    const environment = {
+      model,
+      system: this.buildPromptAppend(null, scenario, { scenarioPrompts, globalPrompts }),
+      skills,
+      whitelist: scenario?.skills,
+      servers: scenario?.mcpServers,
+      permissions: scenario?.permissions,
+    };
+    return crypto.createHash("sha256").update(JSON.stringify(environment)).digest("hex");
+  }
+
+  private environmentDigest(scenario: Scenario | null, snapshot?: EvolutionEnvironmentSnapshot | null): string {
+    if (snapshot) return snapshot.digest;
+    return this.computeEnvironmentDigest(
+      scenario,
+      scenario ? this.scenarioPrompts(scenario.id) : [],
+      this.store.listActivePrompts(),
+      this.skillContentsFor(scenario),
+      (scenario && this.resolveModel(scenario)) || this.kernel.defaultModel,
+    );
+  }
+
+  private snapshotSkillPath(skill: SkillPromptContent, scenario: Scenario | null, name: string): string | null {
+    if (skill.scope === "scenario" && scenario && this.scenarios) return path.join(this.scenarios.skillDir(scenario.id), name);
+    if (skill.scope === "project") return path.join(this.store.skillsDir, name);
+    if (skill.scope === "user") return path.join(this.kernel.agentHome, "agent", "skills", name);
+    return null;
+  }
+
+  private loadEvolutionSnapshot(id: string): EvolutionEnvironmentSnapshot | null {
+    if (!isSafeEvalId(id)) return null;
+    const dir = path.join(this.store.snapshotsDir, id);
+    const file = path.join(dir, "snapshot.json");
+    if (!existsSync(file)) return null;
+    try {
+      const raw = JSON.parse(readFileSync(file, "utf8")) as Partial<EvolutionEnvironmentSnapshot> & { version?: number };
+      if (raw.version !== 1 || typeof raw.digest !== "string" || !Array.isArray(raw.skills) ||
+        !Array.isArray(raw.scenarioPrompts) || !Array.isArray(raw.globalPrompts)) return null;
+      return {
+        dir,
+        skillsDir: path.join(dir, "skills"),
+        digest: raw.digest,
+        model: raw.model ?? null,
+        scenario: raw.scenario ?? null,
+        scenarioPrompts: raw.scenarioPrompts,
+        globalPrompts: raw.globalPrompts,
+        skills: raw.skills,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Freeze live scenario resources once per evolution; resume always reuses the persisted copy. */
+  private captureEvolutionSnapshot(id: string, liveScenario: Scenario | null): EvolutionEnvironmentSnapshot {
+    const existing = this.loadEvolutionSnapshot(id);
+    if (existing) return existing;
+    const dir = path.join(this.store.snapshotsDir, id);
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true });
+    const scenario = liveScenario ? JSON.parse(JSON.stringify(liveScenario)) as Scenario : null;
+    const scenarioPrompts = liveScenario ? this.scenarioPrompts(liveScenario.id) : [];
+    const globalPrompts = this.store.listActivePrompts();
+    const skills = this.skillContentsFor(liveScenario);
+    const model = (liveScenario && this.resolveModel(liveScenario)) || this.kernel.defaultModel;
+    const skillsDir = path.join(dir, "skills");
+    mkdirSync(skillsDir, { recursive: true });
+    for (const skill of skills) {
+      const source = this.snapshotSkillPath(skill, liveScenario, skill.name);
+      if (source && existsSync(source)) cpSync(source, path.join(skillsDir, skill.name), { recursive: true });
+    }
+    const digest = this.computeEnvironmentDigest(scenario, scenarioPrompts, globalPrompts, skills, model);
+    const payload = { version: 1, digest, model, scenario, scenarioPrompts, globalPrompts, skills };
+    writeFileSync(path.join(dir, "snapshot.json"), JSON.stringify(payload, null, 2), "utf8");
+    return { dir, skillsDir, digest, model, scenario, scenarioPrompts, globalPrompts, skills };
+  }
+
+  private lockedBaseline(suite: EvalSuite, mcpMock = false): EvalRun | null {
+    const id = this.cycleForSuite(suite.id)?.baselineRunId;
+    const run = id ? this.store.getRun(id) : null;
+    return run && Boolean(run.mcpMock) === mcpMock && this.canReuseBaseline(run, suite) ? run : null;
+  }
+
+  private canReuseBaseline(run: EvalRun, suite: EvalSuite): boolean {
+    return !this.baselineStaleReason(run, suite);
+  }
+
+  /** Why a stored baseline can no longer be compared against the current suite; undefined when reusable. */
+  private baselineStaleReason(run: EvalRun, suite: EvalSuite): string | undefined {
+    if (run.candidate || run.suiteId !== suite.id) return "基线记录与当前任务集不匹配";
+    const error = this.baselineError(run);
+    if (error) return error;
+    if (run.suiteUpdatedAt !== suite.updatedAt) return "任务集已变更";
+    if (!gradingIsCurrent(run)) return "评分规则已更新";
+    const scenario = suite.scenarioId ? this.requireScenario(suite.scenarioId) : null;
+    if (run.environmentDigest !== this.environmentDigest(scenario)) return "场景配置、提示词、技能或模型环境已变更";
+    return undefined;
+  }
+
+  private baselineError(baseline: EvalRun): string | undefined {
+    if (baseline.status !== "completed") return `基线运行失败：${baseline.error ?? baseline.status}`;
+    const failed = baseline.results.find(result => result.error);
+    if (failed) return `基线任务 ${failed.taskId} 运行失败：${failed.error}`;
+  }
+
+  private targetSaturated(baseline: EvalRun, suite: EvalSuite): boolean {
+    const targets = suite.tasks.filter(task => task.split === "target" && task.rootCause !== "mcp");
+    return targets.length > 0 && targets.every(task => baseline.results.find(r => r.taskId === task.id)?.score === 1);
+  }
+
+  /**
+   * True when the two latest distinct, error-free candidate runs made no target improvement
+   * over the baseline and failed the same target check that the baseline also failed.
+   * `runIds` must be chronological (oldest first); execution errors are filtered out.
+   */
+  private repeatedTargetFailure(baseline: EvalRun, suite: EvalSuite, runIds: Array<string | undefined>): boolean {
+    const targets = suite.tasks.filter(task => task.split === "target" && task.rootCause !== "mcp");
+    const visibleIds = new Set(suite.tasks.filter(task => task.split !== "holdout").map(task => task.id));
+    const contents = new Set<string>();
+    const clean: EvalRun[] = [];
+    for (const id of runIds) {
+      const run = id ? this.store.getRun(id) : null;
+      if (!run?.candidateContent || run.status !== "completed") continue;
+      const content = run.candidateContent.trim();
+      if (contents.has(content)) continue;
+      if (run.results.some(result => visibleIds.has(result.taskId) && (result.error || result.toolError))) continue;
+      contents.add(content);
+      clean.push(run);
+    }
+    const pair = clean.slice(-2);
+    if (pair.length < 2) return false;
+    const sharedFailures = pair.map((run) => {
+      const failures: string[] = [];
+      for (const task of targets) {
+        const base = baseline.results.find(result => result.taskId === task.id);
+        const result = run.results.find(r => r.taskId === task.id);
+        if (!base || !result || result.score > base.score) return null;
+        result.checks.forEach((check, index) => {
+          if (!check.passed && base.checks[index]?.passed === false) failures.push(`${task.id}:${index}`);
+        });
+      }
+      return failures.length > 0 ? failures : null;
+    });
+    const [first, second] = sharedFailures;
+    return Boolean(first && second && second.some(failure => first.includes(failure)));
+  }
+
   private isSuiteRevisionFresh(run: EvalRun | null | undefined, suite: EvalSuite): boolean {
     if (!run || run.candidate || run.status !== "completed" || run.suiteId !== suite.id) return false;
-    return run.suiteUpdatedAt === suite.updatedAt;
+    return run.suiteUpdatedAt === suite.updatedAt && gradingIsCurrent(run);
   }
 
   updateSuite(id: string, input: EvalSuiteInput): EvalSuite {
@@ -459,11 +742,15 @@ export class EvalCenter {
     return this.store.pruneRuns(maxRuns);
   }
 
-  private buildPromptAppend(candidate: ResolvedEvalCandidate | null, scenario: Scenario | null): string {
+  private buildPromptAppend(
+    candidate: ResolvedEvalCandidate | null,
+    scenario: Scenario | null,
+    resources?: { scenarioPrompts: Array<{ name: string; content: string }>; globalPrompts: Array<{ name: string; content: string }> },
+  ): string {
     const parts: string[] = [];
     const replacesSystemPrompt = candidate?.target === "scenario_system_prompt";
     const replacesScenarioSnippet = candidate?.target === "scenario_prompt";
-    for (const active of this.store.listActivePrompts()) {
+    for (const active of resources?.globalPrompts ?? this.store.listActivePrompts()) {
       if (candidate && !replacesSystemPrompt && active.name === candidate.name) continue;
       const content = active.content.trim();
       if (content) parts.push(content);
@@ -471,7 +758,7 @@ export class EvalCenter {
     if (scenario) {
       const rule = replacesSystemPrompt && candidate ? candidate.content.trim() : scenario.systemPrompt.trim();
       if (rule) parts.push(rule);
-      for (const snippet of this.scenarioPrompts(scenario.id)) {
+      for (const snippet of (resources?.scenarioPrompts ?? this.scenarioPrompts(scenario.id))) {
         if (candidate && replacesScenarioSnippet && snippet.name === candidate.name) continue;
         const content = snippet.content.trim();
         if (content) parts.push(content);
@@ -507,34 +794,75 @@ export class EvalCenter {
   }
 
   /** Currently effective content for the candidate's target slot (for mechanical checks / diffs). */
-  private activeContentForCandidate(target: EvalCandidateTarget, name: string, scenario: Scenario | null): string | null {
+  private activeContentForCandidate(target: EvalCandidateTarget, name: string, scenario: Scenario | null, snapshot?: EvolutionEnvironmentSnapshot | null): string | null {
     switch (target) {
       case "scenario_system_prompt":
-        return scenario?.systemPrompt ?? null;
-      case "scenario_prompt":
+        return (snapshot ? snapshot.scenario : scenario)?.systemPrompt ?? null;
+      case "scenario_prompt": {
+        if (snapshot) return snapshot.scenarioPrompts.find((item) => item.name === name)?.content ?? null;
         return scenario && this.scenarios ? this.scenarios.readPrompt(scenario.id, name) : null;
+      }
       case "scenario_skill":
+        if (snapshot) return snapshot.skills.find((item) => item.name === name)?.content ?? null;
         return (
           (scenario && this.scenarios ? this.scenarios.readSkill(scenario.id, name) : null) ??
           this.store.readSkill(name) ??
           this.readUserSkill(name)
         );
       case "global_skill":
+        if (snapshot) return snapshot.skills.find((item) => item.scope !== "scenario" && item.name === name)?.content ?? null;
         return this.store.readSkill(name) ?? this.readUserSkill(name);
       case "global_prompt":
       default:
+        if (snapshot) return snapshot.globalPrompts.find((item) => item.name === name)?.content ?? null;
         return this.store.readActivePrompt(name);
     }
   }
 
-  mechanicalChecksFor(resolved: ResolvedEvalCandidate, scenario: Scenario | null): MechanicalCheckResult[] {
+  mechanicalChecksFor(
+    resolved: ResolvedEvalCandidate,
+    scenario: Scenario | null,
+    snapshot?: EvolutionEnvironmentSnapshot | null,
+  ): MechanicalCheckResult[] {
     return runMechanicalChecks({
       kind: resolved.kind,
       target: resolved.target,
       name: resolved.name,
       content: resolved.content,
-      activeContent: this.activeContentForCandidate(resolved.target, resolved.name, scenario),
+      activeContent: this.activeContentForCandidate(resolved.target, resolved.name, snapshot ? snapshot.scenario : scenario, snapshot),
     });
+  }
+
+  /**
+   * Authored skills may reference their live skill directory by absolute path or `~/…`.
+   * Inside the sandbox every skill lives under `skillsDir`, so rewrite whole path tokens in the
+   * throwaway sandbox copies only (persisted skill and candidate content stay untouched). The
+   * lookahead keeps sibling paths with the same prefix (e.g. `skills-old/...`) intact.
+   */
+  private rewriteSnapshotSkillRoots(skillsDir: string, scenario: Scenario | null): void {
+    const roots: string[] = [];
+    if (scenario && this.scenarios) roots.push(this.scenarios.skillDir(scenario.id));
+    roots.push(this.store.skillsDir, path.join(this.kernel.agentHome, "agent", "skills"));
+    const home = path.dirname(this.kernel.agentHome);
+    const sources: string[] = [];
+    for (const root of roots.map((item) => path.resolve(item))) {
+      sources.push(root);
+      const rel = path.relative(home, root);
+      if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) sources.push(`~/${rel.split(path.sep).join("/")}`);
+    }
+    // Most specific source first so a parent directory never partially rewrites a child root.
+    const replacements = [...new Set(sources)]
+      .sort((a, b) => b.length - a.length)
+      .map((from) => [new RegExp(`${escapeRegExp(from)}(?![A-Za-z0-9_-])`, "g"), skillsDir] as const);
+    for (const entry of readdirSync(skillsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const file = path.join(skillsDir, entry.name, "SKILL.md");
+      if (!existsSync(file)) continue;
+      const original = readFileSync(file, "utf8");
+      let content = original;
+      for (const [pattern, to] of replacements) content = content.replace(pattern, () => to);
+      if (content !== original) writeFileSync(file, content, "utf8");
+    }
   }
 
   private prepareSandbox(
@@ -542,11 +870,14 @@ export class EvalCenter {
     task: EvalTask,
     candidate: ResolvedEvalCandidate | null,
     scenario: Scenario | null = null,
+    snapshot?: EvolutionEnvironmentSnapshot | null,
   ): void {
     mkdirSync(sandbox, { recursive: true });
-    // Baseline: snapshot the live project's skill directory into the sandbox.
+    // Freeze: snapshot skills replace every live skill source. Without one, keep the legacy live copy.
     const sandboxSkillsDir = path.join(sandbox, "skills");
-    if (existsSync(this.store.skillsDir)) {
+    if (snapshot) {
+      if (existsSync(snapshot.skillsDir)) cpSync(snapshot.skillsDir, sandboxSkillsDir, { recursive: true });
+    } else if (existsSync(this.store.skillsDir)) {
       cpSync(this.store.skillsDir, sandboxSkillsDir, { recursive: true });
     }
     if (candidate?.kind === "skill") {
@@ -554,7 +885,7 @@ export class EvalCenter {
       // A candidate usually only carries SKILL.md; keep the base skill's scripts/references so
       // relative paths in the skill instructions still work inside the sandbox.
       this.seedSkillDirectory(candidateDir, [
-        scenario && this.scenarios ? path.join(this.scenarios.skillDir(scenario.id), candidate.name) : null,
+        snapshot ? path.join(snapshot.skillsDir, candidate.name) : scenario && this.scenarios ? path.join(this.scenarios.skillDir(scenario.id), candidate.name) : null,
         path.join(this.store.skillsDir, candidate.name),
         path.join(this.kernel.agentHome, "agent", "skills", candidate.name),
       ]);
@@ -562,6 +893,7 @@ export class EvalCenter {
       mkdirSync(path.dirname(file), { recursive: true });
       writeFileSync(file, candidate.content, "utf8");
     }
+    if (snapshot) this.rewriteSnapshotSkillRoots(sandboxSkillsDir, scenario);
     if (task.files) {
       for (const [rel, content] of Object.entries(task.files)) {
         if (!isSafeRelativePath(rel)) throw new RuntimeError("INVALID_COMMAND", `任务 ${task.id} 的文件路径不合法：${rel}`);
@@ -612,6 +944,7 @@ export class EvalCenter {
       ...(trajectory.toolCalls.length > 0
         ? { toolCalls: trajectory.toolCalls.map((c) => `${c.name}${c.isError ? " (error)" : ""}`) }
         : {}),
+      ...(trajectory.toolCalls.some((c) => c.isError) ? { toolError: true } : {}),
       ...(errorText ? { error: errorText } : {}),
       durationMs,
       ...(task.rootCause ? { rootCause: task.rootCause } : {}),
@@ -633,10 +966,14 @@ export class EvalCenter {
       mcpMock?: boolean;
       evolutionRunId?: string;
       candidateId?: string;
+      snapshot?: EvolutionEnvironmentSnapshot;
       signal?: AbortSignal;
+      onTaskStart?: (taskId: string, index: number, total: number) => void;
       onProgress?: (done: number, total: number, taskId: string) => void;
     } = {},
   ): Promise<EvalRun> {
+    const snapshot = opts.snapshot ?? null;
+    const effectiveScenario = snapshot ? snapshot.scenario : scenario;
     const run: EvalRun = {
       id: genId("run"),
       suiteId: suite.id,
@@ -647,6 +984,8 @@ export class EvalCenter {
       status: "running",
       startedAt: this.now(),
       suiteUpdatedAt: suite.updatedAt,
+      gradingVersion: EVAL_GRADING_VERSION,
+      environmentDigest: this.environmentDigest(scenario, snapshot),
       results: [],
       ...(opts.mcpMock ? { mcpMock: true } : {}),
       ...(opts.evolutionRunId ? { evolutionRunId: opts.evolutionRunId } : {}),
@@ -656,14 +995,24 @@ export class EvalCenter {
     const runDir = path.join(this.store.sandboxDir, run.id);
     try {
       mkdirSync(runDir, { recursive: true });
-      const promptAppend = this.buildPromptAppend(candidate && candidate.kind === "prompt" ? candidate : null, scenario);
-      const modelRef = scenario ? this.resolveModel(scenario) : null;
+      const promptAppend = this.buildPromptAppend(
+        candidate && candidate.kind === "prompt" ? candidate : null,
+        effectiveScenario,
+        snapshot ? { scenarioPrompts: snapshot.scenarioPrompts, globalPrompts: snapshot.globalPrompts } : undefined,
+      );
+      const modelRef = snapshot ? snapshot.model : scenario ? this.resolveModel(scenario) : null;
       // A scenario's skill whitelist also admits the candidate skill so it can be evaluated before promotion.
-      const scenarioSkills =
-        scenario && scenario.skills !== null
-          ? [...new Set([...scenario.skills, ...(candidate?.kind === "skill" ? [candidate.name] : [])])]
+      const candidateSkill = candidate?.kind === "skill" ? [candidate.name] : [];
+      const scenarioSkills = snapshot
+        ? [...new Set([...snapshot.skills.map((skill) => skill.name), ...candidateSkill])]
+        : effectiveScenario && effectiveScenario.skills !== null
+          ? [...new Set([...effectiveScenario.skills, ...candidateSkill])]
           : null;
-      const scenarioSkillDir = scenario && this.scenarios ? this.scenarios.skillDir(scenario.id) : null;
+      const scenarioSkillDir = snapshot
+        ? null
+        : effectiveScenario && this.scenarios
+          ? this.scenarios.skillDir(effectiveScenario.id)
+          : null;
       const fixtureSetIds: Record<string, string> = {};
       const sources = new Set<"session_recorded" | "baseline">();
       for (let index = 0; index < suite.tasks.length; index++) {
@@ -694,7 +1043,8 @@ export class EvalCenter {
         }
         let trajectory: KernelIsolatedRunResult;
         try {
-          this.prepareSandbox(sandbox, task, candidate, scenario);
+          opts.onTaskStart?.(task.id, index, suite.tasks.length);
+          this.prepareSandbox(sandbox, task, candidate, effectiveScenario, snapshot);
           const prompt = composeTaskPrompt(task);
           trajectory = await this.kernel.runIsolated({
             workspace: sandbox,
@@ -702,7 +1052,7 @@ export class EvalCenter {
             prompt,
             ...(promptAppend ? { promptAppend } : {}),
             ...(modelRef ? { model: modelRef } : {}),
-            ...(scenario ? { scenarioSkills, scenarioSkillDir } : {}),
+            ...(effectiveScenario || snapshot ? { scenarioSkills, scenarioSkillDir } : {}),
             ...(fixtures ? { mcpReplay: fixtures } : {}),
             ...(task.timeoutMs ? { timeoutMs: task.timeoutMs } : {}),
             ...(opts.signal ? { signal: opts.signal } : {}),
@@ -789,6 +1139,7 @@ export class EvalCenter {
   ): Promise<EvalRun> {
     const suite = this.requireSuite(input.suiteId);
     const scenario = suite.scenarioId ? this.requireScenario(suite.scenarioId) : null;
+    if (input.candidate) this.assertCriteria(suite);
     const resolved = input.candidate ? resolveCandidateTarget(suite, input.candidate) : null;
     const baselineMode = options.baseline ?? "update";
     const taskCount = suite.tasks.length;
@@ -803,9 +1154,8 @@ export class EvalCenter {
           ? { onProgress: (done: number, _total: number, taskId: string) => options.onProgress?.(done, total, `基线任务 ${taskId}`) }
           : {}),
       });
-      if (baseline.status !== "completed") {
-        throw new RuntimeError("INVALID_STATE", `基线运行失败：${baseline.error ?? baseline.status}`);
-      }
+      const baselineError = this.baselineError(baseline);
+      if (baselineError) throw new RuntimeError("INVALID_STATE", baselineError);
       const sets = this.captureBaselineFixtures(baseline, suite);
       const fixtureMap: Record<string, string> = {};
       for (const set of sets) {
@@ -1052,13 +1402,14 @@ export class EvalCenter {
   async evaluateProposal(
     id: string,
     input: EvaluateProposalInput = {},
-    opts: { signal?: AbortSignal; onProgress?: (done: number, total: number, message?: string) => void } = {},
+    opts: { baselineRun?: EvalRun; signal?: AbortSignal; onProgress?: (done: number, total: number, message?: string) => void } = {},
   ): Promise<EvalProposal> {
     const proposal = this.requireProposal(id);
     if (proposal.status === "promoted") throw new RuntimeError("INVALID_STATE", "已晋升的提案不能重复评测");
     if (proposal.status === "rejected") throw new RuntimeError("INVALID_STATE", "已驳回的提案不能评测");
     const suiteId = input.suiteId ?? proposal.suiteId;
     const suite = this.requireSuite(suiteId);
+    this.assertCriteria(suite);
     this.assertSuiteCycleActive(suiteId, "评测提案");
     const resolved = resolveCandidateTarget(suite, {
       kind: proposal.kind,
@@ -1106,7 +1457,7 @@ export class EvalCenter {
     let baselineRun: EvalRun;
     let candidateRun: EvalRun;
     if (input.mcpMock) {
-      baselineRun = await this.executeSuiteRun(suite, scenario, null, {
+      baselineRun = this.lockedBaseline(suite, true) ?? await this.executeSuiteRun(suite, scenario, null, {
         fixtureMode: "recorded",
         mcpMock: true,
         ...signalOpt,
@@ -1115,6 +1466,8 @@ export class EvalCenter {
           : {}),
       });
       if (opts.signal?.aborted || baselineRun.error === "已取消") throw new Error("已取消");
+      const baselineError = this.baselineError(baselineRun);
+      if (baselineError) throw new RuntimeError("INVALID_STATE", baselineError);
       const sets = this.captureBaselineFixtures(baselineRun, suite);
       const fixtureMap: Record<string, string> = {};
       for (const set of sets) {
@@ -1133,19 +1486,17 @@ export class EvalCenter {
           : {}),
       });
       if (opts.signal?.aborted || candidateRun.error === "已取消") throw new Error("已取消");
-      this.recordBaselineRun(suite, baselineRun, "if-missing");
+      if (this.cycleForSuite(suite.id)?.baselineRunId !== baselineRun.id) this.recordBaselineRun(suite, baselineRun, "update");
     } else {
       // Reuse the cycle's locked baseline when it was captured at the current suite revision so
       // baseline, gate reasons, report deltas and approval all reference the exact same run.
       const cycle = this.cycleForSuite(suite.id);
-      const lockedBaseline = cycle?.baselineRunId ? this.store.getRun(cycle.baselineRunId) : null;
-      const canReuseLocked = Boolean(
-        cycle &&
-          lockedBaseline &&
-          !lockedBaseline.mcpMock &&
-          this.isSuiteRevisionFresh(lockedBaseline, suite),
-      );
-      if (canReuseLocked && lockedBaseline) {
+      const lockedBaseline = opts.baselineRun ?? this.lockedBaseline(suite);
+      const staleReason = lockedBaseline ? this.baselineStaleReason(lockedBaseline, suite) : undefined;
+      if (staleReason) {
+        throw new RuntimeError("INVALID_STATE", `基线已过期（${staleReason}），请重新运行基线或重新生成候选`);
+      }
+      if (lockedBaseline) {
         baselineRun = lockedBaseline;
         progress?.(taskCount, total, "复用循环锁定基线");
       } else {
@@ -1158,6 +1509,8 @@ export class EvalCenter {
         if (opts.signal?.aborted || baselineRun.error === "已取消") throw new Error("已取消");
         this.recordBaselineRun(suite, baselineRun, cycle?.baselineRunId ? "update" : "if-missing");
       }
+      const baselineError = this.baselineError(baselineRun);
+      if (baselineError) throw new RuntimeError("INVALID_STATE", baselineError);
       candidateRun = await this.executeSuiteRun(suite, scenario, resolved, {
         ...signalOpt,
         ...(progress
@@ -1172,6 +1525,9 @@ export class EvalCenter {
     progress?.(total, total, "评测完成");
     const baselineScore = baselineRun.score ?? 0;
     const evalScore = candidateRun.score ?? 0;
+    if (baselineRun.environmentDigest !== candidateRun.environmentDigest) {
+      throw new RuntimeError("INVALID_STATE", "评测环境已变更，请重新运行基线和候选");
+    }
     const gate = evaluateGate(baselineRun, candidateRun, suite);
     const gatePassed = gate.passed;
     const now = this.now();
@@ -1235,11 +1591,14 @@ export class EvalCenter {
     }
     const run = this.store.getRun(proposal.evalRunId);
     const suite = this.requireSuite(proposal.suiteId);
+    this.assertCriteria(suite);
     this.assertSuiteCycleActive(suite.id, "批准晋升");
     const hasMcpBlocked = suite.tasks.some((t) => t.rootCause === "mcp");
     if (!run || run.status !== "completed" || (!hasMcpBlocked && run.passed !== true)) {
       throw new RuntimeError("INVALID_STATE", "评测记录未通过门禁，不能晋升");
     }
+    if (!gradingIsCurrent(run)) throw new RuntimeError("INVALID_STATE", "评分规则已更新，请重新评测候选");
+    if (run.suiteUpdatedAt !== suite.updatedAt) throw new RuntimeError("INVALID_STATE", "任务集已变更，请重新评测候选");
     const resolved = resolveCandidateTarget(suite, {
       kind: proposal.kind,
       target: proposal.target,
@@ -1257,7 +1616,15 @@ export class EvalCenter {
       throw new RuntimeError("INVALID_STATE", "评测记录与当前提案内容不一致，请重新评测");
     }
     const baselineRun = proposal.baselineRunId ? this.store.getRun(proposal.baselineRunId) : null;
+    const lockedId = this.cycleForSuite(suite.id)?.baselineRunId;
+    if (lockedId && lockedId !== proposal.baselineRunId) throw new RuntimeError("INVALID_STATE", "循环基线已更换，请重新评测候选");
+    if (proposal.baselineRunId && !baselineRun) throw new RuntimeError("INVALID_STATE", "基线记录缺失，请重新评测");
     if (baselineRun) {
+      const staleReason = this.baselineStaleReason(baselineRun, suite);
+      if (staleReason) throw new RuntimeError("INVALID_STATE", `基线已过期（${staleReason}），请重新评测`);
+      if (run.environmentDigest !== baselineRun.environmentDigest) {
+        throw new RuntimeError("INVALID_STATE", "评测环境与基线不一致，请重新评测");
+      }
       const gate = evaluateGate(baselineRun, run, suite);
       if (!gate.passed) {
         throw new RuntimeError("INVALID_STATE", `评测记录未通过门禁，不能晋升：${gate.reasons.join("；") || "未通过"}`);
@@ -1267,6 +1634,9 @@ export class EvalCenter {
     }
 
     const scenario = suite.scenarioId ? this.requireScenario(suite.scenarioId) : null;
+    if (!baselineRun && run.environmentDigest && run.environmentDigest !== this.environmentDigest(scenario)) {
+      throw new RuntimeError("INVALID_STATE", "场景配置已变化，请重新评测候选");
+    }
     const mechanical = this.mechanicalChecksFor(resolved, scenario);
     const mechanicalFailures = blockingMechanicalFailures(mechanical);
     if (mechanicalFailures.length > 0) {
@@ -1474,7 +1844,7 @@ export class EvalCenter {
           : { includeAllTurns: true }),
       now,
     };
-    const selectedTasks = extractEvalTasksFromSession(entries, extractOptions);
+    const selectedTasks = extractEvalTasksFromSession(entries, { ...extractOptions, includeUnchecked: true });
     if (selectedTasks.length === 0) {
       throw new RuntimeError("INVALID_COMMAND", "会话中没有可用的用户消息，无法进行链路分析");
     }
@@ -1492,14 +1862,19 @@ export class EvalCenter {
     if (signal?.aborted) throw new Error("已取消");
     const parsed = parseAnalysisResponse(text);
     const diagnosisId = genId("diag");
-    const findings: EvalDiagnosisFinding[] = parsed.findings.map((item, index) => ({
-      id: `f${index + 1}`,
-      ...item.finding,
-    }));
+    const findings: EvalDiagnosisFinding[] = parsed.findings.map((item, index) => {
+      const finding: EvalDiagnosisFinding = { id: `f${index + 1}`, ...item.finding };
+      const suggestedTargets = suggestedTargetsForFinding(item.finding, true);
+      if (suggestedTargets.length > 0) finding.suggestedTargets = suggestedTargets;
+      else delete finding.suggestedTargets;
+      return finding;
+    });
     const adviceIds: string[] = [];
     parsed.findings.forEach((item, index) => {
       const finding = findings[index]!;
-      const wantsAdvice = finding.category === "mcp" || (finding.category === "mixed" && item.advice !== undefined);
+      const wantsAdvice =
+        finding.category === "mcp" ||
+        (finding.category === "mixed" && item.advice !== undefined && isMcpAdvice(item.advice));
       if (!wantsAdvice) return;
       const advice = item.advice ?? {};
       const layer: EvalAdviceLayer = advice.layer ?? "tool";
@@ -1531,7 +1906,7 @@ export class EvalCenter {
       });
       adviceIds.push(created.id);
     });
-    const taskDrafts = buildDiagnosisTaskDrafts(selectedTasks, findings, diagnosisId, sessionId, now);
+    const taskDrafts = buildDiagnosisTaskDrafts(selectedTasks, findings, diagnosisId, sessionId, now, entries);
     const entryIds = selectAnalysisEntryIds(
       entries,
       input.turnRange || input.timeRange
@@ -1595,6 +1970,8 @@ export class EvalCenter {
     if (!suite.scenarioId || suite.scenarioId !== diagnosis.scenarioId) {
       throw new RuntimeError("INVALID_COMMAND", "候选生成需要绑定到诊断对应场景的任务集");
     }
+    this.assertCriteria(suite);
+    reflectionSuite(suite);
     const scenario = this.requireScenario(suite.scenarioId);
     const signalOpt = opts.signal ? { signal: opts.signal } : {};
     const setStage = (phase: EvalDiagnosisStage["phase"], message: string, done = 0) => {
@@ -1604,10 +1981,20 @@ export class EvalCenter {
     try {
       if (opts.signal?.aborted) throw new Error("已取消");
       setStage("baseline", "运行基线获取失败反馈（隔离评测中）", 0);
-      const baselineRun = await this.runEval({ suiteId: suite.id }, { baseline: "if-missing", ...signalOpt });
+      const prior = this.store.listProposals().filter(p => p.suiteId === suite.id && p.origin?.analysisId === diagnosis.id)
+        .sort((a, b) => (b.evaluatedAt ?? 0) - (a.evaluatedAt ?? 0));
+      const priorId = prior.find(p => p.baselineRunId)?.baselineRunId;
+      const priorBaseline = !this.cycleForSuite(suite.id) && priorId ? this.store.getRun(priorId) : null;
+      const reusable = this.lockedBaseline(suite) ?? (priorBaseline && !priorBaseline.mcpMock &&
+        this.canReuseBaseline(priorBaseline, suite) ? priorBaseline : null);
+      const baselineRun = reusable ?? await this.runEval({ suiteId: suite.id }, { baseline: "update", ...signalOpt });
       if (opts.signal?.aborted || baselineRun.error === "已取消") throw new Error("已取消");
-      if (baselineRun.status !== "completed") {
-        throw new RuntimeError("INVALID_STATE", `基线运行失败：${baselineRun.error ?? baselineRun.status}`);
+      const baselineError = this.baselineError(baselineRun);
+      if (baselineError) throw new RuntimeError("INVALID_STATE", baselineError);
+      if (this.targetSaturated(baselineRun, suite)) throw new RuntimeError("INVALID_STATE", "基线目标任务已满分，当前问题未复现，请复查任务集");
+      const sameBaseline = prior.filter(p => p.baselineRunId === baselineRun.id);
+      if (this.repeatedTargetFailure(baselineRun, suite, sameBaseline.map(p => p.evalRunId).reverse())) {
+        throw new RuntimeError("INVALID_STATE", "两个不同候选在同一目标检查上未改善，请复查评分条件或修订任务");
       }
       opts.onProgress?.(1, 3, "基线运行完成");
       setStage("reflection", "反思模型生成候选（模型调用中）", 1);
@@ -1619,6 +2006,7 @@ export class EvalCenter {
         scenario,
         scenarioPrompts: this.scenarioPrompts(scenario.id),
         globalPrompts: this.store.listActivePrompts(),
+        skills: this.skillContentsFor(scenario),
       });
       const text = await this.completeModelText(
         this.resolveAnalysisModel(scenario),
@@ -1654,6 +2042,7 @@ export class EvalCenter {
       });
       setStage("evaluation", "评测候选（基线 + 候选对比，隔离评测中）", 2);
       const evaluated = await this.evaluateProposal(proposal.id, {}, {
+        baselineRun,
         ...signalOpt,
         ...(opts.onProgress
           ? { onProgress: (done: number, total: number) => opts.onProgress?.(2, 3, `评测候选 ${done}/${total}`) }
@@ -1699,6 +2088,8 @@ export class EvalCenter {
       throw new RuntimeError("INVALID_COMMAND", "演化需要 analysisId 或至少一个种子候选（seeds）");
     }
     const suite = this.requireSuite(input.suiteId);
+    this.assertCriteria(suite);
+    reflectionSuite(suite);
     this.assertSuiteCycleActive(suite.id, "启动演化");
     const scenario = suite.scenarioId ? this.requireScenario(suite.scenarioId) : null;
     let diagnosis: EvalDiagnosis | null = null;
@@ -1737,6 +2128,7 @@ export class EvalCenter {
       generation: 0,
       candidates: [],
       frontier: [],
+      events: [],
       startedAt: now,
     };
   }
@@ -1765,6 +2157,7 @@ export class EvalCenter {
     let current: EvolutionRun = {
       ...stored,
       status: "running",
+      events: [...(stored.events ?? [])],
       ...(stored.startedAt ? {} : { startedAt: this.now() }),
     };
     delete current.finishedAt;
@@ -1799,58 +2192,176 @@ export class EvalCenter {
       current = { ...current, cost: { ...cost } };
       this.store.saveEvolution(current);
     };
+    const appendEvent = (
+      phase: EvolutionStagePhase,
+      message: string,
+      extra: { generation?: number; candidateId?: string; taskId?: string } = {},
+    ) => {
+      const event: EvolutionEvent = {
+        id: genId("evt"),
+        ts: this.now(),
+        phase,
+        message,
+        ...(extra.generation !== undefined ? { generation: extra.generation } : {}),
+        ...(extra.candidateId ? { candidateId: extra.candidateId } : {}),
+        ...(extra.taskId ? { taskId: extra.taskId } : {}),
+      };
+      const list = [...(current.events ?? []), event];
+      current.events = list.length > 200 ? list.slice(list.length - 200) : list;
+    };
     const setStage = (
       phase: EvolutionStagePhase,
       message: string,
       extra: { generation?: number; candidateId?: string } = {},
     ) => {
+      const now = this.now();
       current.stage = {
         phase,
         message,
-        updatedAt: this.now(),
+        updatedAt: now,
+        stepStartedAt: now,
         ...(extra.generation !== undefined ? { generation: extra.generation } : {}),
         ...(extra.candidateId ? { candidateId: extra.candidateId } : {}),
         evalRuns: cost.evalRuns,
         maxEvalRuns,
       };
+      appendEvent(phase, message, extra);
       save();
       opts.progress?.(cost.evalRuns, maxEvalRuns, message);
     };
+    const updateStage = (
+      message: string,
+      patch: {
+        generation?: number;
+        candidateId?: string;
+        taskId?: string;
+        taskIndex?: number;
+        taskTotal?: number;
+        clearTask?: boolean;
+      } = {},
+    ) => {
+      if (!current.stage) return;
+      const base: EvolutionStage = {
+        ...current.stage,
+        message,
+        updatedAt: this.now(),
+        stepStartedAt: current.stage.stepStartedAt ?? current.stage.updatedAt,
+        ...(patch.generation !== undefined ? { generation: patch.generation } : {}),
+        ...(patch.candidateId ? { candidateId: patch.candidateId } : {}),
+        evalRuns: cost.evalRuns,
+        maxEvalRuns,
+      };
+      if (patch.clearTask) {
+        delete base.taskId;
+        delete base.taskIndex;
+        delete base.taskTotal;
+      } else {
+        if (patch.taskId !== undefined) base.taskId = patch.taskId;
+        if (patch.taskIndex !== undefined) base.taskIndex = patch.taskIndex;
+        if (patch.taskTotal !== undefined) base.taskTotal = patch.taskTotal;
+      }
+      current.stage = base;
+      appendEvent(base.phase, message, {
+        ...(base.generation !== undefined ? { generation: base.generation } : {}),
+        ...(base.candidateId ? { candidateId: base.candidateId } : {}),
+        ...(patch.taskId ? { taskId: patch.taskId } : {}),
+      });
+      save();
+      opts.progress?.(cost.evalRuns, maxEvalRuns, message);
+    };
+    const visibleSuite = reflectionSuite(suite);
+    const hasHoldout = visibleSuite.tasks.length < suite.tasks.length;
+    const searchCandidates = new Map<string, EvolutionCandidate>();
+    let baselineRun: EvalRun | null = null;
     const refreshDerived = () => {
-      current.frontier = computeParetoFrontier(current.candidates, suite);
+      // Persist the search frontier as well: it supplies seeds when a user
+      // continues an evolution. Full-suite gate results remain on the candidates.
+      if (hasHoldout && baselineRun) {
+        for (const candidate of current.candidates) {
+          if (!candidate.runId || searchCandidates.has(candidate.id)) continue;
+          const run = this.store.getRun(candidate.runId);
+          if (!run) continue;
+          searchCandidates.set(candidate.id, {
+            ...candidate,
+            feasible: evaluateGate(baselineRun, run, visibleSuite, current.objective.epsilon).passed,
+            editableScore: computeEditableScore(candidate.perTask, visibleSuite),
+          });
+        }
+        current.frontier = computeParetoFrontier([...searchCandidates.values()], visibleSuite);
+      } else {
+        current.frontier = computeParetoFrontier(current.candidates, visibleSuite);
+      }
       const best = pickBestCandidate(current.candidates, current.frontier);
       if (best) current.bestCandidateId = best;
       else delete current.bestCandidateId;
       save();
     };
 
-    if (opts.resume) setStage("baseline", "恢复演化：已载入检查点");
-    else save();
+    if (opts.resume) {
+      setStage(
+        "baseline",
+        `恢复演化：已载入检查点（已有候选 ${current.candidates.length} 个，${current.baselineRunId ? "复用已有基线" : "重跑基线"}）`,
+      );
+    } else {
+      appendEvent("baseline", `演化开始：预算代数 ${maxGenerations} / 评测 ${maxEvalRuns} / 候选 ${maxCandidates}`);
+      save();
+    }
     try {
+      // Freeze the live environment at the first run. Every baseline, seed, generation and
+      // resumed run for this evolution reads this snapshot rather than mutable live files.
+      const snapshot = this.loadEvolutionSnapshot(current.id) ?? this.captureEvolutionSnapshot(current.id, scenario);
+      const evolutionScenario = snapshot.scenario;
       // --- Baseline (reused on resume; MCP mock fixture sets pinned for every candidate) ---
-      let baselineRun: EvalRun | null = null;
       let fixtureMap: Record<string, string> = { ...(current.fixtureSetIds ?? {}) };
       if (opts.resume && current.baselineRunId) {
         baselineRun = this.store.getRun(current.baselineRunId);
         if (!baselineRun || baselineRun.status !== "completed") {
           throw new RuntimeError("INVALID_STATE", "基线运行不存在或未完成，无法恢复演化");
         }
+        if (!this.isSuiteRevisionFresh(baselineRun, suite) || this.baselineError(baselineRun) || baselineRun.environmentDigest !== snapshot.digest) {
+          throw new RuntimeError("INVALID_STATE", "演化快照或评分规则与基线不一致，请重新启动演化");
+        }
+        appendEvent("baseline", `复用已完成的演化基线 ${baselineRun.id}（得分 ${baselineRun.score ?? "-"}）`);
+        save();
       } else {
         throwIfAborted();
-        setStage("baseline", current.mcpMock ? "运行演化基线（MCP mock 捕获中）" : "运行演化基线（隔离评测中）");
-        const baseline = await this.executeSuiteRun(suite, scenario, null, {
+        setStage(
+          "baseline",
+          `${current.mcpMock ? "运行演化基线（MCP mock 捕获中）" : "运行演化基线（隔离评测中）"}：共 ${suite.tasks.length} 个任务`,
+        );
+        const reusableLocked = this.lockedBaseline(suite, Boolean(current.mcpMock));
+        const locked = reusableLocked && reusableLocked.environmentDigest === snapshot.digest ? reusableLocked : null;
+        const baseline = locked ?? await this.executeSuiteRun(suite, evolutionScenario, null, {
           fixtureMode: "recorded",
+          snapshot,
           evolutionRunId: current.id,
           ...(current.mcpMock ? { mcpMock: true } : {}),
+          ...(signal ? { signal } : {}),
+          onTaskStart: (taskId, index, total) => {
+            updateStage(`演化基线：任务 ${taskId} 执行中（${index + 1}/${total}，模型调用中）`, {
+              taskId,
+              taskIndex: index,
+              taskTotal: total,
+            });
+          },
+          onProgress: (done, total, taskId) => {
+            updateStage(`演化基线：任务 ${taskId} 完成（${done}/${total}）`, {
+              taskId,
+              taskIndex: Math.max(0, done - 1),
+              taskTotal: total,
+            });
+          },
         });
-        cost.evalRuns += 1;
-        if (baseline.usage?.totalTokens !== undefined) cost.tokens = (cost.tokens ?? 0) + baseline.usage.totalTokens;
+        throwIfAborted();
+        if (!locked) cost.evalRuns += 1;
+        if (!locked && baseline.usage?.totalTokens !== undefined) cost.tokens = (cost.tokens ?? 0) + baseline.usage.totalTokens;
         if (baseline.status !== "completed" || baseline.results.some((result) => Boolean(result.error))) {
           const firstError = baseline.results.find((result) => result.error)?.error;
           throw new Error(`基线运行失败：${baseline.error ?? firstError ?? baseline.status}`);
         }
         baselineRun = baseline;
         current.baselineRunId = baseline.id;
+        if (!locked) this.recordBaselineRun(suite, baseline, "update");
         if (current.mcpMock) {
           const sets = this.captureBaselineFixtures(baseline, suite, current.id);
           fixtureMap = {};
@@ -1859,7 +2370,7 @@ export class EvalCenter {
           }
           current.fixtureSetIds = fixtureMap;
         }
-        save();
+        updateStage(`演化基线完成：得分 ${baseline.score ?? "-"}，任务 ${baseline.results.length}/${suite.tasks.length}`);
       }
       if (current.mcpMock && baselineRun && (!current.fixtureSetIds || Object.keys(current.fixtureSetIds).length === 0)) {
         const sets = this.captureBaselineFixtures(baselineRun, suite, current.id);
@@ -1872,6 +2383,12 @@ export class EvalCenter {
         save();
       }
       const baseline = baselineRun!;
+      const baselineError = this.baselineError(baseline);
+      if (baselineError) throw new RuntimeError("INVALID_STATE", baselineError);
+      if (this.targetSaturated(baseline, suite)) {
+        appendEvent("baseline", "基线目标任务已满分，当前问题未复现，请复查任务集");
+        throw new StopEvolution("completed");
+      }
 
       const evaluateCandidate = async (candidate: EvolutionCandidate): Promise<void> => {
         if (cost.evalRuns >= maxEvalRuns) {
@@ -1879,36 +2396,72 @@ export class EvalCenter {
           candidate.feasible = false;
           candidate.eliminatedBy = "eval_budget";
           delete candidate.evaluating;
+          appendEvent("evaluation", `候选 ${candidate.id} 跳过评估：评测预算已用尽（${cost.evalRuns}/${maxEvalRuns}）`, {
+            generation: candidate.generation,
+            candidateId: candidate.id,
+          });
+          save();
           return;
         }
         try {
           throwIfAborted();
-          setStage("evaluation", `评估候选 ${candidate.id}（${candidate.origin}，第 ${candidate.generation} 代，隔离评测中）`, {
-            generation: candidate.generation,
-            candidateId: candidate.id,
-          });
+          setStage(
+            "evaluation",
+            `评估候选 ${candidate.id}（${formatEvolutionCandidateRef(candidate)}，${candidate.origin}，第 ${candidate.generation} 代）`,
+            {
+              generation: candidate.generation,
+              candidateId: candidate.id,
+            },
+          );
           const resolved = resolveCandidateTarget(suite, {
             kind: candidate.kind,
             target: candidate.target,
             ...(candidate.name !== undefined ? { name: candidate.name } : {}),
             content: candidate.content,
           });
-          const checks = this.mechanicalChecksFor(resolved, scenario);
+          const checks = this.mechanicalChecksFor(resolved, evolutionScenario, snapshot);
           candidate.mechanicalChecks = checks;
           const blocking = blockingMechanicalFailures(checks);
           if (blocking.length > 0) {
             candidate.error = `机械检查未通过：${formatMechanicalFailures(blocking)}`;
             candidate.feasible = false;
             candidate.eliminatedBy = "mechanical_checks";
+            delete candidate.evaluating;
+            updateStage(`候选 ${candidate.id} 机械检查未通过：${formatMechanicalFailures(blocking)}`, {
+              generation: candidate.generation,
+              candidateId: candidate.id,
+              clearTask: true,
+            });
             return;
           }
-          const run = await this.executeSuiteRun(suite, scenario, resolved, {
+          const run = await this.executeSuiteRun(suite, evolutionScenario, resolved, {
             ...(current.mcpMock
               ? { fixtureMode: "baseline" as const, fixtureSetIds: fixtureMap, mcpMock: true }
               : {}),
+            snapshot,
             evolutionRunId: current.id,
             candidateId: candidate.id,
+            ...(signal ? { signal } : {}),
+            onTaskStart: (taskId, index, total) => {
+              updateStage(`候选 ${candidate.id}：任务 ${taskId} 执行中（${index + 1}/${total}，模型调用中）`, {
+                generation: candidate.generation,
+                candidateId: candidate.id,
+                taskId,
+                taskIndex: index,
+                taskTotal: total,
+              });
+            },
+            onProgress: (done, total, taskId) => {
+              updateStage(`候选 ${candidate.id}：任务 ${taskId} 完成（${done}/${total}）`, {
+                generation: candidate.generation,
+                candidateId: candidate.id,
+                taskId,
+                taskIndex: Math.max(0, done - 1),
+                taskTotal: total,
+              });
+            },
           });
+          throwIfAborted();
           cost.evalRuns += 1;
           if (run.usage?.totalTokens !== undefined) cost.tokens = (cost.tokens ?? 0) + run.usage.totalTokens;
           candidate.runId = run.id;
@@ -1921,14 +2474,37 @@ export class EvalCenter {
           const metrics = computeCandidateMetrics(editableScore, run);
           if (metrics) candidate.metrics = metrics;
           if (run.replay) candidate.replay = run.replay;
+          if (run.environmentDigest !== baseline.environmentDigest) {
+            throw new RuntimeError("INVALID_STATE", "评测环境已变更，请重新启动演化");
+          }
           const gate = evaluateGate(baseline, run, suite, current.objective.epsilon);
           candidate.feasible = run.status === "completed" && gate.passed;
           if (run.status !== "completed" || run.error) {
             candidate.error = run.error ?? `运行状态：${run.status}`;
           }
           if (!gate.passed && gate.reasons.length > 0) candidate.eliminatedBy = gate.reasons.join("；");
+          delete candidate.evaluating;
+          updateStage(
+            `候选 ${candidate.id} 评估完成：${formatEvolutionCandidateRef(candidate)}，可编辑均分 ${candidate.editableScore?.toFixed(2) ?? "-"}（${candidate.feasible ? "可行" : "不可行"}${candidate.eliminatedBy ? `：${candidate.eliminatedBy}` : ""}）`,
+            { generation: candidate.generation, candidateId: candidate.id, clearTask: true },
+          );
         } finally {
           delete candidate.evaluating;
+        }
+      };
+      const evaluateCandidateForCheckpoint = async (candidate: EvolutionCandidate): Promise<void> => {
+        try {
+          await evaluateCandidate(candidate);
+          if (this.repeatedTargetFailure(baseline, suite, current.candidates.map(c => c.runId))) {
+            current.generation = candidate.generation;
+            appendEvent("evaluation", "两个不同候选在同一目标检查上未改善，已暂停演化，请复查评分条件或修订任务");
+            throw new StopEvolution("needs_review");
+          }
+        } catch (err) {
+          if (err instanceof StopEvolution && err.reason === "cancelled") {
+            current.candidates = current.candidates.filter((item) => item.id !== candidate.id);
+          }
+          throw err;
         }
       };
 
@@ -1956,29 +2532,66 @@ export class EvalCenter {
           }
         }
         if (diagnosis) {
-          if (cost.reflectionCalls >= maxReflectionCalls) {
-            if (seedCandidates.length === 0) {
-              throw new RuntimeError("INVALID_COMMAND", "反思预算不足，无法由诊断生成分析种子候选");
+          const slots: Array<{ target: EvalCandidateTarget; name?: string }> = [];
+          const seenSlots = new Set<string>();
+          for (const finding of canUseReflectionDiagnosis(suite, diagnosis) ? diagnosis.findings : []) {
+            for (const slot of suggestedTargetsForFinding(finding, Boolean(suite.scenarioId))) {
+              const key = `${slot.target}:${slot.name ?? ""}`;
+              if (seenSlots.has(key)) continue;
+              seenSlots.add(key);
+              slots.push(slot);
+              if (slots.length >= 4) break;
             }
-          } else {
+            if (slots.length >= 4) break;
+          }
+          if (slots.length === 0) {
+            slots.push({ target: suite.scenarioId ? "scenario_prompt" : "global_prompt" });
+          }
+          const seedSkillContents = snapshot.skills;
+          let seedError: unknown = null;
+          for (let slotIndex = 0; slotIndex < slots.length; slotIndex += 1) {
+            const slot = slots[slotIndex]!;
+            if (seedCandidates.length >= maxCandidates) break;
+            if (cost.reflectionCalls >= maxReflectionCalls) {
+              if (seedCandidates.length === 0) {
+                throw new RuntimeError("INVALID_COMMAND", "反思预算不足，无法由诊断生成分析种子候选");
+              }
+              break;
+            }
             throwIfAborted();
-            setStage("seed", "生成分析种子候选（反思模型调用中）");
+            const slotLabel = `${slot.target}${slot.name ? `/${slot.name}` : ""}`;
+            setStage(
+              "seed",
+              `生成分析种子候选（${slotLabel}，第 ${slotIndex + 1}/${slots.length} 个槽位，反思模型调用中）`,
+            );
             cost.reflectionCalls += 1;
             try {
               const text = await this.completeModelText(
-                this.resolveAnalysisModel(scenario),
+                this.resolveAnalysisModel(evolutionScenario),
                 buildReflectionSystemPrompt(),
                 buildReflectionUserPrompt({
                   diagnosis,
                   suite,
                   baselineRun: baseline,
-                  scenario,
-                  scenarioPrompts: scenario ? this.scenarioPrompts(scenario.id) : [],
-                  globalPrompts: this.store.listActivePrompts(),
+                  scenario: evolutionScenario,
+                  scenarioPrompts: snapshot.scenarioPrompts,
+                  globalPrompts: snapshot.globalPrompts,
+                  skills: seedSkillContents,
+                  targetSlot: slot,
                 }),
+                180_000,
+                signal,
               );
+              throwIfAborted();
               const parsed = parseReflectionResponse(text);
-              const resolved = resolveCandidateTarget(suite, parsed);
+              const targetKind = slot.target.endsWith("_skill") ? "skill" : "prompt";
+              const slotName = slot.name ?? parsed.name;
+              const resolved = resolveCandidateTarget(suite, {
+                kind: targetKind,
+                target: slot.target,
+                ...(slotName && slot.target !== "scenario_system_prompt" ? { name: slotName } : {}),
+                content: parsed.content,
+              });
               const duplicate = seedCandidates.some(
                 (s) =>
                   s.kind === resolved.kind &&
@@ -1995,12 +2608,23 @@ export class EvalCenter {
                   ...(parsed.rationale ? { rationale: parsed.rationale } : {}),
                   origin: "analysis",
                 });
+                appendEvent("seed", `种子候选已生成（${slotLabel}）：${formatEvolutionCandidateRef(resolved)}`);
+              } else {
+                appendEvent("seed", `种子候选与已有候选重复，跳过（${slotLabel}）`);
               }
+              save();
             } catch (err) {
               if (err instanceof StopEvolution) throw err;
-              if (seedCandidates.length === 0) throw err;
+              if (signal?.aborted) throw new StopEvolution("cancelled");
+              appendEvent(
+                "seed",
+                `种子候选生成失败（${slotLabel}）：${err instanceof Error ? err.message : String(err)}`,
+              );
+              save();
+              if (seedError === null) seedError = err;
             }
           }
+          if (seedCandidates.length === 0 && seedError !== null) throw seedError;
         }
         if (seedCandidates.length === 0) {
           throw new RuntimeError("INVALID_COMMAND", "没有可用的种子候选（请提供 seeds 或有效的 analysisId）");
@@ -2024,7 +2648,7 @@ export class EvalCenter {
             createdAt: this.now(),
           };
           current.candidates.push(candidate);
-          await evaluateCandidate(candidate);
+          await evaluateCandidateForCheckpoint(candidate);
           refreshDerived();
           throwIfAborted();
         }
@@ -2083,14 +2707,18 @@ export class EvalCenter {
           candidate: p,
           run: p.runId ? this.store.getRun(p.runId) : null,
         }));
-        setStage("reflection", `第 ${generation} 代反思生成（${mode === "merge" ? "合并" : "变异"}，模型调用中）`, { generation });
+        setStage(
+          "reflection",
+          `第 ${generation} 代反思生成（${mode === "merge" ? "合并" : "变异"}，父代 ${parentIds.join("、")}，模型调用中）`,
+          { generation },
+        );
         let childContent: ResolvedEvolutionChild | null = null;
         let reflectionError: string | null = null;
         cost.reflectionCalls += 1;
         try {
           throwIfAborted();
           const text = await this.completeModelText(
-            this.resolveAnalysisModel(scenario),
+            this.resolveAnalysisModel(evolutionScenario),
             buildEvolutionSystemPrompt(),
             buildEvolutionUserPrompt({
               mode,
@@ -2099,11 +2727,14 @@ export class EvalCenter {
               suite,
               baselineRun: baseline,
               parents: parentRuns,
-              scenario,
-              scenarioPrompts: scenario ? this.scenarioPrompts(scenario.id) : [],
-              globalPrompts: this.store.listActivePrompts(),
+              scenario: evolutionScenario,
+              scenarioPrompts: snapshot.scenarioPrompts,
+              globalPrompts: snapshot.globalPrompts,
+              skills: snapshot.skills,
               budget: current.budget,
             }),
+            180_000,
+            signal,
           );
           throwIfAborted();
           const parsed = parseReflectionResponse(text);
@@ -2112,10 +2743,16 @@ export class EvalCenter {
             ...resolved,
             ...(parsed.rationale ? { rationale: parsed.rationale } : {}),
           };
+          appendEvent(
+            "reflection",
+            `第 ${generation} 代反思完成：生成 ${formatEvolutionCandidateRef(childContent)}`,
+            { generation },
+          );
         } catch (err) {
           if (err instanceof StopEvolution) throw err;
           if (signal?.aborted) throw new StopEvolution("cancelled");
           reflectionError = err instanceof Error ? err.message : String(err);
+          appendEvent("reflection", `第 ${generation} 代反思生成失败：${reflectionError}`, { generation });
         }
         const origin: EvolutionCandidateOrigin = mode === "merge" ? "merge" : "reflection";
         if (reflectionError || !childContent) {
@@ -2153,6 +2790,11 @@ export class EvalCenter {
             c.content.trim() === childContent!.content.trim(),
         );
         if (duplicate) {
+          appendEvent(
+            "reflection",
+            `第 ${generation} 代候选与已有候选重复，跳过评估：${formatEvolutionCandidateRef(childContent)}`,
+            { generation },
+          );
           current.candidates.push({
             id: genId("cand"),
             parents: parentIds,
@@ -2195,7 +2837,7 @@ export class EvalCenter {
         };
         const frontierBefore = current.frontier.join(",");
         current.candidates.push(child);
-        await evaluateCandidate(child);
+        await evaluateCandidateForCheckpoint(child);
         current.generation = generation;
         refreshDerived();
         if (current.frontier.join(",") === frontierBefore) stagnant += 1;
@@ -2210,15 +2852,22 @@ export class EvalCenter {
       current.status = "completed";
     } catch (err) {
       if (err instanceof StopEvolution) {
-        current.status = err.reason === "cancelled" ? "cancelled" : "failed";
+        current.status =
+          err.reason === "cancelled" ? "cancelled" :
+          err.reason === "needs_review" ? "paused" :
+          err.reason === "plateau" || err.reason === "completed" ? "completed" : "failed";
         current.stopReason = err.reason;
-        if (err.reason !== "cancelled") current.error = err.message;
+        if (current.status === "failed") current.error = err.message;
       } else {
         current.status = "failed";
         current.stopReason = "failed";
         current.error = err instanceof Error ? err.message : String(err);
       }
     }
+    appendEvent(
+      "finalizing",
+      `演化${evolutionStatusText(current.status)}${current.stopReason ? `（${current.stopReason}）` : ""}：候选 ${current.candidates.length} 个，可行 ${current.candidates.filter((c) => c.feasible).length} 个${current.error ? `，错误：${current.error.slice(0, 200)}` : ""}`,
+    );
     delete current.stage;
     refreshDerived();
     cost.wallClockMs = elapsedWall();
@@ -2228,7 +2877,7 @@ export class EvalCenter {
     this.attachEvolutionToCycle(current, {
       kind: "evolution.finished",
       actor: "system",
-      message: `演化${current.status === "completed" ? "完成" : current.status === "cancelled" ? "已取消" : "失败"}${current.stopReason ? `（${current.stopReason}）` : ""}：候选 ${current.candidates.length} 个，可行 ${current.candidates.filter((c) => c.feasible).length} 个${current.error ? `，错误：${current.error.slice(0, 160)}` : ""}`,
+      message: `演化${evolutionStatusText(current.status)}${current.stopReason ? `（${current.stopReason}）` : ""}：候选 ${current.candidates.length} 个，可行 ${current.candidates.filter((c) => c.feasible).length} 个${current.error ? `，错误：${current.error.slice(0, 160)}` : ""}`,
     });
     return current;
   }
@@ -2317,7 +2966,12 @@ export class EvalCenter {
       throw new RuntimeError("INVALID_STATE", "演化没有可恢复的候选检查点");
     }
     const suite = this.requireSuite(existing.suiteId);
+    this.assertCriteria(suite);
     this.assertSuiteCycleActive(suite.id, "恢复演化");
+    const baseline = existing.baselineRunId ? this.store.getRun(existing.baselineRunId) : null;
+    if (!baseline) throw new RuntimeError("INVALID_STATE", "基线记录缺失，请重新启动演化");
+    const staleReason = this.baselineStaleReason(baseline, suite);
+    if (staleReason) throw new RuntimeError("INVALID_STATE", `基线已过期（${staleReason}），请重新启动演化`);
     const scenario = suite.scenarioId ? this.requireScenario(suite.scenarioId) : null;
     if (existing.scenarioId && scenario?.id !== existing.scenarioId) {
       throw new RuntimeError("INVALID_COMMAND", "演化场景与任务集不一致");
@@ -2358,6 +3012,8 @@ export class EvalCenter {
 
   materializeEvolutionCandidate(evolutionId: string, candidateId: string): EvalProposal {
     const evolution = this.requireEvolution(evolutionId);
+    const suite = this.requireSuite(evolution.suiteId);
+    this.assertCriteria(suite);
     const candidate = evolution.candidates.find((c) => c.id === candidateId);
     if (!candidate) throw new RuntimeError("NOT_FOUND", `演化候选不存在：${candidateId}`);
     if (candidate.proposalId) {
@@ -2367,12 +3023,15 @@ export class EvalCenter {
     if (!candidate.feasible || candidate.error || !candidate.runId) {
       throw new RuntimeError("INVALID_STATE", "只能物化已评测通过的可行候选");
     }
-    const suite = this.requireSuite(evolution.suiteId);
     this.assertSuiteCycleActive(suite.id, "物化演化候选");
     const baselineRun = evolution.baselineRunId ? this.store.getRun(evolution.baselineRunId) : null;
     const run = this.store.getRun(candidate.runId);
     if (!baselineRun || !run) {
       throw new RuntimeError("INVALID_STATE", "候选或基线评测记录缺失，无法物化提案");
+    }
+    const staleReason = this.baselineStaleReason(baselineRun, suite);
+    if (staleReason || run.environmentDigest !== baselineRun.environmentDigest) {
+      throw new RuntimeError("INVALID_STATE", `基线已过期（${staleReason ?? "评测环境与基线不一致"}），请重新演化`);
     }
     const gate = evaluateGate(baselineRun, run, suite, evolution.objective.epsilon);
     if (!gate.passed) {
@@ -2504,7 +3163,11 @@ export class EvalCenter {
     const latestEventTs = cycle.events.length > 0 ? cycle.events[cycle.events.length - 1]!.ts : 0;
     const suite = cycle.suiteId ? this.store.getSuite(cycle.suiteId) : null;
     const baselineRun = cycle.baselineRunId ? this.store.getRun(cycle.baselineRunId) : null;
-    const baselineStale = Boolean(suite && baselineRun && baselineRun.suiteUpdatedAt !== suite.updatedAt);
+    // Promoted cycles intentionally retain their pre-promotion environment.
+    const active = !["promoted", "archived", "abandoned"].includes(cycle.status);
+    const scenario = suite?.scenarioId ? this.scenarios?.get(suite.scenarioId) : null;
+    const baselineStale = Boolean(suite && baselineRun && (!this.isSuiteRevisionFresh(baselineRun, suite) ||
+      (active && baselineRun.environmentDigest !== this.environmentDigest(scenario ?? null))));
     const summary: EvalCycle = { ...cycle, latestActivityAt: Math.max(cycle.updatedAt, latestEventTs) };
     if (baselineStale) summary.baselineStale = true;
     else delete summary.baselineStale;
@@ -2519,7 +3182,19 @@ export class EvalCenter {
     return this.cycleSummary(this.requireCycle(id));
   }
 
-  createCycle(input: CreateEvalCycleInput): EvalCycle {
+  createDiscoveredCycle(scenarioId: string, sessionId: string, evidence: EvalDiscoveryEvidence): EvalCycle | undefined {
+    if (!this.requireScenario(scenarioId).discoveryEnabled) return undefined;
+    const prior = this.store.listCycles().filter(c => c.scenarioId === scenarioId && c.source.discovery);
+    if (prior.some(c => c.source.sessionId === sessionId &&
+      c.source.discovery?.fingerprint === evidence.fingerprint)) return undefined;
+    const day = Math.floor(this.now() / 86_400_000);
+    if (prior.filter(c => Math.floor(c.createdAt / 86_400_000) === day).length >= 3) return undefined;
+    const issue = evidence.kind === "correction" ? "用户明确纠正了回答" : `工具 ${evidence.tool} 重复报错`;
+    return this.createCycle({ scenarioId, sessionId, title: `自动发现 · ${issue}`,
+      goal: `核查运行 ${evidence.runId} 中的线索：${issue}。请先确认问题能否复现。` }, evidence);
+  }
+
+  createCycle(input: CreateEvalCycleInput, discovery?: EvalDiscoveryEvidence): EvalCycle {
     const scenario = this.requireScenario(input.scenarioId);
     const now = this.now();
     const id = genId("cyc");
@@ -2534,6 +3209,7 @@ export class EvalCenter {
       scenarioId: scenario.id,
       source: {
         sessionId: input.sessionId,
+        ...(discovery ? { discovery } : {}),
         ...(sessionTitle ? { sessionTitle } : {}),
         ...(input.turnRange ? { turnRange: input.turnRange } : {}),
         ...(input.timeRange ? { timeRange: input.timeRange } : {}),
@@ -2541,7 +3217,7 @@ export class EvalCenter {
       evolutionIds: [],
       proposalIds: [],
       status: "draft",
-      events: [this.cycleEvent("cycle.created", "user", `新建改进循环：${title}`, { type: "eval_cycle", id })],
+      events: [this.cycleEvent("cycle.created", discovery ? "system" : "user", `新建改进循环：${title}`, { type: "eval_cycle", id })],
       createdAt: now,
       updatedAt: now,
     };
@@ -2653,7 +3329,7 @@ export class EvalCenter {
     const evolutionActive = evolutions.some((e) => e.status === "queued" || e.status === "running");
     const awaitingProposal = proposals.some((p) => p.status === "passed");
     const feasibleEvolution = evolutions.some(
-      (e) => e.status === "completed" && e.candidates.some((c) => c.feasible && !c.error && !c.proposalId),
+      (e) => (e.status === "completed" || e.status === "paused") && e.candidates.some((c) => c.feasible && !c.error && !c.proposalId),
     );
     let status: EvalCycleStatus;
     if (evolutionActive) status = "evolving";
@@ -3007,25 +3683,18 @@ export class EvalCenter {
     return diagnosis.findings.map((finding) => {
       let baselineHits: { failed: number; total: number } | undefined;
       const exp = finding.expectation?.trim();
-      if (exp && suite && baselineRun) {
-        const matched = suite.tasks
-          .map((task) => {
-            const index = task.checks.findIndex(
-              (check) => check.type === "contains" && check.value.trim().toLowerCase() === exp.toLowerCase(),
-            );
-            return index >= 0 ? { task, index } : null;
-          })
-          .filter((item): item is { task: EvalTask; index: number } => Boolean(item));
-        if (matched.length > 0) {
-          const failed = matched.filter(({ task, index }) => {
-            const res = baselineRun.results.find((r) => r.taskId === task.id);
-            if (!res) return false;
-            if (res.error) return true;
-            const check = res.checks[index];
-            return check ? !check.passed : false;
-          }).length;
-          baselineHits = { failed, total: matched.length };
+      if ((finding.observableCheck || exp) && suite && baselineRun) {
+        const outcomes: boolean[] = [];
+        for (const task of suite.tasks) {
+          const index = task.checks.findIndex((check) => finding.observableCheck
+            ? isDeepStrictEqual(check, finding.observableCheck)
+            : check.type === "contains" && check.value.trim().toLowerCase() === exp?.toLowerCase());
+          const result = baselineRun.results.find((entry) => entry.taskId === task.id);
+          if (index < 0 || !result) continue;
+          const score = result.vector?.[`${index}:${task.checks[index]!.type}`];
+          if (score !== undefined) outcomes.push(score === 1 && !result.error);
         }
+        if (outcomes.length) baselineHits = { failed: outcomes.filter((passed) => !passed).length, total: outcomes.length };
       }
       const wantsAdvice = finding.category === "mcp" || finding.category === "mixed";
       const adviceCount = wantsAdvice
@@ -3047,7 +3716,7 @@ export class EvalCenter {
         ...(finding.suggestion ? { suggestion: finding.suggestion } : {}),
         evidence: finding.evidence,
         confidence: finding.confidence,
-        ...(finding.expectation ? { expectation: finding.expectation } : {}),
+        ...(finding.observableCheck ? { expectation: describeCheck(finding.observableCheck) } : exp ? { expectation: exp } : {}),
         ...(baselineHits ? { baselineHits } : {}),
         adviceCount,
         ...(relatedCandidateKeys.length > 0 ? { relatedCandidateKeys } : {}),
@@ -3379,6 +4048,7 @@ export class EvalCenter {
     if (proposal.status === "rejected") throw new RuntimeError("INVALID_STATE", "已驳回的提案不能评测");
     const suiteId = input.suiteId ?? proposal.suiteId;
     const suite = this.requireSuite(suiteId);
+    this.assertCriteria(suite);
     this.assertSuiteCycleActive(suiteId, "评测提案");
     if (suite.scenarioId) this.requireScenario(suite.scenarioId);
     resolveCandidateTarget(suite, {

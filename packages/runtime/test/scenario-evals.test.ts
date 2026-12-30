@@ -53,15 +53,15 @@ describe("McpReplaySession (offline MCP replay)", () => {
       { tool: "mcp__crm__fail", result: "boom", isError: true },
     ]);
     // Exact args match wins even when it is not the first entry.
-    expect(session.call("mcp__crm__get_order", { id: "A-2" })).toEqual({ text: "r-a2", isError: false, matched: true });
+    expect(session.call("mcp__crm__get_order", { id: "A-2" })).toEqual({ text: "r-a2", isError: false, matched: true, exact: true });
     // Unknown args fall back to recorded order (unused entries first).
-    expect(session.call("mcp__crm__get_order", { id: "other" })).toEqual({ text: "r-a1", isError: false, matched: true });
-    expect(session.call("mcp__crm__get_order", { id: "other" })).toEqual({ text: "r-a2", isError: false, matched: true });
+    expect(session.call("mcp__crm__get_order", { id: "other" })).toEqual({ text: "r-a1", isError: false, matched: true, exact: false });
+    expect(session.call("mcp__crm__get_order", { id: "other" })).toEqual({ text: "r-a2", isError: false, matched: true, exact: false });
     // Reusing a tool cycles through recorded entries.
     expect(session.call("mcp__crm__echo", { any: 1 }).text).toBe("echo-1");
     expect(session.call("mcp__crm__echo", { any: 1 }).text).toBe("echo-2");
     expect(session.call("mcp__crm__echo", {}).text).toBe("echo-1");
-    expect(session.call("mcp__crm__fail", {})).toEqual({ text: "boom", isError: true, matched: true });
+    expect(session.call("mcp__crm__fail", {})).toEqual({ text: "boom", isError: true, matched: true, exact: false });
     const missing = session.call("mcp__crm__missing", {});
     expect(missing.matched).toBe(false);
     expect(missing.isError).toBe(true);
@@ -153,9 +153,9 @@ describe("extractEvalTasksFromSession", () => {
     expect(all[0]!.checks).toEqual([{ type: "tool_called", name: "mcp__crm__get_customer" }]);
     expect(all[1]!.mcpReplay).toHaveLength(2);
 
+    // A turn with no observable check is not turned into an always-passing placeholder task.
     const noReplay = extractEvalTasksFromSession([user("u1", "你好"), assistant("a1", [{ type: "text", text: "hi" }])]);
-    expect(noReplay[0]!.mcpReplay).toBeUndefined();
-    expect(noReplay[0]!.checks).toEqual([{ type: "regex", pattern: "[\\s\\S]+" }]);
+    expect(noReplay).toEqual([]);
 
     const custom = extractEvalTasksFromSession([user("u1", "你好")], { checks: [{ type: "contains", value: "hi" }] });
     expect(custom[0]!.checks).toEqual([{ type: "contains", value: "hi" }]);

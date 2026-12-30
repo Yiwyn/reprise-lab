@@ -27,6 +27,8 @@ export interface ExtractSessionTasksOptions {
   timeRange?: { from: number; to: number };
   /** Split label applied to imported tasks. */
   split?: EvalTaskSplit;
+  /** Keep turns without observable checks for analysis (never persisted as evaluable tasks). */
+  includeUnchecked?: boolean;
   /** Timestamp used for importedAt/confirmedAt (defaults to Date.now()). */
   now?: number;
 }
@@ -130,13 +132,10 @@ function buildChecksAndExpectations(
       autoChecks.push(check);
     }
   }
-  const combined = [...userChecks, ...autoChecks];
-  const fallback: EvalCheck[] = combined.length === 0 ? [{ type: "regex", pattern: "[\\s\\S]+" }] : [];
-  const checks = [...combined, ...fallback];
+  const checks = [...userChecks, ...autoChecks];
   const expectations: EvalTaskExpectation[] = [
     ...userChecks.map((check) => ({ check, source: "user" as const, confirmed: true, confirmedAt: now })),
     ...autoChecks.map((check) => ({ check, source: "import" as const, confirmed: false })),
-    ...fallback.map((check) => ({ check, source: "import" as const, confirmed: true, confirmedAt: now })),
   ];
   return { checks, expectations };
 }
@@ -210,6 +209,8 @@ export function extractEvalTasksFromSession(entries: SessionEntryView[], options
     const replay = replayForSegment(entries, turn.index, end);
     const autoTools = options.split !== "target";
     const { checks, expectations } = buildChecksAndExpectations(replay, options.checks, autoTools, now);
+    // Skip turns without an observable success condition instead of creating a placeholder that passes anything.
+    if (checks.length === 0 && !options.includeUnchecked) continue;
     const context = buildContext(entries, turn.index);
     const source = options.sessionId
       ? {

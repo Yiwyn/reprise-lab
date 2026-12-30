@@ -7,8 +7,10 @@ import {
   EvalCenter,
   EvalStore,
   ScenarioStore,
+  buildReflectionUserPrompt,
   parseReflectionResponse,
   parseAnalysisResponse,
+  suggestedTargetsForFinding,
   type EvalCenterKernel,
 } from "../src/index.js";
 import type { KernelIsolatedRunInput, KernelIsolatedRunResult } from "../src/kernel/sdk.js";
@@ -135,6 +137,23 @@ const entries: SessionEntryView[] = [
 ];
 
 describe("chain analysis (Phase 2)", () => {
+  it("persists a structured diagnosis check and drafts it instead of an inferred keyword", async () => {
+    const observableCheck = { type: "tool_succeeded", name: "list_orders", args: { page: 2 } };
+    const analysis = JSON.parse(ANALYSIS_JSON);
+    analysis.findings[0].observableCheck = observableCheck;
+    const { center, scenarios } = setup({ analysisText: JSON.stringify(analysis) });
+    const diagnosis = await center.analyzeSession({
+      input: { sessionId: "s_p2", turnRange: { from: 1, to: 1 } },
+      scenario: scenarios.get("p2")!, entries, sessionId: "s_p2",
+    });
+    expect(center.getDiagnosis(diagnosis.id).findings[0]?.observableCheck).toEqual(observableCheck);
+    expect(diagnosis.taskDrafts?.[0]?.checks).toEqual([observableCheck]);
+    analysis.findings[0].observableCheck.args = "page=2";
+    const malformed = parseAnalysisResponse(JSON.stringify(analysis));
+    expect(malformed.findings[0]!.finding.observableCheck).toBeUndefined();
+    expect(malformed.findings[0]!.finding.expectation).toBe("PROMPT-GOOD");
+  });
+
   it("analyzes a selected turn slice, persists the diagnosis, derives task drafts and creates MCP advice", async () => {
     const { store, scenarios, center, calls } = setup();
     const scenario = scenarios.get("p2")!;
@@ -234,6 +253,226 @@ describe("chain analysis (Phase 2)", () => {
     expect(diagnosis.taskDrafts![0]!.id).toBe("turn-1");
     // mixed findings without advice object do not create advice
     expect(diagnosis.adviceIds).toBeUndefined();
+  });
+
+  it("does not turn non-MCP mixed findings into MCP advice", async () => {
+    const { scenarios, center } = setup({
+      analysisText: JSON.stringify({
+        summary: "提示词未要求收尾输出结论",
+        findings: [
+          {
+            turnIndex: 1,
+            category: "mixed",
+            rootCause: "技能与提示词都缺少每轮结论约束",
+            evidence: [{ entryId: "a1", excerpt: "tool result only" }],
+            confidence: 0.8,
+            suggestion: "补充提示词片段要求每轮以结论收尾",
+            advice: {
+              layer: "scenario",
+              category: "turn-completion",
+              suggestion: "补充提示词片段",
+              configPatch: { systemPrompt: "每次任务必须输出面向用户的结论" },
+            },
+          },
+        ],
+      }),
+    });
+    const diagnosis = await center.analyzeSession({
+      input: { sessionId: "s_p2" },
+      scenario: scenarios.get("p2")!,
+      entries,
+      sessionId: "s_p2",
+    });
+    expect(diagnosis.adviceIds).toBeUndefined();
+    expect(diagnosis.findings[0]!.category).toBe("mixed");
+  });
+
+  it("keeps advice for mixed findings that include MCP configuration advice", async () => {
+    const { scenarios, center, store } = setup({
+      analysisText: JSON.stringify({
+        summary: "提示词与 MCP 白名单混合问题",
+        findings: [
+          {
+            turnIndex: 1,
+            category: "mixed",
+            rootCause: "提示词约束不足且 MCP 白名单缺少 crm",
+            evidence: [{ entryId: "a1", excerpt: "tool not called" }],
+            confidence: 0.8,
+            suggestion: "补充提示词并更新 MCP 白名单",
+            advice: {
+              layer: "scenario",
+              category: "mcp_whitelist",
+              suggestion: "将 crm 加入 MCP 白名单",
+              configPatch: { mcpServers: ["crm"] },
+            },
+          },
+        ],
+      }),
+    });
+    const diagnosis = await center.analyzeSession({
+      input: { sessionId: "s_p2" },
+      scenario: scenarios.get("p2")!,
+      entries,
+      sessionId: "s_p2",
+    });
+    expect(diagnosis.adviceIds).toHaveLength(1);
+    expect(store.getAdvice(diagnosis.adviceIds![0]!)?.source?.findingId).toBe("f1");
+  });
+
+  it("normalizes suggested targets by finding category and suite binding", async () => {
+    const baseFinding = { turnIndex: 1, evidence: [], confidence: 0.8, rootCause: "x" };
+    const { scenarios, center } = setup({
+      analysisText: JSON.stringify({
+        summary: "槽位归一化",
+        findings: [
+          {
+            ...baseFinding,
+            category: "skill",
+            suggestedTargets: [
+              { target: "scenario_prompt", name: "ignore-me" },
+              { target: "scenario_skill", name: "order-flow" },
+              { target: "global_skill", name: "return-policy" },
+            ],
+          },
+          {
+            ...baseFinding,
+            category: "prompt",
+            suggestedTargets: [{ target: "scenario_skill", name: "order-flow" }],
+          },
+          {
+            ...baseFinding,
+            category: "mixed",
+            suggestedTargets: [{ target: "scenario_prompt", name: "conclusion" }],
+          },
+          {
+            ...baseFinding,
+            category: "mcp",
+            suggestedTargets: [{ target: "scenario_prompt", name: "should-drop" }],
+          },
+        ],
+      }),
+    });
+    const diagnosis = await center.analyzeSession({
+      input: { sessionId: "s_p2" },
+      scenario: scenarios.get("p2")!,
+      entries,
+      sessionId: "s_p2",
+    });
+    expect(diagnosis.findings[0]!.suggestedTargets).toEqual([
+      { target: "scenario_skill", name: "order-flow" },
+    ]);
+    expect(diagnosis.findings[1]!.suggestedTargets).toEqual([{ target: "scenario_prompt" }]);
+    expect(diagnosis.findings[2]!.suggestedTargets).toEqual([
+      { target: "scenario_prompt", name: "conclusion" },
+      { target: "scenario_skill" },
+    ]);
+    expect(diagnosis.findings[3]!.suggestedTargets).toBeUndefined();
+  });
+
+  it("keeps short literal expectations without judging wording, and drops long requirement text", async () => {
+    const { scenarios, center } = setup({
+      analysisText: JSON.stringify({
+        summary: "期望关键词收紧",
+        findings: [
+          {
+            turnIndex: 1,
+            category: "prompt",
+            rootCause: "缺少分支日期",
+            evidence: [],
+            confidence: 0.8,
+            expectation: '"release-20261230"',
+          },
+          {
+            turnIndex: 1,
+            category: "prompt",
+            rootCause: "期望写成整句",
+            evidence: [],
+            confidence: 0.8,
+            expectation: "首轮分支枚举输出包含 total: 286 且列出 release-20261230",
+          },
+          {
+            turnIndex: 1,
+            category: "skill",
+            rootCause: "缺少分支说明",
+            evidence: [],
+            confidence: 0.8,
+            expectation: "无 uat 分支",
+          },
+          {
+            turnIndex: 1,
+            category: "skill",
+            rootCause: "期望带括号和说明",
+            evidence: [],
+            confidence: 0.8,
+            expectation: "首轮直接输出排查结论（含“无 uat 分支”与 release-20261230），无需用户再次输入“继续”",
+          },
+          {
+            turnIndex: 1,
+            category: "prompt",
+            rootCause: "关键词恰好含指令词，仍按字面保留",
+            evidence: [],
+            confidence: 0.8,
+            expectation: "无需登录",
+          },
+        ],
+      }),
+    });
+    const diagnosis = await center.analyzeSession({
+      input: { sessionId: "s_p2", turnRange: { from: 1, to: 1 } },
+      scenario: scenarios.get("p2")!,
+      entries,
+      sessionId: "s_p2",
+    });
+    expect(diagnosis.findings.map((finding) => finding.expectation)).toEqual([
+      "release-20261230",
+      undefined,
+      "无 uat 分支",
+      undefined,
+      "无需登录",
+    ]);
+    expect(
+      diagnosis.taskDrafts?.[0]?.checks.flatMap((check) => (check.type === "contains" ? [check.value] : [])),
+    ).toEqual(["release-20261230", "无 uat 分支", "无需登录"]);
+    expect(
+      diagnosis.taskDrafts?.[0]?.expectations?.flatMap((item) =>
+        item.source === "analysis" && item.check.type === "contains" ? [item.check.value] : [],
+      ),
+    ).toEqual(["release-20261230", "无 uat 分支", "无需登录"]);
+  });
+
+  it("keeps slot suggestions in the suite's scope without rewriting them", () => {
+    expect(suggestedTargetsForFinding({
+      category: "skill",
+      suggestedTargets: [{ target: "scenario_skill", name: "order-flow" }],
+    }, false)).toEqual([{ target: "global_skill" }]);
+    expect(suggestedTargetsForFinding({
+      category: "prompt",
+      suggestedTargets: [{ target: "global_prompt", name: "g-rule" }],
+    }, true)).toEqual([{ target: "scenario_prompt" }]);
+
+    const suite: EvalSuite = {
+      id: "global-suite", name: "全局", passThreshold: 1, createdAt: 1, updatedAt: 1,
+      tasks: [{ id: "g1", prompt: "Q", checks: [{ type: "contains", value: "GOOD" }] }],
+    };
+    const prompt = buildReflectionUserPrompt({
+      diagnosis: {
+        id: "diag_g", scenarioId: "p2", source: { sessionId: "s_p2" }, summary: "缺约束", createdAt: 1,
+        findings: [{
+          id: "f1", turnIndex: 1, category: "prompt", rootCause: "x", evidence: [], confidence: 0.9,
+          suggestedTargets: [{ target: "scenario_prompt", name: "p2-style" }],
+        }],
+      },
+      suite,
+      baselineRun: {
+        id: "base", suiteId: "global-suite", candidate: null, status: "completed",
+        startedAt: 1, suiteUpdatedAt: 1, results: [{ taskId: "g1", score: 0, passed: false, checks: [] }],
+      },
+      scenario: null,
+      scenarioPrompts: [],
+      globalPrompts: [],
+    });
+    expect(prompt).toContain("建议槽位：global_prompt");
+    expect(prompt).not.toContain("scenario_prompt/p2-style");
   });
 
   it("produces a diagnosis without task drafts for MCP-only findings (advice only)", async () => {
@@ -372,6 +611,48 @@ describe("diagnosis task suites and single-candidate reflection (Phase 2)", () =
     expect(readFileSync(scenarios.promptsDir("p2") + "/p2-style.md", "utf8")).toContain("PROMPT_EVAL_GOOD");
   });
 
+  it("includes current skill contents and suggested slot hints in reflection prompts", async () => {
+    const { center, scenarios, calls } = setup({
+      analysisText: JSON.stringify({
+        summary: "提示词缺少输出约束",
+        findings: [
+          {
+            turnIndex: 1,
+            category: "prompt",
+            rootCause: "回答未以 PROMPT-GOOD 开头",
+            evidence: [{ entryId: "a1", excerpt: "PROMPT-BASE" }],
+            confidence: 0.9,
+            suggestion: "补充提示词约束",
+            expectation: "PROMPT-GOOD",
+            suggestedTargets: [{ target: "scenario_prompt", name: "p2-style" }],
+          },
+        ],
+      }),
+    });
+    scenarios.writeSkill(
+      "p2",
+      "order-flow",
+      "---\nname: order-flow\ndescription: 订单查询流程\n---\nORDER_SKILL_BODY 先查订单状态再回复。",
+    );
+    const diagnosis = await center.analyzeSession({
+      input: { sessionId: "s_p2", turnRange: { from: 1, to: 1 } },
+      scenario: scenarios.get("p2")!,
+      entries,
+      sessionId: "s_p2",
+    });
+    center.createSuiteFromDiagnosis(diagnosis.id, { suiteId: "diag-suite", name: "诊断任务集" });
+    center.confirmTaskExpectations("diag-suite", "turn-1", {});
+    await center.generateCandidateFromDiagnosis(diagnosis.id, { suiteId: "diag-suite" });
+
+    const reflectCall = calls.find((c) => (c.prompt ?? "").includes("EVAL_REFLECT_REQUEST"))!;
+    expect(reflectCall.prompt).toContain("## 当前技能内容");
+    expect(reflectCall.prompt).toContain("### order-flow（场景技能）");
+    expect(reflectCall.prompt).toContain("ORDER_SKILL_BODY");
+    expect(reflectCall.prompt).toContain("建议槽位：scenario_prompt/p2-style");
+    expect(reflectCall.promptAppend).toContain("槽位边界");
+    expect(reflectCall.promptAppend).toContain("suggestedTargets");
+  });
+
   it("persists generation stage while single-candidate generation runs and clears it afterwards", async () => {
     const stages: Array<string | undefined> = [];
     let storeRef: EvalStore | null = null;
@@ -384,7 +665,7 @@ describe("diagnosis task suites and single-candidate reflection (Phase 2)", () =
     storeRef = s.store;
     const scenario = s.scenarios.get("p2")!;
     const diagnosis = await s.center.analyzeSession({
-      input: { sessionId: "s_p2", turnRange: { from: 1, to: 1 } },
+      input: { sessionId: "s_p2", turnRange: { from: 1, to: 1 }, checks: [{ type: "contains", value: "PROMPT-GOOD" }] },
       scenario,
       entries,
       sessionId: "s_p2",
@@ -406,7 +687,9 @@ describe("diagnosis task suites and single-candidate reflection (Phase 2)", () =
       entries,
       sessionId: "s_p2",
     });
-    center.createSuiteFromDiagnosis(diagnosis.id, { suiteId: "diag-suite", name: "诊断任务集" });
+    center.createSuite({ id: "diag-suite", name: "诊断任务集", scenarioId: "p2",
+      tasks: [{ id: "t1", prompt: "PROMPT_EVAL_QUESTION", checks: [{ type: "contains", value: "PROMPT-GOOD" }] }],
+    });
     const globalSuite: EvalSuiteInput = {
       id: "global-suite",
       name: "全局",

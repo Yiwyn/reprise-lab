@@ -15,6 +15,8 @@ import {
   CreateSessionInputSchema,
   EvalCandidateSchema,
   EvalCheckSchema,
+  evalCriteriaIssue,
+  evaluateCheck,
   EvalAdviceSchema,
   CreateEvalAdviceInputSchema,
   EvalJobSchema,
@@ -966,6 +968,7 @@ describe("evals v2 Phase 2 diagnosis schemas", () => {
           confidence: 0.9,
           suggestion: "补充提示词约束",
           expectation: "PROMPT-GOOD",
+          suggestedTargets: [{ target: "scenario_prompt", name: "answer-style" }, { target: "scenario_system_prompt" }],
         },
       ],
       taskDrafts: [
@@ -982,6 +985,8 @@ describe("evals v2 Phase 2 diagnosis schemas", () => {
     };
     expect(parseJsonSafe(EvalDiagnosisSchema, diagnosis).ok).toBe(true);
     expect(parseJsonSafe(EvalDiagnosisSchema, { ...diagnosis, findings: [{ ...diagnosis.findings[0], category: "other" }] }).ok).toBe(false);
+    expect(parseJsonSafe(EvalDiagnosisSchema, { ...diagnosis, findings: [{ ...diagnosis.findings[0], suggestedTargets: [{ target: "bogus" }] }] }).ok).toBe(false);
+    expect(parseJsonSafe(EvalDiagnosisSchema, { ...diagnosis, findings: [{ ...diagnosis.findings[0], suggestedTargets: [{ target: "scenario_skill", name: "bad name" }] }] }).ok).toBe(false);
     expect(parseJsonSafe(EvalDiagnosisSchema, { ...diagnosis, scenarioId: "bad scenario" }).ok).toBe(false);
 
     expect(parseJsonSafe(CreateEvalDiagnosisInputSchema, { sessionId: "s1", turnRange: { from: 1, to: 2 }, checks: [{ type: "contains", value: "OK" }] }).ok).toBe(true);
@@ -1041,9 +1046,38 @@ describe("evals v2 Phase 3 evolution schemas", () => {
       startedAt: 1,
       finishedAt: 2,
     };
+    const stage = {
+      phase: "evaluation",
+      message: "候选任务 target 执行中（1/4）",
+      updatedAt: 2,
+      stepStartedAt: 1,
+      candidateId: candidate.id,
+      taskId: "target",
+      taskIndex: 0,
+      taskTotal: 4,
+      evalRuns: 1,
+      maxEvalRuns: 12,
+    };
+    const events = [
+      {
+        id: "evt_000000000001",
+        ts: 1,
+        phase: "evaluation",
+        message: "评估候选 cand_000000000001",
+        generation: 0,
+        candidateId: candidate.id,
+        taskId: "target",
+      },
+    ];
+    expect(parseJsonSafe(EvolutionRunSchema, { ...evolution, stage, events }).ok).toBe(true);
     expect(parseJsonSafe(EvolutionRunSchema, evolution).ok).toBe(true);
+    expect(parseJsonSafe(EvolutionRunSchema, { ...evolution, stage: { ...stage, phase: "bogus" } }).ok).toBe(false);
+    expect(parseJsonSafe(EvolutionRunSchema, { ...evolution, stage: { ...stage, taskTotal: 0 } }).ok).toBe(false);
+    expect(parseJsonSafe(EvolutionRunSchema, { ...evolution, events: [{ ...events[0], taskId: 1 }] }).ok).toBe(false);
     expect(parseJsonSafe(EvolutionCandidateSchema, candidate).ok).toBe(true);
-    expect(parseJsonSafe(EvolutionRunSchema, { ...evolution, status: "paused" }).ok).toBe(false);
+    expect(parseJsonSafe(EvolutionRunSchema, { ...evolution, status: "paused" }).ok).toBe(true);
+    expect(parseJsonSafe(EvolutionRunSchema, { ...evolution, stopReason: "needs_review" }).ok).toBe(true);
+    expect(parseJsonSafe(EvolutionRunSchema, { ...evolution, status: "unknown" }).ok).toBe(false);
     expect(parseJsonSafe(EvolutionRunSchema, { ...evolution, stopReason: "out_of_time" }).ok).toBe(false);
     expect(parseJsonSafe(EvolutionRunSchema, { ...evolution, candidates: [{ ...candidate, content: "" }] }).ok).toBe(false);
     expect(parseJsonSafe(EvolutionRunSchema, { ...evolution, objective: { metrics: ["task_score"], epsilon: 2 } }).ok).toBe(false);
@@ -1072,5 +1106,50 @@ describe("evals v2 Phase 3 evolution schemas", () => {
     });
     expect(run.ok).toBe(true);
     expect(parseJsonSafe(EvalJobKindSchema, "evolution_run").ok).toBe(true);
+  });
+});
+
+describe("evaluation criteria preflight", () => {
+  const bash = (command: string) => ({ type: "tool_succeeded" as const, name: "bash", args: { command } });
+  const suite = (command: string) => ({ tasks: [{ id: "uat", prompt: "查找错误依据", checks: [bash(command)] }] });
+
+  it("rejects inert literal assignments even when the tool reports success", () => {
+    expect(evalCriteriaIssue(suite("page=2"))).toMatch(/uat.*赋值/);
+    expect(evalCriteriaIssue(suite("a=1 b=2"))).toMatch(/uat.*赋值/);
+    expect(evalCriteriaIssue(suite("page=2;"))).toMatch(/uat.*赋值/);
+    expect(evaluateCheck(bash("page=2"), "", [{ name: "bash", args: { command: "page=2" }, isError: false }]).passed).toBe(false);
+    expect(evalCriteriaIssue(suite("page=2 ./query"))).toBeUndefined();
+    expect(evalCriteriaIssue(suite("page=$(get_page)"))).toBeUndefined();
+    expect(evalCriteriaIssue(suite("page=2; echo done"))).toBeUndefined();
+  });
+
+  it("requires analysis-derived expectations of any check type to be confirmed before scoring", () => {
+    const check = { type: "tool_succeeded" as const, name: "list", args: { page: 2 } };
+    const task = { id: "t", prompt: "p", checks: [check],
+      expectations: [{ check, source: "analysis" as const, confirmed: false }] };
+    expect(evalCriteriaIssue({ tasks: [task] })).toMatch(/没有可验证的完成标准/);
+    expect(evalCriteriaIssue({ tasks: [{ ...task, expectations: [{ ...task.expectations[0]!, confirmed: true }] }] })).toBeUndefined();
+  });
+
+  it("reports calibration errors even while analysis expectations await confirmation", () => {
+    const task = { id: "uat", prompt: "p", checks: [{ type: "contains" as const, value: "ERR-17" }],
+      expectations: [{ check: { type: "contains" as const, value: "ERR-17" }, source: "analysis" as const, confirmed: false }],
+      calibration: {
+        negative: { finalText: "ERR-17 已包含", toolCalls: [] },
+        positive: { finalText: "ERR-17 已包含", toolCalls: [] },
+      } };
+    expect(evalCriteriaIssue({ tasks: [task] })).toMatch(/失败样本/);
+  });
+
+  it("validates business evidence against both labeled examples", () => {
+    const task = { id: "uat", prompt: "定位故障及部署版本", checks: [
+      { type: "contains" as const, value: "ERR-17" }, { type: "contains" as const, value: "build-42" },
+    ], calibration: {
+      negative: { finalText: "我会翻页调查 ERR-17", toolCalls: [] },
+      positive: { finalText: "部署 build-42 后首次出现 ERR-17，尚需复现以确认因果。", toolCalls: [] },
+    } };
+    expect(evalCriteriaIssue({ tasks: [task] })).toBeUndefined();
+    expect(evalCriteriaIssue({ tasks: [{ ...task, checks: task.checks.slice(0, 1) }] })).toMatch(/失败样本/);
+    expect(evalCriteriaIssue({ tasks: [{ ...task, checks: [{ type: "contains", value: "other-build" }] }] })).toMatch(/可接受样本/);
   });
 });

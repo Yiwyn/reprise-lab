@@ -171,21 +171,6 @@ function splitLabel(split: EvalTask["split"]): string {
   return "目标";
 }
 
-function checkLabel(check: EvalTask["checks"][number]): string {
-  switch (check.type) {
-    case "contains":
-      return `包含「${check.value}」${check.caseSensitive ? "（区分大小写）" : ""}`;
-    case "not_contains":
-      return `不包含「${check.value}」${check.caseSensitive ? "（区分大小写）" : ""}`;
-    case "regex":
-      return `匹配 /${check.pattern}/${check.flags ?? ""}`;
-    case "tool_called":
-      return `调用工具 ${check.name}`;
-    case "tool_not_called":
-      return `未调用工具 ${check.name}`;
-  }
-}
-
 function runSummaryMetrics(run: EvalRun | null | undefined): {
   passRate?: number;
   avgScore?: number;
@@ -334,13 +319,13 @@ export function BaselineMetricsPanel({
                         <td className="px-2.5 py-2">
                           {result ? (
                             <Chip color={result.passed ? "success" : "danger"} variant="soft" size="sm">
-                              {result.passed ? zh.campaignReportPassed : zh.campaignReportFailed}
+                              {result.error ? zh.evalsExecutionError : result.passed ? zh.campaignReportPassed : zh.campaignReportFailed}
                             </Chip>
                           ) : (
                             "—"
                           )}
                         </td>
-                        <td className="px-2.5 py-2 font-mono">{fmtScore(result?.score)}</td>
+                        <td className="px-2.5 py-2 font-mono">{fmtScore(result?.error ? undefined : result?.score)}</td>
                         <td className="px-2.5 py-2">
                           {result ? (
                             <details>
@@ -350,7 +335,7 @@ export function BaselineMetricsPanel({
                               <ul className="mt-1 flex flex-col gap-0.5">
                                 {result.checks.map((check, index) => (
                                   <li key={index} className={check.passed ? "text-success" : "text-danger"}>
-                                    {`${check.passed ? "✓" : "✗"} ${checkLabel}${check.detail ? ` · ${check.detail}` : ""}`}
+                                    {`${check.passed ? "✓" : "✗"} ${check.description}${check.detail ? ` · ${check.detail}` : ""}`}
                                   </li>
                                 ))}
                               </ul>

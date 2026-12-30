@@ -91,12 +91,12 @@ export class McpReplaySession {
     }));
   }
 
-  call(tool: string, args: unknown): { text: string; isError: boolean; matched: boolean } {
+  call(tool: string, args: unknown): { text: string; isError: boolean; matched: boolean; exact: boolean } {
     this.counters.calls += 1;
     const list = this.byTool.get(tool);
     if (!list || list.length === 0) {
       this.counters.misses += 1;
-      return { text: `离线回放中没有录制工具 ${tool} 的返回值`, isError: true, matched: false };
+      return { text: `离线回放中没有录制工具 ${tool} 的返回值`, isError: true, matched: false, exact: false };
     }
     const argKey = stableJson(args ?? {});
     const scored = list.map((entry, index) => {
@@ -116,6 +116,6 @@ export class McpReplaySession {
     const chosen = tied.find((c) => c.index > last) ?? tied[0]!;
     this.usage.set(chosen.entry, chosen.used + 1);
     this.lastIndex.set(tool, chosen.index);
-    return { text: chosen.entry.result, isError: Boolean(chosen.entry.isError), matched: true };
+    return { text: chosen.entry.result, isError: Boolean(chosen.entry.isError), matched: true, exact: bestScore === 2 };
   }
 }

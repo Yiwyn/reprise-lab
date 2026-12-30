@@ -46,6 +46,37 @@ function tool(name: string, isError = false) {
 describe("gradeTask", () => {
   const task = (checks: EvalCheck[]): EvalTask => ({ id: "t", prompt: "p", checks });
 
+  it("requires the matching arguments on a successful call, independent of output wording", () => {
+    const t = task([{ type: "tool_succeeded", name: "list", args: { page: 2 } }]);
+    const wrongPage = { ...tool("list"), args: { page: 1 } };
+    const failed = { ...tool("list", true), args: { page: 2 } };
+    expect(gradeTask(t, trajectory({ finalText: "page 2", toolCalls: [wrongPage, failed] })).score).toBe(0);
+    expect(gradeTask(t, trajectory({ toolCalls: [
+      { ...tool("list"), args: { page: 2 }, content: "page 1 fallback", verifiedResult: false },
+    ] })).score).toBe(0);
+    expect(gradeTask(t, trajectory({ toolCalls: [{ ...tool("list"), args: { page: 2, size: 10 } }] })).passed).toBe(true);
+  });
+
+  it("excludes placeholders and unconfirmed analysis expectations of every check type from scoring", () => {
+    const keyword: EvalCheck = { type: "contains", value: "done" };
+    const t = task([{ type: "regex", pattern: ".+" }, keyword]);
+    t.expectations = [{ check: keyword, source: "analysis", confirmed: false }];
+    const run = trajectory({ finalText: "done" });
+    expect(gradeTask(t, run)).toMatchObject({ score: 0, passed: false });
+    t.checks.push({ type: "contains", value: "missing" });
+    expect(gradeTask(t, run).score).toBe(0);
+    t.expectations[0]!.confirmed = true;
+    expect(gradeTask(t, run).score).toBe(0.5);
+
+    const toolCheck: EvalCheck = { type: "tool_succeeded", name: "list", args: { page: 2 } };
+    const toolTask = task([toolCheck]);
+    toolTask.expectations = [{ check: toolCheck, source: "analysis", confirmed: false }];
+    const toolRun = trajectory({ toolCalls: [{ ...tool("list"), args: { page: 2 } }] });
+    expect(gradeTask(toolTask, toolRun)).toMatchObject({ score: 0, passed: false });
+    toolTask.expectations[0]!.confirmed = true;
+    expect(gradeTask(toolTask, toolRun).passed).toBe(true);
+  });
+
   it("scores contains / not_contains / regex with case sensitivity", () => {
     const contains = gradeTask(task([{ type: "contains", value: "ANSWER" }]), trajectory({ finalText: "the answer is 42" }));
     expect(contains.checks[0].passed).toBe(false);

@@ -24,6 +24,8 @@ import { CheckboxField } from "./ui";
 export interface CandidateHandlers {
   busy: string | null;
   readOnly: boolean;
+  invalidCriteria?: boolean;
+  executionErrors?: Set<string>;
   onOpenDetail: (key: string) => void;
   onEvaluateProposal: (proposal: EvalProposal) => void;
   onRejectProposal: (proposal: EvalProposal) => void;
@@ -79,7 +81,7 @@ function proposalStatusColor(status: EvalProposalStatus): ResolvedCandidate["sta
   }
 }
 
-function resolveCandidate(candidate: EvalReportCandidate, proposals: EvalProposal[]): ResolvedCandidate {
+function resolveCandidate(candidate: EvalReportCandidate, proposals: EvalProposal[], executionErrors?: Set<string>): ResolvedCandidate {
   const proposal = candidate.proposalId ? proposals.find((p) => p.id === candidate.proposalId) : undefined;
   const fromEvolution = !proposal && Boolean(candidate.evolutionId);
   const lockable = Boolean(proposal) && proposal!.status !== "promoted" && proposal!.status !== "rejected";
@@ -90,7 +92,10 @@ function resolveCandidate(candidate: EvalReportCandidate, proposals: EvalProposa
     fromEvolution && !candidate.proposalId && candidate.status === "feasible" && candidate.gatePassed === true && !candidate.error;
   let statusLabel: string;
   let statusColor: ResolvedCandidate["statusColor"];
-  if (proposal) {
+  if (candidate.runId && executionErrors?.has(candidate.runId) && candidate.status === "infeasible") {
+    statusLabel = zh.evalsExecutionError;
+    statusColor = "warning";
+  } else if (proposal) {
     statusLabel = proposalStatusLabel(proposal.status);
     statusColor = proposalStatusColor(proposal.status);
   } else if (candidate.status === "feasible") {
@@ -195,7 +200,7 @@ function CandidateActions({
           size="sm"
           variant="outline"
           data-testid="candidate-evaluate"
-          isDisabled={busy !== null}
+          isDisabled={busy !== null || handlers.invalidCriteria}
           onPress={() => handlers.onEvaluateProposal(proposal)}
         >
           {evaluating
@@ -211,7 +216,7 @@ function CandidateActions({
           size="sm"
           variant="ghost"
           data-testid="candidate-materialize"
-          isDisabled={busy !== null}
+          isDisabled={busy !== null || handlers.invalidCriteria}
           onPress={() => handlers.onMaterializeCandidate(candidate)}
         >
           {materializing ? zh.candidateMaterializing : zh.candidateMaterialize}
@@ -223,7 +228,7 @@ function CandidateActions({
           size="sm"
           variant="primary"
           data-testid="candidate-approve"
-          isDisabled={busy !== null}
+          isDisabled={busy !== null || handlers.invalidCriteria}
           onPress={() => {
             if (proposal) handlers.onApproveProposal(candidate, proposal);
             else handlers.onApproveEvolution(candidate);
@@ -431,7 +436,7 @@ export function CandidateWorkbench({
   const recommended = recommendationKey
     ? resolveCandidate(
         report.candidates.find((c) => c.key === recommendationKey) ?? report.candidates[0]!,
-        proposals,
+        proposals, handlers.executionErrors,
       )
     : null;
   return (
@@ -491,7 +496,7 @@ export function CandidateWorkbench({
                     size="sm"
                     variant="primary"
                     data-testid="candidate-approve-recommended"
-                    isDisabled={handlers.busy !== null}
+                    isDisabled={handlers.busy !== null || handlers.invalidCriteria}
                     onPress={() => {
                       if (recommended.proposal) handlers.onApproveProposal(recommended.candidate, recommended.proposal);
                       else handlers.onApproveEvolution(recommended.candidate);
@@ -506,7 +511,7 @@ export function CandidateWorkbench({
 
           <div className="flex flex-col gap-2" data-testid="candidate-list">
             {report.candidates.map((candidate) => {
-              const resolved = resolveCandidate(candidate, proposals);
+              const resolved = resolveCandidate(candidate, proposals, handlers.executionErrors);
               const { proposal } = resolved;
               const score = candidate.editableScore ?? candidate.evalScore;
               const ownBaseline = candidate.baselineScore ?? baselineScore;
@@ -652,7 +657,7 @@ export function CandidateDetailDrawer({
     report.candidates.find((c) => c.key === report.recommendation.candidateKey) ??
     null;
   if (!candidate) return null;
-  const resolved = resolveCandidate(candidate, proposals);
+  const resolved = resolveCandidate(candidate, proposals, handlers.executionErrors);
   const score = candidate.editableScore ?? candidate.evalScore;
   const baselineScore = candidate.baselineScore ?? report.baselineMetrics?.editableScore ?? report.baselineMetrics?.avgScore;
   const delta = score !== undefined && baselineScore !== undefined ? score - baselineScore : undefined;
@@ -700,7 +705,7 @@ export function CandidateDetailDrawer({
                   : "border-border text-muted hover:bg-surface-secondary"
               }`}
             >
-              {`${item.label} · ${resolveCandidate(item, proposals).statusLabel}`}
+              {`${item.label} · ${resolveCandidate(item, proposals, handlers.executionErrors).statusLabel}`}
             </button>
           ))}
         </div>

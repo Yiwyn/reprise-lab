@@ -2,7 +2,8 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { EvalDiagnosis, EvalJob, EvalSuiteInput } from "@reprise-lab/protocol";
+import type { EvalDiagnosis, EvalJob, EvalSuiteInput, SessionEntryView } from "@reprise-lab/protocol";
+import { evalCriteriaIssue } from "@reprise-lab/protocol";
 import {
   EvalCenter,
   EvalStore,
@@ -585,15 +586,67 @@ describe("explicit improvement cycles", () => {
     expect(draft!.expectations).toHaveLength(1);
     expect(draft!.expectations![0]).toMatchObject({ source: "analysis", confirmed: false });
 
-    // Without a real check, the placeholder stays as the only check (schema requires >= 1).
-    const [placeholderOnly] = buildDiagnosisTaskDrafts(
+    // Without a real check, no unusable placeholder task is drafted.
+    const placeholderOnly = buildDiagnosisTaskDrafts(
       [{ id: "turn-1", prompt: "Q", checks: [{ type: "regex", pattern: "[\\s\\S]+" }] }],
       [{ turnIndex: 1, category: "prompt", rootCause: "缺格式约束", evidence: [], confidence: 0.9 }],
       "diag_test",
       "s_test",
       1,
     );
-    expect(placeholderOnly!.checks).toEqual([{ type: "regex", pattern: "[\\s\\S]+" }]);
+    expect(placeholderOnly).toEqual([]);
+  });
+
+  it("skips diagnosis expectations that are not short literal keywords when drafting tasks", () => {
+    const [draft] = buildDiagnosisTaskDrafts(
+      [{ id: "turn-1", prompt: "Q", checks: [{ type: "contains", value: "BASE" }] }],
+      [
+        {
+          turnIndex: 1,
+          category: "prompt",
+          rootCause: "期望过长",
+          evidence: [],
+          confidence: 0.9,
+          expectation: "报告包含 UAT 实际部署 commit、逐报错 14 天趋势对比及 12-28/12-29 偏差与下降原因说明",
+        },
+        { turnIndex: 1, category: "skill", rootCause: "有效关键词", evidence: [], confidence: 0.9, expectation: "release-20261230" },
+      ],
+      "diag_test",
+      "s_test",
+      1,
+    );
+    expect(draft!.checks).toEqual([
+      { type: "contains", value: "BASE" },
+      { type: "contains", value: "release-20261230", caseSensitive: false },
+    ]);
+    expect(draft!.expectations).toHaveLength(1);
+    expect(draft!.expectations![0]).toMatchObject({ source: "analysis", confirmed: false });
+  });
+
+  it("stores calibration on the task and only auto-confirms expectations when it validates", () => {
+    const entries: SessionEntryView[] = [
+      { id: "u1", parentId: null, ts: 1, author: "user", blocks: [{ type: "text", text: "Q" }] },
+      { id: "a1", parentId: "u1", ts: 2, author: "assistant", blocks: [{ type: "text", text: "旧回答" }] },
+    ];
+    const task = { id: "turn-1", prompt: "Q", checks: [{ type: "regex" as const, pattern: "[\\s\\S]+" }] };
+    const finding = {
+      turnIndex: 1, category: "prompt" as const, rootCause: "缺关键词", evidence: [], confidence: 0.9,
+      expectation: "GOOD",
+    };
+    const [valid] = buildDiagnosisTaskDrafts([task], [{ ...finding,
+      positiveExample: { finalText: "新回答 GOOD", toolCalls: [] },
+    }], "diag_test", "s_test", 1, entries);
+    expect(valid!.source).toEqual({ sessionId: "s_test", importedAt: 1, analysisId: "diag_test" });
+    expect(valid!.calibration?.negative.finalText).toBe("旧回答");
+    expect(valid!.expectations?.[0]).toMatchObject({ source: "analysis", confirmed: true });
+    expect(evalCriteriaIssue({ tasks: [valid!] })).toBeUndefined();
+
+    const [invalid] = buildDiagnosisTaskDrafts([task], [{ ...finding,
+      positiveExample: { finalText: "新回答没有关键词", toolCalls: [] },
+    }], "diag_test", "s_test", 1, entries);
+    expect(invalid!.calibration).toBeDefined();
+    expect(invalid!.expectations?.[0]).toMatchObject({ source: "analysis", confirmed: false });
+    expect(evalCriteriaIssue({ tasks: [invalid!] })).toMatch(/可接受样本未通过/);
   });
 
   it("normalizes placeholder checks on confirmation and rejects suite edits on archived cycles", () => {
@@ -621,6 +674,21 @@ describe("explicit improvement cycles", () => {
     expect(() =>
       center.updateSuite(suiteId, { id: suiteId, name: "x", scenarioId: "camp", tasks: withSplit.tasks }),
     ).toThrow(/无法修改任务集/);
+  });
+
+  it("requires a new baseline and evaluation when scenario prompts change", async () => {
+    const { store, scenarios, center } = setup();
+    const { cycle, suiteId } = createCycleWithSuite(center, store, "environment-suite");
+    const baseline = await center.runEval({ suiteId });
+    const proposal = center.createCycleProposal(cycle.id, {
+      kind: "prompt", target: "scenario_prompt", name: "style", content: "CAND_GOOD",
+    });
+    await center.evaluateProposal(proposal.id);
+    scenarios.writePrompt("camp", "extra", "Updated scenario guidance");
+    await expect(center.approveProposal(proposal.id)).rejects.toThrow(/重新评测/);
+    const reevaluated = await center.evaluateProposal(proposal.id);
+    expect(reevaluated.baselineRunId).not.toBe(baseline.id);
+    expect(reevaluated.status).toBe("passed");
   });
 
   it("reuses the locked cycle baseline when evaluating proposals and flags it stale after suite edits", async () => {
@@ -799,5 +867,119 @@ describe("async eval jobs", () => {
     const latest = center.getProposal(proposal.id);
     expect(latest.status).toBe("draft");
     expect(latest.evalRunId).toBeUndefined();
+  });
+});
+
+function setupControlledEvolutionKernel(...hangCalls: number[]) {
+  const store = new EvalStore({ agentHome, workspace });
+  store.init();
+  const scenarios = new ScenarioStore({ agentHome });
+  scenarios.init();
+  scenarios.create({ id: "camp", name: "循环场景", model: "mock/mock-1", systemPrompt: "SCN_SYS" });
+  const calls: Array<{ prompt: string; hasSignal: boolean }> = [];
+  const kernel: EvalCenterKernel = {
+    workspace,
+    agentHome,
+    defaultModel: "mock/mock-1",
+    async runIsolated(input) {
+      calls.push({ prompt: input.prompt ?? "", hasSignal: Boolean(input.signal) });
+      if (hangCalls.includes(calls.length)) {
+        return await new Promise<KernelIsolatedRunResult>((resolve) => {
+          input.signal?.addEventListener(
+            "abort",
+            () => resolve(trajectory({ stopReason: "aborted", error: "评测已取消" })),
+            { once: true },
+          );
+        });
+      }
+      return trajectory({ finalText: "baseline misses target" });
+    },
+  };
+  const center = new EvalCenter({
+    kernel,
+    store,
+    scenarios,
+    reloadLiveSessions: async () => {},
+    refreshScenarioSessions: async () => {},
+    resolveModel: (scenario) => scenario?.model ?? "mock/mock-1",
+  });
+  return { store, scenarios, center, calls };
+}
+
+describe("evolution cancellation", () => {
+  it("cancelling an evolution job aborts the in-flight baseline task and frees the job queue", async () => {
+    const { center, calls } = setupControlledEvolutionKernel(1);
+    center.createSuite({
+      id: "evo-cancel-suite",
+      name: "取消演化任务集",
+      scenarioId: "camp",
+      tasks: [
+        { id: "t1", prompt: "T_QUESTION", checks: [{ type: "contains", value: "GOOD" }] },
+        { id: "t2", prompt: "T_QUESTION", checks: [{ type: "contains", value: "GOOD" }] },
+      ],
+    });
+    const started = center.startEvolution({
+      suiteId: "evo-cancel-suite",
+      seeds: [{ kind: "prompt", target: "scenario_prompt", name: "style", content: "CAND_GOOD" }],
+      budget: { maxGenerations: 1, maxEvalRuns: 4 },
+    });
+    await waitUntil(() => calls.length === 1);
+    expect(calls[0]!.hasSignal).toBe(true);
+    center.cancelJob(started.job.id);
+    await waitUntil(() => center.getEvolution(started.evolution.id).status === "cancelled", 1500);
+    expect(center.getEvolution(started.evolution.id).stopReason).toBe("cancelled");
+    // The remaining task in the suite was never started.
+    expect(calls).toHaveLength(1);
+
+    const nextJob = center.runEvalAsync({ suiteId: "evo-cancel-suite" });
+    await waitUntil(() => center.getJob(nextJob.id).status === "completed", 1500);
+    expect(calls).toHaveLength(3); // next baseline ran its two tasks after the cancelled run released the queue
+  });
+
+  it("cancelling during candidate evaluation aborts the in-flight candidate run", async () => {
+    const { center, calls } = setupControlledEvolutionKernel(2);
+    center.createSuite({
+      id: "evo-cancel-candidate",
+      name: "取消候选演化任务集",
+      scenarioId: "camp",
+      tasks: [{ id: "t1", prompt: "T_QUESTION", checks: [{ type: "contains", value: "GOOD" }] }],
+    });
+    const started = center.startEvolution({
+      suiteId: "evo-cancel-candidate",
+      seeds: [{ kind: "prompt", target: "scenario_prompt", name: "style", content: "CAND_GOOD" }],
+      budget: { maxGenerations: 1, maxEvalRuns: 4 },
+    });
+    await waitUntil(() => calls.length === 2);
+    expect(calls[0]!.hasSignal).toBe(true);
+    expect(calls[1]!.hasSignal).toBe(true);
+    center.cancelJob(started.job.id);
+    await waitUntil(() => center.getEvolution(started.evolution.id).status === "cancelled", 1500);
+    expect(center.getEvolution(started.evolution.id).stopReason).toBe("cancelled");
+    expect(center.getEvolution(started.evolution.id).candidates).toHaveLength(0);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("cancelling during evolution reflection aborts the in-flight model call", async () => {
+    const { center, store, calls } = setupControlledEvolutionKernel(2);
+    store.saveDiagnosis(diagnosis());
+    center.createSuite({
+      id: "evo-cancel-reflect",
+      name: "取消反思演化任务集",
+      scenarioId: "camp",
+      tasks,
+    });
+    const started = center.startEvolution({
+      suiteId: "evo-cancel-reflect",
+      analysisId: diagId,
+      budget: { maxGenerations: 1, maxEvalRuns: 4, maxReflectionCalls: 2 },
+    });
+    await waitUntil(() => calls.length === 2);
+    expect(calls[0]!.hasSignal).toBe(true);
+    expect(calls[1]!.hasSignal).toBe(true);
+    expect(calls[1]!.prompt).toContain("REFLECT_REQUEST");
+    center.cancelJob(started.job.id);
+    await waitUntil(() => center.getEvolution(started.evolution.id).status === "cancelled", 1500);
+    expect(center.getEvolution(started.evolution.id).stopReason).toBe("cancelled");
+    expect(calls).toHaveLength(2);
   });
 });
