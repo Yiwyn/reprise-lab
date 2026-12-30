@@ -685,10 +685,38 @@ describe("explicit improvement cycles", () => {
     });
     await center.evaluateProposal(proposal.id);
     scenarios.writePrompt("camp", "extra", "Updated scenario guidance");
+    const staleReport = center.getCycleReport(cycle.id);
+    expect(staleReport.candidates.find((c) => c.proposalId === proposal.id)?.approvalIssue).toMatch(/重新评测/);
+    expect(staleReport.recommendation.candidateKey).toBeUndefined();
+    expect(staleReport.recommendation.reasons.join("；")).toMatch(/重新评测/);
     await expect(center.approveProposal(proposal.id)).rejects.toThrow(/重新评测/);
     const reevaluated = await center.evaluateProposal(proposal.id);
     expect(reevaluated.baselineRunId).not.toBe(baseline.id);
     expect(reevaluated.status).toBe("passed");
+    const freshReport = center.getCycleReport(cycle.id);
+    expect(freshReport.candidates.find((c) => c.proposalId === proposal.id)?.approvalIssue).toBeUndefined();
+    expect(freshReport.recommendation.candidateKey).toBe(proposal.id);
+  });
+
+  it("flags passed proposals in the report when the cycle baseline was replaced", async () => {
+    const { store, center } = setup();
+    const { cycle, suiteId } = createCycleWithSuite(center, store, "baseline-change-suite");
+    await center.runEval({ suiteId });
+    const proposal = center.createCycleProposal(cycle.id, {
+      kind: "prompt", target: "scenario_prompt", name: "style", content: "CAND_GOOD",
+    });
+    await center.evaluateProposal(proposal.id);
+    expect(center.getCycleReport(cycle.id).candidates.find((c) => c.proposalId === proposal.id)?.approvalIssue).toBeUndefined();
+    const newerBaseline = await center.runEval({ suiteId });
+    const report = center.getCycleReport(cycle.id);
+    const candidate = report.candidates.find((c) => c.proposalId === proposal.id)!;
+    expect(candidate.approvalIssue).toBe("循环基线已更换，请重新评测候选");
+    expect(report.recommendation.candidateKey).toBeUndefined();
+    await expect(center.approveProposal(proposal.id)).rejects.toThrow(/循环基线已更换/);
+    const reevaluated = await center.evaluateProposal(proposal.id);
+    expect(reevaluated.baselineRunId).toBe(newerBaseline.id);
+    expect(reevaluated.status).toBe("passed");
+    expect(center.getCycleReport(cycle.id).candidates.find((c) => c.proposalId === proposal.id)?.approvalIssue).toBeUndefined();
   });
 
   it("reuses the locked cycle baseline when evaluating proposals and flags it stale after suite edits", async () => {

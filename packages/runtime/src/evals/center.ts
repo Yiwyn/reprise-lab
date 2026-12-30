@@ -1582,23 +1582,23 @@ export class EvalCenter {
     }
   }
 
-  async approveProposal(id: string): Promise<EvalProposal> {
-    const proposal = this.requireProposal(id);
-    if (proposal.status === "promoted") throw new RuntimeError("INVALID_STATE", "提案已晋升");
-    if (proposal.status === "rejected") throw new RuntimeError("INVALID_STATE", "提案已驳回，不能晋升");
+  /**
+   * First reason a passed proposal cannot be promoted right now (stale baseline, changed
+   * environment, mismatched evaluation, failed gate); undefined when approval can proceed.
+   * Shared by approveProposal and the cycle report so the UI offers re-evaluation for
+   * exactly the cases the backend would reject.
+   */
+  private proposalApprovalIssue(proposal: EvalProposal, suite: EvalSuite): string | undefined {
     if (proposal.status !== "passed" || proposal.gatePassed !== true || !proposal.evalRunId) {
-      throw new RuntimeError("INVALID_STATE", "提案未通过评测门禁，不能晋升（请先评测通过）");
+      return "提案未通过评测门禁，不能晋升（请先评测通过）";
     }
     const run = this.store.getRun(proposal.evalRunId);
-    const suite = this.requireSuite(proposal.suiteId);
-    this.assertCriteria(suite);
-    this.assertSuiteCycleActive(suite.id, "批准晋升");
     const hasMcpBlocked = suite.tasks.some((t) => t.rootCause === "mcp");
     if (!run || run.status !== "completed" || (!hasMcpBlocked && run.passed !== true)) {
-      throw new RuntimeError("INVALID_STATE", "评测记录未通过门禁，不能晋升");
+      return "评测记录未通过门禁，不能晋升";
     }
-    if (!gradingIsCurrent(run)) throw new RuntimeError("INVALID_STATE", "评分规则已更新，请重新评测候选");
-    if (run.suiteUpdatedAt !== suite.updatedAt) throw new RuntimeError("INVALID_STATE", "任务集已变更，请重新评测候选");
+    if (!gradingIsCurrent(run)) return "评分规则已更新，请重新评测候选";
+    if (run.suiteUpdatedAt !== suite.updatedAt) return "任务集已变更，请重新评测候选";
     const resolved = resolveCandidateTarget(suite, {
       kind: proposal.kind,
       target: proposal.target,
@@ -1613,30 +1613,47 @@ export class EvalCenter {
       runTarget !== resolved.target ||
       run.candidateContent !== proposal.content
     ) {
-      throw new RuntimeError("INVALID_STATE", "评测记录与当前提案内容不一致，请重新评测");
+      return "评测记录与当前提案内容不一致，请重新评测";
     }
     const baselineRun = proposal.baselineRunId ? this.store.getRun(proposal.baselineRunId) : null;
     const lockedId = this.cycleForSuite(suite.id)?.baselineRunId;
-    if (lockedId && lockedId !== proposal.baselineRunId) throw new RuntimeError("INVALID_STATE", "循环基线已更换，请重新评测候选");
-    if (proposal.baselineRunId && !baselineRun) throw new RuntimeError("INVALID_STATE", "基线记录缺失，请重新评测");
+    if (lockedId && lockedId !== proposal.baselineRunId) return "循环基线已更换，请重新评测候选";
+    if (proposal.baselineRunId && !baselineRun) return "基线记录缺失，请重新评测";
     if (baselineRun) {
       const staleReason = this.baselineStaleReason(baselineRun, suite);
-      if (staleReason) throw new RuntimeError("INVALID_STATE", `基线已过期（${staleReason}），请重新评测`);
-      if (run.environmentDigest !== baselineRun.environmentDigest) {
-        throw new RuntimeError("INVALID_STATE", "评测环境与基线不一致，请重新评测");
-      }
+      if (staleReason) return `基线已过期（${staleReason}），请重新评测`;
+      if (run.environmentDigest !== baselineRun.environmentDigest) return "评测环境与基线不一致，请重新评测";
       const gate = evaluateGate(baselineRun, run, suite);
-      if (!gate.passed) {
-        throw new RuntimeError("INVALID_STATE", `评测记录未通过门禁，不能晋升：${gate.reasons.join("；") || "未通过"}`);
-      }
+      if (!gate.passed) return `评测记录未通过门禁，不能晋升：${gate.reasons.join("；") || "未通过"}`;
     } else if (proposal.baselineScore !== undefined && (run.score ?? 0) < proposal.baselineScore) {
-      throw new RuntimeError("INVALID_STATE", "候选分数低于基线分数，不能晋升");
+      return "候选分数低于基线分数，不能晋升";
     }
-
     const scenario = suite.scenarioId ? this.requireScenario(suite.scenarioId) : null;
     if (!baselineRun && run.environmentDigest && run.environmentDigest !== this.environmentDigest(scenario)) {
-      throw new RuntimeError("INVALID_STATE", "场景配置已变化，请重新评测候选");
+      return "场景配置已变化，请重新评测候选";
     }
+    return undefined;
+  }
+
+  async approveProposal(id: string): Promise<EvalProposal> {
+    const proposal = this.requireProposal(id);
+    if (proposal.status === "promoted") throw new RuntimeError("INVALID_STATE", "提案已晋升");
+    if (proposal.status === "rejected") throw new RuntimeError("INVALID_STATE", "提案已驳回，不能晋升");
+    if (proposal.status !== "passed" || proposal.gatePassed !== true || !proposal.evalRunId) {
+      throw new RuntimeError("INVALID_STATE", "提案未通过评测门禁，不能晋升（请先评测通过）");
+    }
+    const suite = this.requireSuite(proposal.suiteId);
+    this.assertCriteria(suite);
+    this.assertSuiteCycleActive(suite.id, "批准晋升");
+    const approvalIssue = this.proposalApprovalIssue(proposal, suite);
+    if (approvalIssue) throw new RuntimeError("INVALID_STATE", approvalIssue);
+    const resolved = resolveCandidateTarget(suite, {
+      kind: proposal.kind,
+      target: proposal.target,
+      name: proposal.name,
+      content: proposal.content,
+    });
+    const scenario = suite.scenarioId ? this.requireScenario(suite.scenarioId) : null;
     const mechanical = this.mechanicalChecksFor(resolved, scenario);
     const mechanicalFailures = blockingMechanicalFailures(mechanical);
     if (mechanicalFailures.length > 0) {
@@ -3766,6 +3783,17 @@ export class EvalCenter {
       }
       const metrics = this.runMetrics(evalRun);
       const blockingFailed = blockingMechanicalFailures(checks).length > 0;
+      let approvalIssue: string | undefined;
+      if (proposal.status === "passed") {
+        if (!suite) approvalIssue = "任务集不存在，无法上线";
+        else {
+          try {
+            approvalIssue = this.proposalApprovalIssue(proposal, suite);
+          } catch (err) {
+            approvalIssue = errorText(err);
+          }
+        }
+      }
       let status: EvalReportCandidate["status"] = "draft";
       if (proposal.status === "promoted") status = "promoted";
       else if (proposal.status === "rejected") status = "rejected";
@@ -3796,6 +3824,7 @@ export class EvalCenter {
         ...(gateReasons ? { gateReasons } : {}),
         ...(proposal.evalRunId ? { runId: proposal.evalRunId } : {}),
         ...(proposal.baselineRunId ? { baselineRunId: proposal.baselineRunId } : {}),
+        ...(approvalIssue ? { approvalIssue } : {}),
         ...metrics,
         mechanicalChecks: checks,
         ...(evalRun ? { fixtureKey: this.fixtureKeyForRun(evalRun) } : {}),
@@ -3824,6 +3853,25 @@ export class EvalCenter {
       }
       const metrics = this.runMetrics(run);
       const evolutionBaseline = evolution.baselineRunId ? this.store.getRun(evolution.baselineRunId) : null;
+      let approvalIssue: string | undefined;
+      if (candidate.feasible && !candidate.proposalId && !candidate.error) {
+        if (!suite) approvalIssue = "任务集不存在，无法上线";
+        else if (!run) approvalIssue = "候选评测记录缺失，请重新演化";
+        else if (!evolutionBaseline) approvalIssue = "基线评测记录缺失，请重新演化";
+        else {
+          try {
+            const staleReason = this.baselineStaleReason(evolutionBaseline, suite);
+            if (staleReason) approvalIssue = `基线已过期（${staleReason}），请重新演化`;
+            else if (run.environmentDigest !== evolutionBaseline.environmentDigest) approvalIssue = "评测环境与基线不一致，请重新演化";
+            else {
+              const gate = evaluateGate(evolutionBaseline, run, suite, evolution.objective.epsilon);
+              if (!gate.passed) approvalIssue = `候选未通过门禁：${gate.reasons.join("；") || "未通过"}`;
+            }
+          } catch (err) {
+            approvalIssue = errorText(err);
+          }
+        }
+      }
       let status: EvalReportCandidate["status"] = "draft";
       if (candidate.evaluating) status = "evaluating";
       else if (candidate.proposalId) status = "feasible";
@@ -3855,6 +3903,7 @@ export class EvalCenter {
         ...(candidate.eliminatedBy ? { gateReasons: [candidate.eliminatedBy] } : {}),
         ...(candidate.runId ? { runId: candidate.runId } : {}),
         ...(evolution.baselineRunId ? { baselineRunId: evolution.baselineRunId } : {}),
+        ...(approvalIssue ? { approvalIssue } : {}),
         ...metrics,
         mechanicalChecks: checks,
         ...(run ? { fixtureKey: this.fixtureKeyForRun(run) } : {}),
@@ -3877,6 +3926,7 @@ export class EvalCenter {
       (c) =>
         (c.status === "feasible" || c.status === "promoted") &&
         !c.error &&
+        !c.approvalIssue &&
         blockingMechanicalFailures(c.mechanicalChecks).length === 0,
     );
     const available = pooled.filter((c) => c.status === "feasible");
@@ -3923,13 +3973,15 @@ export class EvalCenter {
     for (const candidate of candidates) {
       if (candidate.status === "evaluating") continue;
       const list =
-        candidate.gateReasons && candidate.gateReasons.length > 0
-          ? candidate.gateReasons
-          : candidate.error
-            ? [candidate.error]
-            : candidate.status === "infeasible"
-              ? ["门禁未通过（历史评测记录缺少原因）"]
-              : [];
+        candidate.approvalIssue
+          ? [candidate.approvalIssue]
+          : candidate.gateReasons && candidate.gateReasons.length > 0
+            ? candidate.gateReasons
+            : candidate.error
+              ? [candidate.error]
+              : candidate.status === "infeasible"
+                ? ["门禁未通过（历史评测记录缺少原因）"]
+                : [];
       for (const reason of list) failures.set(reason, (failures.get(reason) ?? 0) + 1);
     }
     const top = [...failures.entries()]

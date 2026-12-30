@@ -19,7 +19,7 @@ import {
   fmtScore,
   targetLabel,
 } from "./EvalReport";
-import { CheckboxField } from "./ui";
+import { AlertBox, CheckboxField } from "./ui";
 
 export interface CandidateHandlers {
   busy: string | null;
@@ -85,22 +85,26 @@ function resolveCandidate(candidate: EvalReportCandidate, proposals: EvalProposa
   const proposal = candidate.proposalId ? proposals.find((p) => p.id === candidate.proposalId) : undefined;
   const fromEvolution = !proposal && Boolean(candidate.evolutionId);
   const lockable = Boolean(proposal) && proposal!.status !== "promoted" && proposal!.status !== "rejected";
+  const approvalIssue = candidate.approvalIssue;
   const canApprove = proposal
-    ? proposal.status === "passed" && proposal.gatePassed === true
-    : candidate.status === "feasible" && candidate.gatePassed === true && !candidate.error && fromEvolution;
+    ? proposal.status === "passed" && proposal.gatePassed === true && !approvalIssue
+    : candidate.status === "feasible" && candidate.gatePassed === true && !candidate.error && fromEvolution && !approvalIssue;
   const canMaterialize =
-    fromEvolution && !candidate.proposalId && candidate.status === "feasible" && candidate.gatePassed === true && !candidate.error;
+    fromEvolution && !candidate.proposalId && candidate.status === "feasible" && candidate.gatePassed === true && !candidate.error && !approvalIssue;
   let statusLabel: string;
   let statusColor: ResolvedCandidate["statusColor"];
   if (candidate.runId && executionErrors?.has(candidate.runId) && candidate.status === "infeasible") {
     statusLabel = zh.evalsExecutionError;
     statusColor = "warning";
+  } else if (proposal && approvalIssue && proposal.status === "passed") {
+    statusLabel = zh.candidateNeedsReevaluate;
+    statusColor = "warning";
   } else if (proposal) {
     statusLabel = proposalStatusLabel(proposal.status);
     statusColor = proposalStatusColor(proposal.status);
   } else if (candidate.status === "feasible") {
-    statusLabel = canApprove ? zh.candidateStatusApprovable : zh.candidateStatusInfeasible;
-    statusColor = canApprove ? "success" : "danger";
+    statusLabel = approvalIssue ? zh.candidateNeedsReevaluate : canApprove ? zh.candidateStatusApprovable : zh.candidateStatusInfeasible;
+    statusColor = approvalIssue ? "warning" : canApprove ? "success" : "danger";
   } else if (candidate.status === "infeasible") {
     statusLabel = zh.candidateStatusInfeasible;
     statusColor = "danger";
@@ -194,7 +198,7 @@ function CandidateActions({
           {zh.candidateOpenDetail}
         </Button>
       )}
-      {proposal && canEvaluate && proposal.status !== "passed" && (
+      {proposal && canEvaluate && (proposal.status !== "passed" || Boolean(candidate.approvalIssue)) && (
         <Button
           type="button"
           size="sm"
@@ -582,6 +586,11 @@ export function CandidateWorkbench({
                           {candidate.gateReasons.join("；")}
                         </div>
                       )}
+                      {candidate.approvalIssue && !resolved.canApprove && (
+                        <div data-testid="candidate-approval-issue" className="mt-1 break-words text-[11px] text-warning-soft-foreground">
+                          {`${zh.candidateApprovalBlockedHint} ${candidate.approvalIssue}`}
+                        </div>
+                      )}
                       {proposal?.status === "rejected" && (
                         <div className="mt-1 text-[11px] text-muted">{zh.candidateLockedRejected}</div>
                       )}
@@ -725,6 +734,11 @@ export function CandidateDetailDrawer({
           </div>
           <CandidateActions resolved={resolved} handlers={handlers} includeDetail={false} />
         </div>
+        {candidate.approvalIssue && !resolved.canApprove && (
+          <div data-testid="candidate-detail-approval-issue" className="rounded-xl border border-warning/40 bg-warning-soft px-3 py-2 text-[11px] text-warning-soft-foreground">
+            {`${zh.candidateApprovalBlockedHint} ${candidate.approvalIssue}`}
+          </div>
+        )}
         <CandidateDetailBody candidate={candidate} />
       </div>
     </div>
@@ -735,6 +749,7 @@ export function ApproveConfirmDialog({
   title,
   targetLine,
   scoreLine,
+  error,
   busy,
   onConfirm,
   onCancel,
@@ -742,6 +757,7 @@ export function ApproveConfirmDialog({
   title: string;
   targetLine: string;
   scoreLine?: string;
+  error?: string | null;
   busy: boolean;
   onConfirm: () => void;
   onCancel: () => void;
@@ -776,6 +792,7 @@ export function ApproveConfirmDialog({
           {zh.approveConfirmRefreshWarning}
         </div>
         <div className="text-[11px] text-muted">{zh.approveConfirmAfterHint}</div>
+        {error && <AlertBox status="danger" testId="approve-confirm-error">{error}</AlertBox>}
         <div className="flex justify-end gap-2">
           <Button type="button" size="sm" variant="ghost" data-testid="approve-confirm-cancel" isDisabled={busy} onPress={onCancel}>
             {zh.approveConfirmCancel}

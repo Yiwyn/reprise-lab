@@ -710,6 +710,7 @@ export function EvalsPage({ onToggleSidebar }: {
     const [reportTick, setReportTick] = useState(0);
     const [detailKey, setDetailKey] = useState<string | null>(null);
     const [pendingApprove, setPendingApprove] = useState<PendingApprove | null>(null);
+    const [approveError, setApproveError] = useState<string | null>(null);
     const [notice, setNotice] = useState<string | null>(null);
     const [importOpen, setImportOpen] = useState(false);
     const [manualProposalOpen, setManualProposalOpen] = useState(false);
@@ -759,6 +760,14 @@ export function EvalsPage({ onToggleSidebar }: {
             return true;
         return a.source?.analysisId === cycleDiagnosis.id;
     });
+    const reportApprovalIssues: Record<string, string> = {};
+    for (const candidate of activeReport?.candidates ?? []) {
+        if (!candidate.approvalIssue)
+            continue;
+        reportApprovalIssues[candidate.key] = candidate.approvalIssue;
+        if (candidate.proposalId)
+            reportApprovalIssues[candidate.proposalId] = candidate.approvalIssue;
+    }
     const cycleContext = cycle
         ? buildNextActionContext(cycle, {
             runs: runs ?? [],
@@ -766,7 +775,7 @@ export function EvalsPage({ onToggleSidebar }: {
             suites: suites ?? [],
             proposals: proposals ?? [],
             evolutions: evolutions ?? [],
-        })
+        }, activeReport ? reportApprovalIssues : undefined)
         : null;
     const cycleNextAction = cycle && cycleContext ? getNextAction(cycle, cycleContext) : null;
     const stage: CycleStage = route.stage ?? (cycleNextAction?.stage ?? "analyze");
@@ -1537,6 +1546,7 @@ export function EvalsPage({ onToggleSidebar }: {
             ? (proposal.kind === "skill" ? "scenario_skill" : "scenario_prompt")
             : (proposal.kind === "skill" ? "global_skill" : "global_prompt"));
         const displayName = proposal.name || candidate?.name || target;
+        setApproveError(null);
         setPendingApprove({
             kind: "proposal",
             candidateKey: candidate?.key ?? proposal.id,
@@ -1551,6 +1561,7 @@ export function EvalsPage({ onToggleSidebar }: {
         if (!cycle || readOnly || !candidate.evolutionId)
             return;
         const displayName = candidate.name || candidate.id;
+        setApproveError(null);
         setPendingApprove({
             kind: "evolution",
             candidateKey: candidate.key,
@@ -1566,6 +1577,7 @@ export function EvalsPage({ onToggleSidebar }: {
         if (!pendingApprove || busy)
             return;
         setError(null);
+        setApproveError(null);
         if (pendingApprove.kind === "proposal" && pendingApprove.proposal) {
             const proposal = pendingApprove.proposal;
             setBusy(`prop:${proposal.id}:approve`);
@@ -1577,8 +1589,9 @@ export function EvalsPage({ onToggleSidebar }: {
                 await load(true);
             }
             catch (err) {
-                setPendingApprove(null);
-                setError(err instanceof Error ? err.message : String(err));
+                const message = err instanceof Error ? err.message : String(err);
+                setApproveError(message);
+                setError(message);
                 await load(true);
             }
             finally {
@@ -1600,8 +1613,9 @@ export function EvalsPage({ onToggleSidebar }: {
                 await load(true);
             }
             catch (err) {
-                setPendingApprove(null);
-                setError(err instanceof Error ? err.message : String(err));
+                const message = err instanceof Error ? err.message : String(err);
+                setApproveError(message);
+                setError(message);
                 await load(true);
             }
             finally {
@@ -3899,9 +3913,13 @@ export function EvalsPage({ onToggleSidebar }: {
                             title={zh.approveConfirmTitle.replace("{label}", pendingApprove.label ? `${pendingApprove.label}（${pendingApprove.name}）` : pendingApprove.name)}
                             targetLine={pendingApprove.targetText}
                             scoreLine={pendingApprove.scoreLine}
+                            error={approveError}
                             busy={busy !== null}
                             onConfirm={() => void confirmApprove()}
-                            onCancel={() => setPendingApprove(null)}
+                            onCancel={() => {
+                                setPendingApprove(null);
+                                setApproveError(null);
+                            }}
                         />
                     )}
                 </>

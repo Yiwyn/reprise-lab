@@ -1,5 +1,5 @@
-import type { EvalCycle, EvalDiagnosis, EvalProposal, EvalRun, EvalSuite, EvolutionRun } from "@reprise-lab/protocol";
-import { evalCriteriaIssue } from "@reprise-lab/protocol";
+import type { EvalCycle, EvalDiagnosis, EvalProposal, EvalRun, EvalSuite, EvolutionCandidate, EvolutionRun } from "@reprise-lab/protocol";
+import { EVAL_GRADING_VERSION, evalCriteriaIssue } from "@reprise-lab/protocol";
 import type { CycleStage } from "../components/EvalReport";
 import { zh } from "../i18n/zh";
 
@@ -38,6 +38,8 @@ export interface NextActionContext {
   suite: EvalSuite | null;
   proposals: EvalProposal[];
   evolutions: EvolutionRun[];
+  /** Why a passed proposal or feasible evolution candidate cannot be approved now, keyed by proposal id or `${evolutionId}#${candidateId}`. */
+  approvalIssues?: Record<string, string>;
 }
 
 export interface NextActionSources {
@@ -48,16 +50,100 @@ export interface NextActionSources {
   evolutions: EvolutionRun[];
 }
 
+export function evolutionApprovalKey(evolutionId: string, candidateId: string): string {
+  return `${evolutionId}#${candidateId}`;
+}
+
+function staleProposalIssue(cycle: EvalCycle, suite: EvalSuite | null, proposal: EvalProposal, runs: EvalRun[]): string | undefined {
+  if (proposal.status !== "passed") return undefined;
+  if (!suite) return "任务集不存在，请重新创建任务集";
+  const run = proposal.evalRunId ? runs.find((item) => item.id === proposal.evalRunId) : undefined;
+  if (!run || run.status !== "completed") return "评测记录缺失，请重新评测候选";
+  if (run.gradingVersion !== EVAL_GRADING_VERSION) return "评分规则已更新，请重新评测候选";
+  if (run.suiteUpdatedAt !== suite.updatedAt) return "任务集已变更，请重新评测候选";
+  if (
+    !run.candidate ||
+    run.candidate.kind !== proposal.kind ||
+    run.candidate.target !== proposal.target ||
+    run.candidate.name !== proposal.name ||
+    run.candidateContent !== proposal.content
+  ) {
+    return "评测记录与当前提案内容不一致，请重新评测";
+  }
+  if (cycle.baselineStale) return "基线已过期，请重新评测";
+  if (cycle.baselineRunId && cycle.baselineRunId !== proposal.baselineRunId) return "循环基线已更换，请重新评测候选";
+  const baseline = proposal.baselineRunId ? runs.find((item) => item.id === proposal.baselineRunId) : undefined;
+  if (proposal.baselineRunId && !baseline) return "基线记录缺失，请重新评测";
+  if (baseline) {
+    if (baseline.status !== "completed" || baseline.results.some((result) => result.error)) return "基线已过期（基线运行失败），请重新评测";
+    if (baseline.gradingVersion !== EVAL_GRADING_VERSION) return "基线已过期（评分规则已更新），请重新评测";
+    if (baseline.suiteUpdatedAt !== suite.updatedAt) return "基线已过期（任务集已变更），请重新评测";
+    if (run.environmentDigest !== baseline.environmentDigest) return "评测环境与基线不一致，请重新评测";
+  }
+  return undefined;
+}
+
+function staleEvolutionCandidateIssue(
+  cycle: EvalCycle,
+  suite: EvalSuite | null,
+  evolution: EvolutionRun,
+  candidate: EvolutionCandidate,
+  runs: EvalRun[],
+): string | undefined {
+  if (!candidate.feasible || candidate.error || candidate.proposalId) return undefined;
+  if (!suite) return "任务集不存在，请重新创建任务集";
+  const run = candidate.runId ? runs.find((item) => item.id === candidate.runId) : undefined;
+  const baseline = evolution.baselineRunId ? runs.find((item) => item.id === evolution.baselineRunId) : undefined;
+  if (!run || !baseline) return "候选或基线评测记录缺失，请重新演化";
+  if (baseline.status !== "completed" || baseline.results.some((result) => result.error)) return "基线已过期（基线运行失败），请重新演化";
+  if (baseline.gradingVersion !== EVAL_GRADING_VERSION) return "基线已过期（评分规则已更新），请重新演化";
+  if (baseline.suiteUpdatedAt !== suite.updatedAt) return "基线已过期（任务集已变更），请重新演化";
+  if (run.environmentDigest !== baseline.environmentDigest) return "评测环境与基线不一致，请重新演化";
+  if (cycle.baselineStale && cycle.baselineRunId === evolution.baselineRunId) return "基线已过期，请重新演化";
+  return undefined;
+}
+
+/** Fallback staleness detection from loaded lists; the cycle report supplies the authoritative map. */
+function deriveApprovalIssues(
+  cycle: EvalCycle,
+  suite: EvalSuite | null,
+  proposals: EvalProposal[],
+  evolutions: EvolutionRun[],
+  runs: EvalRun[],
+): Record<string, string> {
+  const issues: Record<string, string> = {};
+  for (const proposal of proposals) {
+    const issue = staleProposalIssue(cycle, suite, proposal, runs);
+    if (issue) issues[proposal.id] = issue;
+  }
+  for (const evolution of evolutions) {
+    for (const candidate of evolution.candidates) {
+      const issue = staleEvolutionCandidateIssue(cycle, suite, evolution, candidate, runs);
+      if (issue) issues[evolutionApprovalKey(evolution.id, candidate.id)] = issue;
+    }
+  }
+  return issues;
+}
+
 /** Build the context for one cycle from the lists already loaded by the Evals page. */
-export function buildNextActionContext(cycle: EvalCycle, sources: NextActionSources): NextActionContext {
+export function buildNextActionContext(
+  cycle: EvalCycle,
+  sources: NextActionSources,
+  approvalIssues?: Record<string, string>,
+): NextActionContext {
   const proposalSet = new Set(cycle.proposalIds);
   const evolutionSet = new Set(cycle.evolutionIds);
+  const proposals = sources.proposals.filter((p) => proposalSet.has(p.id));
+  const evolutions = sources.evolutions.filter((e) => evolutionSet.has(e.id));
+  const suite = cycle.suiteId ? (sources.suites.find((s) => s.id === cycle.suiteId) ?? null) : null;
+  const issues = approvalIssues ?? deriveApprovalIssues(cycle, suite, proposals, evolutions, sources.runs);
   return {
     baseline: sources.runs.find(run => run.id === cycle.baselineRunId),
     diagnosis: cycle.diagnosisId ? (sources.diagnoses.find((d) => d.id === cycle.diagnosisId) ?? null) : null,
-    suite: cycle.suiteId ? (sources.suites.find((s) => s.id === cycle.suiteId) ?? null) : null,
-    proposals: sources.proposals.filter((p) => proposalSet.has(p.id)),
-    evolutions: sources.evolutions.filter((e) => evolutionSet.has(e.id)),
+    suite,
+    proposals,
+    evolutions,
+    ...(Object.keys(issues).length > 0 ? { approvalIssues: issues } : {}),
   };
 }
 
@@ -84,10 +170,17 @@ export function cycleOutcome(cycle: EvalCycle, ctx: NextActionContext): CycleOut
   if (cycle.status === "analyzing" || ctx.evolutions.some((e) => e.status === "queued" || e.status === "running")) {
     return { label: zh.cycleOutcomeFixing, color: "warning" };
   }
-  if (ctx.proposals.some((p) => p.status === "passed") ||
-    ctx.evolutions.some((e) => e.candidates.some((c) => c.feasible && !c.error && !c.proposalId))) {
-    return { label: zh.cycleOutcomeDecision, color: "accent" };
-  }
+  const approvalIssues = ctx.approvalIssues ?? {};
+  const approvableProposal = ctx.proposals.some((p) => p.status === "passed" && !approvalIssues[p.id]);
+  const approvableEvolution = ctx.evolutions.some((e) =>
+    e.candidates.some((c) => c.feasible && !c.error && !c.proposalId && !approvalIssues[evolutionApprovalKey(e.id, c.id)]),
+  );
+  if (approvableProposal || approvableEvolution) return { label: zh.cycleOutcomeDecision, color: "accent" };
+  const staleApproval = ctx.proposals.some((p) => p.status === "passed" && approvalIssues[p.id])
+    || ctx.evolutions.some((e) =>
+      e.candidates.some((c) => c.feasible && !c.error && !c.proposalId && approvalIssues[evolutionApprovalKey(e.id, c.id)]),
+    );
+  if (staleApproval) return { label: zh.cycleOutcomeNeedsReevaluate, color: "warning" };
   if (ctx.evolutions.some((e) => e.status === "paused")) return { label: zh.cycleOutcomeNeedsReview, color: "warning" };
   if (ctx.suite && evalCriteriaIssue(ctx.suite)) return { label: zh.cycleOutcomeInvalidCriteria, color: "warning" };
   if (ctx.suite && baselineTargetSaturated(ctx.suite, ctx.baseline)) return { label: zh.cycleOutcomeNotReproduced, color: "warning" };
@@ -222,10 +315,19 @@ export function getNextAction(cycle: EvalCycle, ctx: NextActionContext): NextAct
   }
 
   // --- Step 3/4: candidates, approval, post-check ---------------------------
-  const passedProposals = proposals.filter((p) => p.status === "passed");
+  const approvalIssues = ctx.approvalIssues ?? {};
+  const passedProposals = proposals.filter((p) => p.status === "passed" && !approvalIssues[p.id]);
   const feasibleEvolution = evolutions.flatMap((e) =>
-    e.candidates.filter((c) => c.feasible && !c.error && !c.proposalId).map((c) => ({ evolution: e, candidate: c })),
+    e.candidates
+      .filter((c) => c.feasible && !c.error && !c.proposalId && !approvalIssues[evolutionApprovalKey(e.id, c.id)])
+      .map((c) => ({ evolution: e, candidate: c })),
   );
+  const staleApprovalReasons = [
+    ...proposals.filter((p) => p.status === "passed" && approvalIssues[p.id]).map((p) => approvalIssues[p.id]!),
+    ...evolutions.flatMap((e) => e.candidates
+      .filter((c) => c.feasible && !c.error && !c.proposalId && approvalIssues[evolutionApprovalKey(e.id, c.id)])
+      .map((c) => approvalIssues[evolutionApprovalKey(e.id, c.id)]!)),
+  ];
   const approvableCount = passedProposals.length + feasibleEvolution.length;
   const hasCandidates = proposals.length > 0 || evolutions.some((e) => e.candidates.length > 0);
   const promoted = Boolean(cycle.promotedProposalId);
@@ -265,6 +367,16 @@ export function getNextAction(cycle: EvalCycle, ctx: NextActionContext): NextAct
 
   if (baselineTargetSaturated(suite, ctx.baseline)) {
     return { stage: "tasks", kind: "confirm-tasks", label: zh.evalsReviewTargets, hint: zh.evalsBaselineSaturated, secondary: [] };
+  }
+
+  if (staleApprovalReasons.length > 0) {
+    return {
+      stage: "approve",
+      kind: "review-candidates",
+      label: zh.nextActionReevaluateCandidates,
+      hint: zh.nextActionReevaluateCandidatesHint.replace("{reason}", staleApprovalReasons[0]!),
+      secondary: [],
+    };
   }
 
   if (hasCandidates) {

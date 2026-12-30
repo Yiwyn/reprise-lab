@@ -1737,6 +1737,8 @@ export const EvalReportCandidateSchema = z.object({
   gateReasons: z.array(z.string()).optional(),
   runId: z.string().optional(),
   baselineRunId: z.string().optional(),
+  /** Why a passed/feasible candidate cannot currently be promoted (e.g. baseline or environment changed). */
+  approvalIssue: z.string().optional(),
   avgLatencyMs: z.number().nonnegative().optional(),
   avgToolCalls: z.number().nonnegative().optional(),
   avgTokens: z.number().nonnegative().optional(),

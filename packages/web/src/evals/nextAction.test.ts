@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { EvalCycle, EvalDiagnosis, EvalProposal, EvalRun, EvalSuite, EvolutionRun } from "@reprise-lab/protocol";
-import { cycleOutcome, getNextAction, type NextActionContext } from "./nextAction";
+import { buildNextActionContext, cycleOutcome, getNextAction, type NextActionContext } from "./nextAction";
 
 function cycle(partial: Partial<EvalCycle> = {}): EvalCycle {
   return {
@@ -294,6 +294,42 @@ describe("cycleOutcome", () => {
     expect(cycleOutcome(cycle({ suiteId: "suite_1", proposalIds: ["prop_1"], status: "awaiting_approval" }),
       ctx({ suite: suite(), proposals: [proposal()] })).label).toBe("待决策");
     expect(cycleOutcome(cycle({ suiteId: "suite_1", status: "promoted" }), ctx({ suite: suite() })).label).toBe("已上线");
+  });
+
+  it("routes stale approvals to re-evaluation instead of decision", () => {
+    const passed = proposal({ status: "passed" });
+    const ready = cycle({ suiteId: "suite_1", baselineRunId: "run_1", status: "awaiting_approval" });
+    const baseline: EvalRun = { id: "run_1", suiteId: "suite_1", candidate: null, suiteUpdatedAt: 1, startedAt: 1, status: "completed", results: [] };
+    const staleCtx = ctx({ suite: suite(), proposals: [passed], baseline,
+      approvalIssues: { prop_1: "循环基线已更换，请重新评测候选" } });
+    expect(cycleOutcome(ready, staleCtx).label).toBe("需重新评测");
+    const action = getNextAction(ready, staleCtx);
+    expect(action).toMatchObject({ stage: "approve", kind: "review-candidates", label: "重新评测过期的候选" });
+    expect(action.hint).toContain("循环基线已更换");
+    const fresh = getNextAction(ready, ctx({ suite: suite(), proposals: [passed], baseline, approvalIssues: {} }));
+    expect(fresh.label).toContain("审批候选");
+  });
+
+  it("derives stale approval issues from loaded lists when no report override is provided", () => {
+    const taskSuite = suite();
+    const staleCycle = cycle({ suiteId: "suite_1", baselineRunId: "base_new", status: "awaiting_approval", proposalIds: ["prop_1"] });
+    const staleProposal = proposal({ status: "passed", evalRunId: "eval_1", baselineRunId: "base_old", content: "CAND_GOOD" });
+    const baseOld: EvalRun = {
+      id: "base_old", suiteId: "suite_1", candidate: null, status: "completed", startedAt: 1,
+      suiteUpdatedAt: taskSuite.updatedAt, gradingVersion: 2, environmentDigest: "env", results: [],
+    };
+    const baseNew = { ...baseOld, id: "base_new" };
+    const evalRun: EvalRun = {
+      id: "eval_1", suiteId: "suite_1",
+      candidate: { kind: "prompt", target: "scenario_prompt", name: "style" }, candidateContent: "CAND_GOOD",
+      status: "completed", startedAt: 2, suiteUpdatedAt: taskSuite.updatedAt, gradingVersion: 2,
+      environmentDigest: "env", results: [],
+    };
+    const built = buildNextActionContext(staleCycle, {
+      runs: [baseOld, baseNew, evalRun], diagnoses: [], suites: [taskSuite], proposals: [staleProposal], evolutions: [],
+    });
+    expect(built.approvalIssues?.prop_1).toContain("循环基线已更换");
+    expect(cycleOutcome(staleCycle, built).label).toBe("需重新评测");
   });
 
   it("shows a paused evolution as needing review", () => {
