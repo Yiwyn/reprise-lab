@@ -50,7 +50,12 @@ export function evalJobStatusColor(status: EvalJobStatus): EvalJobColor {
 export function evalJobNotice(job: EvalJob): { status: "success" | "danger"; text: string } {
   const kind = evalJobKindLabel(job.kind);
   if (job.status === "failed") {
-    return { status: "danger", text: zh.evalJobFailedNotice.replace("{kind}", kind).replace("{reason}", job.error ?? "未知错误") };
+    return {
+      status: "danger",
+      text: zh.evalJobFailedNotice
+        .replace("{kind}", () => kind)
+        .replace("{reason}", () => job.error ?? "未知错误"),
+    };
   }
   if (job.status === "cancelled") {
     return { status: "danger", text: zh.evalJobCancelledNotice.replace("{kind}", kind) };

@@ -2794,6 +2794,80 @@ try {
     v1ImgBad.text.slice(0, 200),
   );
 
+  // X06: rejected OpenAI image requests must not persist attachments, create empty sessions or switch models.
+  const x06ImgBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lQw5SAAAAABJRU5ErkJggg==";
+  const x06ImgPart = { type: "image_url", image_url: { url: `data:image/png;base64,${x06ImgBase64}` } };
+  const x06AttList = async () => readdir(path.join(agentHome, "attachments")).catch(() => []);
+  const x06SessionList = async () => (await http(baseUrl, "/api/sessions")).json?.length ?? -1;
+  const x06AttBefore = await x06AttList();
+  const x06SessionsBefore = await x06SessionList();
+  const x06MissingScenario = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    body: { messages: [{ role: "user", content: [{ type: "text", text: "x06 missing" }, x06ImgPart] }] },
+  });
+  const x06UnknownScenario = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    body: { scenario_id: "x06-nope", messages: [{ role: "user", content: [{ type: "text", text: "x06 unknown" }, x06ImgPart] }] },
+  });
+  const x06UnknownModel = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    body: { scenario_id: "e2e-all", model: "nope/nope", messages: [{ role: "user", content: [{ type: "text", text: "x06 model" }, x06ImgPart] }] },
+  });
+  const x06UnsupportedModel = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    body: { scenario_id: "e2e-all", model: "mockllm/mock-2", messages: [{ role: "user", content: [{ type: "text", text: "x06 no image" }, x06ImgPart] }] },
+  });
+  const x06RunRejected = await http(baseUrl, "/v1/runs", {
+    method: "POST",
+    body: { scenario_id: "e2e-all", model: "mockllm/mock-2", input: [{ role: "user", content: [{ type: "text", text: "x06 run" }, x06ImgPart] }] },
+  });
+  const x06AttAfter = await x06AttList();
+  const x06SessionsAfter = await x06SessionList();
+  const x06ExistingModel = await http(baseUrl, `/api/sessions/${v1ImgChat.json?.conversation_id}`);
+  check(
+    "OpenAI image requests rejected before commit leave no attachments, sessions or model changes",
+    x06MissingScenario.status === 400 &&
+      x06MissingScenario.json?.error?.code === "scenario_required" &&
+      x06UnknownScenario.status === 404 &&
+      x06UnknownScenario.json?.error?.code === "scenario_not_found" &&
+      x06UnknownModel.status === 404 &&
+      x06UnknownModel.json?.error?.code === "model_not_found" &&
+      x06UnsupportedModel.status === 400 &&
+      x06UnsupportedModel.json?.error?.code === "model_does_not_support_images" &&
+      x06RunRejected.status === 400 &&
+      x06RunRejected.json?.error?.code === "model_does_not_support_images" &&
+      JSON.stringify(x06AttBefore) === JSON.stringify(x06AttAfter) &&
+      x06SessionsBefore === x06SessionsAfter &&
+      x06ExistingModel.json?.info?.model === "mockllm/mock-1",
+    JSON.stringify({ codes: [x06MissingScenario.json?.error?.code, x06UnknownScenario.json?.error?.code, x06UnknownModel.json?.error?.code, x06UnsupportedModel.json?.error?.code, x06RunRejected.json?.error?.code], att: [x06AttBefore.length, x06AttAfter.length], sessions: [x06SessionsBefore, x06SessionsAfter], model: x06ExistingModel.json?.info?.model }),
+  );
+  const x06HeaderImg = await http(baseUrl, "/v1/chat/completions", {
+    method: "POST",
+    headers: { "x-scenario-id": "e2e-all" },
+    body: {
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "x06 header image" },
+            { type: "image_url", image_url: { url: `data:image/png;base64,${pngBase64}` } },
+          ],
+        },
+      ],
+    },
+  });
+  const x06HeaderSnap = await http(baseUrl, `/api/sessions/${x06HeaderImg.json?.conversation_id}`);
+  const x06FirstSnap = await http(baseUrl, `/api/sessions/${v1ImgChat.json?.conversation_id}`);
+  check(
+    "OpenAI header scenario image requests succeed and reusing the same image preserves existing references",
+    x06HeaderImg.status === 200 &&
+      x06HeaderImg.json?.scenario_id === "e2e-all" &&
+      x06HeaderImg.json?.choices?.[0]?.message?.content?.includes("MOCK-IMAGE: saw 1 image(s): x06 header image") &&
+      x06HeaderSnap.json?.entries?.some((e) => e.author === "user" && e.blocks.some((b) => b.type === "image")) &&
+      x06FirstSnap.json?.entries?.some((e) => e.author === "user" && e.blocks.some((b) => b.type === "image")),
+    x06HeaderImg.text.slice(0, 220),
+  );
+
   const v1ImgRun = await http(baseUrl, "/v1/runs", {
     method: "POST",
     body: { scenario_id: "e2e-all",

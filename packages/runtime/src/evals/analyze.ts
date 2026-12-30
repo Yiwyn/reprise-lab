@@ -160,6 +160,8 @@ export interface AnalysisPromptInput {
   entries: SessionEntryView[];
   problemNote?: string;
   sessionId: string;
+  /** Effective skills visible to this scenario (name index + capped contents). */
+  skills?: SkillPromptContent[];
 }
 
 export function buildAnalysisSystemPrompt(): string {
@@ -202,7 +204,7 @@ export function buildAnalysisSystemPrompt(): string {
 - unactionable：无法通过 skill/prompt/MCP 配置改进（只做诊断）。
 
 suggestedTargets 使用规则（诊断结果必须给出结构化建议槽位）：
-- skill：若问题根因在技能流程、步骤、工具调用策略、分页/重试、输出模板或领域规则，suggestedTargets 至少包含一个 skill 槽位（场景会话用 scenario_skill，并尽量在 name 填已有技能名或新技能名）；
+- skill：若问题根因在技能流程、步骤、工具调用策略、分页/重试、输出模板或领域规则，suggestedTargets 至少包含一个 skill 槽位（场景会话用 scenario_skill，并尽量在 name 填已有技能名或新技能名）。只有「当前可见技能」清单中的名称才算已有技能（修改已有）；未在清单中的名称视为拟新建技能，不得当作已存在的确定目标；
 - prompt：若问题是全局/通用约束（systemPrompt 级别的角色、原则、格式、安全约束）用 scenario_system_prompt；若是模块化提示词片段（某类回答格式、检查清单、输出规范）用 scenario_prompt 并给 name；
 - mixed：同时给出根因涉及的 skill 槽位和 prompt 槽位（可以同时包含 scenario_skill 与 scenario_prompt/scenario_system_prompt），便于后续分别演化再按评测结果选择；
 - mcp / unactionable：不生成 suggestedTargets；
@@ -235,6 +237,10 @@ export function buildAnalysisUserPrompt(input: AnalysisPromptInput): string {
   parts.push(`- 技能白名单：${scenario.skills === null ? "全部" : JSON.stringify(scenario.skills)}`);
   parts.push(`- 场景 systemPrompt：\n${scenario.systemPrompt ? clip(scenario.systemPrompt, 4000) : "（空）"}`);
   parts.push(`- 提示词片段：\n${formatPrompts(input.prompts)}`);
+  parts.push("## 当前可见技能");
+  parts.push(formatAnalysisSkillIndex(input.skills));
+  parts.push("## 当前技能内容");
+  parts.push(formatAnalysisSkillContents(input.skills));
   if (input.problemNote?.trim()) {
     parts.push("## 问题描述（人工补充）");
     parts.push(clip(input.problemNote.trim(), 4000));
@@ -280,6 +286,37 @@ export function formatSkillContents(skills: SkillPromptContent[] | undefined): s
       return `### ${skill.name}（${scope}）\n${clip(skill.content, 8000)}`;
     })
     .join("\n\n");
+}
+
+/** Name + scope index of the skills visible to the analyzed scenario (always complete, cheap). */
+function formatAnalysisSkillIndex(skills: SkillPromptContent[] | undefined): string {
+  if (!skills || skills.length === 0) return "（无）";
+  return skills
+    .map((skill) => {
+      const scope = skill.scope === "scenario" ? "场景技能" : skill.scope === "project" ? "项目级技能" : "用户级技能";
+      return `- ${skill.name}（${scope}）`;
+    })
+    .join("\n");
+}
+
+/** Skill bodies for analysis: per-skill clipped, with a total budget that prefers the name index above. */
+function formatAnalysisSkillContents(skills: SkillPromptContent[] | undefined): string {
+  if (!skills || skills.length === 0) return "（无）";
+  const totalBudget = 12_000;
+  const picked: SkillPromptContent[] = [];
+  let used = 0;
+  let omitted = 0;
+  for (const skill of skills) {
+    const block = formatSkillContents([skill]);
+    if (picked.length > 0 && used + block.length > totalBudget) {
+      omitted += 1;
+      continue;
+    }
+    picked.push(skill);
+    used += block.length;
+  }
+  const body = formatSkillContents(picked);
+  return omitted > 0 ? `${body}\n\n（另有 ${omitted} 个技能正文因长度限制省略，名称见上方清单）` : body;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {

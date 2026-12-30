@@ -662,6 +662,18 @@ export type EvalExample = z.infer<typeof EvalExampleSchema>;
 
 /** Witnesses describe expected behavior and never execute example commands. */
 export const EvalCalibrationSchema = z.object({ positive: EvalExampleSchema, negative: EvalExampleSchema });
+
+/** Validate a task's calibration witnesses against its current non-placeholder checks. */
+export function evalCalibrationIssue(task: Pick<EvalTask, "checks" | "calibration">): string | undefined {
+  if (!task.calibration) return undefined;
+  const calibrated = task.checks.filter((check) => !isPlaceholderEvalCheck(check));
+  if (calibrated.length === 0) return undefined;
+  const accepts = (sample: EvalExample) =>
+    calibrated.every((check) => evaluateCheck(check, sample.finalText, sample.toolCalls).passed);
+  if (accepts(task.calibration.negative)) return "已知失败样本也能通过，请修订评分条件。";
+  if (!accepts(task.calibration.positive)) return "可接受样本未通过，请核对评分条件和样本。";
+  return undefined;
+}
 export const EvalTaskSchema = z.object({
   id: z.string().trim().min(1).max(60),
   name: z.string().trim().max(120).optional(),
@@ -717,11 +729,8 @@ export function evalCriteriaIssue(suite: Pick<EvalSuite, "tasks">): string | und
     // Calibration validates every real check, including analysis expectations that are
     // still awaiting confirmation, so a bad draft check is reported instead of silently ignored.
     if (task.calibration) {
-      const calibrated = task.checks.filter(check => !isPlaceholderEvalCheck(check));
-      const accepts = (sample: EvalExample) =>
-        calibrated.every(check => evaluateCheck(check, sample.finalText, sample.toolCalls).passed);
-      if (calibrated.length > 0 && accepts(task.calibration.negative)) return `任务 ${task.id}：已知失败样本也能通过，请修订评分条件。`;
-      if (calibrated.length > 0 && !accepts(task.calibration.positive)) return `任务 ${task.id}：可接受样本未通过，请核对评分条件和样本。`;
+      const calibrationIssue = evalCalibrationIssue(task);
+      if (calibrationIssue) return `任务 ${task.id}：${calibrationIssue}`;
     }
     const checks = task.checks.filter(check => countsForScore(task, check));
     if (!checks.length) return `任务 ${task.id}：没有可验证的完成标准，不能用来判断修改是否有效。`;
@@ -831,10 +840,14 @@ export const EvalSuiteSchema = z.object({
 });
 export type EvalSuite = z.infer<typeof EvalSuiteSchema>;
 
-export const CreateEvalSuiteFromSessionInputSchema = z.object({
-  sessionId: z.string().trim().min(1).max(120),
-  suiteId: EvalSuiteIdSchema,
-  name: z.string().trim().min(1).max(120),
+/** A request may select turns either by ordinal range or by time range, never both. */
+function refineExclusiveRanges(value: { turnRange?: unknown; timeRange?: unknown }, ctx: z.RefinementCtx): void {
+  if (value.turnRange !== undefined && value.timeRange !== undefined) {
+    ctx.addIssue({ code: "custom", path: ["timeRange"], message: "不能同时指定轮次范围与时间段" });
+  }
+}
+
+const sessionImportSelectionShape = {
   description: z.string().trim().max(1000).optional(),
   passThreshold: z.number().min(0).max(1).optional(),
   /** Extra deterministic checks appended to the auto checks (MCP tool_called / non-empty output). */
@@ -847,7 +860,16 @@ export const CreateEvalSuiteFromSessionInputSchema = z.object({
   timeRange: z.object({ from: z.number(), to: z.number() }).optional(),
   /** Split label applied to imported tasks (target = problematic failure case, regression, holdout). */
   split: EvalTaskSplitSchema.optional(),
-});
+};
+
+export const CreateEvalSuiteFromSessionInputSchema = z
+  .object({
+    sessionId: z.string().trim().min(1).max(120),
+    suiteId: EvalSuiteIdSchema,
+    name: z.string().trim().min(1).max(120),
+    ...sessionImportSelectionShape,
+  })
+  .superRefine(refineExclusiveRanges);
 export type CreateEvalSuiteFromSessionInput = z.infer<typeof CreateEvalSuiteFromSessionInputSchema>;
 
 export const EVAL_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$/;
@@ -1225,6 +1247,12 @@ export type EvalJob = z.infer<typeof EvalJobSchema>;
 export const ConfirmEvalTaskExpectationsInputSchema = z.object({
   /** Replace checks with human-confirmed expectations; omitted = confirm existing/import-derived expectations. */
   checks: z.array(EvalCheckSchema).min(1).max(50).optional(),
+  /** Calibration witnesses: omit to keep, null to remove, or provide replacement samples. */
+  calibration: EvalCalibrationSchema.nullable().optional(),
+  /** Case split: omit to keep, null to clear, or provide a new value. */
+  split: EvalTaskSplitSchema.nullable().optional(),
+  /** Root cause: omit to keep, null to clear, or provide a new value. */
+  rootCause: EvalTaskRootCauseSchema.nullable().optional(),
 });
 export type ConfirmEvalTaskExpectationsInput = z.infer<typeof ConfirmEvalTaskExpectationsInputSchema>;
 
@@ -1520,6 +1548,9 @@ export type CreateEvolutionRunInput = z.infer<typeof CreateEvolutionRunInputSche
 // Eval cycles (explicit improvement-loop workflow objects)
 // ---------------------------------------------------------------------------
 
+export const EvalBaselineModeSchema = z.enum(["recorded", "baseline_mock"]);
+export type EvalBaselineMode = z.infer<typeof EvalBaselineModeSchema>;
+
 export const EvalCycleStatusSchema = z.enum([
   "draft",
   "analyzing",
@@ -1587,7 +1618,7 @@ export const CreateEvalCycleInputSchema = z.object({
   goal: z.string().trim().max(4000).optional(),
   turnRange: z.object({ from: z.number().int().min(1), to: z.number().int().min(1) }).optional(),
   timeRange: z.object({ from: z.number(), to: z.number() }).optional(),
-});
+}).superRefine(refineExclusiveRanges);
 export type CreateEvalCycleInput = z.infer<typeof CreateEvalCycleInputSchema>;
 
 export const UpdateEvalCycleInputSchema = z.object({
@@ -1608,12 +1639,26 @@ export const EvalCycleSchema = z.object({
   suiteId: z.string().optional(),
   baselineRunId: z.string().optional(),
   baselineScore: z.number().optional(),
+  /** Current improvement-round approval baseline per eval mode; cleared after each promotion. */
+  workingBaselineRunIds: z.object({
+    recorded: z.string().optional(),
+    baseline_mock: z.string().optional(),
+  }),
+  /** Server-computed staleness of each working baseline slot (true when missing, mismatched or stale). */
+  workingBaselineStale: z
+    .object({
+      recorded: z.boolean().optional(),
+      baseline_mock: z.boolean().optional(),
+    })
+    .optional(),
   /** True when the bound suite was edited after the locked baseline ran; the baseline must be re-run. */
   baselineStale: z.boolean().optional(),
   evolutionIds: z.array(z.string()),
   proposalIds: z.array(z.string()),
   promotedProposalId: z.string().optional(),
   postPromotionRunId: z.string().optional(),
+  /** Operation identity of an in-flight analysis; cleared when the analysis exits or is recovered. */
+  analysisOperationId: z.string().optional(),
   status: EvalCycleStatusSchema,
   events: z.array(EvalCycleEventSchema),
   latestActivityAt: z.number().optional(),
@@ -1630,15 +1675,14 @@ export const CreateEvalCycleSuiteInputSchema = z.object({
 });
 export type CreateEvalCycleSuiteInput = z.infer<typeof CreateEvalCycleSuiteInputSchema>;
 
-export const ImportEvalCycleSessionInputSchema = CreateEvalSuiteFromSessionInputSchema.omit({
-  sessionId: true,
-  suiteId: true,
-  name: true,
-}).extend({
-  sessionId: z.string().trim().min(1).max(120).optional(),
-  suiteId: EvalSuiteIdSchema.optional(),
-  name: z.string().trim().min(1).max(120).optional(),
-});
+export const ImportEvalCycleSessionInputSchema = z
+  .object({
+    sessionId: z.string().trim().min(1).max(120).optional(),
+    suiteId: EvalSuiteIdSchema.optional(),
+    name: z.string().trim().min(1).max(120).optional(),
+    ...sessionImportSelectionShape,
+  })
+  .superRefine(refineExclusiveRanges);
 export type ImportEvalCycleSessionInput = z.infer<typeof ImportEvalCycleSessionInputSchema>;
 
 export const CreateEvalCycleProposalInputSchema = z
@@ -1779,6 +1823,11 @@ export const EvalCycleReportSchema = z.object({
   pareto: EvalReportParetoSchema,
   recommendation: EvalReportRecommendationSchema,
   postCheckRun: EvalRunSchema.nullable(),
+  /** Baseline run the latest promotion's post-check is compared against (the promoted proposal's baseline). */
+  postCheckBaselineRunId: z.string().optional(),
+  postCheckBaselineMetrics: EvalBaselineMetricsSchema.nullable(),
+  /** False when before/after post-check runs are not comparable (suite/grading/fixture mode changed). */
+  postCheckComparable: z.boolean().optional(),
   timeline: z.array(EvalCycleEventSchema),
 });
 export type EvalCycleReport = z.infer<typeof EvalCycleReportSchema>;

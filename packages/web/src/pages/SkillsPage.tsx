@@ -146,7 +146,8 @@ export function SkillsPage({ onToggleSidebar }: { onToggleSidebar: () => void })
     setError(null);
     try {
       const updated = await api.updateSkillEnabled(skill.name, !skill.enabled);
-      setSkills((prev) => (prev ? prev.map((s) => (s.name === skill.name ? updated : s)) : prev));
+      const key = skillKey(skill);
+      setSkills((prev) => (prev ? prev.map((s) => (skillKey(s) === key ? { ...s, enabled: updated.enabled } : s)) : prev));
     } catch (err) {
       setError(errorText(err));
     } finally {

@@ -22,6 +22,7 @@ import type {
   EvalAdvice,
   EvalAdviceLayer,
   EvalBaselineMetrics,
+  ConfirmEvalTaskExpectationsInput,
   CreateEvalCycleInput,
   CreateEvalCycleProposalInput,
   CreateEvalCycleSuiteInput,
@@ -72,7 +73,7 @@ import type {
   UpdateEvalAdviceStatusInput,
   UpdateEvalProposalInput,
 } from "@reprise-lab/protocol";
-import { EVAL_GRADING_VERSION, EVAL_MCP_REPLAY_TOOL_PATTERN, EVAL_NAME_PATTERN, evalCriteriaIssue, dropPlaceholderEvalChecks } from "@reprise-lab/protocol";
+import { EVAL_GRADING_VERSION, EVAL_MCP_REPLAY_TOOL_PATTERN, EVAL_NAME_PATTERN, evalCalibrationIssue, evalCriteriaIssue, dropPlaceholderEvalChecks, isPlaceholderEvalCheck } from "@reprise-lab/protocol";
 import { RuntimeError } from "../errors.js";
 import type { KernelIsolatedRunInput, KernelIsolatedRunResult } from "../kernel/sdk.js";
 import type { ScenarioStore } from "../scenarios/store.js";
@@ -115,6 +116,8 @@ export interface EvalCenterKernel {
   agentHome: string;
   defaultModel: string | null;
   runIsolated(input: KernelIsolatedRunInput): Promise<KernelIsolatedRunResult>;
+  /** Names of skills disabled in runtime settings; part of the effective eval environment. */
+  disabledSkillNames?: () => string[];
 }
 
 export interface EvalCenterOptions {
@@ -329,6 +332,7 @@ interface EvolutionEnvironmentSnapshot {
   scenarioPrompts: Array<{ name: string; content: string }>;
   globalPrompts: Array<{ name: string; content: string }>;
   skills: SkillPromptContent[];
+  disabledSkills: string[];
 }
 
 export class EvalCenter {
@@ -358,29 +362,94 @@ export class EvalCenter {
       refreshScenarioSessions: options.refreshScenarioSessions,
     });
     this.jobs = new EvalJobManager(options.store);
+    this.reconcileInterruptedState();
+  }
+
+  /**
+   * Startup recovery: restore state left behind by a previous process. All persisted jobs have
+   * already been marked failed by EvalJobManager, so no runner from the old process is alive.
+   * Recovery is idempotent — a second EvalCenter over the same store writes nothing.
+   */
+  private reconcileInterruptedState(): void {
     this.reconcileInterruptedEvolutions();
+    // Clear stale candidate-generation stage markers that no live job owns.
+    const activeCandidateCycles = new Set(
+      this.jobs
+        .list()
+        .filter((job) => (job.status === "queued" || job.status === "running") && job.kind === "cycle_candidate")
+        .map((job) => job.targetId),
+    );
+    const busyDiagnosisIds = new Set<string>();
+    for (const cycleId of activeCandidateCycles) {
+      const diagnosisId = this.store.getCycle(cycleId)?.diagnosisId;
+      if (diagnosisId) busyDiagnosisIds.add(diagnosisId);
+    }
+    for (const diagnosis of this.store.listDiagnoses()) {
+      if (!diagnosis.generationStage || busyDiagnosisIds.has(diagnosis.id)) continue;
+      const cleared: EvalDiagnosis = { ...diagnosis };
+      delete cleared.generationStage;
+      this.store.saveDiagnosis(cleared);
+    }
+    // Restore cycles whose analysis was interrupted, then drop stale analysis operation markers.
+    const activeAnalyzeCycles = new Set(
+      this.jobs
+        .list()
+        .filter((job) => (job.status === "queued" || job.status === "running") && job.kind === "cycle_analyze")
+        .map((job) => job.targetId),
+    );
+    for (const cycle of this.store.listCycles()) {
+      if (cycle.status === "analyzing" && !activeAnalyzeCycles.has(cycle.id)) {
+        const status = this.cycleStatusAfterAnalysis(cycle);
+        this.updateCycle(
+          cycle.id,
+          { status, analysisOperationId: undefined },
+          {
+            kind: "analysis.interrupted",
+            actor: "system",
+            message: "链路分析未完成（服务端重启或作业中断），已恢复循环状态",
+          },
+        );
+      } else if (cycle.analysisOperationId && cycle.status !== "analyzing") {
+        this.updateCycle(cycle.id, { analysisOperationId: undefined });
+      }
+    }
   }
 
   /**
    * Evolutions persisted as queued/running belong to a previous process (the in-memory runner
    * cannot survive a restart). Mark them failed with an explicit stage-free record so the UI
    * never shows a dead run as eternally active; candidates checkpointed before the crash stay
-   * available for explicit resume.
+   * available for explicit resume. A terminal evolution left with a stale stage or evaluating
+   * marker is cleaned without changing its status or adding events.
    */
   private reconcileInterruptedEvolutions(): void {
     for (const evolution of this.store.listEvolutions()) {
-      if (evolution.status !== "queued" && evolution.status !== "running") continue;
+      const interrupted = evolution.status === "queued" || evolution.status === "running";
+      const staleMarkers = Boolean(evolution.stage) || evolution.candidates.some((c) => c.evaluating);
+      if (!interrupted && !staleMarkers) continue;
       const now = this.now();
+      const candidates = evolution.candidates.map((c) => {
+        if (!c.evaluating) return c;
+        const { evaluating: _evaluating, ...rest } = c;
+        return rest as EvolutionCandidate;
+      });
+      if (!interrupted) {
+        const cleaned: EvolutionRun = { ...evolution, candidates };
+        delete cleaned.stage;
+        this.store.saveEvolution(cleaned);
+        continue;
+      }
       const message = "服务端重启或上次进程中断，演化未完成";
       const event: EvolutionEvent = {
         id: genId("evt"),
         ts: now,
         phase: "finalizing",
-        message: `演化中断：${message}（候选 ${evolution.candidates.length} 个，可行 ${evolution.candidates.filter((c) => c.feasible).length} 个）`,
+        message: `演化中断：${message}（候选 ${candidates.length} 个，可行 ${candidates.filter((c) => c.feasible).length} 个）`,
       };
       const events = [...(evolution.events ?? []), event].slice(-200);
       const updated: EvolutionRun = {
         ...evolution,
+        candidates,
         status: "failed",
         stopReason: "failed",
         error: message,
@@ -415,6 +484,7 @@ export class EvalCenter {
   private skillContentsFor(scenario: Scenario | null): SkillPromptContent[] {
     const result: SkillPromptContent[] = [];
     const seen = new Set<string>();
+    const disabled = new Set(this.kernel.disabledSkillNames?.() ?? []);
     const allowed = scenario && scenario.skills !== null ? new Set(scenario.skills) : null;
     const loadDir = (dir: string, scope: SkillPromptContent["scope"]) => {
       if (!existsSync(dir)) return;
@@ -428,7 +498,7 @@ export class EvalCenter {
         return;
       }
       for (const name of names) {
-        if (seen.has(name) || (allowed && !allowed.has(name))) continue;
+        if (seen.has(name) || disabled.has(name) || (allowed && !allowed.has(name))) continue;
         if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$/.test(name) || name.includes("..")) continue;
         const file = path.join(dir, name, "SKILL.md");
         if (!existsSync(file)) continue;
@@ -446,6 +516,53 @@ export class EvalCenter {
     loadDir(this.store.skillsDir, "project");
     loadDir(path.join(this.kernel.agentHome, "agent", "skills"), "user");
     return result;
+  }
+
+  /** Content digest of a whole skill directory (SKILL.md plus scripts/references and any other resource files). */
+  private digestSkillDirectory(dir: string | null): string {
+    if (!dir || !existsSync(dir)) return "missing";
+    const hash = crypto.createHash("sha256");
+    const files: string[] = [];
+    let unreadable: string | null = null;
+    const walk = (abs: string, rel: string) => {
+      let entries: Array<{ name: string; isDirectory: () => boolean; isFile: () => boolean }>;
+      try {
+        entries = readdirSync(abs, { withFileTypes: true });
+      } catch (err) {
+        unreadable = `${rel || "."}：${err instanceof Error ? err.message : String(err)}`;
+        return;
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (entry.name.startsWith(".")) continue;
+        const childAbs = path.join(abs, entry.name);
+        const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) walk(childAbs, childRel);
+        else if (entry.isFile()) files.push(childRel);
+      }
+    };
+    walk(dir, "");
+    if (unreadable) {
+      throw new RuntimeError("INVALID_STATE", `无法读取技能目录内容（${unreadable}），无法校验评测环境`);
+    }
+    for (const rel of files) {
+      try {
+        hash.update(rel);
+        hash.update("\0");
+        hash.update(readFileSync(path.join(dir, rel)));
+        hash.update("\0");
+      } catch (err) {
+        throw new RuntimeError(
+          "INVALID_STATE",
+          `无法读取技能文件 ${rel}：${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    return hash.digest("hex");
+  }
+
+  private disabledSkillNamesSnapshot(): string[] {
+    return [...new Set(this.kernel.disabledSkillNames?.() ?? [])].sort();
   }
 
   // -------------------------------------------------------------------------
@@ -505,11 +622,16 @@ export class EvalCenter {
     globalPrompts: Array<{ name: string; content: string }>,
     skills: SkillPromptContent[],
     model: string | null,
+    skillResources: Array<{ name: string; scope: string; digest: string }>,
+    disabledSkills: string[],
   ): string {
     const environment = {
+      digestVersion: 2,
       model,
       system: this.buildPromptAppend(null, scenario, { scenarioPrompts, globalPrompts }),
       skills,
+      skillResources,
+      disabledSkills,
       whitelist: scenario?.skills,
       servers: scenario?.mcpServers,
       permissions: scenario?.permissions,
@@ -519,12 +641,19 @@ export class EvalCenter {
 
   private environmentDigest(scenario: Scenario | null, snapshot?: EvolutionEnvironmentSnapshot | null): string {
     if (snapshot) return snapshot.digest;
+    const skills = this.skillContentsFor(scenario);
     return this.computeEnvironmentDigest(
       scenario,
       scenario ? this.scenarioPrompts(scenario.id) : [],
       this.store.listActivePrompts(),
-      this.skillContentsFor(scenario),
+      skills,
       (scenario && this.resolveModel(scenario)) || this.kernel.defaultModel,
+      skills.map((skill) => ({
+        name: skill.name,
+        scope: skill.scope,
+        digest: this.digestSkillDirectory(this.snapshotSkillPath(skill, scenario, skill.name)),
+      })),
+      this.disabledSkillNamesSnapshot(),
     );
   }
 
@@ -542,8 +671,9 @@ export class EvalCenter {
     if (!existsSync(file)) return null;
     try {
       const raw = JSON.parse(readFileSync(file, "utf8")) as Partial<EvolutionEnvironmentSnapshot> & { version?: number };
-      if (raw.version !== 1 || typeof raw.digest !== "string" || !Array.isArray(raw.skills) ||
-        !Array.isArray(raw.scenarioPrompts) || !Array.isArray(raw.globalPrompts)) return null;
+      if (raw.version !== 2 || typeof raw.digest !== "string" || !Array.isArray(raw.skills) ||
+        !Array.isArray(raw.scenarioPrompts) || !Array.isArray(raw.globalPrompts) ||
+        !Array.isArray(raw.disabledSkills)) return null;
       return {
         dir,
         skillsDir: path.join(dir, "skills"),
@@ -553,6 +683,7 @@ export class EvalCenter {
         scenarioPrompts: raw.scenarioPrompts,
         globalPrompts: raw.globalPrompts,
         skills: raw.skills,
+        disabledSkills: raw.disabledSkills,
       };
     } catch {
       return null;
@@ -577,16 +708,45 @@ export class EvalCenter {
       const source = this.snapshotSkillPath(skill, liveScenario, skill.name);
       if (source && existsSync(source)) cpSync(source, path.join(skillsDir, skill.name), { recursive: true });
     }
-    const digest = this.computeEnvironmentDigest(scenario, scenarioPrompts, globalPrompts, skills, model);
-    const payload = { version: 1, digest, model, scenario, scenarioPrompts, globalPrompts, skills };
+    const disabledSkills = this.disabledSkillNamesSnapshot();
+    // Digest is computed from the frozen copies actually used by the sandbox, not live paths.
+    const skillResources = skills.map((skill) => ({
+      name: skill.name,
+      scope: skill.scope,
+      digest: this.digestSkillDirectory(path.join(skillsDir, skill.name)),
+    }));
+    const digest = this.computeEnvironmentDigest(
+      scenario,
+      scenarioPrompts,
+      globalPrompts,
+      skills,
+      model,
+      skillResources,
+      disabledSkills,
+    );
+    const payload = { version: 2, digest, model, scenario, scenarioPrompts, globalPrompts, skills, disabledSkills };
     writeFileSync(path.join(dir, "snapshot.json"), JSON.stringify(payload, null, 2), "utf8");
-    return { dir, skillsDir, digest, model, scenario, scenarioPrompts, globalPrompts, skills };
+    return { dir, skillsDir, digest, model, scenario, scenarioPrompts, globalPrompts, skills, disabledSkills };
   }
 
+  private snapshotDisabledSkillsMatch(snapshot: EvolutionEnvironmentSnapshot): boolean {
+    const current = this.disabledSkillNamesSnapshot();
+    return current.length === snapshot.disabledSkills.length && current.every((name, index) => name === snapshot.disabledSkills[index]);
+  }
+
+  private baselineModeOf(run: EvalRun): "recorded" | "baseline_mock" {
+    return run.mcpMock ? "baseline_mock" : "recorded";
+  }
+
+  /** Locked working baseline for a suite in the given eval mode; null when absent or stale. */
   private lockedBaseline(suite: EvalSuite, mcpMock = false): EvalRun | null {
-    const id = this.cycleForSuite(suite.id)?.baselineRunId;
+    const cycle = this.cycleForSuite(suite.id);
+    const mode = mcpMock ? "baseline_mock" : "recorded";
+    const id = cycle?.workingBaselineRunIds?.[mode];
     const run = id ? this.store.getRun(id) : null;
-    return run && Boolean(run.mcpMock) === mcpMock && this.canReuseBaseline(run, suite) ? run : null;
+    if (!run) return null;
+    if (this.baselineModeOf(run) !== mode) return null;
+    return this.canReuseBaseline(run, suite) ? run : null;
   }
 
   private canReuseBaseline(run: EvalRun, suite: EvalSuite): boolean {
@@ -601,7 +761,14 @@ export class EvalCenter {
     if (run.suiteUpdatedAt !== suite.updatedAt) return "任务集已变更";
     if (!gradingIsCurrent(run)) return "评分规则已更新";
     const scenario = suite.scenarioId ? this.requireScenario(suite.scenarioId) : null;
-    if (run.environmentDigest !== this.environmentDigest(scenario)) return "场景配置、提示词、技能或模型环境已变更";
+    let currentDigest: string;
+    try {
+      currentDigest = this.environmentDigest(scenario);
+    } catch (err) {
+      // Cannot read the effective skill environment reliably: refuse to reuse the baseline.
+      return errorText(err);
+    }
+    if (run.environmentDigest !== currentDigest) return "场景配置、提示词、技能或模型环境已变更";
     return undefined;
   }
 
@@ -668,6 +835,16 @@ export class EvalCenter {
       throw new RuntimeError("INVALID_COMMAND", "改进循环的任务集不能更换绑定场景");
     }
     if (scenarioId) this.requireScenario(scenarioId);
+    // Same calibration rule as task confirmation: a changed task must not re-introduce
+    // witnesses that fail against its checks (unchanged diagnosis drafts stay saveable).
+    for (const task of input.tasks) {
+      const previous = existing.tasks.find((t) => t.id === task.id);
+      const unchanged =
+        previous && isDeepStrictEqual(previous.checks, task.checks) && isDeepStrictEqual(previous.calibration, task.calibration);
+      if (unchanged) continue;
+      const calibrationIssue = evalCalibrationIssue(task);
+      if (calibrationIssue) throw new RuntimeError("INVALID_COMMAND", `任务 ${task.id}：${calibrationIssue}`);
+    }
     const suite: EvalSuite = {
       ...existing,
       id: input.id,
@@ -685,36 +862,60 @@ export class EvalCenter {
   }
 
   deleteSuite(id: string): void {
+    this.requireSuite(id);
+    const cycle = this.cycleForSuite(id);
+    if (cycle) {
+      throw new RuntimeError("INVALID_STATE", `任务集已绑定改进循环 ${cycle.id}，无法删除；请保留历史记录或删除改进循环`);
+    }
     if (!this.store.deleteSuite(id)) throw new RuntimeError("NOT_FOUND", `任务集不存在：${id}`);
   }
 
   /** Confirm (or replace) expected checks for one task; unconfirmed import-derived expectations become confirmed. */
-  confirmTaskExpectations(suiteId: string, taskId: string, input: { checks?: EvalCheck[] } = {}): EvalSuite {
+  confirmTaskExpectations(suiteId: string, taskId: string, input: ConfirmEvalTaskExpectationsInput = {}): EvalSuite {
     const suite = this.requireSuite(suiteId);
     this.assertSuiteCycleActive(suiteId, "修改任务集");
     const task = suite.tasks.find((t) => t.id === taskId);
     if (!task) throw new RuntimeError("NOT_FOUND", `任务不存在：${taskId}`);
     const now = this.now();
-    let nextTask: EvalTask;
+    const nextTask: EvalTask = { ...task };
+    if (input.split !== undefined) {
+      if (input.split === null) delete nextTask.split;
+      else nextTask.split = input.split;
+    }
+    if (input.rootCause !== undefined) {
+      if (input.rootCause === null) delete nextTask.rootCause;
+      else nextTask.rootCause = input.rootCause;
+    }
+    if (input.calibration !== undefined) {
+      if (input.calibration === null) delete nextTask.calibration;
+      else nextTask.calibration = input.calibration;
+    }
     if (input.checks) {
       if (input.checks.length === 0) throw new RuntimeError("INVALID_COMMAND", "至少保留一个检查项");
       const checks = dropPlaceholderEvalChecks(input.checks);
       validateTaskChecks(taskId, checks);
-      const expectations: EvalTaskExpectation[] = checks.map((check) => ({
+      if (nextTask.rootCause !== "mcp" && checks.every((check) => isPlaceholderEvalCheck(check))) {
+        throw new RuntimeError("INVALID_COMMAND", `任务 ${taskId}：只有占位检查，请补充可验证的完成标准`);
+      }
+      nextTask.checks = checks;
+      nextTask.expectations = checks.map((check) => ({
         check,
         source: "user",
         confirmed: true,
         confirmedAt: now,
       }));
-      nextTask = { ...task, checks, expectations };
     } else {
       const checks = dropPlaceholderEvalChecks(task.checks);
       const expectations: EvalTaskExpectation[] = checks.map((check) => {
         const existing = task.expectations?.find((e) => JSON.stringify(e.check) === JSON.stringify(check));
         return existing ? { ...existing, confirmed: true, confirmedAt: now } : { check, source: "import", confirmed: true, confirmedAt: now };
       });
-      nextTask = { ...task, checks, expectations };
+      nextTask.checks = checks;
+      nextTask.expectations = expectations;
     }
+    // Refuse to confirm a task whose criteria or calibration witnesses do not validate.
+    const criteriaIssue = evalCriteriaIssue({ tasks: [nextTask] });
+    if (criteriaIssue) throw new RuntimeError("INVALID_COMMAND", criteriaIssue);
     const updated: EvalSuite = {
       ...suite,
       tasks: suite.tasks.map((t) => (t.id === taskId ? nextTask : t)),
@@ -877,8 +1078,14 @@ export class EvalCenter {
     const sandboxSkillsDir = path.join(sandbox, "skills");
     if (snapshot) {
       if (existsSync(snapshot.skillsDir)) cpSync(snapshot.skillsDir, sandboxSkillsDir, { recursive: true });
-    } else if (existsSync(this.store.skillsDir)) {
-      cpSync(this.store.skillsDir, sandboxSkillsDir, { recursive: true });
+    } else {
+      // Copy only the effective skills (scenario > project > user) so shadowed copies never leak into the sandbox.
+      for (const skill of this.skillContentsFor(scenario)) {
+        const source = this.snapshotSkillPath(skill, scenario, skill.name);
+        if (!source || !existsSync(source)) continue;
+        mkdirSync(sandboxSkillsDir, { recursive: true });
+        cpSync(source, path.join(sandboxSkillsDir, skill.name), { recursive: true });
+      }
     }
     if (candidate?.kind === "skill") {
       const candidateDir = path.join(sandboxSkillsDir, candidate.name);
@@ -973,6 +1180,9 @@ export class EvalCenter {
     } = {},
   ): Promise<EvalRun> {
     const snapshot = opts.snapshot ?? null;
+    if (snapshot && !this.snapshotDisabledSkillsMatch(snapshot)) {
+      throw new RuntimeError("INVALID_STATE", "技能停用状态已变更，冻结环境不再有效，请重新演化");
+    }
     const effectiveScenario = snapshot ? snapshot.scenario : scenario;
     const run: EvalRun = {
       id: genId("run"),
@@ -1229,6 +1439,7 @@ export class EvalCenter {
    */
   confirmRecordedMcpReplay(suiteId: string, taskId: string, includeCallIds?: string[]): McpFixtureSet {
     const suite = this.requireSuite(suiteId);
+    this.assertSuiteCycleActive(suiteId, "修改任务集");
     const task = suite.tasks.find((t) => t.id === taskId);
     if (!task) throw new RuntimeError("NOT_FOUND", `任务不存在：${taskId}`);
     const entries = task.mcpReplay ?? [];
@@ -1356,6 +1567,7 @@ export class EvalCenter {
     this.assertSuiteCycleActive(existing.suiteId, "修改提案");
     const suite = this.requireSuite(suiteId);
     this.assertSuiteCycleActive(suiteId, "修改提案");
+    this.assertProposalSuiteAllowed(existing, suiteId, "修改提案");
     const content = input.content ?? existing.content;
     const requestedTarget = input.target ?? existing.target;
     const requestedName = input.name ?? existing.name;
@@ -1409,6 +1621,7 @@ export class EvalCenter {
     if (proposal.status === "rejected") throw new RuntimeError("INVALID_STATE", "已驳回的提案不能评测");
     const suiteId = input.suiteId ?? proposal.suiteId;
     const suite = this.requireSuite(suiteId);
+    this.assertProposalSuiteAllowed(proposal, suiteId, "评测提案");
     this.assertCriteria(suite);
     this.assertSuiteCycleActive(suiteId, "评测提案");
     const resolved = resolveCandidateTarget(suite, {
@@ -1486,11 +1699,11 @@ export class EvalCenter {
           : {}),
       });
       if (opts.signal?.aborted || candidateRun.error === "已取消") throw new Error("已取消");
-      if (this.cycleForSuite(suite.id)?.baselineRunId !== baselineRun.id) this.recordBaselineRun(suite, baselineRun, "update");
+      this.recordBaselineRun(suite, baselineRun, "if-missing");
     } else {
-      // Reuse the cycle's locked baseline when it was captured at the current suite revision so
-      // baseline, gate reasons, report deltas and approval all reference the exact same run.
-      const cycle = this.cycleForSuite(suite.id);
+      // Reuse the cycle's locked working baseline for this mode when it was captured at the
+      // current suite revision so baseline, gate reasons, report deltas and approval all
+      // reference the exact same run.
       const lockedBaseline = opts.baselineRun ?? this.lockedBaseline(suite);
       const staleReason = lockedBaseline ? this.baselineStaleReason(lockedBaseline, suite) : undefined;
       if (staleReason) {
@@ -1507,7 +1720,7 @@ export class EvalCenter {
             : {}),
         });
         if (opts.signal?.aborted || baselineRun.error === "已取消") throw new Error("已取消");
-        this.recordBaselineRun(suite, baselineRun, cycle?.baselineRunId ? "update" : "if-missing");
+        this.recordBaselineRun(suite, baselineRun, "if-missing");
       }
       const baselineError = this.baselineError(baselineRun);
       if (baselineError) throw new RuntimeError("INVALID_STATE", baselineError);
@@ -1615,10 +1828,17 @@ export class EvalCenter {
     ) {
       return "评测记录与当前提案内容不一致，请重新评测";
     }
+    const cycle = this.cycleForSuite(suite.id);
     const baselineRun = proposal.baselineRunId ? this.store.getRun(proposal.baselineRunId) : null;
-    const lockedId = this.cycleForSuite(suite.id)?.baselineRunId;
-    if (lockedId && lockedId !== proposal.baselineRunId) return "循环基线已更换，请重新评测候选";
     if (proposal.baselineRunId && !baselineRun) return "基线记录缺失，请重新评测";
+    if (cycle) {
+      // Approval compares against the current working baseline of the proposal's own eval mode.
+      if (!proposal.baselineRunId) return "基线记录缺失，请重新评测";
+      if (baselineRun) {
+        const locked = this.lockedBaseline(suite, this.baselineModeOf(baselineRun) === "baseline_mock");
+        if (!locked || locked.id !== proposal.baselineRunId) return "循环基线已更换，请重新评测候选";
+      }
+    }
     if (baselineRun) {
       const staleReason = this.baselineStaleReason(baselineRun, suite);
       if (staleReason) return `基线已过期（${staleReason}），请重新评测`;
@@ -1629,8 +1849,14 @@ export class EvalCenter {
       return "候选分数低于基线分数，不能晋升";
     }
     const scenario = suite.scenarioId ? this.requireScenario(suite.scenarioId) : null;
-    if (!baselineRun && run.environmentDigest && run.environmentDigest !== this.environmentDigest(scenario)) {
-      return "场景配置已变化，请重新评测候选";
+    if (!baselineRun && run.environmentDigest) {
+      try {
+        if (run.environmentDigest !== this.environmentDigest(scenario)) {
+          return "场景配置已变化，请重新评测候选";
+        }
+      } catch (err) {
+        return errorText(err);
+      }
     }
     return undefined;
   }
@@ -1643,6 +1869,7 @@ export class EvalCenter {
       throw new RuntimeError("INVALID_STATE", "提案未通过评测门禁，不能晋升（请先评测通过）");
     }
     const suite = this.requireSuite(proposal.suiteId);
+    this.assertProposalSuiteAllowed(proposal, proposal.suiteId, "批准晋升");
     this.assertCriteria(suite);
     this.assertSuiteCycleActive(suite.id, "批准晋升");
     const approvalIssue = this.proposalApprovalIssue(proposal, suite);
@@ -1872,6 +2099,7 @@ export class EvalCenter {
       prompts,
       entries,
       sessionId,
+      skills: this.skillContentsFor(scenario),
       ...(input.problemNote?.trim() ? { problemNote: input.problemNote.trim() } : {}),
     });
     const modelRef = this.resolveAnalysisModel(scenario);
@@ -2004,7 +2232,7 @@ export class EvalCenter {
       const priorBaseline = !this.cycleForSuite(suite.id) && priorId ? this.store.getRun(priorId) : null;
       const reusable = this.lockedBaseline(suite) ?? (priorBaseline && !priorBaseline.mcpMock &&
         this.canReuseBaseline(priorBaseline, suite) ? priorBaseline : null);
-      const baselineRun = reusable ?? await this.runEval({ suiteId: suite.id }, { baseline: "update", ...signalOpt });
+      const baselineRun = reusable ?? await this.runEval({ suiteId: suite.id }, { baseline: "if-missing", ...signalOpt });
       if (opts.signal?.aborted || baselineRun.error === "已取消") throw new Error("已取消");
       const baselineError = this.baselineError(baselineRun);
       if (baselineError) throw new RuntimeError("INVALID_STATE", baselineError);
@@ -2378,7 +2606,7 @@ export class EvalCenter {
         }
         baselineRun = baseline;
         current.baselineRunId = baseline.id;
-        if (!locked) this.recordBaselineRun(suite, baseline, "update");
+        if (!locked) this.recordBaselineRun(suite, baseline, "if-missing");
         if (current.mcpMock) {
           const sets = this.captureBaselineFixtures(baseline, suite, current.id);
           fixtureMap = {};
@@ -2952,12 +3180,24 @@ export class EvalCenter {
     if (evolution.status === "completed" || evolution.status === "failed" || evolution.status === "cancelled") {
       return evolution;
     }
+    let queuedJobId: string | null = null;
     if (evolution.jobId) {
+      try {
+        const job = this.jobs.get(evolution.jobId);
+        if (job.status === "queued") queuedJobId = job.id;
+      } catch {
+        // job record may be gone; still mark the evolution cancelled
+      }
       try {
         this.jobs.cancel(evolution.jobId);
       } catch {
         // job record may be gone; still mark the evolution cancelled
       }
+    }
+    if (queuedJobId) {
+      // The runner will never start for a cancelled queued job, so finalize the record here.
+      this.finalizeQueuedEvolutionCancel(evolution.id, queuedJobId);
+      return this.requireEvolution(evolution.id);
     }
     const updated: EvolutionRun = {
       ...evolution,
@@ -2968,7 +3208,43 @@ export class EvalCenter {
     };
     if (!updated.cost) delete updated.cost;
     this.store.saveEvolution(updated);
+    if (evolution.status === "queued") {
+      // No live runner owns this record (its job is missing or already finished); close the cycle loop.
+      this.attachEvolutionToCycle(updated, {
+        kind: "evolution.finished",
+        actor: "user",
+        message: `演化取消（cancelled）：候选 ${updated.candidates.length} 个，可行 ${updated.candidates.filter((c) => c.feasible).length} 个`,
+      });
+    }
     return updated;
+  }
+
+  /** Finalize an evolution whose job was cancelled before its runner ever started. */
+  private finalizeQueuedEvolutionCancel(evolutionId: string, jobId: string): void {
+    const evolution = this.store.getEvolution(evolutionId);
+    if (!evolution) return;
+    if (evolution.jobId !== jobId) return; // a newer resume job owns the record
+    if (evolution.status === "completed" || evolution.status === "failed" || evolution.status === "cancelled") return;
+    const candidates = evolution.candidates.map((c) => {
+      if (!c.evaluating) return c;
+      const { evaluating: _evaluating, ...rest } = c;
+      return rest as EvolutionCandidate;
+    });
+    const updated: EvolutionRun = {
+      ...evolution,
+      candidates,
+      status: "cancelled",
+      stopReason: "cancelled",
+      finishedAt: this.now(),
+    };
+    delete updated.stage;
+    if (!updated.cost) delete updated.cost;
+    this.store.saveEvolution(updated);
+    this.attachEvolutionToCycle(updated, {
+      kind: "evolution.finished",
+      actor: "user",
+      message: `演化取消（cancelled）：候选 ${updated.candidates.length} 个，可行 ${updated.candidates.filter((c) => c.feasible).length} 个`,
+    });
   }
 
   resumeEvolution(id: string): { job: EvalJob; evolution: EvolutionRun } {
@@ -2993,7 +3269,7 @@ export class EvalCenter {
     if (existing.scenarioId && scenario?.id !== existing.scenarioId) {
       throw new RuntimeError("INVALID_COMMAND", "演化场景与任务集不一致");
     }
-    const diagnosis = existing.analysisId ? this.requireDiagnosis(existing.analysisId) : null;
+    const diagnosis = existing.analysisId ? this.store.getDiagnosis(existing.analysisId) : null;
     if (diagnosis && diagnosis.scenarioId !== suite.scenarioId) {
       throw new RuntimeError("INVALID_COMMAND", "诊断与任务集必须绑定到同一场景");
     }
@@ -3049,6 +3325,12 @@ export class EvalCenter {
     const staleReason = this.baselineStaleReason(baselineRun, suite);
     if (staleReason || run.environmentDigest !== baselineRun.environmentDigest) {
       throw new RuntimeError("INVALID_STATE", `基线已过期（${staleReason ?? "评测环境与基线不一致"}），请重新演化`);
+    }
+    if (this.cycleForSuite(suite.id)) {
+      const locked = this.lockedBaseline(suite, this.baselineModeOf(baselineRun) === "baseline_mock");
+      if (!locked || locked.id !== baselineRun.id) {
+        throw new RuntimeError("INVALID_STATE", "循环基线已更换，请重新演化");
+      }
     }
     const gate = evaluateGate(baselineRun, run, suite, evolution.objective.epsilon);
     if (!gate.passed) {
@@ -3160,6 +3442,9 @@ export class EvalCenter {
     if (!existing) return null;
     const now = this.now();
     let updated: EvalCycle = { ...existing, ...patch, id: existing.id, updatedAt: now };
+    for (const key of Object.keys(patch) as Array<keyof EvalCycle>) {
+      if (patch[key] === undefined) delete (updated as unknown as Record<string, unknown>)[key];
+    }
     if (event) {
       updated = {
         ...updated,
@@ -3183,9 +3468,25 @@ export class EvalCenter {
     // Promoted cycles intentionally retain their pre-promotion environment.
     const active = !["promoted", "archived", "abandoned"].includes(cycle.status);
     const scenario = suite?.scenarioId ? this.scenarios?.get(suite.scenarioId) : null;
-    const baselineStale = Boolean(suite && baselineRun && (!this.isSuiteRevisionFresh(baselineRun, suite) ||
-      (active && baselineRun.environmentDigest !== this.environmentDigest(scenario ?? null))));
+    let baselineStale = Boolean(suite && baselineRun && !this.isSuiteRevisionFresh(baselineRun, suite));
+    if (!baselineStale && suite && baselineRun && active) {
+      try {
+        baselineStale = baselineRun.environmentDigest !== this.environmentDigest(scenario ?? null);
+      } catch {
+        // Effective skill environment cannot be verified: treat the baseline as stale.
+        baselineStale = true;
+      }
+    }
     const summary: EvalCycle = { ...cycle, latestActivityAt: Math.max(cycle.updatedAt, latestEventTs) };
+    if (suite) {
+      const workingStale: NonNullable<EvalCycle["workingBaselineStale"]> = {};
+      for (const mode of ["recorded", "baseline_mock"] as const) {
+        const id = cycle.workingBaselineRunIds?.[mode];
+        const run = id ? this.store.getRun(id) : null;
+        workingStale[mode] = !run || this.baselineModeOf(run) !== mode || Boolean(this.baselineStaleReason(run, suite));
+      }
+      summary.workingBaselineStale = workingStale;
+    }
     if (baselineStale) summary.baselineStale = true;
     else delete summary.baselineStale;
     return summary;
@@ -3233,6 +3534,7 @@ export class EvalCenter {
       },
       evolutionIds: [],
       proposalIds: [],
+      workingBaselineRunIds: {},
       status: "draft",
       events: [this.cycleEvent("cycle.created", discovery ? "system" : "user", `新建改进循环：${title}`, { type: "eval_cycle", id })],
       createdAt: now,
@@ -3296,7 +3598,22 @@ export class EvalCenter {
   }
 
   deleteCycle(id: string): void {
-    this.requireCycle(id);
+    const cycle = this.requireCycle(id);
+    if (cycle.status === "analyzing") {
+      throw new RuntimeError("INVALID_STATE", "改进循环正在分析中，请先取消分析并等待结束，再删除循环");
+    }
+    const activeJob = this.jobs
+      .list()
+      .find((job) => job.cycleId === id && (job.status === "queued" || job.status === "running" || this.jobs.isInFlight(job.id)));
+    if (activeJob) {
+      throw new RuntimeError("INVALID_STATE", `改进循环仍有进行中的作业（${activeJob.kind}），请先取消并等待结束：${activeJob.id}`);
+    }
+    const activeEvolution = this.store
+      .listEvolutions()
+      .find((evolution) => evolution.cycleId === id && (evolution.status === "queued" || evolution.status === "running"));
+    if (activeEvolution) {
+      throw new RuntimeError("INVALID_STATE", `改进循环仍有进行中的演化，请先取消并等待结束：${activeEvolution.id}`);
+    }
     if (!this.store.deleteCycle(id)) throw new RuntimeError("NOT_FOUND", `改进循环不存在：${id}`);
   }
 
@@ -3322,6 +3639,21 @@ export class EvalCenter {
   private assertSuiteCycleActive(suiteId: string, action: string): void {
     const cycle = this.cycleForSuite(suiteId);
     if (cycle) this.assertCycleActive(cycle, action);
+  }
+
+  /** A proposal belongs to the cycle/suite it was created for; cycle-bound proposals cannot move across cycles. */
+  private assertProposalSuiteAllowed(proposal: EvalProposal, suiteId: string, action: string): void {
+    const targetCycle = this.cycleForSuite(suiteId)?.id;
+    const originalCycle = proposal.cycleId ?? this.cycleForSuite(proposal.suiteId)?.id;
+    if (proposal.suiteId !== suiteId && (originalCycle || targetCycle)) {
+      throw new RuntimeError("INVALID_STATE", `提案不能跨改进循环移动任务集，无法${action}`);
+    }
+    if (originalCycle && targetCycle && originalCycle !== targetCycle) {
+      throw new RuntimeError("INVALID_STATE", `提案所属改进循环与任务集不一致，无法${action}`);
+    }
+    if (proposal.cycleId && !targetCycle) {
+      throw new RuntimeError("INVALID_STATE", `提案所属改进循环的任务集不存在，无法${action}`);
+    }
   }
 
   /** Recompute non-terminal cycle status from its proposals / evolutions. */
@@ -3370,6 +3702,10 @@ export class EvalCenter {
     if (event.kind === "proposal.promoted") {
       patch.promotedProposalId = proposal.id;
       patch.status = "promoted";
+      // A new promotion opens a fresh improvement round: clear working baselines and the previous
+      // post-check result. Earlier references remain on historical proposals and cycle events.
+      patch.workingBaselineRunIds = {};
+      patch.postPromotionRunId = undefined;
     }
     this.updateCycle(cycle.id, patch, {
       ...event,
@@ -3405,39 +3741,45 @@ export class EvalCenter {
   }
 
   /**
-   * Record a baseline run on the owning cycle. `update` is an explicit user baseline run;
-   * `if-missing` only fills in a cycle that has no baseline yet (internal evaluation baselines).
-   * After promotion the pre-promotion baseline is pinned so post-check comparisons stay valid.
+   * Record a baseline run on the owning cycle.
+   * - "skip": never registers (post-check runs live on postPromotionRunId).
+   * - "update": explicit rerun replaces the working baseline for the run's mode.
+   * - "if-missing": internal baselines fill/replace the working slot only when it has no currently
+   *   reusable baseline for that mode.
+   * Before the first promotion the recorded-mode working baseline also becomes the default report
+   * reference (baselineRunId/baselineScore); a mock baseline only fills that reference when no
+   * recorded baseline exists. After promotion baselineRunId stays pinned to the pre-promotion run.
    */
-  private recordBaselineRun(suite: EvalSuite, run: EvalRun, mode: "update" | "if-missing"): void {
-    if (run.status !== "completed") return;
+  private recordBaselineRun(suite: EvalSuite, run: EvalRun, mode: "update" | "if-missing" | "skip"): void {
+    if (mode === "skip") return;
     const cycle = this.cycleForSuite(suite.id);
     if (!cycle) return;
-    const scoreText = run.score !== undefined ? run.score.toFixed(2) : "-";
-    if (cycle.status === "promoted") {
-      this.updateCycle(cycle.id, {}, {
-        kind: "baseline.run",
-        actor: "user",
-        message: `上线后运行基线（保留上线前基线）：分数 ${scoreText}（${run.passed ? "通过" : "未通过"}）`,
-        ref: { type: "eval_run", id: run.id },
-      });
-      return;
-    }
     if (cycle.status === "archived" || cycle.status === "abandoned") return;
-    if (mode === "if-missing" && cycle.baselineRunId) return;
-    this.updateCycle(
-      cycle.id,
-      {
-        baselineRunId: run.id,
-        ...(run.score !== undefined ? { baselineScore: run.score } : {}),
-      },
-      {
-        kind: "baseline.run",
-        actor: "user",
-        message: `运行基线：分数 ${scoreText}（${run.passed ? "通过" : "未通过"}）`,
-        ref: { type: "eval_run", id: run.id },
-      },
-    );
+    if (run.candidate || run.suiteId !== suite.id) return;
+    if (run.status !== "completed" || run.results.some((result) => Boolean(result.error))) return;
+    if (this.baselineStaleReason(run, suite)) return;
+    const slot = this.baselineModeOf(run);
+    if (mode === "if-missing" && this.lockedBaseline(suite, slot === "baseline_mock")) return;
+    const promoted = Boolean(cycle.promotedProposalId);
+    const patch: Partial<EvalCycle> = {
+      workingBaselineRunIds: { ...(cycle.workingBaselineRunIds ?? {}), [slot]: run.id },
+    };
+    const updatesDefault = !promoted && (slot === "recorded" || !cycle.baselineRunId);
+    if (updatesDefault) {
+      patch.baselineRunId = run.id;
+      if (run.score !== undefined) patch.baselineScore = run.score;
+    }
+    const unchanged =
+      cycle.workingBaselineRunIds?.[slot] === run.id && (patch.baselineRunId === undefined || cycle.baselineRunId === run.id);
+    if (unchanged) return;
+    const scoreText = run.score !== undefined ? run.score.toFixed(2) : "-";
+    const pinnedNote = promoted && slot === "recorded";
+    this.updateCycle(cycle.id, patch, {
+      kind: "baseline.run",
+      actor: "user",
+      message: `${pinnedNote ? "上线后运行基线（保留上线前基线）" : "运行基线"}：分数 ${scoreText}（${run.passed ? "通过" : "未通过"}）`,
+      ref: { type: "eval_run", id: run.id },
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -3447,24 +3789,58 @@ export class EvalCenter {
   beginCycleAnalysis(cycleId: string): EvalCycle {
     const cycle = this.requireCycle(cycleId);
     this.assertCycleActive(cycle, "重新分析");
+    const operationId = genId("anl");
     const updated = this.updateCycle(
       cycleId,
-      { status: "analyzing" },
+      { status: "analyzing", analysisOperationId: operationId },
       { kind: "analysis.started", actor: "user", message: "开始链路分析" },
     );
     return this.cycleSummary(updated ?? cycle);
   }
 
-  linkCycleDiagnosis(cycleId: string, diagnosisId: string): EvalCycle {
-    const cycle = this.requireCycle(cycleId);
-    this.assertCycleActive(cycle, "关联诊断");
+  /** True while `operationId` still owns the cycle's in-flight analysis. */
+  private ownsAnalysisOperation(cycle: EvalCycle, operationId: string): boolean {
+    return cycle.status === "analyzing" && cycle.analysisOperationId === operationId;
+  }
+
+  /**
+   * Status a cycle should have once an analysis attempt exits (success, failure, cancel or
+   * restart recovery). A promoted cycle keeps its promoted status and pinned baseline, because
+   * promotion is a historical fact that an analysis attempt must not erase; older passed
+   * proposals do not override it here. Otherwise derive from active evolutions and candidates.
+   */
+  private cycleStatusAfterAnalysis(cycle: EvalCycle): EvalCycleStatus {
+    if (cycle.promotedProposalId) return "promoted";
+    const proposals = cycle.proposalIds
+      .map((id) => this.store.getProposal(id))
+      .filter((p): p is EvalProposal => Boolean(p));
+    const evolutions = cycle.evolutionIds
+      .map((id) => this.store.getEvolution(id))
+      .filter((e): e is EvolutionRun => Boolean(e));
+    if (evolutions.some((e) => e.status === "queued" || e.status === "running")) return "evolving";
+    const feasibleEvolution = evolutions.some(
+      (e) => (e.status === "completed" || e.status === "paused") && e.candidates.some((c) => c.feasible && !c.error && !c.proposalId),
+    );
+    if (proposals.some((p) => p.status === "passed") || feasibleEvolution) return "awaiting_approval";
+    return cycle.suiteId ? "ready" : "draft";
+  }
+
+  linkCycleDiagnosis(cycleId: string, diagnosisId: string, operationId?: string): EvalCycle {
+    const cycle = this.store.getCycle(cycleId);
+    if (!cycle) throw new RuntimeError("NOT_FOUND", `改进循环不存在：${cycleId}`);
+    if (operationId !== undefined && !this.ownsAnalysisOperation(cycle, operationId)) {
+      // Stale callback from an analysis that no longer owns the cycle: never write.
+      return this.cycleSummary(cycle);
+    }
+    if (operationId === undefined) this.assertCycleActive(cycle, "关联诊断");
     const diagnosis = this.requireDiagnosis(diagnosisId);
     if (diagnosis.scenarioId !== cycle.scenarioId) {
       throw new RuntimeError("INVALID_COMMAND", "诊断与改进循环的场景不一致");
     }
+    const status = this.cycleStatusAfterAnalysis(cycle);
     this.updateCycle(
       cycleId,
-      { diagnosisId, status: cycle.suiteId ? "ready" : "draft" },
+      { diagnosisId, status, analysisOperationId: undefined },
       {
         kind: "diagnosis.linked",
         actor: "model",
@@ -3472,14 +3848,17 @@ export class EvalCenter {
         ref: { type: "diagnosis", id: diagnosisId },
       },
     );
-    this.refreshCycleStatus(cycleId);
     return this.getCycle(cycleId);
   }
 
-  abortCycleAnalysis(cycleId: string): void {
+  abortCycleAnalysis(cycleId: string, operationId?: string): void {
     const cycle = this.store.getCycle(cycleId);
-    if (!cycle || cycle.status !== "analyzing") return;
-    this.updateCycle(cycleId, { status: cycle.suiteId ? "ready" : "draft" });
+    if (!cycle) return;
+    if (cycle.status === "archived" || cycle.status === "abandoned") return;
+    if (operationId !== undefined && !this.ownsAnalysisOperation(cycle, operationId)) return;
+    if (cycle.status !== "analyzing") return;
+    const status = this.cycleStatusAfterAnalysis(cycle);
+    this.updateCycle(cycleId, { status, analysisOperationId: undefined });
   }
 
   createCycleSuiteFromDiagnosis(cycleId: string, input: CreateEvalCycleSuiteInput = {}): EvalSuite {
@@ -3585,6 +3964,7 @@ export class EvalCenter {
     if (!cycle.promotedProposalId) throw new RuntimeError("INVALID_STATE", "尚无已晋升提案，无法上线后复测");
     const suite = this.requireSuite(cycle.suiteId);
     const taskCount = Math.max(1, suite.tasks.length);
+    const promotedProposalId = cycle.promotedProposalId;
     const job = this.jobs.enqueue("cycle_post_check", async (ctx) => {
       ctx.progress(0, taskCount, "上线后复测运行中");
       try {
@@ -3600,7 +3980,10 @@ export class EvalCenter {
         if (run.status !== "completed") {
           throw new RuntimeError("KERNEL_ERROR", run.error ?? `上线后复测运行失败：${run.status}`);
         }
-        const latest = this.store.getCycle(cycleId) ?? cycle;
+        const latest = this.store.getCycle(cycleId);
+        if (!latest || latest.promotedProposalId !== promotedProposalId) {
+          throw new RuntimeError("INVALID_STATE", "改进循环已变更或已删除，复测结果不再适用于当前晋升");
+        }
         const withRun: EvalCycle = { ...latest, postPromotionRunId: run.id, updatedAt: this.now() };
         this.appendCycleEvent(
           withRun,
@@ -3613,13 +3996,15 @@ export class EvalCenter {
         return { kind: "eval_cycle", id: cycleId };
       } catch (err) {
         if (!ctx.signal.aborted && !(err instanceof Error && err.message === "已取消")) {
-          const latest = this.store.getCycle(cycleId) ?? cycle;
-          this.appendCycleEvent(
-            latest,
-            "post_check.failed",
-            "system",
-            `上线后复测失败：${err instanceof Error ? err.message : String(err)}`,
-          );
+          const latest = this.store.getCycle(cycleId);
+          if (latest && latest.promotedProposalId === promotedProposalId) {
+            this.appendCycleEvent(
+              latest,
+              "post_check.failed",
+              "system",
+              `上线后复测失败：${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
         }
         throw err;
       }
@@ -3678,7 +4063,8 @@ export class EvalCenter {
       taskCount: results.length,
       passRate: results.length > 0 ? round4(passed / results.length) : 0,
       avgScore: run.score ?? 0,
-      editableScore: run.editableScore ?? run.score ?? 0,
+      // Editable score never falls back to the full (all-task) score.
+      ...(run.editableScore !== undefined ? { editableScore: run.editableScore } : {}),
       fixtureKey: this.fixtureKeyForRun(run),
       ...(metrics.avgLatencyMs !== undefined ? { avgLatencyMs: metrics.avgLatencyMs } : {}),
       ...(metrics.avgToolCalls !== undefined ? { avgToolCalls: metrics.avgToolCalls } : {}),
@@ -3700,7 +4086,9 @@ export class EvalCenter {
     return diagnosis.findings.map((finding) => {
       let baselineHits: { failed: number; total: number } | undefined;
       const exp = finding.expectation?.trim();
-      if ((finding.observableCheck || exp) && suite && baselineRun) {
+      // Current-task hits only make sense when the baseline ran the same suite revision and grading rules.
+      if ((finding.observableCheck || exp) && suite && baselineRun
+        && baselineRun.suiteUpdatedAt === suite.updatedAt && gradingIsCurrent(baselineRun)) {
         const outcomes: boolean[] = [];
         for (const task of suite.tasks) {
           const index = task.checks.findIndex((check) => finding.observableCheck
@@ -3802,7 +4190,13 @@ export class EvalCenter {
       else if (proposal.status === "failed") status = "infeasible";
       const gateReasons: string[] | undefined =
         proposal.gateReasons && proposal.gateReasons.length > 0 ? proposal.gateReasons : undefined;
-      const editableScore = evalRun?.editableScore ?? proposal.evalScore;
+      // Resolve the candidate's own evaluation-time baseline; never substitute another reference.
+      const ownBaselineRun = proposal.baselineRunId ? this.store.getRun(proposal.baselineRunId) : null;
+      const evalFixtureKey = evalRun ? this.fixtureKeyForRun(evalRun) : undefined;
+      const ownBaselineScore = ownBaselineRun && evalFixtureKey && this.fixtureKeyForRun(ownBaselineRun) === evalFixtureKey
+        ? ownBaselineRun.editableScore
+        : undefined;
+      const editableScore = evalRun?.editableScore;
       entries.push({
         key: proposal.id,
         id: proposal.origin?.candidateId ?? proposal.id,
@@ -3816,8 +4210,10 @@ export class EvalCenter {
         ...(proposal.origin?.evolutionRunId ? { evolutionId: proposal.origin.evolutionRunId } : {}),
         proposalId: proposal.id,
         ...(editableScore !== undefined ? { editableScore } : {}),
-        ...(proposal.evalScore !== undefined ? { evalScore: proposal.evalScore } : {}),
-        ...(proposal.baselineScore !== undefined ? { baselineScore: proposal.baselineScore } : {}),
+        ...(evalRun?.score !== undefined || proposal.evalScore !== undefined
+          ? { evalScore: evalRun?.score ?? proposal.evalScore }
+          : {}),
+        ...(ownBaselineScore !== undefined ? { baselineScore: ownBaselineScore } : {}),
         ...(this.runPassRate(evalRun) !== undefined ? { passRate: this.runPassRate(evalRun)! } : {}),
         ...(evalRun?.scoreVector ? { perTask: evalRun.scoreVector } : {}),
         ...(proposal.gatePassed !== undefined ? { gatePassed: proposal.gatePassed } : {}),
@@ -3827,7 +4223,7 @@ export class EvalCenter {
         ...(approvalIssue ? { approvalIssue } : {}),
         ...metrics,
         mechanicalChecks: checks,
-        ...(evalRun ? { fixtureKey: this.fixtureKeyForRun(evalRun) } : {}),
+        ...(evalFixtureKey ? { fixtureKey: evalFixtureKey } : {}),
         activeContent: this.activeContentForCandidate(target, proposal.name, scenario),
         createdAt: proposal.createdAt,
       });
@@ -3860,12 +4256,18 @@ export class EvalCenter {
         else if (!evolutionBaseline) approvalIssue = "基线评测记录缺失，请重新演化";
         else {
           try {
-            const staleReason = this.baselineStaleReason(evolutionBaseline, suite);
-            if (staleReason) approvalIssue = `基线已过期（${staleReason}），请重新演化`;
-            else if (run.environmentDigest !== evolutionBaseline.environmentDigest) approvalIssue = "评测环境与基线不一致，请重新演化";
-            else {
-              const gate = evaluateGate(evolutionBaseline, run, suite, evolution.objective.epsilon);
-              if (!gate.passed) approvalIssue = `候选未通过门禁：${gate.reasons.join("；") || "未通过"}`;
+            const cycle = this.cycleForSuite(suite.id);
+            const locked = cycle ? this.lockedBaseline(suite, this.baselineModeOf(evolutionBaseline) === "baseline_mock") : null;
+            if (cycle && (!locked || locked.id !== evolutionBaseline.id)) {
+              approvalIssue = "循环基线已更换，请重新演化";
+            } else {
+              const staleReason = this.baselineStaleReason(evolutionBaseline, suite);
+              if (staleReason) approvalIssue = `基线已过期（${staleReason}），请重新演化`;
+              else if (run.environmentDigest !== evolutionBaseline.environmentDigest) approvalIssue = "评测环境与基线不一致，请重新演化";
+              else {
+                const gate = evaluateGate(evolutionBaseline, run, suite, evolution.objective.epsilon);
+                if (!gate.passed) approvalIssue = `候选未通过门禁：${gate.reasons.join("；") || "未通过"}`;
+              }
             }
           } catch (err) {
             approvalIssue = errorText(err);
@@ -3879,7 +4281,11 @@ export class EvalCenter {
         status = "checks_failed";
       else if (candidate.feasible) status = "feasible";
       else if (candidate.runId || candidate.error) status = "infeasible";
-      const editableScore = candidate.editableScore ?? run?.editableScore;
+      const runFixtureKey = run ? this.fixtureKeyForRun(run) : undefined;
+      const ownBaselineScore = evolutionBaseline && runFixtureKey && this.fixtureKeyForRun(evolutionBaseline) === runFixtureKey
+        ? evolutionBaseline.editableScore
+        : undefined;
+      const editableScore = run?.editableScore ?? candidate.editableScore;
       entries.push({
         key: `${evolution.id}#${candidate.id}`,
         id: candidate.id,
@@ -3896,7 +4302,7 @@ export class EvalCenter {
         ...(candidate.proposalId ? { proposalId: candidate.proposalId } : {}),
         ...(editableScore !== undefined ? { editableScore } : {}),
         ...(run?.score !== undefined ? { evalScore: run.score } : {}),
-        ...(evolutionBaseline?.score !== undefined ? { baselineScore: evolutionBaseline.score } : {}),
+        ...(ownBaselineScore !== undefined ? { baselineScore: ownBaselineScore } : {}),
         ...(this.runPassRate(run) !== undefined ? { passRate: this.runPassRate(run)! } : {}),
         ...(Object.keys(candidate.perTask).length > 0 ? { perTask: candidate.perTask } : {}),
         gatePassed: candidate.feasible,
@@ -3906,7 +4312,7 @@ export class EvalCenter {
         ...(approvalIssue ? { approvalIssue } : {}),
         ...metrics,
         mechanicalChecks: checks,
-        ...(run ? { fixtureKey: this.fixtureKeyForRun(run) } : {}),
+        ...(runFixtureKey ? { fixtureKey: runFixtureKey } : {}),
         activeContent: this.activeContentForCandidate(target, candidate.name ?? "", scenario),
         ...(candidate.evaluating ? { evaluating: true } : {}),
         ...(candidate.error ? { error: candidate.error } : {}),
@@ -3917,11 +4323,17 @@ export class EvalCenter {
     return entries.map((entry, index) => ({ ...entry, label: reportCandidateLabel(index) }));
   }
 
-  private buildRecommendation(
-    candidates: EvalReportCandidate[],
-    baselineMetrics: EvalBaselineMetrics | null,
-  ): EvalReportRecommendation {
-    const scoreOf = (candidate: EvalReportCandidate): number => candidate.editableScore ?? candidate.evalScore ?? 0;
+  private buildRecommendation(candidates: EvalReportCandidate[]): EvalReportRecommendation {
+    const scoreOf = (candidate: EvalReportCandidate): number | undefined => candidate.editableScore;
+    const fmtScore = (value: number | undefined): string => (value === undefined ? "—" : value.toFixed(2));
+    const compareScore = (a: EvalReportCandidate, b: EvalReportCandidate): number => {
+      const left = scoreOf(a);
+      const right = scoreOf(b);
+      if (left === undefined && right === undefined) return 0;
+      if (left === undefined) return 1;
+      if (right === undefined) return -1;
+      return right - left;
+    };
     const pooled = candidates.filter(
       (c) =>
         (c.status === "feasible" || c.status === "promoted") &&
@@ -3934,27 +4346,33 @@ export class EvalCenter {
     const feasible = available.length > 0 ? available : pooled;
     feasible.sort(
       (a, b) =>
-        scoreOf(b) - scoreOf(a) ||
+        compareScore(a, b) ||
         (a.avgLatencyMs ?? Number.POSITIVE_INFINITY) - (b.avgLatencyMs ?? Number.POSITIVE_INFINITY) ||
         (a.avgToolCalls ?? Number.POSITIVE_INFINITY) - (b.avgToolCalls ?? Number.POSITIVE_INFINITY) ||
         (a.avgTokens ?? Number.POSITIVE_INFINITY) - (b.avgTokens ?? Number.POSITIVE_INFINITY) ||
         a.createdAt - b.createdAt,
     );
-    const baselineScore = baselineMetrics?.editableScore ?? baselineMetrics?.avgScore ?? 0;
     if (feasible.length > 0) {
       const best = feasible[0]!;
-      const delta = scoreOf(best) - baselineScore;
+      // Use the candidate's own evaluation-time baseline (never another grouping's baseline).
+      const ownBaseline = best.baselineScore;
+      const bestScore = scoreOf(best);
+      const delta = bestScore !== undefined && ownBaseline !== undefined ? bestScore - ownBaseline : undefined;
+      const baselineSummary = ownBaseline !== undefined
+        ? `${ownBaseline.toFixed(2)}${delta !== undefined ? `（${delta >= 0 ? "+" : ""}${delta.toFixed(2)}）` : ""}`
+        : "—";
+      const referenceSummary = best.baselineRunId ? `参照运行 ${best.baselineRunId}` : "参照运行缺失";
       const reasons: string[] = [];
       reasons.push(`可行候选 ${feasible.length} 个，按可编辑均分排序（同分比较延迟 / 工具调用 / Tokens）`);
       reasons.push(
-        `候选 ${best.label}（${best.name}）可编辑均分 ${scoreOf(best).toFixed(2)}，基线 ${baselineScore.toFixed(2)}（${delta >= 0 ? "+" : ""}${delta.toFixed(2)}）`,
+        `候选 ${best.label}（${best.name}）可编辑均分 ${fmtScore(scoreOf(best))}，基线 ${baselineSummary}（${referenceSummary}）`,
       );
       if (best.avgLatencyMs !== undefined) reasons.push(`平均延迟 ${best.avgLatencyMs}ms`);
       if (best.avgToolCalls !== undefined) reasons.push(`平均工具调用 ${best.avgToolCalls.toFixed(2)} 次`);
       if (best.avgTokens !== undefined) reasons.push(`平均 Tokens ≈ ${best.avgTokens}`);
       const others = feasible
         .slice(1)
-        .map((c) => `${c.label}（${scoreOf(c).toFixed(2)}）`)
+        .map((c) => `${c.label}（${fmtScore(scoreOf(c))}）`)
         .join("、");
       if (others) reasons.push(`其它可行候选：${others}`);
       const promotedOnly = best.status === "promoted";
@@ -3962,8 +4380,8 @@ export class EvalCenter {
         candidateKey: best.key,
         label: best.label,
         text: promotedOnly
-          ? `当前线上版本 ${best.label}：可编辑均分 ${scoreOf(best).toFixed(2)}（基线 ${baselineScore.toFixed(2)}）`
-          : `推荐候选 ${best.label}：可编辑均分 ${scoreOf(best).toFixed(2)}（基线 ${baselineScore.toFixed(2)}）`,
+          ? `当前线上版本 ${best.label}：可编辑均分 ${fmtScore(scoreOf(best))}（基线 ${baselineSummary}）`
+          : `推荐候选 ${best.label}：可编辑均分 ${fmtScore(scoreOf(best))}（基线 ${baselineSummary}）`,
         reasons: promotedOnly
           ? ["暂无新的可上线候选", ...reasons.slice(1)]
           : reasons,
@@ -3997,6 +4415,42 @@ export class EvalCenter {
     };
   }
 
+  /** Validate a historical run selected for report comparison (never used as the cycle working baseline). */
+  private historicalBaselineIssue(
+    run: EvalRun,
+    suite: EvalSuite,
+  ): { code: "NOT_FOUND" | "INVALID_STATE"; message: string } | undefined {
+    if (run.suiteId !== suite.id) {
+      return { code: "NOT_FOUND", message: `基线运行不属于该循环的任务集：${run.id}` };
+    }
+    if (run.status !== "completed") {
+      return { code: "INVALID_STATE", message: `只能选择已完成的评测运行作为历史基线（当前状态：${run.status}）` };
+    }
+    if (run.error) {
+      return { code: "INVALID_STATE", message: "历史基线运行存在执行错误，不能用于对比" };
+    }
+    const errored = run.results.filter((result) => Boolean(result.error));
+    if (errored.length > 0) {
+      return { code: "INVALID_STATE", message: `历史基线运行存在任务执行错误（${errored.map((r) => r.taskId).join("、")}），不能用于对比` };
+    }
+    const resultIds = new Set(run.results.map((result) => result.taskId));
+    let complete = run.results.length > 0 && resultIds.size === run.results.length;
+    if (complete && run.scoreVector) {
+      const vectorIds = Object.keys(run.scoreVector);
+      complete = vectorIds.length === resultIds.size && vectorIds.every((taskId) => resultIds.has(taskId));
+    } else if (complete && run.suiteUpdatedAt === suite.updatedAt) {
+      // Same suite revision: verify against the current task list.
+      complete = suite.tasks.every((task) => resultIds.has(task.id));
+    }
+    if (!complete || !run.results.every((result) => Number.isFinite(result.score))) {
+      return { code: "INVALID_STATE", message: "历史基线运行缺少完整结果，不能用于对比" };
+    }
+    if (run.score === undefined || !Number.isFinite(run.score) || run.score < 0 || run.score > 1) {
+      return { code: "INVALID_STATE", message: "历史基线运行缺少有效分数，不能用于对比" };
+    }
+    return undefined;
+  }
+
   getCycleReport(id: string, options: { baselineRunId?: string } = {}): EvalCycleReport {
     const cycle = this.requireCycle(id);
     const diagnosis = cycle.diagnosisId ? this.store.getDiagnosis(cycle.diagnosisId) ?? null : null;
@@ -4004,9 +4458,11 @@ export class EvalCenter {
     let baselineRun: EvalRun | null = cycle.baselineRunId ? this.store.getRun(cycle.baselineRunId) : null;
     if (options.baselineRunId) {
       const override = this.store.getRun(options.baselineRunId);
-      if (!override || override.candidate || (cycle.suiteId && override.suiteId !== cycle.suiteId)) {
+      if (!override || !suite || !cycle.suiteId || override.candidate || override.suiteId !== cycle.suiteId) {
         throw new RuntimeError("NOT_FOUND", `基线运行不存在或不属于该循环的任务集：${options.baselineRunId}`);
       }
+      const issue = this.historicalBaselineIssue(override, suite);
+      if (issue) throw new RuntimeError(issue.code, issue.message);
       baselineRun = override;
     }
     const baselineMetrics = baselineRun ? this.baselineMetrics(baselineRun) : null;
@@ -4023,8 +4479,28 @@ export class EvalCenter {
           ...(latestEvolution.bestCandidateId ? { bestCandidateId: latestEvolution.bestCandidateId } : {}),
         }
       : { frontier: [] };
-    const recommendation = this.buildRecommendation(candidates, baselineMetrics);
+    const recommendation = this.buildRecommendation(candidates);
+    const promotedProposal = cycle.promotedProposalId ? this.store.getProposal(cycle.promotedProposalId) ?? null : null;
+    const postCheckBaselineRunId = promotedProposal?.baselineRunId;
+    const postCheckBaselineRun = postCheckBaselineRunId ? this.store.getRun(postCheckBaselineRunId) : null;
+    const postCheckBaselineMetrics = postCheckBaselineRun ? this.baselineMetrics(postCheckBaselineRun) : null;
     const postCheckRun = cycle.postPromotionRunId ? this.store.getRun(cycle.postPromotionRunId) : null;
+    let postCheckComparable: boolean | undefined;
+    if (postCheckRun) {
+      postCheckComparable = Boolean(
+        postCheckBaselineRun &&
+          postCheckBaselineRun.id !== postCheckRun.id &&
+          !postCheckBaselineRun.candidate &&
+          !postCheckRun.candidate &&
+          postCheckRun.status === "completed" &&
+          postCheckRun.suiteId === postCheckBaselineRun.suiteId &&
+          postCheckRun.suiteUpdatedAt === postCheckBaselineRun.suiteUpdatedAt &&
+          gradingIsCurrent(postCheckBaselineRun) &&
+          gradingIsCurrent(postCheckRun) &&
+          Boolean(postCheckRun.mcpMock) === Boolean(postCheckBaselineRun.mcpMock) &&
+          this.fixtureKeyForRun(postCheckRun) === this.fixtureKeyForRun(postCheckBaselineRun),
+      );
+    }
     const timeline = [...cycle.events].sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id));
     return {
       cycle: this.cycleSummary(cycle),
@@ -4037,6 +4513,9 @@ export class EvalCenter {
       pareto,
       recommendation,
       postCheckRun,
+      ...(postCheckBaselineRunId ? { postCheckBaselineRunId } : {}),
+      postCheckBaselineMetrics,
+      ...(postCheckComparable !== undefined ? { postCheckComparable } : {}),
       timeline,
     };
   }
@@ -4054,7 +4533,13 @@ export class EvalCenter {
   }
 
   cancelJob(id: string): EvalJob {
-    return this.jobs.cancel(id);
+    const existing = this.jobs.get(id);
+    const job = this.jobs.cancel(id);
+    if (existing.status === "queued" && job.kind === "evolution_run") {
+      // Cancelled before its runner started: the execution path will never finalize the record.
+      this.finalizeQueuedEvolutionCancel(job.targetId, job.id);
+    }
+    return job;
   }
 
   waitForJob(id: string): Promise<EvalJob> {
@@ -4100,6 +4585,7 @@ export class EvalCenter {
     if (proposal.status === "rejected") throw new RuntimeError("INVALID_STATE", "已驳回的提案不能评测");
     const suiteId = input.suiteId ?? proposal.suiteId;
     const suite = this.requireSuite(suiteId);
+    this.assertProposalSuiteAllowed(proposal, suiteId, "评测提案");
     this.assertCriteria(suite);
     this.assertSuiteCycleActive(suiteId, "评测提案");
     if (suite.scenarioId) this.requireScenario(suite.scenarioId);

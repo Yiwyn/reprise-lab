@@ -7,7 +7,10 @@ import {
   ClientFrameSchema,
   CreateEvalProposalInputSchema,
   CreateEvalRunInputSchema,
+  CreateEvalCycleInputSchema,
   CreateEvalSuiteFromSessionInputSchema,
+  ConfirmEvalTaskExpectationsInputSchema,
+  ImportEvalCycleSessionInputSchema,
   CreateMcpServerInputSchema,
   CreateSkillInputSchema,
   EvalMcpReplaySchema,
@@ -432,8 +435,15 @@ describe("protocol schemas", () => {
       timeRange: { from: 1, to: 2 },
       split: "target",
     };
-    expect(parseJsonSafe(CreateEvalSuiteFromSessionInputSchema, fromSession).ok).toBe(true);
+    expect(parseJsonSafe(CreateEvalSuiteFromSessionInputSchema, { ...fromSession, timeRange: undefined }).ok).toBe(true);
+    expect(parseJsonSafe(CreateEvalSuiteFromSessionInputSchema, fromSession).ok).toBe(false);
     expect(parseJsonSafe(CreateEvalSuiteFromSessionInputSchema, { ...fromSession, turnRange: { from: 0, to: 1 } }).ok).toBe(false);
+    // Cycle creation and cycle-session import share the same exclusive-range rule.
+    expect(parseJsonSafe(CreateEvalCycleInputSchema, { scenarioId: "crm", sessionId: "s1", turnRange: { from: 1, to: 2 }, timeRange: { from: 1, to: 2 } }).ok).toBe(false);
+    expect(parseJsonSafe(CreateEvalCycleInputSchema, { scenarioId: "crm", sessionId: "s1", timeRange: { from: 1, to: 2 } }).ok).toBe(true);
+    expect(parseJsonSafe(ImportEvalCycleSessionInputSchema, { turnRange: { from: 1, to: 2 }, timeRange: { from: 1, to: 2 } }).ok).toBe(false);
+    expect(parseJsonSafe(ImportEvalCycleSessionInputSchema, { timeRange: { from: 1, to: 2 } }).ok).toBe(true);
+    expect(parseJsonSafe(ConfirmEvalTaskExpectationsInputSchema, { calibration: null, split: null }).ok).toBe(true);
 
     // Run/result v2 fields.
     const run = {

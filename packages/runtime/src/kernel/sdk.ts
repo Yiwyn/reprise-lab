@@ -318,6 +318,8 @@ export interface Kernel {
   /** List skills from a single directory only (used for scenario skill directories, no global/project dedup). */
   listSkillsInDir(dir: string): SkillInfo[];
   readSkill(name: string, extraSkillPaths?: string[]): SkillDetail | null;
+  /** Names of currently disabled skills (shared by live sessions, eval sandboxes and environment digests). */
+  disabledSkillNames(): string[];
   /** Scenario id persisted in a session JSONL (custom entry), or null for default sessions. */
   readSessionScenarioId(file: string): Promise<string | null>;
   setSkillEnabled(name: string, enabled: boolean): boolean;
@@ -1834,11 +1836,21 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
     return "other";
   }
 
+  /**
+   * Effective skills with the single precedence rule used everywhere (later dirs shadow earlier):
+   * user (global) < project < extraSkillPaths in order (scenario, then candidate/sandbox).
+   */
+  function loadEffectiveSkills(extraSkillPaths: string[] = []): Skill[] {
+    const baseDirs = [globalSkillsDir].filter((p) => existsSync(p));
+    const base =
+      baseDirs.length > 0
+        ? loadSkills({ cwd: workspace, agentDir, skillPaths: baseDirs, includeDefaults: false }).skills
+        : [];
+    return overlaySkills(base, [projectSkillsDir, ...extraSkillPaths], { cwd: workspace, agentDir });
+  }
+
   function listSkills(extraSkillPaths: string[] = []): SkillInfo[] {
-    const dirs = [globalSkillsDir, projectSkillsDir, ...extraSkillPaths].filter(
-      (p): p is string => typeof p === "string" && p.length > 0 && existsSync(p),
-    );
-    const { skills } = loadSkills({ cwd: workspace, agentDir, skillPaths: dirs, includeDefaults: false });
+    const skills = loadEffectiveSkills(extraSkillPaths);
     return skills
       .map((s) => ({
         name: s.name,
@@ -2453,6 +2465,9 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
     listSkills,
     listSkillsInDir,
     readSkill,
+    disabledSkillNames(): string[] {
+      return [...disabledSkills].sort();
+    },
     setSkillEnabled(name: string, enabled: boolean): boolean {
       const exists = listSkills().some((s) => s.name === name);
       if (!exists) return false;
@@ -2672,13 +2687,15 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
           resolve();
         }, timeoutMs);
       });
+      let resolveAbort: (() => void) | undefined;
       const abortPromise = new Promise<void>((resolve) => {
         if (!input.signal) return;
         if (input.signal.aborted) {
           resolve();
           return;
         }
-        input.signal.addEventListener("abort", () => resolve(), { once: true });
+        resolveAbort = () => resolve();
+        input.signal.addEventListener("abort", resolveAbort, { once: true });
       });
       let usageInfo: ReturnType<typeof readUsage> = null;
       try {
@@ -2696,6 +2713,7 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
       } finally {
         if (timer) clearTimeout(timer);
         input.signal?.removeEventListener("abort", onAbort);
+        if (resolveAbort) input.signal?.removeEventListener("abort", resolveAbort);
         unsubscribe();
         usageInfo = readUsage(session);
         try {

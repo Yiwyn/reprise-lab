@@ -34,6 +34,8 @@ export interface NextAction {
 
 export interface NextActionContext {
   baseline?: EvalRun;
+  /** The cycle's current recorded-mode working baseline (what the next round compares against). */
+  workingBaseline?: EvalRun;
   diagnosis: EvalDiagnosis | null;
   suite: EvalSuite | null;
   proposals: EvalProposal[];
@@ -70,16 +72,18 @@ function staleProposalIssue(cycle: EvalCycle, suite: EvalSuite | null, proposal:
   ) {
     return "评测记录与当前提案内容不一致，请重新评测";
   }
-  if (cycle.baselineStale) return "基线已过期，请重新评测";
-  if (cycle.baselineRunId && cycle.baselineRunId !== proposal.baselineRunId) return "循环基线已更换，请重新评测候选";
   const baseline = proposal.baselineRunId ? runs.find((item) => item.id === proposal.baselineRunId) : undefined;
-  if (proposal.baselineRunId && !baseline) return "基线记录缺失，请重新评测";
-  if (baseline) {
-    if (baseline.status !== "completed" || baseline.results.some((result) => result.error)) return "基线已过期（基线运行失败），请重新评测";
-    if (baseline.gradingVersion !== EVAL_GRADING_VERSION) return "基线已过期（评分规则已更新），请重新评测";
-    if (baseline.suiteUpdatedAt !== suite.updatedAt) return "基线已过期（任务集已变更），请重新评测";
-    if (run.environmentDigest !== baseline.environmentDigest) return "评测环境与基线不一致，请重新评测";
+  if (!proposal.baselineRunId || !baseline) return "基线记录缺失，请重新评测";
+  // Approval compares against the current working baseline of the proposal's own eval mode.
+  const mode = baseline.mcpMock ? "baseline_mock" : "recorded";
+  if (!cycle.workingBaselineRunIds?.[mode] || cycle.workingBaselineRunIds[mode] !== baseline.id) {
+    return "循环基线已更换，请重新评测候选";
   }
+  if (cycle.workingBaselineStale?.[mode]) return "基线已过期，请重新评测";
+  if (baseline.status !== "completed" || baseline.results.some((result) => result.error)) return "基线已过期（基线运行失败），请重新评测";
+  if (baseline.gradingVersion !== EVAL_GRADING_VERSION) return "基线已过期（评分规则已更新），请重新评测";
+  if (baseline.suiteUpdatedAt !== suite.updatedAt) return "基线已过期（任务集已变更），请重新评测";
+  if (run.environmentDigest !== baseline.environmentDigest) return "评测环境与基线不一致，请重新评测";
   return undefined;
 }
 
@@ -95,11 +99,15 @@ function staleEvolutionCandidateIssue(
   const run = candidate.runId ? runs.find((item) => item.id === candidate.runId) : undefined;
   const baseline = evolution.baselineRunId ? runs.find((item) => item.id === evolution.baselineRunId) : undefined;
   if (!run || !baseline) return "候选或基线评测记录缺失，请重新演化";
+  const mode = baseline.mcpMock ? "baseline_mock" : "recorded";
+  if (!cycle.workingBaselineRunIds?.[mode] || cycle.workingBaselineRunIds[mode] !== baseline.id) {
+    return "循环基线已更换，请重新演化";
+  }
+  if (cycle.workingBaselineStale?.[mode]) return "基线已过期，请重新演化";
   if (baseline.status !== "completed" || baseline.results.some((result) => result.error)) return "基线已过期（基线运行失败），请重新演化";
   if (baseline.gradingVersion !== EVAL_GRADING_VERSION) return "基线已过期（评分规则已更新），请重新演化";
   if (baseline.suiteUpdatedAt !== suite.updatedAt) return "基线已过期（任务集已变更），请重新演化";
   if (run.environmentDigest !== baseline.environmentDigest) return "评测环境与基线不一致，请重新演化";
-  if (cycle.baselineStale && cycle.baselineRunId === evolution.baselineRunId) return "基线已过期，请重新演化";
   return undefined;
 }
 
@@ -139,6 +147,7 @@ export function buildNextActionContext(
   const issues = approvalIssues ?? deriveApprovalIssues(cycle, suite, proposals, evolutions, sources.runs);
   return {
     baseline: sources.runs.find(run => run.id === cycle.baselineRunId),
+    workingBaseline: sources.runs.find(run => run.id === cycle.workingBaselineRunIds?.recorded),
     diagnosis: cycle.diagnosisId ? (sources.diagnoses.find((d) => d.id === cycle.diagnosisId) ?? null) : null,
     suite,
     proposals,
@@ -155,6 +164,11 @@ export function baselineTargetSaturated(suite: EvalSuite, baseline?: EvalRun): b
   if (!baseline || baseline.status !== "completed" || baseline.suiteUpdatedAt !== suite.updatedAt || baseline.results.some(result => result.error)) return false;
   const targets = suite.tasks.filter(task => task.split === "target" && task.rootCause !== "mcp");
   return targets.length > 0 && targets.every(task => baseline.results.some(result => result.taskId === task.id && result.score === 1));
+}
+
+/** True when the cycle has a usable (present, current and not stale) working baseline for a mode. */
+export function hasWorkingBaseline(cycle: EvalCycle, mode: "recorded" | "baseline_mock" = "recorded"): boolean {
+  return Boolean(cycle.workingBaselineRunIds?.[mode]) && cycle.workingBaselineStale?.[mode] === false;
 }
 
 export interface CycleOutcome {
@@ -183,8 +197,8 @@ export function cycleOutcome(cycle: EvalCycle, ctx: NextActionContext): CycleOut
   if (staleApproval) return { label: zh.cycleOutcomeNeedsReevaluate, color: "warning" };
   if (ctx.evolutions.some((e) => e.status === "paused")) return { label: zh.cycleOutcomeNeedsReview, color: "warning" };
   if (ctx.suite && evalCriteriaIssue(ctx.suite)) return { label: zh.cycleOutcomeInvalidCriteria, color: "warning" };
-  if (ctx.suite && baselineTargetSaturated(ctx.suite, ctx.baseline)) return { label: zh.cycleOutcomeNotReproduced, color: "warning" };
-  if (!ctx.suite || !cycle.baselineRunId || cycle.baselineStale) return { label: zh.cycleOutcomeWaiting, color: "default" };
+  if (ctx.suite && baselineTargetSaturated(ctx.suite, ctx.workingBaseline ?? ctx.baseline)) return { label: zh.cycleOutcomeNotReproduced, color: "warning" };
+  if (!ctx.suite || !hasWorkingBaseline(cycle, "recorded")) return { label: zh.cycleOutcomeWaiting, color: "default" };
   return { label: zh.cycleOutcomeFixing, color: "warning" };
 }
 
@@ -292,7 +306,11 @@ export function getNextAction(cycle: EvalCycle, ctx: NextActionContext): NextAct
     };
   }
   const pendingExpectations = pendingExpectationTaskCount(suite);
-  if (pendingExpectations > 0 && (!cycle.baselineRunId || cycle.baselineStale)) {
+  const promoted = Boolean(cycle.promotedProposalId);
+  // After promotion the default report baseline stays pinned; next-round baselines are
+  // established on demand, so a promoted cycle never loops on "rerun baseline".
+  const needsBaseline = !promoted && !hasWorkingBaseline(cycle, "recorded");
+  if (pendingExpectations > 0 && needsBaseline) {
     return {
       stage: "tasks",
       kind: "confirm-tasks",
@@ -302,12 +320,13 @@ export function getNextAction(cycle: EvalCycle, ctx: NextActionContext): NextAct
     };
   }
 
-  if (!cycle.baselineRunId || cycle.baselineStale) {
+  if (needsBaseline) {
+    const hadBaseline = Boolean(cycle.workingBaselineRunIds?.recorded);
     return {
       stage: "tasks",
       kind: "run-baseline",
-      label: cycle.baselineStale ? zh.nextActionRerunStaleBaseline : zh.nextActionRunBaseline,
-      hint: cycle.baselineStale ? zh.nextActionStaleBaselineHint : zh.nextActionRunBaselineHint,
+      label: hadBaseline ? zh.nextActionRerunStaleBaseline : zh.nextActionRunBaseline,
+      hint: hadBaseline ? zh.nextActionStaleBaselineHint : zh.nextActionRunBaselineHint,
       secondary: cycle.diagnosisId
         ? [{ kind: "generate-candidate", label: zh.nextActionGenerateCandidate, stage: "evolve" }]
         : [{ kind: "manual-proposal", label: zh.nextActionManualProposal, stage: "approve" }],
@@ -330,7 +349,6 @@ export function getNextAction(cycle: EvalCycle, ctx: NextActionContext): NextAct
   ];
   const approvableCount = passedProposals.length + feasibleEvolution.length;
   const hasCandidates = proposals.length > 0 || evolutions.some((e) => e.candidates.length > 0);
-  const promoted = Boolean(cycle.promotedProposalId);
 
   if (approvableCount > 0) {
     return {
@@ -365,7 +383,7 @@ export function getNextAction(cycle: EvalCycle, ctx: NextActionContext): NextAct
     };
   }
 
-  if (baselineTargetSaturated(suite, ctx.baseline)) {
+  if (baselineTargetSaturated(suite, ctx.workingBaseline ?? ctx.baseline)) {
     return { stage: "tasks", kind: "confirm-tasks", label: zh.evalsReviewTargets, hint: zh.evalsBaselineSaturated, secondary: [] };
   }
 

@@ -433,9 +433,6 @@ export function CandidateWorkbench({
 }) {
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const scenarioBound = Boolean(report.suite?.scenarioId ?? report.cycle.scenarioId);
-  const baselineScore = report.baselineMetrics
-    ? (report.baselineMetrics.editableScore ?? report.baselineMetrics.avgScore)
-    : undefined;
   const recommendationKey = report.recommendation.candidateKey;
   const recommended = recommendationKey
     ? resolveCandidate(
@@ -517,8 +514,9 @@ export function CandidateWorkbench({
             {report.candidates.map((candidate) => {
               const resolved = resolveCandidate(candidate, proposals, handlers.executionErrors);
               const { proposal } = resolved;
-              const score = candidate.editableScore ?? candidate.evalScore;
-              const ownBaseline = candidate.baselineScore ?? baselineScore;
+              // Own editable score and own evaluation-time baseline only; never another historical reference.
+              const score = candidate.editableScore;
+              const ownBaseline = candidate.baselineScore;
               const delta = score !== undefined && ownBaseline !== undefined ? score - ownBaseline : undefined;
               const isRecommended = candidate.key === recommendationKey;
               const isEditing = editingKey === candidate.key && Boolean(proposal);
@@ -560,13 +558,11 @@ export function CandidateWorkbench({
                       </div>
                       <div className="mt-1 flex flex-wrap items-baseline gap-2">
                         <span className="font-mono text-sm font-semibold text-foreground">{fmtScore(score)}</span>
-                        {delta !== undefined && (
-                          <span className={`font-mono text-[11px] ${deltaColor(delta)}`}>
-                            {`${zh.campaignReportDeltaPrefix} ${fmtDelta(delta)}`}
-                          </span>
-                        )}
+                        <span className={`font-mono text-[11px] ${delta !== undefined ? deltaColor(delta) : "text-muted"}`}>
+                          {`${zh.campaignReportDeltaPrefix} ${delta !== undefined ? fmtDelta(delta) : "—"}`}
+                        </span>
                         <span className="text-[10px] text-muted">
-                          {`${zh.campaignReportEditableScore}${ownBaseline !== undefined ? ` · 基线 ${fmtScore(ownBaseline)}` : ""}`}
+                          {`${zh.campaignReportEditableScore} · ${zh.evalsProposalBaseline} ${fmtScore(ownBaseline)}`}
                         </span>
                       </div>
                       {candidate.rationale && (
@@ -667,8 +663,8 @@ export function CandidateDetailDrawer({
     null;
   if (!candidate) return null;
   const resolved = resolveCandidate(candidate, proposals, handlers.executionErrors);
-  const score = candidate.editableScore ?? candidate.evalScore;
-  const baselineScore = candidate.baselineScore ?? report.baselineMetrics?.editableScore ?? report.baselineMetrics?.avgScore;
+  const score = candidate.editableScore;
+  const baselineScore = candidate.baselineScore;
   const delta = score !== undefined && baselineScore !== undefined ? score - baselineScore : undefined;
   return (
     <div
@@ -728,8 +724,8 @@ export function CandidateDetailDrawer({
             <Chip color={resolved.statusColor} variant="soft" size="sm">{resolved.statusLabel}</Chip>
             <span className="font-mono text-[11px] text-muted">
               {`${zh.campaignReportEditableScore} ${fmtScore(score)}`}
-              {delta !== undefined ? `（${fmtDelta(delta)}）` : ""}
-              {baselineScore !== undefined ? ` · ${zh.evalsProposalBaseline} ${fmtScore(baselineScore)}` : ""}
+              {`（${delta !== undefined ? fmtDelta(delta) : "—"}）`}
+              {` · ${zh.evalsProposalBaseline} ${fmtScore(baselineScore)}`}
             </span>
           </div>
           <CandidateActions resolved={resolved} handlers={handlers} includeDetail={false} />

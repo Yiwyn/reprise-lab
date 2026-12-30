@@ -8,6 +8,7 @@ import type {
   CreateEvalDiagnosisInput,
   CreateEvalSuiteFromDiagnosisInput,
   CreateEvalSuiteFromSessionInput,
+  ConfirmEvalTaskExpectationsInput,
   CreateEvolutionRunInput,
   CreateMcpServerInput,
   CreateMemoryInput,
@@ -213,7 +214,7 @@ export interface AgentService {
   cancelEvalEvolution(id: string): Promise<EvolutionRun>;
   resumeEvalEvolution(id: string): Promise<{ job: EvalJob; evolution: EvolutionRun }>;
   materializeEvalEvolutionCandidate(evolutionId: string, candidateId: string): Promise<EvalProposal>;
-  confirmEvalTaskExpectations(suiteId: string, taskId: string, input?: { checks?: EvalCheck[] }): Promise<EvalSuite>;
+  confirmEvalTaskExpectations(suiteId: string, taskId: string, input?: ConfirmEvalTaskExpectationsInput): Promise<EvalSuite>;
   confirmRecordedMcpReplay(suiteId: string, taskId: string, includeCallIds?: string[]): Promise<McpFixtureSet>;
   listMcpFixtureSets(): Promise<McpFixtureSet[]>;
   getMcpFixtureSet(id: string): Promise<McpFixtureSet>;

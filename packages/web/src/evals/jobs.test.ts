@@ -53,6 +53,19 @@ describe("eval job helpers", () => {
       status: "danger",
       text: "已取消：运行基线评测",
     });
+    // Replacement patterns in error text ($&, $$) must be shown verbatim.
+    expect(evalJobNotice(job({ kind: "proposal_evaluate", status: "failed", error: "x$&y" }))).toEqual({
+      status: "danger",
+      text: "评测候选失败：x$&y",
+    });
+    expect(evalJobNotice(job({ kind: "proposal_evaluate", status: "failed", error: "bad $$" }))).toEqual({
+      status: "danger",
+      text: "评测候选失败：bad $$",
+    });
+    expect(evalJobNotice(job({ kind: "proposal_evaluate", status: "failed" }))).toEqual({
+      status: "danger",
+      text: "评测候选失败：未知错误",
+    });
   });
 
   it("maps running jobs to CandidateWorkbench busy keys", () => {

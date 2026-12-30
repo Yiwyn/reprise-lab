@@ -153,14 +153,72 @@ export class EvalStore {
     this.pruneRuns();
   }
 
-  /** Remove the oldest run records (and their trajectory artifacts) beyond `maxRuns`. Returns removed ids. */
+  /** Strictly parse a persisted collection; a corrupt record must not be mistaken for "no reference". */
+  private readCollectionStrict<T extends { id: string }>(dir: string): T[] {
+    if (!existsSync(dir)) return [];
+    const out: T[] = [];
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith(".json")) continue;
+      const file = path.join(dir, name);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(readFileSync(file, "utf8"));
+      } catch (err) {
+        throw new Error(`无法解析评测记录 ${name}：${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || typeof (parsed as { id?: unknown }).id !== "string") {
+        throw new Error(`评测记录格式无效：${name}`);
+      }
+      out.push(parsed as T);
+    }
+    return out;
+  }
+
+  /** Run ids still referenced by persisted cycles, proposals or evolutions (never pruned). */
+  referencedRunIds(): Set<string> {
+    const ids = new Set<string>();
+    const add = (value: unknown) => {
+      if (typeof value === "string" && value.length > 0) ids.add(value);
+    };
+    for (const cycle of this.readCollectionStrict<EvalCycle>(this.cyclesDir)) {
+      add(cycle.baselineRunId);
+      add(cycle.postPromotionRunId);
+      const working = (cycle as EvalCycle & { workingBaselineRunIds?: Record<string, unknown> }).workingBaselineRunIds;
+      if (working && typeof working === "object") {
+        for (const id of Object.values(working)) add(id);
+      }
+    }
+    for (const proposal of this.readCollectionStrict<EvalProposal>(this.proposalsDir)) {
+      add(proposal.baselineRunId);
+      add(proposal.evalRunId);
+    }
+    for (const evolution of this.readCollectionStrict<EvolutionRun>(this.evolutionsDir)) {
+      add(evolution.baselineRunId);
+      for (const candidate of evolution.candidates ?? []) add(candidate.runId);
+    }
+    return ids;
+  }
+
+  /**
+   * Remove the oldest run records (and their trajectory artifacts) beyond `maxRuns`.
+   * Runs referenced by persisted workflow records or still executing are kept.
+   * Returns removed ids.
+   */
   pruneRuns(maxRuns: number = this.maxRuns): string[] {
     const limit = Math.max(1, Math.floor(maxRuns));
     const runs = this.listRuns();
     if (runs.length <= limit) return [];
+    let protectedIds: Set<string>;
+    try {
+      protectedIds = this.referencedRunIds();
+    } catch (err) {
+      console.warn(`[evals] 跳过运行记录裁剪：${err instanceof Error ? err.message : String(err)}`);
+      return [];
+    }
     const removed: string[] = [];
     for (const run of runs.slice(limit)) {
       if (!isSafeEvalId(run.id)) continue;
+      if (protectedIds.has(run.id) || run.status === "running") continue;
       rmSync(path.join(this.runsDir, `${run.id}.json`), { force: true });
       this.removeArtifacts(run.id);
       removed.push(run.id);

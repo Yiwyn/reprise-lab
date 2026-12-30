@@ -15,7 +15,9 @@ import type {
   EvalTask,
   MechanicalCheckResult,
 } from "@reprise-lab/protocol";
+import { EVAL_GRADING_VERSION } from "@reprise-lab/protocol";
 import { zh } from "../i18n/zh";
+import { editableDelta, reportBaselineComparableToSuite } from "../evals/report";
 
 export type CycleStage = "analyze" | "tasks" | "evolve" | "approve";
 
@@ -168,7 +170,8 @@ function fmtTokens(value: number | undefined): string {
 function splitLabel(split: EvalTask["split"]): string {
   if (split === "regression") return "回归";
   if (split === "holdout") return "留出";
-  return "目标";
+  if (split === "target") return "目标";
+  return "—";
 }
 
 function runSummaryMetrics(run: EvalRun | null | undefined): {
@@ -290,6 +293,14 @@ export function BaselineMetricsPanel({
               </div>
             ))}
           </div>
+          {report.baselineRun && report.suite && report.baselineRun.suiteUpdatedAt !== report.suite.updatedAt && (
+            <div
+              data-testid="report-baseline-revision-note"
+              className="rounded-xl border border-border bg-surface-secondary px-3 py-2 text-[11px] text-muted"
+            >
+              {zh.campaignReportBaselineRevisionNote}
+            </div>
+          )}
           {report.suite && report.baselineRun && (
             <div className="overflow-x-auto rounded-xl border border-border" data-testid="report-baseline-table">
               <table className="w-full min-w-[760px] border-collapse text-left text-[11px]">
@@ -307,15 +318,26 @@ export function BaselineMetricsPanel({
                   </tr>
                 </thead>
                 <tbody>
-                  {report.suite.tasks.map((task) => {
-                    const result = report.baselineRun?.results.find((r) => r.taskId === task.id);
+                  {(report.baselineRun.suiteUpdatedAt === report.suite.updatedAt
+                    ? report.suite.tasks.map((task) => {
+                        const result = report.baselineRun!.results.find((r) => r.taskId === task.id);
+                        return { id: task.id, name: task.name || task.id, rawName: task.name, split: task.split, result };
+                      })
+                    : report.baselineRun.results.map((result) => ({
+                        id: result.taskId,
+                        name: result.taskName || result.taskId,
+                        rawName: result.taskName,
+                        split: undefined,
+                        result,
+                      }))
+                  ).map(({ id, name, rawName, split, result }) => {
                     return (
-                      <tr key={task.id} data-testid={`report-baseline-task-${task.id}`} className="border-t border-border align-top">
+                      <tr key={id} data-testid={`report-baseline-task-${id}`} className="border-t border-border align-top">
                         <td className="px-2.5 py-2">
-                          <div className="font-medium text-foreground">{task.name || task.id}</div>
-                          {task.name && <div className="font-mono text-[10px] text-muted">{task.id}</div>}
+                          <div className="font-medium text-foreground">{name}</div>
+                          {rawName && <div className="font-mono text-[10px] text-muted">{id}</div>}
                         </td>
-                        <td className="px-2.5 py-2 text-muted">{splitLabel(task.split)}</td>
+                        <td className="px-2.5 py-2 text-muted">{splitLabel(split)}</td>
                         <td className="px-2.5 py-2">
                           {result ? (
                             <Chip color={result.passed ? "success" : "danger"} variant="soft" size="sm">
@@ -499,9 +521,6 @@ export function CandidateMatrix({
   selectedKey?: string | null;
   onSelect?: (key: string) => void;
 }) {
-  const baselineScore = report.baselineMetrics
-    ? (report.baselineMetrics.editableScore ?? report.baselineMetrics.avgScore)
-    : undefined;
   return (
     <Card data-testid="report-candidates" className="gap-3 p-4">
       <div>
@@ -518,10 +537,9 @@ export function CandidateMatrix({
       ) : (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
           {report.candidates.map((candidate) => {
-            const score = candidate.editableScore ?? candidate.evalScore;
-            // Compare each candidate with the baseline it was actually gated against.
-            const candidateBaseline = candidate.baselineScore ?? baselineScore;
-            const delta = score !== undefined && candidateBaseline !== undefined ? score - candidateBaseline : undefined;
+            // Compare each candidate only with the editable-score baseline it was actually gated against.
+            const score = candidate.editableScore;
+            const delta = editableDelta(score, candidate.baselineScore);
             const selected = selectedKey === candidate.key;
             return (
               <button
@@ -563,11 +581,9 @@ export function CandidateMatrix({
                 </div>
                 <div className="flex flex-wrap items-baseline gap-2">
                   <span className="font-mono text-lg font-semibold text-foreground">{fmtScore(score)}</span>
-                  {delta !== undefined && (
-                    <span className={`font-mono text-[11px] ${deltaColor(delta)}`}>
-                      {`${zh.campaignReportDeltaPrefix} ${fmtDelta(delta)}`}
-                    </span>
-                  )}
+                  <span className={`font-mono text-[11px] ${delta !== undefined ? deltaColor(delta) : "text-muted"}`}>
+                    {`${zh.campaignReportDeltaPrefix} ${delta !== undefined ? fmtDelta(delta) : "—"}`}
+                  </span>
                   <span className="text-[10px] text-muted">{zh.campaignReportEditableScore}</span>
                 </div>
                 <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-muted">
@@ -633,7 +649,9 @@ export function ComparisonTable({
   );
   const tasks = report.suite?.tasks ?? [];
   const baseline = report.baselineMetrics;
-  const baselineEditable = baseline ? (baseline.editableScore ?? baseline.avgScore) : undefined;
+  const baselineEditable = baseline?.editableScore;
+  const baselineCompatible = reportBaselineComparableToSuite(report.baselineRun, report.suite);
+  const baselineGradingCurrent = report.baselineRun?.gradingVersion === EVAL_GRADING_VERSION;
   const baselineTaskScore = (taskId: string): number | undefined =>
     report.baselineRun?.results.find((r) => r.taskId === taskId)?.score;
   const candidateTaskScore = (candidate: EvalReportCandidate, taskId: string): number | undefined =>
@@ -641,7 +659,7 @@ export function ComparisonTable({
   const baselineTargetAvg = tasks.length > 0 ? taskMean(tasks, "target", baselineTaskScore) : undefined;
   const fmtPct = (value: number | undefined): string => (value === undefined ? "—" : `${Math.round(value * 100)}%`);
 
-  if (!baseline || baselineEditable === undefined || candidates.length === 0) {
+  if (!baseline || candidates.length === 0) {
     return (
       <Card data-testid="report-comparison" className="gap-3 p-4">
         <div>
@@ -668,6 +686,7 @@ export function ComparisonTable({
 
   const renderTable = (groupKey: string, groupCandidates: EvalReportCandidate[]) => {
     const sameFixtureAsBaseline = groupKey === "unknown" || !baseline.fixtureKey || groupKey === baseline.fixtureKey;
+    const deltaComparable = sameFixtureAsBaseline && baselineCompatible && baselineGradingCurrent;
     const rows: Array<{
       id: string;
       label: string;
@@ -678,7 +697,7 @@ export function ComparisonTable({
       id: "editableScore",
       label: zh.campaignReportEditableScore,
       baseline: fmtScore(baselineEditable),
-      values: groupCandidates.map((c) => ({ text: fmtScore(c.editableScore ?? c.evalScore) })),
+      values: groupCandidates.map((c) => ({ text: fmtScore(c.editableScore) })),
     });
     rows.push({
       id: "targetAvg",
@@ -725,11 +744,9 @@ export function ComparisonTable({
       label: zh.campaignReportComparisonDeltaRow,
       baseline: "—",
       values: groupCandidates.map((c) => {
-        if (!sameFixtureAsBaseline) return { text: "—" };
-        const score = c.editableScore ?? c.evalScore;
-        if (score === undefined) return { text: "—" };
-        const delta = score - baselineEditable;
-        return { text: fmtDelta(delta), className: deltaColor(delta) };
+        if (!deltaComparable) return { text: "—" };
+        const delta = editableDelta(c.editableScore, baselineEditable);
+        return delta === undefined ? { text: "—" } : { text: fmtDelta(delta), className: deltaColor(delta) };
       }),
     });
     return (
@@ -811,6 +828,16 @@ export function ComparisonTable({
             {`${zh.campaignReportComparisonBaselineFixture}：${fixtureGroupLabel(baseline.fixtureKey)}`}
           </p>
         )}
+        {report.baselineRun && (
+          <p className="mt-0.5 break-all font-mono text-[10px] text-muted" data-testid="report-comparison-baseline-run">
+            {`${zh.campaignReportComparisonBaselineRun}：${report.baselineRun.id} · ${new Date(report.baselineRun.startedAt).toLocaleString()}`}
+          </p>
+        )}
+        {report.baselineRun && !baselineCompatible && (
+          <p className="mt-0.5 text-[10px] text-warning-soft-foreground" data-testid="report-comparison-baseline-mismatch">
+            {zh.campaignReportBaselineRevisionNote}
+          </p>
+        )}
       </div>
       <div className="flex flex-col gap-3">{Array.from(groups.entries()).map(([key, list]) => renderTable(key, list))}</div>
     </Card>
@@ -859,7 +886,7 @@ export function ParetoPanel({
   const recommendedKey = report.recommendation.candidateKey;
   const points = report.candidates
     .map((candidate) => {
-      const y = candidate.editableScore ?? candidate.evalScore;
+      const y = candidate.editableScore;
       const x = metricValue(candidate, metric);
       return y !== undefined && x !== undefined ? { candidate, x, y } : null;
     })
@@ -868,7 +895,7 @@ export function ParetoPanel({
   const frontierPoints = points.filter((p) => frontierIds.has(p.candidate.id));
   const baselineMetrics = report.baselineMetrics;
   const baselineX = metricBaselineValue(baselineMetrics, metric);
-  const baselineY = baselineMetrics?.avgScore;
+  const baselineY = baselineMetrics?.editableScore;
   const allX = [...points.map((p) => p.x), ...(baselineX !== undefined ? [baselineX] : [])];
   const allY = [...points.map((p) => p.y), ...(baselineY !== undefined ? [baselineY] : [])];
   const minX = allX.length > 0 ? Math.min(...allX) : 0;
@@ -1052,7 +1079,7 @@ export function ParetoPanel({
                         )}
                       </div>
                       <div className="mt-0.5 flex flex-wrap gap-x-3 text-[10px] text-muted">
-                        <span>{`${zh.campaignReportEditableScore} ${fmtScore(c.editableScore ?? c.evalScore)}`}</span>
+                        <span>{`${zh.campaignReportEditableScore} ${fmtScore(c.editableScore)}`}</span>
                         <span>{`${zh.campaignReportMetricAvgLatency} ${fmtMs(c.avgLatencyMs)}`}</span>
                         <span>{`${zh.campaignReportMetricAvgToolCalls} ${fmtToolCalls(c.avgToolCalls)}`}</span>
                         <span>{`${zh.campaignReportMetricAvgTokens} ${fmtTokens(c.avgTokens)}`}</span>
@@ -1152,14 +1179,15 @@ export function PostCheckPanel({
   disabled?: boolean;
   onPostCheck: () => void;
 }) {
-  const before = report.baselineMetrics;
+  const before = report.postCheckBaselineMetrics ?? report.baselineMetrics;
   const run = report.postCheckRun;
   const after = runSummaryMetrics(run);
   const promoted = Boolean(report.cycle.promotedProposalId);
+  const comparable = report.postCheckComparable !== false;
   const rows: Array<{ id: string; label: string; before: string; after: string; delta?: string; deltaClass?: string }> = [];
   if (before && run) {
     const deltaNum = (a: number | undefined, b: number | undefined): number | undefined =>
-      a !== undefined && b !== undefined ? b - a : undefined;
+      comparable && a !== undefined && b !== undefined ? b - a : undefined;
     const push = (
       id: string,
       label: string,
@@ -1248,6 +1276,11 @@ export function PostCheckPanel({
           <div className="break-all font-mono text-[10px] text-muted">
             {`${zh.campaignReportPostCheckRunPrefix}：${run.id} · ${new Date(run.startedAt).toLocaleString()}`}
           </div>
+          {!comparable && (
+            <div className="text-[11px] text-warning-soft-foreground" data-testid="report-post-check-incomparable">
+              {zh.campaignReportPostCheckIncomparable}
+            </div>
+          )}
           <div className="overflow-x-auto rounded-xl border border-border">
             <table className="w-full min-w-[420px] border-collapse text-left text-[11px]" data-testid="report-post-check-table">
               <thead className="bg-surface-secondary text-muted">
@@ -1506,7 +1539,7 @@ export function CandidateDetailPanel({
               {candidateStatusLabel(candidate.status)}
             </Chip>
             <span className="font-mono text-[11px] text-muted">
-              {`${zh.campaignReportEditableScore} ${fmtScore(candidate.editableScore ?? candidate.evalScore)}`}
+              {`${zh.campaignReportEditableScore} ${fmtScore(candidate.editableScore)}`}
             </span>
           </div>
           <CandidateDetailBody candidate={candidate} />

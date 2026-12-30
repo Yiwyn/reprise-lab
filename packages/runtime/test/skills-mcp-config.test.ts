@@ -125,6 +125,25 @@ describe("skills and MCP page-side management (ADR-018)", () => {
       await expect(rt.deleteSkill("my-skill")).rejects.toMatchObject({ code: "NOT_FOUND" });
     });
 
+    it("resolves same-named project and global skills to the project copy", async () => {
+      const rt = await open();
+      mkdirSync(path.join(projectSkillsDir(), "shared"), { recursive: true });
+      writeFileSync(path.join(projectSkillsDir(), "shared", "SKILL.md"), skillMd("shared", "Project copy"), "utf8");
+      mkdirSync(path.join(home, "agent", "skills", "shared"), { recursive: true });
+      writeFileSync(path.join(home, "agent", "skills", "shared", "SKILL.md"), skillMd("shared", "User copy"), "utf8");
+      const listed = await rt.getSkills();
+      expect(listed).toHaveLength(1);
+      expect(listed[0]).toMatchObject({ name: "shared", source: "project" });
+      expect((await rt.getSkill("shared")).content).toContain("Project copy");
+      await rt.updateSkillContent("shared", skillMd("shared", "Edited project copy"));
+      expect(readFileSync(path.join(projectSkillsDir(), "shared", "SKILL.md"), "utf8")).toContain("Edited project copy");
+      expect(readFileSync(path.join(home, "agent", "skills", "shared", "SKILL.md"), "utf8")).toContain("User copy");
+      await rt.deleteSkill("shared");
+      expect(existsSync(path.join(projectSkillsDir(), "shared"))).toBe(false);
+      const remaining = await rt.getSkills();
+      expect(remaining).toEqual([expect.objectContaining({ name: "shared", source: "global" })]);
+    });
+
     it("lists scenario skills separately with scenario metadata and reads their detail via scenarioId", async () => {
       const rt = await open();
       await rt.createSkill({ name: "shared-skill", description: "Global version", content: "# Global body", scope: "global" });

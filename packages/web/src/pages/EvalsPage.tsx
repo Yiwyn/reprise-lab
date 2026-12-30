@@ -13,6 +13,7 @@ import type {
     EvalCycle,
     EvalCycleReport,
     EvalDiagnosis,
+    EvalExample,
     EvalJob,
     EvalJobKind,
     EvalProposal,
@@ -25,6 +26,7 @@ import type {
     EvalTaskExpectation,
     EvalTaskRootCause,
     EvalTaskSplit,
+    ConfirmEvalTaskExpectationsInput,
     EvolutionCandidate,
     EvolutionRun,
     EvolutionSeedCandidate,
@@ -33,7 +35,7 @@ import type {
     SessionSummary,
     UpdateEvalProposalInput,
 } from "@reprise-lab/protocol";
-import { EvalToolSucceededCheckSchema, evalCriteriaIssue, dropPlaceholderEvalChecks, isPlaceholderEvalCheck } from "@reprise-lab/protocol";
+import { EvalToolSucceededCheckSchema, evalCalibrationIssue, evaluateCheck, evalCriteriaIssue, dropPlaceholderEvalChecks, isPlaceholderEvalCheck } from "@reprise-lab/protocol";
 import { api } from "../api";
 import { EvalsLayout, cycleStepperItems } from "../components/EvalsLayout";
 import {
@@ -57,6 +59,7 @@ import {
 } from "../components/EvalReport";
 import { AlertBox, CheckboxField, SelectField } from "../components/ui";
 import { baselineTargetSaturated, buildNextActionContext, cycleOutcome, getNextAction, type NextActionKind } from "../evals/nextAction";
+import { isReportBaselineOption } from "../evals/report";
 import {
     evalJobBusyKey,
     evalJobKindLabel,
@@ -67,6 +70,12 @@ import {
     jobProgressPercent,
 } from "../evals/jobs";
 import { zh } from "../i18n/zh";
+type SessionPreview = { turns: number; lastUserText: string };
+
+function sessionPreviewKey(scenarioId: string, sessionId: string): string {
+    return `${scenarioId}:${sessionId}`;
+}
+
 const EMPTY_IMPORT_FORM: ImportFormState = {
     scenarioId: "",
     sessionId: "",
@@ -392,6 +401,34 @@ function parseEvalsPath(pathname: string): { view: EvalsView; cycleId: string; s
 
 type CheckDraft = EvalCheck & { argsText?: string };
 
+type CalibrationDraft = {
+    positiveText: string;
+    negativeText: string;
+    positiveToolCalls: EvalExample["toolCalls"];
+    negativeToolCalls: EvalExample["toolCalls"];
+};
+
+/** Preview calibration witnesses with the same protocol check logic used by the runtime; never executes sample commands. */
+function previewCalibration(checks: CheckDraft[], draft: CalibrationDraft) {
+    const clean = dropPlaceholderEvalChecks(checks);
+    const positive: EvalExample = { finalText: draft.positiveText, toolCalls: draft.positiveToolCalls };
+    const negative: EvalExample = { finalText: draft.negativeText, toolCalls: draft.negativeToolCalls };
+    const evaluate = (sample: EvalExample) => clean.map((check) => ({
+        check,
+        ...evaluateCheck(check, sample.finalText, sample.toolCalls),
+    }));
+    const positiveResults = evaluate(positive);
+    const negativeResults = evaluate(negative);
+    return {
+        issue: clean.length ? evalCalibrationIssue({ checks: clean, calibration: { positive, negative } }) : undefined,
+        positivePassed: clean.length > 0 && positiveResults.every((result) => result.passed),
+        negativePassed: clean.length > 0 && negativeResults.every((result) => result.passed),
+        positiveFailed: positiveResults.filter((result) => !result.passed),
+        negativePassedChecks: negativeResults.filter((result) => result.passed),
+        hasChecks: clean.length > 0,
+    };
+}
+
 const CHECK_TYPE_OPTIONS: EvalCheck["type"][] = [
     "contains",
     "not_contains",
@@ -715,19 +752,112 @@ export function EvalsPage({ onToggleSidebar }: {
     const [importOpen, setImportOpen] = useState(false);
     const [manualProposalOpen, setManualProposalOpen] = useState(false);
     const [editingTaskKey, setEditingTaskKey] = useState<string | null>(null);
-    const [taskDraft, setTaskDraft] = useState<{ split: EvalTaskSplit | ""; rootCause: EvalTaskRootCause | ""; checks: CheckDraft[] } | null>(null);
+    const [taskDraft, setTaskDraft] = useState<{
+        split: EvalTaskSplit | "";
+        rootCause: EvalTaskRootCause | "";
+        checks: CheckDraft[];
+        calibration: CalibrationDraft | null;
+    } | null>(null);
     const [taskEditError, setTaskEditError] = useState<string | null>(null);
     const [baselineOverride, setBaselineOverride] = useState<{ cycleId: string; runId: string } | null>(null);
     const [newCycleForm, setNewCycleForm] = useState<NewCycleFormState>(EMPTY_NEW_CYCLE_FORM);
     const [newCycleOpen, setNewCycleOpen] = useState(false);
     const [newCycleSearch, setNewCycleSearch] = useState("");
-    const [sessionPreviews, setSessionPreviews] = useState<Record<string, { turns: number; lastUserText: string }>>({});
-    const sessionPreviewRequestedRef = useRef<Set<string>>(new Set());
+    const [sessionPreviews, setSessionPreviews] = useState<Record<string, SessionPreview>>({});
+    const sessionPreviewsRef = useRef<Record<string, SessionPreview>>({});
+    const sessionPreviewInFlightRef = useRef<Map<string, { scenarioId: string; key: string; cancelled: boolean }>>(new Map());
+    const sessionPreviewFailedRef = useRef<Set<string>>(new Set());
+    const [sessionPreviewFailed, setSessionPreviewFailed] = useState<Record<string, boolean>>({});
+    const [sessionPreviewRetryTick, setSessionPreviewRetryTick] = useState(0);
+    const previewSessionIdsKey = sessions
+        .filter((s) => s.scenarioId === newCycleForm.scenarioId)
+        .slice(0, 20)
+        .map((s) => s.id)
+        .join("|");
     const [newCycleError, setNewCycleError] = useState<string | null>(null);
     const [newCycleBusy, setNewCycleBusy] = useState(false);
     const [renamingCycle, setRenamingCycle] = useState(false);
     const [cycleTitleDraft, setCycleTitleDraft] = useState("");
 
+    const clearSessionPreviewFailure = (key: string) => {
+        if (!sessionPreviewFailedRef.current.delete(key))
+            return;
+        setSessionPreviewFailed((prev) => {
+            if (!prev[key])
+                return prev;
+            const next = { ...prev };
+            delete next[key];
+            return next;
+        });
+    };
+    const clearSessionPreviewFailuresForScenario = (scenarioId: string) => {
+        const prefix = `${scenarioId}:`;
+        let changed = false;
+        for (const key of [...sessionPreviewFailedRef.current]) {
+            if (!key.startsWith(prefix))
+                continue;
+            sessionPreviewFailedRef.current.delete(key);
+            changed = true;
+        }
+        if (changed) {
+            setSessionPreviewFailed((prev) => Object.fromEntries(
+                Object.entries(prev).filter(([key]) => !key.startsWith(prefix)),
+            ));
+        }
+    };
+    const cancelSessionPreviewsForScenario = (scenarioId: string) => {
+        for (const [key, token] of [...sessionPreviewInFlightRef.current.entries()]) {
+            if (token.scenarioId !== scenarioId)
+                continue;
+            token.cancelled = true;
+            if (sessionPreviewInFlightRef.current.get(key) === token)
+                sessionPreviewInFlightRef.current.delete(key);
+        }
+    };
+    const startSessionPreview = (scenarioId: string, sessionId: string) => {
+        const key = sessionPreviewKey(scenarioId, sessionId);
+        if (sessionPreviewsRef.current[key] || sessionPreviewInFlightRef.current.has(key) || sessionPreviewFailedRef.current.has(key))
+            return;
+        const token = { scenarioId, key, cancelled: false };
+        sessionPreviewInFlightRef.current.set(key, token);
+        void (async () => {
+            try {
+                const snap = await api.getSession(sessionId);
+                if (token.cancelled || sessionPreviewInFlightRef.current.get(key) !== token)
+                    return;
+                const userEntries = snap.entries.filter((entry) => entry.author === "user");
+                const lastUser = userEntries[userEntries.length - 1];
+                const lastUserText = lastUser
+                    ? lastUser.blocks
+                        .filter((block): block is Extract<typeof block, { type: "text" }> => block.type === "text")
+                        .map((block) => block.text)
+                        .join(" ")
+                        .replace(/\s+/g, " ")
+                        .trim()
+                        .slice(0, 60)
+                    : "";
+                const preview: SessionPreview = { turns: userEntries.length, lastUserText };
+                sessionPreviewsRef.current[key] = preview;
+                clearSessionPreviewFailure(key);
+                setSessionPreviews((prev) => ({ ...prev, [key]: preview }));
+            }
+            catch {
+                if (!token.cancelled && sessionPreviewInFlightRef.current.get(key) === token) {
+                    sessionPreviewFailedRef.current.add(key);
+                    setSessionPreviewFailed((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
+                }
+            }
+            finally {
+                // Only release the occupancy owned by this request; a newer batch for the same key stays intact.
+                if (sessionPreviewInFlightRef.current.get(key) === token)
+                    sessionPreviewInFlightRef.current.delete(key);
+            }
+        })();
+    };
+    const retrySessionPreviews = () => {
+        clearSessionPreviewFailuresForScenario(newCycleForm.scenarioId);
+        setSessionPreviewRetryTick((value) => value + 1);
+    };
     const matchesScenarioFilter = (scenarioId: string | null | undefined): boolean => {
         if (!scenarioFilter)
             return true;
@@ -784,7 +914,8 @@ export function EvalsPage({ onToggleSidebar }: {
     const activeJobs = jobs.filter((job) => !isTerminalEvalJob(job.status));
     const cycleJobs = cycleId ? activeJobs.filter((job) => job.cycleId === cycleId) : [];
     const analysisJob = cycleJobs.find((job) => job.kind === "cycle_analyze") ?? null;
-    const baselineJob = activeJobs.find((job) => job.kind === "eval_run") ?? null;
+    // Only this cycle's own baseline job controls its buttons / progress; other cycles' jobs just keep polling alive.
+    const baselineJob = cycleJobs.find((job) => job.kind === "eval_run" && job.targetId === cycle?.suiteId) ?? null;
     const baselineSuiteId = baselineJob?.targetId ?? null;
     const baselineStartedAt = baselineJob ? (baselineJob.startedAt ?? baselineJob.createdAt) : null;
     const postCheckJob = cycleJobs.find((job) => job.kind === "cycle_post_check") ?? null;
@@ -946,44 +1077,21 @@ export function EvalsPage({ onToggleSidebar }: {
     useEffect(() => {
         if (!newCycleOpen)
             return;
-        const ids = sessions
-            .filter((s) => s.scenarioId === newCycleForm.scenarioId && !sessionPreviewRequestedRef.current.has(s.id))
-            .slice(0, 20)
-            .map((s) => s.id);
-        if (ids.length === 0)
-            return;
-        for (const id of ids)
-            sessionPreviewRequestedRef.current.add(id);
-        let cancelled = false;
-        void (async () => {
-            const updates: Record<string, { turns: number; lastUserText: string }> = {};
-            for (const id of ids) {
-                try {
-                    const snap = await api.getSession(id);
-                    const userEntries = snap.entries.filter((entry) => entry.author === "user");
-                    const lastUser = userEntries[userEntries.length - 1];
-                    const lastUserText = lastUser
-                        ? lastUser.blocks
-                            .filter((block): block is Extract<typeof block, { type: "text" }> => block.type === "text")
-                            .map((block) => block.text)
-                            .join(" ")
-                            .replace(/\s+/g, " ")
-                            .trim()
-                            .slice(0, 60)
-                        : "";
-                    updates[id] = { turns: userEntries.length, lastUserText };
-                }
-                catch {
-                    // preview is optional; ignore per-session failures
-                }
-            }
-            if (!cancelled && Object.keys(updates).length > 0)
-                setSessionPreviews((prev) => ({ ...prev, ...updates }));
-        })();
+        const scenarioId = newCycleForm.scenarioId;
+        // Reopening the modal or switching to this scenario clears failure markers so failed previews can retry.
+        clearSessionPreviewFailuresForScenario(scenarioId);
         return () => {
-            cancelled = true;
+            cancelSessionPreviewsForScenario(scenarioId);
         };
-    }, [newCycleOpen, newCycleForm.scenarioId, sessions]);
+    }, [newCycleOpen, newCycleForm.scenarioId]);
+    useEffect(() => {
+        if (!newCycleOpen)
+            return;
+        const scenarioId = newCycleForm.scenarioId;
+        const ids = previewSessionIdsKey ? previewSessionIdsKey.split("|") : [];
+        for (const sessionId of ids)
+            startSessionPreview(scenarioId, sessionId);
+    }, [newCycleOpen, newCycleForm.scenarioId, previewSessionIdsKey, sessionPreviewRetryTick]);
     useEffect(() => {
         if (!cycle)
             return;
@@ -1174,6 +1282,13 @@ export function EvalsPage({ onToggleSidebar }: {
             setBusy(null);
         }
     };
+    const cycleHasActiveWork = (target: EvalCycle): boolean => {
+        if (target.status === "analyzing")
+            return true;
+        if (jobs.some((job) => job.cycleId === target.id && !isTerminalEvalJob(job.status)))
+            return true;
+        return (evolutions ?? []).some((e) => e.cycleId === target.id && (e.status === "queued" || e.status === "running"));
+    };
     const saveCycleRename = async () => {
         if (!cycle || busy)
             return;
@@ -1344,6 +1459,14 @@ export function EvalsPage({ onToggleSidebar }: {
             split: task.split ?? "",
             rootCause: task.rootCause ?? "",
             checks: task.checks.map((check) => ({ ...check })),
+            calibration: task.calibration
+                ? {
+                    positiveText: task.calibration.positive.finalText,
+                    negativeText: task.calibration.negative.finalText,
+                    positiveToolCalls: task.calibration.positive.toolCalls,
+                    negativeToolCalls: task.calibration.negative.toolCalls,
+                }
+                : null,
         });
     };
     const saveTaskEdit = async (suite: EvalSuite, task: EvalTask) => {
@@ -1361,9 +1484,29 @@ export function EvalsPage({ onToggleSidebar }: {
         const nextChecks = dropPlaceholderEvalChecks(validated.checks);
         const nextSplit = taskDraft.split || undefined;
         const nextRootCause = taskDraft.rootCause || undefined;
+        if (nextRootCause !== "mcp" && nextChecks.every((check) => isPlaceholderEvalCheck(check))) {
+            setTaskEditError(zh.taskCheckNeedReal);
+            return;
+        }
         const fieldsChanged = nextSplit !== task.split || nextRootCause !== task.rootCause;
-        const checksChanged = JSON.stringify(nextChecks) !== JSON.stringify(task.checks);
-        if (!fieldsChanged && !checksChanged) {
+        const checksChanged = JSON.stringify(nextChecks) !== JSON.stringify(dropPlaceholderEvalChecks(task.checks));
+        // Calibration witnesses: keep (omit), remove (null) or replace with the edited samples.
+        let calibrationInput: EvalTask["calibration"] | null | undefined;
+        if (taskDraft.calibration === null) {
+            calibrationInput = task.calibration ? null : undefined;
+        } else {
+            const payload = {
+                positive: { finalText: taskDraft.calibration.positiveText, toolCalls: taskDraft.calibration.positiveToolCalls },
+                negative: { finalText: taskDraft.calibration.negativeText, toolCalls: taskDraft.calibration.negativeToolCalls },
+            };
+            const unchangedSample = task.calibration
+                && task.calibration.positive.finalText === payload.positive.finalText
+                && task.calibration.negative.finalText === payload.negative.finalText
+                && task.calibration.positive.toolCalls === payload.positive.toolCalls
+                && task.calibration.negative.toolCalls === payload.negative.toolCalls;
+            calibrationInput = unchangedSample ? undefined : payload;
+        }
+        if (!fieldsChanged && !checksChanged && calibrationInput === undefined) {
             setEditingTaskKey(null);
             setTaskDraft(null);
             setTaskEditError(null);
@@ -1373,20 +1516,14 @@ export function EvalsPage({ onToggleSidebar }: {
         setTaskEditError(null);
         setError(null);
         try {
-            let latest = suite;
-            if (fieldsChanged) {
-                latest = await api.updateEvalSuite(suite.id, {
-                    id: suite.id,
-                    name: suite.name,
-                    ...(suite.description ? { description: suite.description } : {}),
-                    passThreshold: suite.passThreshold,
-                    scenarioId: suite.scenarioId ?? null,
-                    tasks: suite.tasks.map((item) => item.id === task.id ? { ...item, split: nextSplit, rootCause: nextRootCause } : item),
-                });
-                replaceSuite(latest);
-            }
-            // Re-confirm checks through the expectations endpoint so edited checks become user-confirmed.
-            const confirmed = await api.confirmEvalTaskExpectations(suite.id, task.id, { checks: nextChecks });
+            // One combined update: checks, split/rootCause and calibration are validated and saved together.
+            const payload: ConfirmEvalTaskExpectationsInput = {
+                ...(checksChanged ? { checks: nextChecks } : {}),
+                ...(nextSplit !== task.split ? { split: nextSplit ?? null } : {}),
+                ...(nextRootCause !== task.rootCause ? { rootCause: nextRootCause ?? null } : {}),
+                ...(calibrationInput !== undefined ? { calibration: calibrationInput } : {}),
+            };
+            const confirmed = await api.confirmEvalTaskExpectations(suite.id, task.id, payload);
             replaceSuite(confirmed);
             setEditingTaskKey(null);
             setTaskDraft(null);
@@ -1553,7 +1690,7 @@ export function EvalsPage({ onToggleSidebar }: {
             label: candidate?.label,
             name: displayName,
             targetText: describeTarget(target, displayName, scenarioName(cycle.scenarioId)),
-            scoreLine: `${zh.evalsProposalBaseline} ${fmtScore(proposal.baselineScore)} → ${zh.evalsProposalCandidate} ${fmtScore(proposal.evalScore ?? candidate?.evalScore)}`,
+            scoreLine: `${zh.evalsProposalBaseline} ${fmtScore(candidate?.baselineScore)} → ${zh.evalsProposalCandidate} ${fmtScore(candidate?.editableScore)}`,
             proposal,
         });
     };
@@ -1568,7 +1705,7 @@ export function EvalsPage({ onToggleSidebar }: {
             label: candidate.label,
             name: displayName,
             targetText: describeTarget(candidate.target, displayName, scenarioName(cycle.scenarioId)),
-            scoreLine: `${zh.evalsProposalBaseline} ${fmtScore(candidate.baselineScore)} → ${zh.evalsProposalCandidate} ${fmtScore(candidate.editableScore ?? candidate.evalScore)}`,
+            scoreLine: `${zh.evalsProposalBaseline} ${fmtScore(candidate.baselineScore)} → ${zh.evalsProposalCandidate} ${fmtScore(candidate.editableScore)}`,
             evolutionId: candidate.evolutionId,
             candidateId: candidate.id,
         });
@@ -2260,7 +2397,7 @@ export function EvalsPage({ onToggleSidebar }: {
                                 </div>
                                 {hasOnlyPlaceholder && (
                                     <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-warning-soft-foreground">
-                                        <span>{zh.taskCheckPlaceholderHint}</span>
+                                        <span>{suite.tasks.length > 1 ? zh.taskCheckPlaceholderHint : zh.taskCheckPlaceholderHintSingle}</span>
                                         {!readOnly && suite.tasks.length > 1 && (
                                             <Button
                                                 type="button"
@@ -2276,7 +2413,7 @@ export function EvalsPage({ onToggleSidebar }: {
                                     </div>
                                 )}
                             </div>
-                            {!readOnly && !editing && !hasOnlyPlaceholder && (
+                            {!readOnly && !editing && (
                                 <Button
                                     type="button"
                                     size="sm"
@@ -2438,6 +2575,113 @@ export function EvalsPage({ onToggleSidebar }: {
                                             {zh.taskAddCheck}
                                         </Button>
                                     </div>
+                                </div>
+                                <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-surface p-2" data-testid="eval-task-calibration">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div className="text-[11px] font-medium text-muted">{zh.taskCalibrationLabel}</div>
+                                        {taskDraft.calibration ? (
+                                            <Button
+                                                type="button"
+                                                size="sm"
+                                                variant="ghost"
+                                                data-testid="eval-task-calibration-remove"
+                                                isDisabled={saving}
+                                                onPress={() => setTaskDraft({ ...taskDraft, calibration: null })}
+                                            >
+                                                {zh.taskCalibrationRemove}
+                                            </Button>
+                                        ) : (
+                                            <Button
+                                                type="button"
+                                                size="sm"
+                                                variant="outline"
+                                                data-testid="eval-task-calibration-add"
+                                                isDisabled={saving}
+                                                onPress={() => setTaskDraft({
+                                                    ...taskDraft,
+                                                    calibration: { positiveText: "", negativeText: "", positiveToolCalls: [], negativeToolCalls: [] },
+                                                })}
+                                            >
+                                                {zh.taskCalibrationAdd}
+                                            </Button>
+                                        )}
+                                    </div>
+                                    {taskDraft.calibration ? (
+                                        <>
+                                            <Label className="text-[11px] text-muted">{zh.taskCalibrationPositiveLabel}</Label>
+                                            <Input
+                                                data-testid="eval-task-calibration-positive"
+                                                type="text"
+                                                variant="secondary"
+                                                fullWidth
+                                                value={taskDraft.calibration.positiveText}
+                                                onChange={(e) => setTaskDraft({
+                                                    ...taskDraft,
+                                                    calibration: { ...taskDraft.calibration!, positiveText: e.target.value },
+                                                })}
+                                                placeholder={zh.taskCalibrationPositivePlaceholder}
+                                                className="text-xs"
+                                            />
+                                            <Label className="text-[11px] text-muted">{zh.taskCalibrationNegativeLabel}</Label>
+                                            <Input
+                                                data-testid="eval-task-calibration-negative"
+                                                type="text"
+                                                variant="secondary"
+                                                fullWidth
+                                                value={taskDraft.calibration.negativeText}
+                                                onChange={(e) => setTaskDraft({
+                                                    ...taskDraft,
+                                                    calibration: { ...taskDraft.calibration!, negativeText: e.target.value },
+                                                })}
+                                                placeholder={zh.taskCalibrationNegativePlaceholder}
+                                                className="text-xs"
+                                            />
+                                            <div className="text-[11px] text-muted">{zh.taskCalibrationHint}</div>
+                                            {(() => {
+                                                const preview = previewCalibration(taskDraft.checks, taskDraft.calibration);
+                                                if (!preview.hasChecks) return null;
+                                                return (
+                                                    <div className="flex flex-col gap-1 rounded-lg border border-border bg-background/40 p-2 text-[11px]" data-testid="eval-task-calibration-preview">
+                                                        <div
+                                                            data-testid="eval-task-calibration-positive-status"
+                                                            className={preview.positivePassed ? "text-success" : "text-danger"}
+                                                        >
+                                                            {preview.positivePassed ? zh.taskCalibrationPositivePass : zh.taskCalibrationPositiveFail}
+                                                        </div>
+                                                        {preview.positiveFailed.length > 0 && (
+                                                            <ul className="flex flex-col gap-0.5 pl-4 text-muted">
+                                                                {preview.positiveFailed.map((result, index) => (
+                                                                    <li key={index} className="list-disc break-words">
+                                                                        {`${checkLabel(result.check)}${result.detail ? `：${result.detail}` : ""}`}
+                                                                    </li>
+                                                                ))}
+                                                            </ul>
+                                                        )}
+                                                        <div
+                                                            data-testid="eval-task-calibration-negative-status"
+                                                            className={!preview.negativePassed ? "text-success" : "text-danger"}
+                                                        >
+                                                            {preview.negativePassed ? zh.taskCalibrationNegativePass : zh.taskCalibrationNegativeFail}
+                                                        </div>
+                                                        {preview.negativePassedChecks.length > 0 && (
+                                                            <ul className="flex flex-col gap-0.5 pl-4 text-muted">
+                                                                {preview.negativePassedChecks.map((result, index) => (
+                                                                    <li key={index} className="list-disc break-words">
+                                                                        {`${zh.taskCalibrationNegativePassedChecks}：${checkLabel(result.check)}`}
+                                                                    </li>
+                                                                ))}
+                                                            </ul>
+                                                        )}
+                                                        {preview.issue && (
+                                                            <div className="text-danger" data-testid="eval-task-calibration-issue">{preview.issue}</div>
+                                                        )}
+                                                    </div>
+                                                );
+                                            })()}
+                                        </>
+                                    ) : (
+                                        <div className="text-[11px] text-muted">{zh.taskCalibrationNone}</div>
+                                    )}
                                 </div>
                                 {taskEditError && <AlertBox status="danger" testId="eval-task-edit-error">{taskEditError}</AlertBox>}
                                 <div className="flex flex-wrap items-center gap-2">
@@ -2918,8 +3162,9 @@ export function EvalsPage({ onToggleSidebar }: {
             return true;
         return (s.title?.toLowerCase().includes(q) ?? false) || s.id.toLowerCase().includes(q);
     });
+    // Share the selectable historical baseline condition with the runtime: filter first, then take the newest 20.
     const baselineOptions = (runs ?? [])
-        .filter((run) => !run.candidate && cycleSuite && run.suiteId === cycleSuite.id)
+        .filter((run) => !run.candidate && cycleSuite && isReportBaselineOption(run, cycleSuite))
         .slice(0, 20)
         .map((run) => ({
             runId: run.id,
@@ -3003,7 +3248,7 @@ export function EvalsPage({ onToggleSidebar }: {
                             size="sm"
                             variant="danger-soft"
                             data-testid="cycle-card-delete"
-                            isDisabled={busy !== null}
+                            isDisabled={busy !== null || cycleHasActiveWork(item)}
                             onPress={() => void deleteCycleAction(item)}
                         >
                             {zh.cycleDelete}
@@ -3224,7 +3469,7 @@ export function EvalsPage({ onToggleSidebar }: {
                                             size="sm"
                                             variant="ghost"
                                             data-testid="cycle-delete"
-                                            isDisabled={busy !== null}
+                                            isDisabled={busy !== null || cycleHasActiveWork(cycle)}
                                             onPress={() => void deleteCycleAction(cycle)}
                                             className="text-danger"
                                         >
@@ -4030,7 +4275,7 @@ export function EvalsPage({ onToggleSidebar }: {
                                                 ) : (
                                                     filteredNewCycleSessions.map((s) => {
                                                         const selected = s.id === newCycleForm.sessionId;
-                                                        const preview = sessionPreviews[s.id];
+                                                        const preview = sessionPreviews[sessionPreviewKey(newCycleForm.scenarioId, s.id)];
                                                         return (
                                                             <button
                                                                 key={s.id}
@@ -4064,6 +4309,17 @@ export function EvalsPage({ onToggleSidebar }: {
                                                     })
                                                 )}
                                             </div>
+                                            {Object.keys(sessionPreviewFailed).some((key) => key.startsWith(`${newCycleForm.scenarioId}:`)) && (
+                                                <Button
+                                                    type="button"
+                                                    size="sm"
+                                                    variant="ghost"
+                                                    data-testid="cycle-new-session-preview-retry"
+                                                    onPress={retrySessionPreviews}
+                                                >
+                                                    {zh.cycleNewSessionRetryPreview}
+                                                </Button>
+                                            )}
                                             {newCycleSessions.length === 0 && (
                                                 <div data-testid="cycle-new-no-sessions" className="text-[11px] text-muted">{zh.evalsImportNoSessionsHint}</div>
                                             )}

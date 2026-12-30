@@ -72,10 +72,22 @@ export class EvalJobManager {
     this.store.saveJob(job);
     const controller = new AbortController();
     this.controllers.set(job.id, controller);
-    const task = this.chain.then(() => this.execute(job, runner, controller));
+    const task = this.chain
+      .then(() => this.execute(job, runner, controller))
+      .finally(() => {
+        // Release per-job bookkeeping once the runner (or its early cancel return) settles.
+        this.controllers.delete(job.id);
+        this.cancelled.delete(job.id);
+        this.running.delete(job.id);
+      });
     this.chain = task.catch(() => undefined);
     this.running.set(job.id, task);
     return job;
+  }
+
+  /** True while the job's queued/executing promise (including cancellation unwinding) is still alive. */
+  isInFlight(id: string): boolean {
+    return this.running.has(id);
   }
 
   private save(job: EvalJob): EvalJob {

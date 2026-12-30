@@ -11,6 +11,7 @@ import type {
   CreateEvalRunInput,
   CreateEvalSuiteFromDiagnosisInput,
   CreateEvalSuiteFromSessionInput,
+  ConfirmEvalTaskExpectationsInput,
   CreateEvolutionRunInput,
   CreateMcpServerInput,
   CreateMemoryInput,
@@ -2304,7 +2305,8 @@ export class Runtime implements AgentService {
     const scenario = this.scenarios.get(cycle.scenarioId);
     if (!scenario) throw new RuntimeError("NOT_FOUND", `场景不存在：${cycle.scenarioId}`);
     if (opts.signal?.aborted) throw new Error("已取消");
-    this.evals.beginCycleAnalysis(cycleId);
+    const started = this.evals.beginCycleAnalysis(cycleId);
+    const operationId = started.analysisOperationId;
     opts.onProgress?.(0, 1, "链路分析中");
     try {
       const file = await this.kernel.findSessionFile(cycle.source.sessionId);
@@ -2330,11 +2332,11 @@ export class Runtime implements AgentService {
         ...(opts.signal ? { signal: opts.signal } : {}),
       });
       if (opts.signal?.aborted) throw new Error("已取消");
-      this.evals.linkCycleDiagnosis(cycleId, diagnosis.id);
+      this.evals.linkCycleDiagnosis(cycleId, diagnosis.id, operationId);
       opts.onProgress?.(1, 1, "链路分析完成");
       return diagnosis;
     } catch (err) {
-      this.evals.abortCycleAnalysis(cycleId);
+      this.evals.abortCycleAnalysis(cycleId, operationId);
       throw err;
     }
   }
@@ -2355,6 +2357,11 @@ export class Runtime implements AgentService {
     }
     if (sessionScenarioId !== cycle.scenarioId) {
       throw new RuntimeError("INVALID_COMMAND", `会话所属场景与改进循环不一致：${sessionScenarioId}`);
+    }
+    // Re-confirm the cycle after the async reads above; it may have been deleted or closed.
+    const latestCycle = this.evals.getCycle(cycleId);
+    if (latestCycle.status === "archived" || latestCycle.status === "abandoned") {
+      throw new RuntimeError("INVALID_STATE", "改进循环已归档或放弃，无法重新分析；请先重新打开");
     }
     return this.evals.enqueueJob("cycle_analyze", async (ctx) => {
       ctx.progress(0, 1, "链路分析中");
@@ -2378,11 +2385,28 @@ export class Runtime implements AgentService {
       throw new RuntimeError("INVALID_STATE", "改进循环已归档或放弃，无法导入任务集；请先重新打开");
     }
     const sessionId = input.sessionId ?? cycle.source.sessionId;
-    const turnRange = input.turnRange ?? cycle.source.turnRange;
-    const timeRange = input.timeRange ?? cycle.source.timeRange;
+    if (input.turnRange && input.timeRange) {
+      throw new RuntimeError("INVALID_COMMAND", "不能同时指定轮次范围与时间段");
+    }
+    // The range is selected as a whole: an explicit range (or explicit "all turns") replaces the
+    // stored source range; only an unspecified selection inherits the same source session's range.
+    const explicitRange = Boolean(input.turnRange || input.timeRange);
+    const sameSession = sessionId === cycle.source.sessionId;
+    let turnRange: { from: number; to: number } | undefined;
+    let timeRange: { from: number; to: number } | undefined;
+    let includeAllTurns = false;
+    if (explicitRange) {
+      turnRange = input.turnRange;
+      timeRange = input.timeRange;
+    } else if (input.includeAllTurns) {
+      includeAllTurns = true;
+    } else if (sameSession) {
+      turnRange = cycle.source.turnRange;
+      timeRange = cycle.source.timeRange;
+    }
     const data = await this.extractSessionSuiteData(sessionId, {
       ...(input.checks ? { checks: input.checks } : {}),
-      ...(input.includeAllTurns ? { includeAllTurns: true } : {}),
+      ...(includeAllTurns ? { includeAllTurns: true } : {}),
       ...(turnRange ? { turnRange } : {}),
       ...(timeRange ? { timeRange } : {}),
       ...(input.split ? { split: input.split } : {}),
@@ -2450,7 +2474,7 @@ export class Runtime implements AgentService {
     return this.evals.materializeEvolutionCandidate(evolutionId, candidateId);
   }
 
-  async confirmEvalTaskExpectations(suiteId: string, taskId: string, input: { checks?: EvalCheck[] } = {}): Promise<EvalSuite> {
+  async confirmEvalTaskExpectations(suiteId: string, taskId: string, input: ConfirmEvalTaskExpectationsInput = {}): Promise<EvalSuite> {
     return this.evals.confirmTaskExpectations(suiteId, taskId, input);
   }
 

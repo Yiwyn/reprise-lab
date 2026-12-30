@@ -26,16 +26,18 @@ import type {
   UsageInfo,
 } from "@reprise-lab/runtime";
 import {
-  buildPromptFromMessages,
   captureRequestHeaders,
   checkModelImageSupport,
   deltaUsage,
   firstHeader,
   mapRuntimeError,
+  parsePromptFromMessages,
   resolveModel,
+  resolvePromptImages,
   resolveRequestedScenario,
   sendOpenAiError,
   storeOpenAiImages,
+  validateOpenAiImages,
   type OpenAiImageInput,
   type ResolvedModel,
 } from "./openai.js";
@@ -216,7 +218,7 @@ export class OpenAiRunManager {
     const scenario = scenarioLookup.scenario;
 
     let prompt: string;
-    let rawImages: OpenAiImageInput[] = [];
+    let imageUrls: string[] = [];
     if (typeof body.input === "string") {
       const user = body.input.trim();
       if (!user) throw new OpenAiHttpError(400, "invalid_request_error", "invalid_messages", "input 不能为空", "input");
@@ -224,30 +226,34 @@ export class OpenAiRunManager {
       prompt = instructions ? `${instructions}\n\n---\n\n${user}` : user;
     } else {
       const messages = body.input.map((item) => (typeof item === "string" ? { role: "user", content: item } : item));
-      const built = await buildPromptFromMessages(messages, body.instructions);
-      if (!built.ok) {
-        throw new OpenAiHttpError(400, "invalid_request_error", "invalid_messages", built.message, "input");
+      const parsed = parsePromptFromMessages(messages, body.instructions);
+      if (!parsed.ok) {
+        throw new OpenAiHttpError(400, "invalid_request_error", "invalid_messages", parsed.message, "input");
       }
-      prompt = built.prompt;
-      rawImages = built.images;
+      prompt = parsed.prompt;
+      imageUrls = parsed.imageUrls;
     }
-    let imageRefs: ImageAttachmentRef[] = [];
-    if (rawImages.length > 0) {
-      const stored = await storeOpenAiImages(this.runtime, rawImages);
-      if (!stored.ok) {
-        throw new OpenAiHttpError(400, "invalid_request_error", "invalid_image", stored.message, "input");
+
+    // ---- Phase 1: read-only validation (no session creation, model switch or attachment writes) ----
+    let rawImages: OpenAiImageInput[] = [];
+    if (imageUrls.length > 0) {
+      const resolvedImages = await resolvePromptImages(imageUrls);
+      if (!resolvedImages.ok) {
+        throw new OpenAiHttpError(400, "invalid_request_error", "invalid_messages", resolvedImages.message, "input");
       }
-      imageRefs = stored.refs;
+      rawImages = resolvedImages.images;
+      const validation = validateOpenAiImages(rawImages);
+      if (!validation.ok) {
+        throw new OpenAiHttpError(400, "invalid_request_error", "invalid_image", validation.message, "input");
+      }
     }
 
     const requestedConv = body.conversation_id ?? body.session_id ?? body.thread_id ?? headerConv;
-    let conversationId: string;
-    let snapshot: SessionSnapshot;
-    let model: ResolvedModel;
+    let existingConversation: { conversationId: string; snapshot: SessionSnapshot; model: ResolvedModel; needsModelSwitch: boolean } | null = null;
+    let newConversationModel: ResolvedModel | null = null;
     try {
       if (requestedConv) {
-        conversationId = requestedConv;
-        snapshot = await this.runtime.getSession(conversationId);
+        const snapshot = await this.runtime.getSession(requestedConv);
         if (snapshot.runStatus !== "idle") {
           throw new OpenAiHttpError(409, "invalid_request_error", "conversation_busy", "会话正在运行，请稍后重试");
         }
@@ -267,11 +273,12 @@ export class OpenAiRunManager {
         if (resolved.kind === "none") {
           throw new OpenAiHttpError(400, "invalid_request_error", "no_model_available", "没有可用模型，请先配置模型");
         }
-        model = resolved.model;
-        if (snapshot.info.model && snapshot.info.model !== model.ref) {
-          await this.runtime.send(conversationId, { type: "setModel", provider: model.provider, modelId: model.id });
-          snapshot = await this.runtime.getSession(conversationId);
-        }
+        existingConversation = {
+          conversationId: requestedConv,
+          snapshot,
+          model: resolved.model,
+          needsModelSwitch: Boolean(snapshot.info.model && snapshot.info.model !== resolved.model.ref),
+        };
       } else {
         const resolved = await resolveModel(this.runtime, body.model ?? scenario?.model ?? undefined);
         if (resolved.kind === "not_found") {
@@ -280,19 +287,16 @@ export class OpenAiRunManager {
         if (resolved.kind === "none") {
           throw new OpenAiHttpError(400, "invalid_request_error", "no_model_available", "没有可用模型，请先配置模型");
         }
-        model = resolved.model;
-        const info = await this.runtime.createSession({ model: model.ref, ...(scenario ? { scenarioId: scenario.id } : {}) });
-        conversationId = info.id;
-        snapshot = await this.runtime.getSession(conversationId);
+        newConversationModel = resolved.model;
       }
     } catch (err) {
       if (err instanceof OpenAiHttpError) throw err;
       const mapped = mapRuntimeError(err);
       throw new OpenAiHttpError(mapped.status, mapped.type, mapped.code, mapped.message);
     }
-
+    const model = existingConversation ? existingConversation.model : newConversationModel!;
     const permissionMode: OpenAiPermissionMode = body.permission_mode ?? "deny_ask";
-    const imageSupportError = await checkModelImageSupport(this.runtime, model, imageRefs.length > 0);
+    const imageSupportError = await checkModelImageSupport(this.runtime, model, rawImages.length > 0);
     if (imageSupportError) {
       throw new OpenAiHttpError(
         imageSupportError.status,
@@ -301,6 +305,36 @@ export class OpenAiRunManager {
         imageSupportError.message,
         imageSupportError.param,
       );
+    }
+
+    // ---- Phase 2: commit (persist attachments, create/switch session) after every check passed ----
+    let imageRefs: ImageAttachmentRef[] = [];
+    if (rawImages.length > 0) {
+      const stored = await storeOpenAiImages(this.runtime, rawImages);
+      if (!stored.ok) {
+        throw new OpenAiHttpError(400, "invalid_request_error", "invalid_image", stored.message, "input");
+      }
+      imageRefs = stored.refs;
+    }
+    let conversationId: string;
+    let snapshot: SessionSnapshot;
+    try {
+      if (existingConversation) {
+        conversationId = existingConversation.conversationId;
+        snapshot = existingConversation.snapshot;
+        if (existingConversation.needsModelSwitch) {
+          await this.runtime.send(conversationId, { type: "setModel", provider: model.provider, modelId: model.id });
+          snapshot = await this.runtime.getSession(conversationId);
+        }
+      } else {
+        const info = await this.runtime.createSession({ model: model.ref, ...(scenario ? { scenarioId: scenario.id } : {}) });
+        conversationId = info.id;
+        snapshot = await this.runtime.getSession(conversationId);
+      }
+    } catch (err) {
+      if (err instanceof OpenAiHttpError) throw err;
+      const mapped = mapRuntimeError(err);
+      throw new OpenAiHttpError(mapped.status, mapped.type, mapped.code, mapped.message);
     }
     const run: OpenAiRun = {
       id: `run_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,

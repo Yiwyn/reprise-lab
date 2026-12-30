@@ -14,7 +14,7 @@ import {
   OpenAiChatCompletionRequestSchema,
   parseJsonSafe,
 } from "@reprise-lab/protocol";
-import { toErrorPayload } from "@reprise-lab/runtime";
+import { decodeBase64Image, toErrorPayload } from "@reprise-lab/runtime";
 import type {
   AgentService,
   ImageAttachmentRef,
@@ -254,10 +254,11 @@ export interface PromptMessage {
   content?: unknown;
 }
 
-export async function buildPromptFromMessages(
+/** Parse prompt text and collect image URLs without network or disk side effects. */
+export function parsePromptFromMessages(
   messages: PromptMessage[],
   instructions?: string,
-): Promise<{ ok: true; prompt: string; images: OpenAiImageInput[] } | { ok: false; message: string }> {
+): { ok: true; prompt: string; imageUrls: string[] } | { ok: false; message: string } {
   const systemParts: string[] = [];
   let userText = "";
   let imageUrls: string[] = [];
@@ -278,6 +279,18 @@ export async function buildPromptFromMessages(
   if (imageUrls.length > MAX_IMAGES_PER_MESSAGE) {
     return { ok: false, message: `一次最多支持 ${MAX_IMAGES_PER_MESSAGE} 张图片` };
   }
+  const trimmedUser = userText.trim();
+  let prompt = trimmedUser;
+  if (systemParts.length > 0) {
+    prompt = trimmedUser ? `${systemParts.join("\n\n")}\n\n---\n\n${trimmedUser}` : systemParts.join("\n\n");
+  }
+  return { ok: true, prompt, imageUrls };
+}
+
+/** Resolve (and download, for http URLs) image inputs into memory; nothing is persisted. */
+export async function resolvePromptImages(
+  imageUrls: string[],
+): Promise<{ ok: true; images: OpenAiImageInput[] } | { ok: false; message: string }> {
   const images: OpenAiImageInput[] = [];
   for (const rawUrl of imageUrls) {
     try {
@@ -286,12 +299,30 @@ export async function buildPromptFromMessages(
       return { ok: false, message: err instanceof Error ? err.message : String(err) };
     }
   }
-  const trimmedUser = userText.trim();
-  let prompt = trimmedUser;
-  if (systemParts.length > 0) {
-    prompt = trimmedUser ? `${systemParts.join("\n\n")}\n\n---\n\n${trimmedUser}` : systemParts.join("\n\n");
+  return { ok: true, images };
+}
+
+/** Validate image bytes / MIME type / size before any attachment is persisted. */
+export function validateOpenAiImages(
+  images: OpenAiImageInput[],
+): { ok: true } | { ok: false; message: string } {
+  try {
+    for (const image of images) decodeBase64Image(image.data, image.mimeType);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : String(err) };
   }
-  return { ok: true, prompt, images };
+}
+
+export async function buildPromptFromMessages(
+  messages: PromptMessage[],
+  instructions?: string,
+): Promise<{ ok: true; prompt: string; images: OpenAiImageInput[] } | { ok: false; message: string }> {
+  const parsed = parsePromptFromMessages(messages, instructions);
+  if (!parsed.ok) return parsed;
+  const resolved = await resolvePromptImages(parsed.imageUrls);
+  if (!resolved.ok) return resolved;
+  return { ok: true, prompt: parsed.prompt, images: resolved.images };
 }
 
 export type ScenarioLookupResult =
@@ -432,17 +463,6 @@ export function registerOpenAiRoutes(app: FastifyInstance, runtime: AgentService
     if (!parsed.ok) return sendOpenAiError(reply, 400, parsed.error, "invalid_request_error", "invalid_request");
     const body = parsed.data;
 
-    const built = await buildPromptFromMessages(body.messages);
-    if (!built.ok) {
-      return sendOpenAiError(reply, 400, built.message, "invalid_request_error", "invalid_messages", "messages");
-    }
-    const prompt = built.prompt;
-    const storedImages = await storeOpenAiImages(runtime, built.images);
-    if (!storedImages.ok) {
-      return sendOpenAiError(reply, 400, storedImages.message, "invalid_request_error", "invalid_image", "messages");
-    }
-    const imageRefs = storedImages.refs;
-
     const headerConv = firstHeader(request.headers["x-conversation-id"]) ?? firstHeader(request.headers["x-session-id"]);
     const headerScenario = firstHeader(request.headers["x-scenario-id"]);
     const scenarioLookup = await resolveRequestedScenario(runtime, body.scenario_id ?? headerScenario);
@@ -452,13 +472,27 @@ export function registerOpenAiRoutes(app: FastifyInstance, runtime: AgentService
     const scenario = scenarioLookup.scenario;
     const requestedConv = body.conversation_id ?? body.session_id ?? body.thread_id ?? headerConv;
 
-    let conversationId: string;
-    let snapshot: SessionSnapshot;
-    let model: ResolvedModel;
+    // ---- Phase 1: all read-only validation (no session creation, model switch or attachment writes) ----
+    const parsedPrompt = parsePromptFromMessages(body.messages);
+    if (!parsedPrompt.ok) {
+      return sendOpenAiError(reply, 400, parsedPrompt.message, "invalid_request_error", "invalid_messages", "messages");
+    }
+    const prompt = parsedPrompt.prompt;
+    const resolvedImages = await resolvePromptImages(parsedPrompt.imageUrls);
+    if (!resolvedImages.ok) {
+      return sendOpenAiError(reply, 400, resolvedImages.message, "invalid_request_error", "invalid_messages", "messages");
+    }
+    const images = resolvedImages.images;
+    const imageValidation = validateOpenAiImages(images);
+    if (!imageValidation.ok) {
+      return sendOpenAiError(reply, 400, imageValidation.message, "invalid_request_error", "invalid_image", "messages");
+    }
+
+    let existingConversation: { conversationId: string; snapshot: SessionSnapshot; model: ResolvedModel; needsModelSwitch: boolean } | null = null;
+    let newConversationModel: ResolvedModel | null = null;
     try {
       if (requestedConv) {
-        conversationId = requestedConv;
-        snapshot = await runtime.getSession(conversationId);
+        const snapshot = await runtime.getSession(requestedConv);
         if (snapshot.runStatus !== "idle") {
           return sendOpenAiError(reply, 409, "会话正在运行，请稍后重试", "invalid_request_error", "conversation_busy");
         }
@@ -479,30 +513,28 @@ export function registerOpenAiRoutes(app: FastifyInstance, runtime: AgentService
         if (resolved.kind === "none") {
           return sendOpenAiError(reply, 400, "没有可用模型，请先配置模型", "invalid_request_error", "no_model_available");
         }
-        model = resolved.model;
-        if (snapshot.info.model && snapshot.info.model !== model.ref) {
-          await runtime.send(conversationId, { type: "setModel", provider: model.provider, modelId: model.id });
-          snapshot = await runtime.getSession(conversationId);
-        }
+        existingConversation = {
+          conversationId: requestedConv,
+          snapshot,
+          model: resolved.model,
+          needsModelSwitch: Boolean(snapshot.info.model && snapshot.info.model !== resolved.model.ref),
+        };
       } else {
-        const resolved = await resolveModel(runtime, body.model ?? scenario?.model ?? undefined);
+        const resolved = await resolveModel(runtime, body.model ?? scenario.model ?? undefined);
         if (resolved.kind === "not_found") {
-          return sendOpenAiError(reply, 404, `模型不存在：${body.model ?? scenario?.model}`, "invalid_request_error", "model_not_found", "model");
+          return sendOpenAiError(reply, 404, `模型不存在：${body.model ?? scenario.model}`, "invalid_request_error", "model_not_found", "model");
         }
         if (resolved.kind === "none") {
           return sendOpenAiError(reply, 400, "没有可用模型，请先配置模型", "invalid_request_error", "no_model_available");
         }
-        model = resolved.model;
-        const info = await runtime.createSession({ model: model.ref, ...(scenario ? { scenarioId: scenario.id } : {}) });
-        conversationId = info.id;
-        snapshot = await runtime.getSession(conversationId);
+        newConversationModel = resolved.model;
       }
     } catch (err) {
       const mapped = mapRuntimeError(err);
       return sendOpenAiError(reply, mapped.status, mapped.message, mapped.type, mapped.code);
     }
-    const scenarioId = snapshot.info.scenarioId ?? null;
-    const imageSupportError = await checkModelImageSupport(runtime, model, imageRefs.length > 0);
+    const model = existingConversation ? existingConversation.model : newConversationModel!;
+    const imageSupportError = await checkModelImageSupport(runtime, model, images.length > 0);
     if (imageSupportError) {
       return sendOpenAiError(
         reply,
@@ -513,6 +545,36 @@ export function registerOpenAiRoutes(app: FastifyInstance, runtime: AgentService
         imageSupportError.param,
       );
     }
+
+    // ---- Phase 2: commit (persist attachments, create/switch session) after every check passed ----
+    let imageRefs: ImageAttachmentRef[] = [];
+    if (images.length > 0) {
+      const storedImages = await storeOpenAiImages(runtime, images);
+      if (!storedImages.ok) {
+        return sendOpenAiError(reply, 400, storedImages.message, "invalid_request_error", "invalid_image", "messages");
+      }
+      imageRefs = storedImages.refs;
+    }
+    let conversationId: string;
+    let snapshot: SessionSnapshot;
+    try {
+      if (existingConversation) {
+        conversationId = existingConversation.conversationId;
+        snapshot = existingConversation.snapshot;
+        if (existingConversation.needsModelSwitch) {
+          await runtime.send(conversationId, { type: "setModel", provider: model.provider, modelId: model.id });
+          snapshot = await runtime.getSession(conversationId);
+        }
+      } else {
+        const info = await runtime.createSession({ model: model.ref, ...(scenario ? { scenarioId: scenario.id } : {}) });
+        conversationId = info.id;
+        snapshot = await runtime.getSession(conversationId);
+      }
+    } catch (err) {
+      const mapped = mapRuntimeError(err);
+      return sendOpenAiError(reply, mapped.status, mapped.message, mapped.type, mapped.code);
+    }
+    const scenarioId = snapshot.info.scenarioId ?? null;
 
     const permissionMode: OpenAiPermissionMode = body.permission_mode ?? "deny_ask";
     const useStream = body.stream === true;

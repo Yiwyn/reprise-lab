@@ -10,12 +10,22 @@ function cycle(partial: Partial<EvalCycle> = {}): EvalCycle {
     source: { sessionId: "s1" },
     evolutionIds: [],
     proposalIds: [],
+    workingBaselineRunIds: {},
     status: "draft",
     events: [],
     createdAt: 1,
     updatedAt: 1,
     ...partial,
   };
+}
+
+/** Cycle with a usable recorded working baseline run `id`. */
+function withWorkingBaseline(id: string, partial: Partial<EvalCycle> = {}): EvalCycle {
+  return cycle({
+    workingBaselineRunIds: { recorded: id },
+    workingBaselineStale: { recorded: false, baseline_mock: false },
+    ...partial,
+  });
 }
 
 function suite(partial: Partial<EvalSuite> = {}): EvalSuite {
@@ -145,7 +155,7 @@ describe("getNextAction", () => {
 
   it("requires a completed current target baseline before reporting saturation", () => {
     const tasks = suite();
-    const base = cycle({ suiteId: tasks.id, diagnosisId: "d", baselineRunId: "baseline" });
+    const base = withWorkingBaseline("baseline", { suiteId: tasks.id, diagnosisId: "d", baselineRunId: "baseline" });
     const baseline: EvalRun = { id: "baseline", suiteId: tasks.id, candidate: null,
       suiteUpdatedAt: tasks.updatedAt, startedAt: 1, status: "completed",
       results: [{ taskId: "t1", passed: true, score: 1, checks: [] }] };
@@ -164,17 +174,36 @@ describe("getNextAction", () => {
       suiteId: "suite_1",
       baselineRunId: "run_1",
       baselineScore: 0,
-      baselineStale: true,
+      workingBaselineRunIds: { recorded: "run_1" },
+      workingBaselineStale: { recorded: true },
       status: "ready",
     });
     expect(getNextAction(stale, ctx({ diagnosis: diagnosis(), suite: suite() }))).toMatchObject({
       stage: "tasks",
       kind: "run-baseline",
     });
+
+    // A promoted cycle keeps its pinned pre-promotion baseline even when the suite was edited;
+    // it must not loop on "rerun stale baseline".
+    const promoted = withWorkingBaseline("run_1", {
+      diagnosisId: "diag_1",
+      suiteId: "suite_1",
+      baselineRunId: "run_1",
+      baselineStale: true,
+      promotedProposalId: "prop_1",
+      proposalIds: ["prop_1"],
+      status: "promoted",
+    });
+    const promotedProposal = proposal({ status: "promoted" });
+    expect(getNextAction(promoted, ctx({ diagnosis: diagnosis(), suite: suite(), proposals: [promotedProposal] }))).toMatchObject({
+      stage: "approve",
+      kind: "post-check",
+    });
+    expect(getNextAction(promoted, ctx({ diagnosis: diagnosis(), suite: suite(), proposals: [promotedProposal] })).kind).not.toBe("run-baseline");
   });
 
   it("generates a candidate once the baseline is fresh", () => {
-    const ready = cycle({
+    const ready = withWorkingBaseline("run_1", {
       diagnosisId: "diag_1",
       suiteId: "suite_1",
       baselineRunId: "run_1",
@@ -187,7 +216,7 @@ describe("getNextAction", () => {
   });
 
   it("routes passed proposals and feasible evolution candidates to approval", () => {
-    const base = cycle({
+    const base = withWorkingBaseline("run_1", {
       diagnosisId: "diag_1",
       suiteId: "suite_1",
       baselineRunId: "run_1",
@@ -221,7 +250,7 @@ describe("getNextAction", () => {
   });
 
   it("routes failed-only candidates to review/adjust instead of a dead end", () => {
-    const failedCycle = cycle({
+    const failedCycle = withWorkingBaseline("run_1", {
       diagnosisId: "diag_1",
       suiteId: "suite_1",
       baselineRunId: "run_1",
@@ -275,7 +304,7 @@ describe("getNextAction", () => {
   });
 
   it("asks for analysis when the suite was created without a diagnosis", () => {
-    const ready = cycle({ suiteId: "suite_1", baselineRunId: "run_1", baselineScore: 0, status: "ready" });
+    const ready = withWorkingBaseline("run_1", { suiteId: "suite_1", baselineRunId: "run_1", baselineScore: 0, status: "ready" });
     const action = getNextAction(ready, ctx({ suite: suite() }));
     expect(action).toMatchObject({ stage: "analyze", kind: "run-analysis" });
     expect(action.secondary.map((s) => s.kind)).toContain("manual-proposal");
@@ -289,7 +318,7 @@ describe("getNextAction", () => {
 describe("cycleOutcome", () => {
   it("uses four plain steps and explicit stop reasons", () => {
     expect(cycleOutcome(cycle(), ctx()).label).toBe("待复现");
-    const ready = cycle({ suiteId: "suite_1", baselineRunId: "run_1", status: "ready" });
+    const ready = withWorkingBaseline("run_1", { suiteId: "suite_1", baselineRunId: "run_1", status: "ready" });
     expect(cycleOutcome(ready, ctx({ suite: suite() })).label).toBe("修复中");
     expect(cycleOutcome(cycle({ suiteId: "suite_1", proposalIds: ["prop_1"], status: "awaiting_approval" }),
       ctx({ suite: suite(), proposals: [proposal()] })).label).toBe("待决策");
@@ -298,7 +327,7 @@ describe("cycleOutcome", () => {
 
   it("routes stale approvals to re-evaluation instead of decision", () => {
     const passed = proposal({ status: "passed" });
-    const ready = cycle({ suiteId: "suite_1", baselineRunId: "run_1", status: "awaiting_approval" });
+    const ready = withWorkingBaseline("run_1", { suiteId: "suite_1", baselineRunId: "run_1", status: "awaiting_approval" });
     const baseline: EvalRun = { id: "run_1", suiteId: "suite_1", candidate: null, suiteUpdatedAt: 1, startedAt: 1, status: "completed", results: [] };
     const staleCtx = ctx({ suite: suite(), proposals: [passed], baseline,
       approvalIssues: { prop_1: "循环基线已更换，请重新评测候选" } });
@@ -312,7 +341,7 @@ describe("cycleOutcome", () => {
 
   it("derives stale approval issues from loaded lists when no report override is provided", () => {
     const taskSuite = suite();
-    const staleCycle = cycle({ suiteId: "suite_1", baselineRunId: "base_new", status: "awaiting_approval", proposalIds: ["prop_1"] });
+    const staleCycle = withWorkingBaseline("base_new", { suiteId: "suite_1", baselineRunId: "base_new", status: "awaiting_approval", proposalIds: ["prop_1"] });
     const staleProposal = proposal({ status: "passed", evalRunId: "eval_1", baselineRunId: "base_old", content: "CAND_GOOD" });
     const baseOld: EvalRun = {
       id: "base_old", suiteId: "suite_1", candidate: null, status: "completed", startedAt: 1,
@@ -330,11 +359,63 @@ describe("cycleOutcome", () => {
     });
     expect(built.approvalIssues?.prop_1).toContain("循环基线已更换");
     expect(cycleOutcome(staleCycle, built).label).toBe("需重新评测");
+
+    // Matching working baseline: approval issue clears.
+    const matching = withWorkingBaseline("base_old", { suiteId: "suite_1", baselineRunId: "base_new", status: "awaiting_approval", proposalIds: ["prop_1"] });
+    const okBuilt = buildNextActionContext(matching, {
+      runs: [baseOld, baseNew, evalRun], diagnoses: [], suites: [taskSuite], proposals: [staleProposal], evolutions: [],
+    });
+    expect(okBuilt.approvalIssues).toBeUndefined();
+
+    // Server-marked stale working baseline invalidates the proposal.
+    const staleMarked = cycle({
+      suiteId: "suite_1", status: "awaiting_approval", proposalIds: ["prop_1"],
+      workingBaselineRunIds: { recorded: "base_old" }, workingBaselineStale: { recorded: true },
+    });
+    const staleBuilt = buildNextActionContext(staleMarked, {
+      runs: [baseOld, baseNew, evalRun], diagnoses: [], suites: [taskSuite], proposals: [staleProposal], evolutions: [],
+    });
+    expect(staleBuilt.approvalIssues?.prop_1).toContain("基线已过期");
+  });
+
+  it("checks the working baseline of the proposal's own eval mode (recorded vs baseline_mock)", () => {
+    const taskSuite = suite();
+    const run = (id: string, extra: Partial<EvalRun> = {}): EvalRun => ({
+      id, suiteId: "suite_1", candidate: null, status: "completed", startedAt: 1,
+      suiteUpdatedAt: taskSuite.updatedAt, gradingVersion: 2, environmentDigest: "env", results: [], ...extra,
+    });
+    const recordedBase = run("base_rec");
+    const mockBase = run("base_mock", { mcpMock: true });
+    const mockProposal = proposal({ id: "prop_mock", status: "passed", evalRunId: "eval_mock", baselineRunId: "base_mock" });
+    const recordedProposal = proposal({ id: "prop_rec", status: "passed", evalRunId: "eval_rec", baselineRunId: "base_rec" });
+    const evalMock = run("eval_mock", {
+      candidate: { kind: "prompt", target: "scenario_prompt", name: "style" }, candidateContent: "CAND_GOOD", mcpMock: true,
+    });
+    const evalRec = run("eval_rec", {
+      candidate: { kind: "prompt", target: "scenario_prompt", name: "style" }, candidateContent: "CAND_GOOD",
+    });
+    const fresh = cycle({
+      suiteId: "suite_1", status: "awaiting_approval", proposalIds: ["prop_mock", "prop_rec"],
+      workingBaselineRunIds: { recorded: "base_rec", baseline_mock: "base_mock" },
+      workingBaselineStale: { recorded: false, baseline_mock: false },
+    });
+    const sources = { runs: [recordedBase, mockBase, evalMock, evalRec], diagnoses: [], suites: [taskSuite], proposals: [mockProposal, recordedProposal], evolutions: [] };
+    expect(buildNextActionContext(fresh, sources).approvalIssues).toBeUndefined();
+
+    // Replacing the mock working baseline only invalidates the mock-mode proposal.
+    const mockReplaced = cycle({
+      suiteId: "suite_1", status: "awaiting_approval", proposalIds: ["prop_mock", "prop_rec"],
+      workingBaselineRunIds: { recorded: "base_rec", baseline_mock: "base_mock_2" },
+      workingBaselineStale: { recorded: false, baseline_mock: false },
+    });
+    const built = buildNextActionContext(mockReplaced, sources);
+    expect(built.approvalIssues?.prop_mock).toContain("循环基线已更换");
+    expect(built.approvalIssues?.prop_rec).toBeUndefined();
   });
 
   it("shows a paused evolution as needing review", () => {
     const paused = { ...evolution(), status: "paused" as const, candidates: [] };
-    expect(cycleOutcome(cycle({ suiteId: "suite_1", baselineRunId: "run_1", status: "ready" }),
+    expect(cycleOutcome(withWorkingBaseline("run_1", { suiteId: "suite_1", baselineRunId: "run_1", status: "ready" }),
       ctx({ suite: suite(), baseline: { id: "run_1", suiteId: "suite_1", candidate: null, suiteUpdatedAt: 1, startedAt: 1, status: "completed", results: [] }, evolutions: [paused] })).label)
       .toBe("待复查");
   });
@@ -345,6 +426,6 @@ describe("cycleOutcome", () => {
     const tasks = suite();
     const baseline: EvalRun = { id: "base", suiteId: tasks.id, candidate: null, suiteUpdatedAt: tasks.updatedAt,
       startedAt: 1, status: "completed", results: [{ taskId: "t1", passed: true, score: 1, checks: [] }] };
-    expect(cycleOutcome(cycle({ suiteId: tasks.id, baselineRunId: "base" }), ctx({ suite: tasks, baseline })).label).toBe("未复现");
+    expect(cycleOutcome(withWorkingBaseline("base", { suiteId: tasks.id, baselineRunId: "base" }), ctx({ suite: tasks, baseline })).label).toBe("未复现");
   });
 });

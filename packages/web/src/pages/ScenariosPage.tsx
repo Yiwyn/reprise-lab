@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button, Card, Chip, Input, Label, TextArea } from "@heroui/react";
 import { Eye, EyeOff, Pencil, Plus, Trash2, X } from "lucide-react";
 import type {
@@ -159,6 +159,7 @@ function ScenarioFormModal({
   modelOptions,
   serverNames,
   skillNames,
+  unavailableSkillNames,
   onChange,
   onSave,
   onCancel,
@@ -170,6 +171,7 @@ function ScenarioFormModal({
   modelOptions: Array<{ value: string; label: string }>;
   serverNames: string[];
   skillNames: string[];
+  unavailableSkillNames: string[];
   onChange: (patch: Partial<FormState>) => void;
   onSave: () => void;
   onCancel: () => void;
@@ -301,6 +303,11 @@ function ScenarioFormModal({
                     onChange={() => onChange({ skills: toggleItem(form.skills, name) })}
                   >
                     <span className="font-mono text-xs text-foreground">{name}</span>
+                    {unavailableSkillNames.includes(name) && (
+                      <span className="ml-1 text-[11px] text-warning-soft-foreground" data-testid={`scenario-skill-unavailable-${name}`}>
+                        {zh.scenarioSkillUnavailable}
+                      </span>
+                    )}
                   </CheckboxField>
                 </div>
               ))
@@ -1074,6 +1081,8 @@ export function ScenariosPage({ onToggleSidebar }: { onToggleSidebar: () => void
   const [viewResources, setViewResources] = useState<ScenarioResources | null>(null);
   const [viewLoading, setViewLoading] = useState(false);
   const [viewError, setViewError] = useState<string | null>(null);
+  const viewRequestRef = useRef(0);
+  const viewScenarioIdRef = useRef<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -1099,6 +1108,12 @@ export function ScenariosPage({ onToggleSidebar }: { onToggleSidebar: () => void
     void load();
   }, [load]);
 
+  useEffect(() => () => {
+    // Unmount invalidates any pending view request.
+    viewRequestRef.current += 1;
+    viewScenarioIdRef.current = null;
+  }, []);
+
   const modelOptions = useMemo(() => {
     const list = (config?.models ?? []).map((m) => ({ value: `${m.provider}/${m.id}`, label: `${m.label}（${m.provider}/${m.id}）` }));
     if (form?.model && !list.some((m) => m.value === form.model)) {
@@ -1115,11 +1130,25 @@ export function ScenariosPage({ onToggleSidebar }: { onToggleSidebar: () => void
   }, [mcpServers, scenarios, form?.mcpServers]);
 
   const skillNames = useMemo(() => {
-    const names = new Set<string>(skills.map((s) => s.name));
-    for (const s of scenarios) for (const name of s.skills ?? []) names.add(name);
+    const names = new Set<string>();
+    for (const s of skills) {
+      // Scenario-private skills are only offered while editing their own scenario.
+      if (s.source === "scenario" && s.scenarioId !== editingId) continue;
+      names.add(s.name);
+    }
+    // Keep names already selected on this scenario so they stay visible (and removable).
     for (const name of form?.skills ?? []) names.add(name);
     return [...names].sort();
-  }, [skills, scenarios, form?.skills]);
+  }, [skills, editingId, form?.skills]);
+
+  const unavailableSkillNames = useMemo(() => {
+    const available = new Set<string>();
+    for (const s of skills) {
+      if (s.source === "scenario" && s.scenarioId !== editingId) continue;
+      available.add(s.name);
+    }
+    return (form?.skills ?? []).filter((name) => !available.has(name));
+  }, [skills, editingId, form?.skills]);
 
   const startNew = () => {
     setEditingId(null);
@@ -1128,6 +1157,8 @@ export function ScenariosPage({ onToggleSidebar }: { onToggleSidebar: () => void
   };
 
   const startEdit = (s: Scenario) => {
+    // Entering edit invalidates any in-flight view request.
+    viewRequestRef.current += 1;
     setEditingId(s.id);
     setFormError(null);
     setForm(toForm(s));
@@ -1140,22 +1171,32 @@ export function ScenariosPage({ onToggleSidebar }: { onToggleSidebar: () => void
   };
 
   const openView = async (s: Scenario) => {
+    const requestId = ++viewRequestRef.current;
+    viewScenarioIdRef.current = s.id;
     setViewScenario(s);
     setViewResources(null);
     setViewError(null);
     setViewLoading(true);
     try {
       const resources = await api.getScenarioResources(s.id);
+      if (viewRequestRef.current !== requestId || viewScenarioIdRef.current !== s.id)
+        return;
       setViewResources(resources);
       setViewScenario(resources.scenario);
     } catch (err) {
+      // Late failures from a closed/switched view must not overwrite the current view's state.
+      if (viewRequestRef.current !== requestId || viewScenarioIdRef.current !== s.id)
+        return;
       setViewError(errorText(err));
     } finally {
-      setViewLoading(false);
+      if (viewRequestRef.current === requestId && viewScenarioIdRef.current === s.id)
+        setViewLoading(false);
     }
   };
 
   const closeView = () => {
+    viewRequestRef.current += 1;
+    viewScenarioIdRef.current = null;
     setViewScenario(null);
     setViewResources(null);
     setViewError(null);
@@ -1163,6 +1204,8 @@ export function ScenariosPage({ onToggleSidebar }: { onToggleSidebar: () => void
   };
 
   const handleResourcesChanged = (updated: ScenarioResources) => {
+    if (viewScenarioIdRef.current !== updated.scenario.id)
+      return;
     setViewResources(updated);
     setViewScenario(updated.scenario);
     setScenarios((prev) => prev.map((s) => (s.id === updated.scenario.id ? updated.scenario : s)));
@@ -1350,6 +1393,7 @@ export function ScenariosPage({ onToggleSidebar }: { onToggleSidebar: () => void
           modelOptions={modelOptions}
           serverNames={serverNames}
           skillNames={skillNames}
+          unavailableSkillNames={unavailableSkillNames}
           onChange={update}
           onSave={() => void save()}
           onCancel={closeForm}

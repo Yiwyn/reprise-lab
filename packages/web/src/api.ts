@@ -11,6 +11,7 @@ import type {
   CreateEvalRunInput,
   CreateEvalSuiteFromDiagnosisInput,
   CreateEvalSuiteFromSessionInput,
+  ConfirmEvalTaskExpectationsInput,
   CreateEvolutionRunInput,
   CreateMcpServerInput,
   CreateMemoryInput,
@@ -339,7 +340,7 @@ export const api = {
   deleteEvalSuite: (id: string) =>
     apiFetch<{ ok: true }>(`/api/evals/suites/${encodeURIComponent(id)}`, { method: "DELETE" }),
   // Platform-internal routes (evals v2; interaction-only, consumed by /evals, not part of the public API contract)
-  confirmEvalTaskExpectations: (suiteId: string, taskId: string, input: { checks?: EvalCheck[] } = {}) =>
+  confirmEvalTaskExpectations: (suiteId: string, taskId: string, input: ConfirmEvalTaskExpectationsInput = {}) =>
     apiFetch<EvalSuite>(`/api/evals/suites/${encodeURIComponent(suiteId)}/tasks/${encodeURIComponent(taskId)}/expectations`, {
       method: "PATCH",
       body: JSON.stringify(input),

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -609,6 +609,29 @@ describe("diagnosis task suites and single-candidate reflection (Phase 2)", () =
     expect(refresh()).toBe(0); // scenario prompt snippets are read per agent loop (hot), no session refresh needed
     expect(scenarios.readPrompt("p2", "p2-style")).toContain("PROMPT_EVAL_GOOD");
     expect(readFileSync(scenarios.promptsDir("p2") + "/p2-style.md", "utf8")).toContain("PROMPT_EVAL_GOOD");
+  });
+
+  it("includes effective skill index and contents in the analysis prompt only", async () => {
+    const { center, scenarios, calls } = setup();
+    scenarios.writeSkill("p2", "crm-order", "---\nname: crm-order\ndescription: 订单\n---\nORDER_SKILL_BODY");
+    mkdirSync(path.join(scenarios.skillDir("p2"), "crm-order", "scripts"), { recursive: true });
+    writeFileSync(path.join(scenarios.skillDir("p2"), "crm-order", "scripts", "run.sh"), "echo SCRIPT_SECRET\n", "utf8");
+    scenarios.create({ id: "p2-other", name: "其他", model: "mock/mock-1" });
+    scenarios.writeSkill("p2-other", "other-only", "---\nname: other-only\ndescription: x\n---\nOTHER_ONLY_BODY");
+    await center.analyzeSession({
+      input: { sessionId: "s_p2", turnRange: { from: 1, to: 1 } },
+      scenario: scenarios.get("p2")!,
+      entries,
+      sessionId: "s_p2",
+    });
+    const prompt = calls[0]!.prompt ?? "";
+    expect(prompt).toContain("## 当前可见技能");
+    expect(prompt).toContain("- crm-order（场景技能）");
+    expect(prompt).toContain("## 当前技能内容");
+    expect(prompt).toContain("ORDER_SKILL_BODY");
+    expect(prompt).not.toContain("SCRIPT_SECRET");
+    expect(prompt).not.toContain("other-only");
+    expect(prompt).not.toContain("OTHER_ONLY_BODY");
   });
 
   it("includes current skill contents and suggested slot hints in reflection prompts", async () => {

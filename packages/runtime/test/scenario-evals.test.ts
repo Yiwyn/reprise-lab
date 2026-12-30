@@ -567,6 +567,200 @@ describe("Runtime.createEvalSuiteFromSession", () => {
   });
 });
 
+describe("Runtime.importEvalCycleSession range selection", () => {
+  let tmp: string;
+  let runtime: AgentService | null = null;
+  const base = Date.parse("2026-01-01T00:00:00.000Z");
+
+  beforeEach(() => {
+    tmp = mkdtempSync(path.join(os.tmpdir(), "cycle-import-range-test-"));
+  });
+
+  afterEach(async () => {
+    await runtime?.dispose();
+    runtime = null;
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  function writeThreeTurnSession(home: string, workspace: string, id: string, scenarioId: string | null): void {
+    const ts = (ms: number) => new Date(ms).toISOString();
+    const lines: unknown[] = [{ type: "session", version: 3, id, timestamp: ts(0), cwd: workspace }];
+    if (scenarioId) {
+      lines.push({
+        type: "custom",
+        id: "c1",
+        parentId: null,
+        timestamp: ts(0),
+        customType: "reprise-lab.scenario",
+        data: { scenarioId },
+      });
+    }
+    let parentId: string | null = scenarioId ? "c1" : null;
+    for (const n of [1, 2, 3]) {
+      const userTs = base + n * 1000;
+      const u = `u${n}`;
+      const a = `a${n}`;
+      const t = `t${n}`;
+      const f = `f${n}`;
+      lines.push(
+        {
+          type: "message",
+          id: u,
+          parentId,
+          timestamp: ts(userTs),
+          message: { role: "user", content: [{ type: "text", text: `第 ${n} 轮：查询订单 A-${n}` }], timestamp: userTs },
+        },
+        {
+          type: "message",
+          id: a,
+          parentId: u,
+          timestamp: ts(userTs + 100),
+          message: {
+            role: "assistant",
+            content: [{ type: "toolCall", id: `tc${n}`, name: "mcp__crm__get_order", arguments: { id: `A-${n}` } }],
+            timestamp: userTs + 100,
+            provider: "mock",
+            model: "mock-1",
+          },
+        },
+        {
+          type: "message",
+          id: t,
+          parentId: a,
+          timestamp: ts(userTs + 200),
+          message: {
+            role: "toolResult",
+            toolCallId: `tc${n}`,
+            toolName: "mcp__crm__get_order",
+            content: [{ type: "text", text: `订单 A-${n} 已发货` }],
+            isError: false,
+            timestamp: userTs + 200,
+          },
+        },
+        {
+          type: "message",
+          id: f,
+          parentId: t,
+          timestamp: ts(userTs + 300),
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: `订单 A-${n} 已发货` }],
+            timestamp: userTs + 300,
+            provider: "mock",
+            model: "mock-1",
+          },
+        },
+      );
+      parentId = f;
+    }
+    const sessionsDir = path.join(home, "sessions");
+    mkdirSync(sessionsDir, { recursive: true });
+    writeFileSync(path.join(sessionsDir, `2026-01-01T00-00-00_${id}.jsonl`), `${lines.map((l) => JSON.stringify(l)).join("\n")}\n`);
+  }
+
+  async function setup() {
+    const home = path.join(tmp, "home");
+    const workspace = path.join(tmp, "workspace");
+    mkdirSync(path.join(home, "agent"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    runtime = await createRuntime({ workspace, agentHome: home });
+    await runtime.createScenario({ id: "crm", name: "CRM 助手", mcpServers: ["crm"] });
+    writeThreeTurnSession(home, workspace, "s_range00001", "crm");
+    writeThreeTurnSession(home, workspace, "s_range00002", "crm");
+    return runtime;
+  }
+
+  it("lets an explicit turn range replace a stored time range, and an explicit time range replace a stored turn range (inclusive bounds)", async () => {
+    const rt = await setup();
+    const turnCycle = await rt.createEvalCycle({
+      scenarioId: "crm",
+      sessionId: "s_range00001",
+      timeRange: { from: base + 1500, to: base + 3100 },
+    });
+    expect(turnCycle.source.timeRange).toEqual({ from: base + 1500, to: base + 3100 });
+    const turnSuite = await rt.importEvalCycleSession(turnCycle.id, { turnRange: { from: 2, to: 3 } });
+    expect(turnSuite.tasks.map((t) => t.id)).toEqual(["turn-2", "turn-3"]);
+    for (const task of turnSuite.tasks) {
+      expect(task.source?.turnRange).toEqual({ from: 2, to: 3 });
+      expect(task.source?.timeRange).toBeUndefined();
+    }
+
+    const timeCycle = await rt.createEvalCycle({
+      scenarioId: "crm",
+      sessionId: "s_range00001",
+      turnRange: { from: 1, to: 2 },
+    });
+    expect(timeCycle.source.turnRange).toEqual({ from: 1, to: 2 });
+    // Inclusive boundary: the selected window starts exactly at turn 2 and ends exactly at turn 3.
+    const timeSuite = await rt.importEvalCycleSession(timeCycle.id, { timeRange: { from: base + 2000, to: base + 3000 } });
+    expect(timeSuite.tasks.map((t) => t.id)).toEqual(["turn-2", "turn-3"]);
+    for (const task of timeSuite.tasks) {
+      expect(task.source?.timeRange).toEqual({ from: base + 2000, to: base + 3000 });
+      expect(task.source?.turnRange).toBeUndefined();
+    }
+  });
+
+  it("inherits the stored range only for an unspecified selection on the same session; explicit all-turns does not inherit", async () => {
+    const rt = await setup();
+    const inherited = await rt.createEvalCycle({
+      scenarioId: "crm",
+      sessionId: "s_range00001",
+      turnRange: { from: 2, to: 2 },
+    });
+    const inheritedSuite = await rt.importEvalCycleSession(inherited.id, {});
+    expect(inheritedSuite.tasks.map((t) => t.id)).toEqual(["turn-2"]);
+    expect(inheritedSuite.tasks[0]!.source?.turnRange).toEqual({ from: 2, to: 2 });
+    expect(inheritedSuite.tasks[0]!.source?.timeRange).toBeUndefined();
+
+    const all = await rt.createEvalCycle({
+      scenarioId: "crm",
+      sessionId: "s_range00001",
+      timeRange: { from: base + 1000, to: base + 2000 },
+    });
+    const allSuite = await rt.importEvalCycleSession(all.id, { includeAllTurns: true });
+    expect(allSuite.tasks.map((t) => t.id)).toEqual(["turn-1", "turn-2", "turn-3"]);
+    for (const task of allSuite.tasks) {
+      expect(task.source?.turnRange).toBeUndefined();
+      expect(task.source?.timeRange).toBeUndefined();
+    }
+  });
+
+  it("does not carry the old session range when switching sessions, and rejects mismatched scenarios without binding a suite", async () => {
+    const rt = await setup();
+    const cycle = await rt.createEvalCycle({
+      scenarioId: "crm",
+      sessionId: "s_range00001",
+      turnRange: { from: 1, to: 2 },
+    });
+    // Same session ids in the second session are shifted? Here range {1,2} would match turns 1-2, so a last-turn default ("turn-3") proves no inheritance.
+    const switched = await rt.importEvalCycleSession(cycle.id, { sessionId: "s_range00002" });
+    expect(switched.tasks.map((t) => t.id)).toEqual(["turn-3"]);
+    expect(switched.tasks[0]!.source?.sessionId).toBe("s_range00002");
+    expect(switched.tasks[0]!.source?.turnRange).toBeUndefined();
+    expect(switched.tasks[0]!.source?.timeRange).toBeUndefined();
+
+    const home = path.join(tmp, "home");
+    const workspace = path.join(tmp, "workspace");
+    writeThreeTurnSession(home, workspace, "s_other00001", "other");
+    await rt.createScenario({ id: "other", name: "其他场景" });
+    const fresh = await rt.createEvalCycle({ scenarioId: "crm", sessionId: "s_range00001" });
+    await expect(rt.importEvalCycleSession(fresh.id, { sessionId: "s_other00001" })).rejects.toMatchObject({ code: "INVALID_COMMAND" });
+    expect((await rt.getEvalCycle(fresh.id)).suiteId).toBeUndefined();
+  });
+
+  it("rejects both ranges and reversed ranges without creating or rebinding a suite", async () => {
+    const rt = await setup();
+    const cycle = await rt.createEvalCycle({ scenarioId: "crm", sessionId: "s_range00001" });
+    await expect(
+      rt.importEvalCycleSession(cycle.id, { turnRange: { from: 1, to: 2 }, timeRange: { from: base, to: base + 3000 } }),
+    ).rejects.toMatchObject({ code: "INVALID_COMMAND" });
+    await expect(rt.importEvalCycleSession(cycle.id, { turnRange: { from: 3, to: 2 } })).rejects.toMatchObject({ code: "INVALID_COMMAND" });
+    await expect(rt.importEvalCycleSession(cycle.id, { timeRange: { from: base + 3000, to: base + 1000 } })).rejects.toMatchObject({ code: "INVALID_COMMAND" });
+    expect((await rt.getEvalCycle(cycle.id)).suiteId).toBeUndefined();
+    await expect(rt.getEvalSuite("cycle-" + cycle.id.replace(/^cyc_/, ""))).rejects.toMatchObject({ code: "NOT_FOUND" });
+  });
+});
+
 describe("Runtime.getScenarioResources", () => {
   let tmp: string;
   let runtime: AgentService | null = null;
