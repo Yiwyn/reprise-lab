@@ -12,9 +12,9 @@
 | --- | --- | --- | --- | --- |
 | `EvalCycle` | 已有（center.ts） | 一条改进循环的**业务生命周期**：来源会话、目标、绑定套件/诊断、工作基线、提案/演化引用、状态（`draft/analyzing/ready/evolving/awaiting_approval/promoted/abandoned/archived`）、业务事件时间线 | 队列状态、当前步骤、自动推进预算/用量、复测调度状态 | 已存在。**不得**把自动化步骤塞进 `EvalCycle.status`，也不得用 `promoted` 表示“最近一次自动任务成功” |
 | `EvalJob` | 已有（jobs.ts） | **一次异步执行**：`queued/running/completed/failed/cancelled`、`kind`、`cycleId?`、`targetId`、`progress`、`resultRef`、时间戳 | 业务状态与审批依据；不是可恢复的工作流定义 | 已存在。单进程串行；重启把非终态置 `failed`（`上次进程中断，作业未完成`）；`cancel` 后以 `isInFlight` 收尾为准 |
-| `AutomationAttempt` | 拟新增 · A01 | **一次自动推进**：`id, cycleId, scenarioId, requestId, revision, createdAt, updatedAt, initiatedBy, mode, policyRevision, state, step, budget, usage, replayMode`；可选 `sourceIssueId, jobId, diagnosisId, suiteId, suiteUpdatedAt, baselineRunId, proposalId, fullRunId, reasonCode, nextAction` | 不复制 `EvalCycle` 历史事件；不从旧循环回填；不自动调用 `approveProposal` 或写生效资源 | **未实现**。旧数据无此记录属正常，读取方必须容忍缺失 |
-| `StepReceipt` | 拟新增 · A01/A02 | 自动推进每一步的幂等收据：`attemptId, step, ordinal, operationKey, state, jobId?, resultRef?, reservedUsage, actualUsage?, startedAt?, settledAt?`；唯一键 `attemptId + step + ordinal` | 不按当前时间重建键；恢复沿用原键 | 未实现 |
-| 控制事件 | 拟新增 · A01 | `automation.started / step_scheduled / step_completed / paused / stopped / cancelled / awaiting_approval / taken_over`；记录 actor、时间、原因、引用；不写提示词或日志正文 | 不作为业务时间线唯一来源（`EvalCycle.events` 仍保留业务事件） | 未实现 |
+| `AutomationAttempt` | A01 已实现 | **一次自动推进**：`schemaVersion:1` + `id, cycleId, scenarioId, requestId, revision, createdAt, updatedAt, initiatedBy, mode, policyRevision, state, step, budget, usage, replayMode`；可选 `sourceIssueId, jobId, diagnosisId, suiteId, suiteUpdatedAt, baselineRunId, proposalId, fullRunId, reasonCode, nextAction, snapshot` | 不复制 `EvalCycle` 历史事件；不从旧循环回填；不自动调用 `approveProposal` 或写生效资源 | 已实现（协议 + `automation-store.ts`）；旧数据无此记录属正常，读取方必须容忍缺失 |
+| `StepReceipt` | A01 已实现 / A02 接入 | 自动推进每一步的幂等收据：`schemaVersion:1` + `attemptId, step, ordinal, operationKey, state, jobId?, resultRef?, reservedUsage, actualUsage?, startedAt?, settledAt?`；唯一键 `attemptId + step + ordinal`；`state` 为 `reserved/running/completed/failed/cancelled/unknown` | 不按当前时间重建键；恢复沿用原键；已结算收据不能重复结算 | 已实现协议与 store；A02 预算核销接入 |
+| 控制事件 | A01 已实现 | `automation.started / step_scheduled / step_completed / paused / stopped / cancelled / awaiting_approval / taken_over`；`schemaVersion:1` + `id, attemptId, cycleId, scenarioId, kind, actor, ts, reasonCode?, reason?, refs?`；记录 actor、时间、原因、引用；strict schema 拒绝额外 prompt/日志字段 | 不作为业务时间线唯一来源（`EvalCycle.events` 仍保留业务事件）；`id` 去重 | 已实现（协议 + `automation-store.ts`） |
 | `Signal` | 拟新增 · D01/D02 | 一次可定位的纠错/反馈/工具故障原始线索；唯一键 = 工作区+场景+session+run/entry+kind+稳定证据 ID；重复投递不增加次数，改票按 `revision` 更新 | 不复制整段会话/图片/请求头；不扫描未授权历史 | 未实现。已有 `EvalCycle.source.discovery` 仅作**历史证据**保留，不回填为 Signal |
 | `Issue` | 拟新增 · D02 | 同一业务问题的证据集合：`open/linked/dismissed/resolved`、`firstSeen/lastSeen/uniqueRuns/sourceRefs/confidenceReason/cycleId?` | 不能凭“你错了”或同工具名跨场景合并；合并/拆分必须可审计 | 未实现。旧自动草稿循环不会被回填 Issue |
 | `Link` | 拟新增 · D02 | `issueId + generation` 唯一的处理周期；先持久化意图再建循环；恢复时先查引用 | 不凭“列表没有”重复建循环 | 未实现 |
@@ -245,7 +245,43 @@ baseSHA + schemaVersion
 
 ## 7. 未决项与后续
 
-1. `AutomationAttempt` / `Signal` / `Issue` / `ResourceRevision` / `Release` 的 schema 尚未实现；字段名在本契约冻结后由 A01/D01/V01 落地并回补本文件样例。
+1. `AutomationAttempt` / `StepReceipt` / 控制事件 / 运行快照已由 A01 落地并回补本文件 §8；`Signal` / `Issue` / `ResourceRevision` / `Release` 仍待 D01/D02/V01/V02 落地。
 2. 幂等记录/意图/收据的具体文件名与清理保留期由归属卡确定，但不得违反 §2/§3 语义。
 3. A01 若引入专用冲突错误码，须同步 protocol `ERROR_CODES`、server `STATUS_BY_CODE`（409）与本文件 §3.2。
 4. 浏览器交互与截图证据在 R01 验证；`pnpm verify:offline` 只证明构建/类型/单测/HTTP 冒烟。
+
+
+---
+
+## 8. A01 落地回补（自动化协议与纯状态机，`schemaVersion: 1`）
+
+### 8.1 协议导出（`packages/protocol/src/index.ts`）
+
+- 常量：`AUTOMATION_MODES`（`assist/improve`）、`AUTOMATION_STATES`（`queued/running/paused/stopping/stopped/cancelled/awaiting_approval/failed`）、`AUTOMATION_STEPS`（`analyze/prepare_suite/validate/baseline/quick/full/decide`）、`AUTOMATION_RECEIPT_STATES`（`reserved/running/completed/failed/cancelled/unknown`）、`AUTOMATION_CONTROL_EVENT_KINDS`、`AUTOMATION_REASON_CODES`（B02 的 `EVAL_REASON_CODES` + 自动化专用停止原因 `unsupported_operation/not_authorized/source_invalid/cycle_inactive/revision_conflict/request_conflict/idempotent_replay/job_in_flight/needs_human_selection/needs_confirmation/advice_only/needs_task_edit/mechanical_failed/no_improvement/assist_complete/already_promoted/ready_for_approval/paused_by_user/cancelled_by_user/taken_over`）。
+- Schema：`AutomationAttemptSchema`、`AutomationRunSnapshotSchema`、`AutomationBudgetSchema`（`maxDurationMs/maxDiagnoses/maxReflections/maxCandidates/maxSuiteRuns/maxQuickRuns/maxModelRequests/maxTokens`，`maxTokens=0` 表示无付费 token 预算而非无限）、`AutomationUsageSchema`（`tokens: null` 表示未知，不强制为 0）、`StepReceiptSchema`、`AutomationControlEventSchema`（strict）、`AutomationRequestRecordSchema`。
+- 新记录顶层必须写 `schemaVersion: 1`；旧数据无 `AutomationAttempt` 时读取返回空，不回填、不改写旧循环。
+- 最小完整样例：`packages/runtime/test/fixtures/m7-a01/{attempt,receipt,event,request}.json`（合成数据；与 `fixtures/m7-legacy` 的旧记录并存）。
+
+### 8.2 运行模块（`packages/runtime/src/evals/`）
+
+- `automation.ts`：导出 `decide(snapshot)`、`automationOperationKey(attemptId, step, ordinal)`（= `${attemptId}:${step}:${ordinal}`）、`isAutomationReasonCode`、`AUTOMATION_DECISION_COMMANDS`。`decide` 是纯函数，不读系统时钟/随机数/存储/UI，不调用 `approveProposal` 或写生效资源；相同输入始终返回相同 `AutomationDecision`：
+  - `{ kind: "action", action: AutomationStep, mode, replayMode, reason, nextAction, diagnosisId?, baselineRunId?, proposalId?, reuseDiagnosis? }`
+  - `{ kind: "stop", state, step, reasonCode, reason, nextAction?, idempotent? }`
+- `decide` 输入快照（`AutomationDecisionSnapshot`）：`command`（`start/continue/pause/resume/cancel/takeover`）、`now/requestId/actor/expectedRevision`、`authorization`（`authorized/mode/policyRevision/replayMode/replayAuthorized?/nextRoundAuthorized?`）、`cycle`、`snapshot`（冻结来源/目标/任务修订/评分版本/模型/环境摘要/回放模式/夹具引用）、`attempt`、可选事实 `current/diagnosis/suite/baseline/proposal/fullRun/approval/job/budgetState/history`。
+- 关键规则：
+  - 启动/续步先校验来源与循环/场景归属、授权与策略修订、活动状态、`expectedRevision`、作业互斥、预算与冻结环境（任务修订/评分版本/模型/环境摘要变化 → `stale_evidence`；回放模式/夹具变化 → `replay_mismatch`）。归档/放弃不可启动；重开必须重新授权；已晋升循环需 `authorization.nextRoundAuthorized: true` 才能开启全新 attempt，旧候选/旧审批依据不能复用（`already_promoted`）。
+  - `analyze`：绑定且来源匹配的诊断复用；未绑定则 action `analyze`；新目标关联不明 → `needs_human_selection`；纯 MCP 根因 → `advice_only`（停止，零反思）；混合/不可行动 → `needs_confirmation`。
+  - `prepare_suite`：已有绑定套件原样复用（action `validate`），否则草稿完整时 action `prepare_suite`，草稿不完整/无可观察/占位 → `needs_task_edit`。
+  - `validate`：预检 invalid → `criteria_invalid`；needs_review/未确认期望/缺 target/缺 regression/缺 holdout/留出同源或 `holdoutIndependent:false` → `evidence_missing`；占位/无可观察检查 → `criteria_invalid`；缺精确回放/未授权/回放模式不一致 → `replay_mismatch`；`recorded` 要求录制夹具与授权，`baseline_mock` 要求回放选择已确认且授权；`improve` 必须有 regression 与独立 holdout，`assist` 只需 target；可选 `evaluationPack` 必须带 `ref/version/reviewedBy`。
+  - `baseline`：缺同模式基线 → action `baseline`；执行故障（run_error/timeout/cancelled/tool_error）→ 独立 `failed/cancelled`（不记业务 0 分）；待人工复核/缺结果/未覆盖 target → `paused/evidence_missing`；全部可编辑目标满分 → `stopped/not_reproduced`（零反思）；`assist` → `stopped/assist_complete`；`improve` 已复现 → action `quick`（复用基线 ID）。
+  - `quick`：无草稿 → action `quick`（单候选、不自动重试）；机械失败 → `mechanical_failed`；超时 → `failed/model_timeout`；回放错配 → `paused/replay_mismatch`；无提升 → `no_improvement`；其余失败 → `quality_failure`；候选被编辑 → `stale_evidence`；通过 → action `full`（同一 `proposalId`）。
+  - `full`：未全评 → action `full` 同草稿；候选编辑/任务/环境/评分版本漂移 → `stale_evidence`；回放不匹配/门禁 replay_mismatch → `replay_mismatch`；运行故障单列；待人工复核 → `paused/evidence_missing`；门禁失败 → `stopped/quality_failure`（仅报门禁未过，不输出留出/回归明细，不反馈给下一轮生成）；通过 → action `decide`。
+  - `decide`：再次读取报告/审批资格；`approval.eligible !== true` 按 issue 归类为 `stale_evidence/replay_mismatch/tool_error/evidence_missing` 并暂停；通过且证据有效 → `stopped/awaiting_approval` + `ready_for_approval`（自动流程终点，禁止审批/写生效资源）。`pause/cancel/takeover/resume` 有幂等/暂态处理；`cancel` 在作业执行中返回 `stopping`。
+  - 预算：按 attempt 计数器检查诊断/反思/候选/整套/快验/模型请求/时长/token 上限；`usageUnknown: true` 暂停后续模型调用；超限 `stopped/budget_exhausted`；`maxTokens<=0` 禁止无人值守消费。
+- `automation-store.ts`：`AutomationStore` 命名空间 `$AGENT_HOME/evals/automation/{attempts,receipts,events,requests}/`；所有写入同目录临时文件 + rename；`init()` 显式建目录，读取不建目录/不重写旧文件；未知 `schemaVersion`/损坏记录抛 `RuntimeError("INVALID_STATE", ...)` 并保留原文件。`saveAttempt` 强制一循环最多一个未结束 attempt（`BUSY`）、`expectedRevision` 冲突与 revision 不回退、requestId 不可改写；`saveReceipt` 强制唯一键 `attempt+step+ordinal`、`operationKey` 稳定、已结算收据不可改；`appendEvent` 按 `event.id` 去重并排序；`checkRequestIdempotency/saveRequest` 同 requestId 同 scope+payloadDigest 重放，不同内容抛 `INVALID_STATE("请求冲突：requestId 重放内容不一致")`；`automationPayloadDigest` 对规范化 JSON 做 sha256。
+
+### 8.3 验证
+
+- `packages/runtime/test/evals-automation.test.ts`（20 项）：协议 schema/样例、start/续步校验、两种回放模式、analyze/prepare_suite/validate、baseline/quick/full/decide 表驱动分支、控制命令、旧数据/只读、预算停止、store 持久化/收据唯一键/事件去重/请求幂等/损坏版本 fail-closed/旧 fixture 零写入。
+- `packages/protocol/test/schemas.test.ts` 新增 A01 协议 schema 校验（总 36 项）。
+- A02 可直接在 `automation.ts` 的预算判定/usage 字段与 `automation-store.ts` 的收据/请求记录上扩展账本；A03 可复用 `decide` 与 `AutomationStore`；A04 可按 §8.1 字段读取最新 attempt 与步骤。

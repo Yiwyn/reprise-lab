@@ -38,6 +38,11 @@ import {
   EvalTaskSchema,
   McpFixtureSetSchema,
   UpdateEvalAdviceStatusInputSchema,
+  AutomationAttemptSchema,
+  AutomationControlEventSchema,
+  AutomationRequestRecordSchema,
+  AutomationRunSnapshotSchema,
+  StepReceiptSchema,
   ExportFormatSchema,
   ForkSessionInputSchema,
   McpServerConfigInputSchema,
@@ -1445,5 +1450,85 @@ describe("automation precheck and unified reason codes (B02)", () => {
     expect(precheckEvalSuite({ tasks: [good, noCalibration] }).status).toBe("needs_review");
     const invalid = { id: "bad", prompt: "p", split: "target" as const, checks: [{ type: "regex" as const, pattern: ".*" }] };
     expect(precheckEvalSuite({ tasks: [good, noCalibration, invalid] }).status).toBe("invalid");
+  });
+});
+
+describe("automation protocol schemas (A01)", () => {
+  it("validates attempt, step receipt, control event and request records with schemaVersion 1", () => {
+    const attempt = AutomationAttemptSchema.parse({
+      schemaVersion: 1,
+      id: "att_1",
+      cycleId: "cyc_1",
+      scenarioId: "auto-scn",
+      requestId: "req_1",
+      revision: 1,
+      createdAt: 1,
+      updatedAt: 1,
+      initiatedBy: { role: "user", id: "u1" },
+      mode: "improve",
+      policyRevision: 1,
+      state: "queued",
+      step: "analyze",
+      budget: {
+        maxDurationMs: 900_000,
+        maxDiagnoses: 1,
+        maxReflections: 1,
+        maxCandidates: 1,
+        maxSuiteRuns: 2,
+        maxQuickRuns: 1,
+        maxModelRequests: 6,
+        maxTokens: 10_000,
+      },
+      usage: {},
+      replayMode: "recorded",
+    });
+    expect(attempt.usage).toMatchObject({ tokens: null, usageUnknown: false, modelRequests: 0 });
+    const snapshot = AutomationRunSnapshotSchema.parse({
+      source: { sessionId: "sess_1" },
+      goalSummary: "目标",
+      scenarioId: "auto-scn",
+      suiteId: null,
+      taskRevision: null,
+      gradingVersion: null,
+      model: null,
+      environmentDigest: null,
+      replayMode: "baseline_mock",
+    });
+    expect(snapshot.fixtureRefs).toEqual([]);
+    const receipt = StepReceiptSchema.parse({
+      schemaVersion: 1,
+      attemptId: "att_1",
+      step: "analyze",
+      ordinal: 0,
+      operationKey: "att_1:analyze:0",
+      state: "reserved",
+      reservedUsage: {},
+    });
+    expect(receipt.reservedUsage.diagnoses).toBe(0);
+    expect(() => StepReceiptSchema.parse({ ...receipt, schemaVersion: 2 })).toThrow();
+    const event = AutomationControlEventSchema.parse({
+      schemaVersion: 1,
+      id: "evt_1",
+      attemptId: "att_1",
+      cycleId: "cyc_1",
+      scenarioId: "auto-scn",
+      kind: "automation.awaiting_approval",
+      actor: { role: "system" },
+      ts: 2,
+      reasonCode: "ready_for_approval",
+    });
+    expect(() => AutomationControlEventSchema.parse({ ...event, prompt: "secret" })).toThrow();
+    expect(() => AutomationControlEventSchema.parse({ ...event, kind: "automation.nope" })).toThrow();
+    const request = AutomationRequestRecordSchema.parse({
+      schemaVersion: 1,
+      requestId: "req_1",
+      scope: { cycleId: "cyc_1", scenarioId: "auto-scn" },
+      payloadDigest: "digest",
+      status: "accepted",
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    expect(request.status).toBe("accepted");
+    expect(() => AutomationAttemptSchema.parse({ ...attempt, mode: "off" })).toThrow();
   });
 });

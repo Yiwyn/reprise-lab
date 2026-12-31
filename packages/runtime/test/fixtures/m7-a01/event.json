@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "evt_sample0001",
+  "attemptId": "att_sample0001",
+  "cycleId": "cyc_sample0001",
+  "scenarioId": "legacy-scn-on",
+  "kind": "automation.step_scheduled",
+  "actor": { "role": "system" },
+  "ts": 1010,
+  "reasonCode": "evidence_missing",
+  "reason": "等待基线完成",
+  "refs": [{ "kind": "eval_job", "id": "job_sample0001" }]
+}

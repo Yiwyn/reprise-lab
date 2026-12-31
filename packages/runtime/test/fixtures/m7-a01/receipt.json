@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "attemptId": "att_sample0001",
+  "step": "baseline",
+  "ordinal": 0,
+  "operationKey": "att_sample0001:baseline:0",
+  "state": "reserved",
+  "jobId": "job_sample0001",
+  "reservedUsage": {
+    "diagnoses": 0,
+    "reflections": 0,
+    "candidates": 0,
+    "suiteRuns": 1,
+    "quickRuns": 0,
+    "modelRequests": 1,
+    "tokens": null,
+    "durationMs": 0,
+    "usageUnknown": false
+  },
+  "startedAt": 1000
+}

@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "id": "att_sample0001",
+  "cycleId": "cyc_sample0001",
+  "scenarioId": "legacy-scn-on",
+  "requestId": "req_sample0001",
+  "revision": 2,
+  "createdAt": 1000,
+  "updatedAt": 1010,
+  "initiatedBy": { "role": "user", "id": "u_sample" },
+  "mode": "improve",
+  "policyRevision": 1,
+  "state": "running",
+  "step": "baseline",
+  "budget": {
+    "maxDurationMs": 900000,
+    "maxDiagnoses": 1,
+    "maxReflections": 1,
+    "maxCandidates": 1,
+    "maxSuiteRuns": 2,
+    "maxQuickRuns": 1,
+    "maxModelRequests": 6,
+    "maxTokens": 10000
+  },
+  "usage": {
+    "diagnoses": 1,
+    "reflections": 0,
+    "candidates": 0,
+    "suiteRuns": 1,
+    "quickRuns": 0,
+    "modelRequests": 2,
+    "tokens": null,
+    "durationMs": 12000,
+    "usageUnknown": false
+  },
+  "replayMode": "recorded",
+  "diagnosisId": "diag_sample0001",
+  "suiteId": "suite_sample0001",
+  "suiteUpdatedAt": 50,
+  "snapshot": {
+    "source": { "sessionId": "legacy-session", "turnRange": { "from": 1, "to": 3 } },
+    "goalSummary": "修复归因回答",
+    "scenarioId": "legacy-scn-on",
+    "suiteId": "suite_sample0001",
+    "taskRevision": 50,
+    "gradingVersion": 3,
+    "model": "mock/mock-1",
+    "environmentDigest": "env-sample",
+    "replayMode": "recorded",
+    "fixtureRefs": ["call_sample"]
+  }
+}

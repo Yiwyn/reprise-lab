@@ -69,6 +69,32 @@ export {
 export type { EvalCenterKernel, EvalCenterOptions, ResolvedEvalCandidate } from "./evals/center.js";
 export { EvalStore, isSafeEvalId } from "./evals/store.js";
 export type { EvalStoreOptions } from "./evals/store.js";
+export { AUTOMATION_DECISION_COMMANDS, automationOperationKey, decide, isAutomationReasonCode } from "./evals/automation.js";
+export type {
+  AutomationActionDecision,
+  AutomationApprovalSnapshot,
+  AutomationAuthorizationSnapshot,
+  AutomationBaselineResultSnapshot,
+  AutomationBaselineSnapshot,
+  AutomationBudgetStateSnapshot,
+  AutomationCurrentEnvironmentSnapshot,
+  AutomationCycleSnapshot,
+  AutomationDecision,
+  AutomationDecisionCommand,
+  AutomationDecisionSnapshot,
+  AutomationDiagnosisSnapshot,
+  AutomationFullRunSnapshot,
+  AutomationJobSnapshot,
+  AutomationProposalSnapshot,
+  AutomationQuickCheckSnapshot,
+  AutomationRunResultSnapshot,
+  AutomationSourceSnapshotInput,
+  AutomationStopDecision,
+  AutomationSuiteSnapshot,
+  AutomationSuiteTaskSnapshot,
+} from "./evals/automation.js";
+export { AutomationStore, automationPayloadDigest, isTerminalAutomationState } from "./evals/automation-store.js";
+export type { AutomationStoreOptions } from "./evals/automation-store.js";
 export { McpReplaySession } from "./evals/replay.js";
 export type { ReplayToolSpec, ReplayStats } from "./evals/replay.js";
 export { extractEvalTasksFromSession } from "./evals/from-session.js";

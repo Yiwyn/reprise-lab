@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "requestId": "req_sample0001",
+  "scope": { "cycleId": "cyc_sample0001", "scenarioId": "legacy-scn-on" },
+  "payloadDigest": "2f5c4f1c8c17d5e3cbb26b8e53b0a131bd4df4bb46f8f7c1a14d2d0a9a9e0001",
+  "status": "accepted",
+  "attemptId": "att_sample0001",
+  "createdAt": 1000,
+  "updatedAt": 1000
+}

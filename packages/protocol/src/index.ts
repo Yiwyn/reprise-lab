@@ -2873,6 +2873,242 @@ export const SessionEventEnvelopeSchema = z.object({
 });
 
 // ---------------------------------------------------------------------------
+// M7.2 A01 — single-cycle automation protocol (AutomationAttempt / StepReceipt /
+// control events / run snapshot). Pure state-machine schema definitions live here;
+// the decision function and file store live in packages/runtime/src/evals.
+// ---------------------------------------------------------------------------
+
+export const AUTOMATION_MODES = ["assist", "improve"] as const;
+export const AutomationModeSchema = z.enum(AUTOMATION_MODES);
+export type AutomationMode = z.infer<typeof AutomationModeSchema>;
+
+export const AUTOMATION_STATES = [
+  "queued",
+  "running",
+  "paused",
+  "stopping",
+  "stopped",
+  "cancelled",
+  "awaiting_approval",
+  "failed",
+] as const;
+export const AutomationStateSchema = z.enum(AUTOMATION_STATES);
+export type AutomationState = z.infer<typeof AutomationStateSchema>;
+
+export const AUTOMATION_STEPS = [
+  "analyze",
+  "prepare_suite",
+  "validate",
+  "baseline",
+  "quick",
+  "full",
+  "decide",
+] as const;
+export const AutomationStepSchema = z.enum(AUTOMATION_STEPS);
+export type AutomationStep = z.infer<typeof AutomationStepSchema>;
+
+export const AUTOMATION_RECEIPT_STATES = [
+  "reserved",
+  "running",
+  "completed",
+  "failed",
+  "cancelled",
+  "unknown",
+] as const;
+export const AutomationReceiptStateSchema = z.enum(AUTOMATION_RECEIPT_STATES);
+export type AutomationReceiptState = z.infer<typeof AutomationReceiptStateSchema>;
+
+export const AUTOMATION_CONTROL_EVENT_KINDS = [
+  "automation.started",
+  "automation.step_scheduled",
+  "automation.step_completed",
+  "automation.paused",
+  "automation.stopped",
+  "automation.cancelled",
+  "automation.awaiting_approval",
+  "automation.taken_over",
+] as const;
+export const AutomationControlEventKindSchema = z.enum(AUTOMATION_CONTROL_EVENT_KINDS);
+export type AutomationControlEventKind = z.infer<typeof AutomationControlEventKindSchema>;
+
+/** Automation-only stop/pause reasons; evaluation reason codes remain valid alongside these. */
+export const AUTOMATION_EXTRA_REASON_CODES = [
+  "unsupported_operation",
+  "not_authorized",
+  "source_invalid",
+  "cycle_inactive",
+  "revision_conflict",
+  "request_conflict",
+  "idempotent_replay",
+  "job_in_flight",
+  "needs_human_selection",
+  "needs_confirmation",
+  "advice_only",
+  "needs_task_edit",
+  "mechanical_failed",
+  "no_improvement",
+  "assist_complete",
+  "already_promoted",
+  "ready_for_approval",
+  "paused_by_user",
+  "cancelled_by_user",
+  "taken_over",
+] as const;
+export const AUTOMATION_REASON_CODES = [...EVAL_REASON_CODES, ...AUTOMATION_EXTRA_REASON_CODES] as const;
+export const AutomationReasonCodeSchema = z.enum(AUTOMATION_REASON_CODES);
+export type AutomationReasonCode = z.infer<typeof AutomationReasonCodeSchema>;
+
+export const AutomationActorSchema = z.object({
+  /** Who initiated the control event / attempt. Policy actors are server-side only. */
+  role: z.enum(["user", "system", "policy"]),
+  id: z.string().trim().min(1).max(120).optional(),
+});
+export type AutomationActor = z.infer<typeof AutomationActorSchema>;
+
+export const AutomationBudgetSchema = z.object({
+  maxDurationMs: z.number().int().min(1000).max(86_400_000),
+  maxDiagnoses: z.number().int().min(0).max(20),
+  maxReflections: z.number().int().min(0).max(20),
+  maxCandidates: z.number().int().min(0).max(20),
+  maxSuiteRuns: z.number().int().min(0).max(50),
+  maxQuickRuns: z.number().int().min(0).max(20),
+  maxModelRequests: z.number().int().min(0).max(1000),
+  /** Explicit token ceiling; 0 means no paid token budget (never an implicit unlimited default). */
+  maxTokens: z.number().int().min(0).max(1_000_000_000_000),
+});
+export type AutomationBudget = z.infer<typeof AutomationBudgetSchema>;
+
+export const AutomationUsageSchema = z.object({
+  diagnoses: z.number().int().nonnegative().default(0),
+  reflections: z.number().int().nonnegative().default(0),
+  candidates: z.number().int().nonnegative().default(0),
+  suiteRuns: z.number().int().nonnegative().default(0),
+  quickRuns: z.number().int().nonnegative().default(0),
+  modelRequests: z.number().int().nonnegative().default(0),
+  /** Null means no usage was reported yet; never coerce missing usage to zero. */
+  tokens: z.number().int().nonnegative().nullable().default(null),
+  durationMs: z.number().int().nonnegative().default(0),
+  usageUnknown: z.boolean().default(false),
+});
+export type AutomationUsage = z.infer<typeof AutomationUsageSchema>;
+
+const AutomationSourceSnapshotSchema = z
+  .object({
+    sessionId: z.string().trim().min(1).max(120),
+    sessionTitle: z.string().trim().max(200).optional(),
+    turnRange: z.object({ from: z.number().int().min(1), to: z.number().int().min(1) }).optional(),
+    timeRange: z.object({ from: z.number(), to: z.number() }).optional(),
+  })
+  .superRefine(refineExclusiveRanges);
+export type AutomationSourceSnapshot = z.infer<typeof AutomationSourceSnapshotSchema>;
+
+/** Frozen run snapshot; evidence fields stay null until actually formed, never client-asserted. */
+export const AutomationRunSnapshotSchema = z.object({
+  source: AutomationSourceSnapshotSchema,
+  goalSummary: z.string().trim().max(4000),
+  scenarioId: z.string().trim().regex(SCENARIO_ID_PATTERN, "无效的场景 ID"),
+  suiteId: z.string().trim().min(1).max(80).nullable(),
+  /** Suite revision (EvalSuite.updatedAt) or equivalent task-set revision once bound. */
+  taskRevision: z.number().int().nonnegative().nullable(),
+  gradingVersion: z.number().int().positive().nullable(),
+  model: z.string().trim().max(200).nullable(),
+  environmentDigest: z.string().trim().max(256).nullable(),
+  replayMode: EvalMcpReplayModeSchema,
+  /** Fixture references / call ids / fixture-set ids frozen with the attempt. */
+  fixtureRefs: z.array(z.string().trim().min(1).max(200)).max(50).default([]),
+});
+export type AutomationRunSnapshot = z.infer<typeof AutomationRunSnapshotSchema>;
+
+export const AutomationAttemptSchema = z.object({
+  schemaVersion: z.literal(1),
+  id: z.string().trim().min(1).max(120),
+  cycleId: z.string().trim().min(1).max(120),
+  scenarioId: z.string().trim().regex(SCENARIO_ID_PATTERN, "无效的场景 ID"),
+  requestId: z.string().trim().min(1).max(120),
+  revision: z.number().int().nonnegative(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+  initiatedBy: AutomationActorSchema,
+  mode: AutomationModeSchema,
+  policyRevision: z.number().int().nonnegative(),
+  state: AutomationStateSchema,
+  step: AutomationStepSchema,
+  budget: AutomationBudgetSchema,
+  usage: AutomationUsageSchema,
+  replayMode: EvalMcpReplayModeSchema,
+  sourceIssueId: z.string().trim().min(1).max(120).optional(),
+  jobId: z.string().trim().min(1).max(120).optional(),
+  diagnosisId: z.string().trim().min(1).max(120).optional(),
+  suiteId: z.string().trim().min(1).max(120).optional(),
+  suiteUpdatedAt: z.number().int().nonnegative().optional(),
+  baselineRunId: z.string().trim().min(1).max(120).optional(),
+  proposalId: z.string().trim().min(1).max(120).optional(),
+  fullRunId: z.string().trim().min(1).max(120).optional(),
+  reasonCode: AutomationReasonCodeSchema.optional(),
+  nextAction: z.string().trim().max(400).optional(),
+  snapshot: AutomationRunSnapshotSchema.optional(),
+});
+export type AutomationAttempt = z.infer<typeof AutomationAttemptSchema>;
+
+export const AutomationResultRefSchema = z.strictObject({
+  kind: z.string().trim().min(1).max(80),
+  id: z.string().trim().min(1).max(120),
+});
+export type AutomationResultRef = z.infer<typeof AutomationResultRefSchema>;
+
+export const StepReceiptSchema = z.object({
+  schemaVersion: z.literal(1),
+  attemptId: z.string().trim().min(1).max(120),
+  step: AutomationStepSchema,
+  ordinal: z.number().int().min(0).max(10_000),
+  /** Stable idempotency key; recovery must reuse it, never rebuild from current time. */
+  operationKey: z.string().trim().min(1).max(240),
+  state: AutomationReceiptStateSchema,
+  jobId: z.string().trim().min(1).max(120).optional(),
+  resultRef: AutomationResultRefSchema.optional(),
+  reservedUsage: AutomationUsageSchema,
+  actualUsage: AutomationUsageSchema.optional(),
+  startedAt: z.number().optional(),
+  settledAt: z.number().optional(),
+});
+export type StepReceipt = z.infer<typeof StepReceiptSchema>;
+
+export const AutomationControlEventSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  id: z.string().trim().min(1).max(120),
+  attemptId: z.string().trim().min(1).max(120),
+  cycleId: z.string().trim().min(1).max(120),
+  scenarioId: z.string().trim().regex(SCENARIO_ID_PATTERN, "无效的场景 ID"),
+  kind: AutomationControlEventKindSchema,
+  actor: AutomationActorSchema,
+  ts: z.number(),
+  reasonCode: AutomationReasonCodeSchema.optional(),
+  reason: z.string().trim().max(1000).optional(),
+  refs: z.array(AutomationResultRefSchema).max(20).optional(),
+});
+export type AutomationControlEvent = z.infer<typeof AutomationControlEventSchema>;
+
+export const AutomationRequestScopeSchema = z.object({
+  scenarioId: z.string().trim().regex(SCENARIO_ID_PATTERN, "无效的场景 ID").optional(),
+  cycleId: z.string().trim().min(1).max(120).optional(),
+  resourceKey: z.string().trim().min(1).max(200).optional(),
+});
+export type AutomationRequestScope = z.infer<typeof AutomationRequestScopeSchema>;
+
+export const AutomationRequestRecordSchema = z.object({
+  schemaVersion: z.literal(1),
+  requestId: z.string().trim().min(1).max(120),
+  scope: AutomationRequestScopeSchema,
+  payloadDigest: z.string().trim().min(1).max(128),
+  status: z.enum(["accepted", "completed", "failed"]),
+  attemptId: z.string().trim().min(1).max(120).optional(),
+  responseRef: AutomationResultRefSchema.optional(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+export type AutomationRequestRecord = z.infer<typeof AutomationRequestRecordSchema>;
+
+// ---------------------------------------------------------------------------
 // WebSocket frames
 // ---------------------------------------------------------------------------
 
