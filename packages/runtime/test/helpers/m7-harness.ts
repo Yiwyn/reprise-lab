@@ -158,6 +158,7 @@ export interface FakeKernelCall {
   seq: number;
   prompt: string;
   promptAppend: string | undefined;
+  timeoutMs: number | undefined;
   model: string | null | undefined;
   workspace: string;
   sessionsDir: string;
@@ -170,6 +171,8 @@ export interface FakeKernelCall {
   aborted: boolean;
   /** False when the reply omitted usage (missing-usage simulation). */
   usageReported: boolean;
+  /** Completed assistant model messages observed for this call. */
+  modelRequests?: number;
   /** True when no script/handler matched and the kernel returned the default empty reply. */
   defaulted: boolean;
 }
@@ -346,6 +349,7 @@ export class FakeKernel {
       seq,
       prompt: input.prompt,
       promptAppend: input.promptAppend,
+      timeoutMs: input.timeoutMs,
       model: input.model,
       workspace: input.workspace,
       sessionsDir: input.sessionsDir,
@@ -403,7 +407,11 @@ export class FakeKernel {
     call.finishedAt = this.nowFn();
     call.stopReason = result.stopReason;
     call.usageReported = result.usage !== undefined;
-    return result;
+    const normalized: KernelIsolatedRunResult = result.modelRequests === undefined
+      ? { ...result, modelRequests: result.stopReason === "aborted" ? 0 : 1 }
+      : result;
+    call.modelRequests = normalized.modelRequests;
+    return normalized;
   }
 
   private awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<{ aborted: true } | { aborted: false; value: T }> {

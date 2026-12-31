@@ -82,6 +82,19 @@ import type { KernelIsolatedRunInput, KernelIsolatedRunResult } from "../kernel/
 import type { ScenarioStore } from "../scenarios/store.js";
 import { EvalAdviceManager } from "./advice.js";
 import {
+  assertBudgetTaskContinuation,
+  assertBudgetTimeRemaining,
+  budgetModelTimeoutMs,
+  budgetTaskTimeoutMs,
+  getAutomationBudgetContext,
+  reserveBudgetCandidate,
+  reserveBudgetModelCall,
+  reserveBudgetSuiteRun,
+  settleBudgetCandidate,
+  settleBudgetModelCall,
+  settleBudgetSuiteRun,
+} from "./budget.js";
+import {
   type AnalysisLlmAdvice,
   type SkillPromptContent,
   buildAnalysisSystemPrompt,
@@ -1236,6 +1249,18 @@ export class EvalCenter {
     if (snapshot && !this.snapshotDisabledSkillsMatch(snapshot)) {
       throw new RuntimeError("INVALID_STATE", "技能停用状态已变更，冻结环境不再有效，请重新演化");
     }
+    const budgetKind = opts.transient ? (candidate === null ? "quick_baseline" : "quick_run") : "suite_run";
+    const budgetReservation = reserveBudgetSuiteRun(
+      budgetKind,
+      suite.tasks.length,
+      opts.signal ? { signal: opts.signal } : {},
+    );
+    let budgetStartedTasks = 0;
+    let budgetModelRequests = 0;
+    let budgetRequestsKnown = true;
+    let budgetTokens = 0;
+    let budgetTokensKnown = true;
+    let budgetAborted = false;
     const effectiveScenario = snapshot ? snapshot.scenario : scenario;
     const run: EvalRun = {
       id: genId("run"),
@@ -1280,7 +1305,12 @@ export class EvalCenter {
       const fixtureSetIds: Record<string, string> = {};
       const sources = new Set<"session_recorded" | "baseline">();
       for (let index = 0; index < suite.tasks.length; index++) {
-        if (opts.signal?.aborted) throw new Error("已取消");
+        if (opts.signal?.aborted) {
+          budgetAborted = true;
+          throw new Error("已取消");
+        }
+        const suiteElapsedMs = this.now() - run.startedAt;
+        if (getAutomationBudgetContext()) assertBudgetTimeRemaining(suiteElapsedMs);
         const task = suite.tasks[index]!;
         const taskDir = path.join(runDir, `task-${index + 1}`);
         const sandbox = path.join(taskDir, "workspace");
@@ -1307,11 +1337,25 @@ export class EvalCenter {
           fixtures = filterReplayEntries(task.mcpReplay, task.mcpReplaySelection?.includeCallIds);
           if (fixtures) sources.add("session_recorded");
         }
+        const budgetCtxActive = getAutomationBudgetContext() !== null;
+        let taskTimeoutMs = task.timeoutMs;
+        if (budgetCtxActive) {
+          const elapsed = this.now() - run.startedAt;
+          assertBudgetTimeRemaining(elapsed);
+          taskTimeoutMs = budgetTaskTimeoutMs(
+            task.timeoutMs,
+            budgetKind === "suite_run" ? "suite" : budgetKind === "quick_run" ? "quick" : "quick_baseline",
+            elapsed,
+          );
+        }
         let trajectory: KernelIsolatedRunResult;
+        let attemptedKernel = false;
         try {
           opts.onTaskStart?.(task.id, index, suite.tasks.length);
           this.prepareSandbox(sandbox, task, candidate, effectiveScenario, snapshot);
           const prompt = composeTaskPrompt(task);
+          attemptedKernel = true;
+          budgetStartedTasks += 1;
           trajectory = await this.kernel.runIsolated({
             workspace: sandbox,
             sessionsDir,
@@ -1320,11 +1364,18 @@ export class EvalCenter {
             ...(modelRef ? { model: modelRef } : {}),
             ...(effectiveScenario || snapshot ? { scenarioSkills, scenarioSkillDir } : {}),
             ...(fixtures ? { mcpReplay: fixtures } : {}),
-            ...(task.timeoutMs ? { timeoutMs: task.timeoutMs } : {}),
+            ...(taskTimeoutMs !== undefined ? { timeoutMs: taskTimeoutMs } : {}),
             ...(opts.signal ? { signal: opts.signal } : {}),
           });
         } catch (err) {
-          if (opts.signal?.aborted) throw new Error("已取消");
+          if (opts.signal?.aborted) {
+            budgetAborted = true;
+            if (attemptedKernel) {
+              budgetRequestsKnown = false;
+              budgetTokensKnown = false;
+            }
+            throw new Error("已取消");
+          }
           trajectory = {
             stopReason: "error",
             error: err instanceof Error ? err.message : String(err),
@@ -1332,10 +1383,30 @@ export class EvalCenter {
             toolCalls: [],
           };
         }
-        if (opts.signal?.aborted) throw new Error("已取消");
+        if (attemptedKernel) {
+          if (trajectory.modelRequests === undefined) budgetRequestsKnown = false;
+          else budgetModelRequests += trajectory.modelRequests;
+          const totalTokens = trajectory.usage?.totalTokens;
+          if (totalTokens === undefined) budgetTokensKnown = false;
+          else budgetTokens += totalTokens;
+        }
+        if (opts.signal?.aborted) {
+          budgetAborted = true;
+          throw new Error("已取消");
+        }
         run.results.push(this.buildTaskResult(run.id, index, task, trajectory, this.now() - started, persist));
         if (persist) this.store.saveRun(run);
         opts.onProgress?.(index + 1, suite.tasks.length, task.id);
+        if (budgetReservation && getAutomationBudgetContext() && index < suite.tasks.length - 1) {
+          assertBudgetTaskContinuation({
+            reservationOperationKey: budgetReservation.operationKey,
+            startedTasks: budgetStartedTasks,
+            modelRequestsSoFar: budgetModelRequests,
+            tokensSoFar: budgetTokens,
+            tokensKnown: budgetTokensKnown && budgetRequestsKnown,
+            extraElapsedMs: this.now() - run.startedAt,
+          });
+        }
       }
       const total = run.results.length > 0 ? run.results.reduce((sum, r) => sum + r.score, 0) / run.results.length : 0;
       const score = round4(total);
@@ -1402,8 +1473,23 @@ export class EvalCenter {
       run.status = "failed";
       run.error = err instanceof Error ? err.message : String(err);
       run.finishedAt = this.now();
+      if (opts.signal?.aborted || (err instanceof Error && err.message === "已取消")) budgetAborted = true;
     } finally {
       rmSync(runDir, { recursive: true, force: true });
+      if (budgetReservation) {
+        const zeroUsage = budgetAborted && budgetStartedTasks === 0;
+        settleBudgetSuiteRun(budgetReservation, {
+          startedTasks: budgetStartedTasks,
+          modelRequests: budgetModelRequests,
+          tokensKnown: budgetStartedTasks === 0 ? true : budgetTokensKnown && budgetRequestsKnown,
+          tokens: budgetTokens,
+          durationMs: (run.finishedAt ?? this.now()) - run.startedAt,
+          aborted: budgetAborted,
+          failed: run.status === "failed",
+          ...(run.error ? { reasonCode: budgetAborted ? "cancelled" : run.error } : {}),
+          ...(zeroUsage ? { zeroUsage: true } : {}),
+        });
+      }
     }
     if (persist) this.store.saveRun(run);
     return run;
@@ -2109,21 +2195,32 @@ export class EvalCenter {
     userPrompt: string,
     timeoutMs = 180_000,
     signal?: AbortSignal,
+    budgetKind: "diagnosis" | "reflection" | "other" = "other",
   ): Promise<string> {
+    const effectiveTimeout = budgetModelTimeoutMs(timeoutMs, budgetKind);
+    const budgetReservation = reserveBudgetModelCall(budgetKind, {
+      timeoutMs: effectiveTimeout,
+      ...(signal ? { signal } : {}),
+    });
     const scratch = path.join(this.store.sandboxDir, `analysis-${crypto.randomBytes(4).toString("hex")}`);
     const sandbox = path.join(scratch, "workspace");
     const sessionsDir = path.join(scratch, "sessions");
+    const startedAt = this.now();
+    let result: KernelIsolatedRunResult | null = null;
+    let failure: unknown;
+    let aborted = false;
     try {
-      const result = await this.kernel.runIsolated({
+      result = await this.kernel.runIsolated({
         workspace: sandbox,
         sessionsDir,
         prompt: userPrompt,
         promptAppend: systemPrompt,
         ...(modelRef ? { model: modelRef } : {}),
-        timeoutMs,
+        timeoutMs: effectiveTimeout,
         ...(signal ? { signal } : {}),
       });
       if (signal?.aborted || (result.stopReason === "aborted" && signal)) {
+        aborted = true;
         throw new Error("已取消");
       }
       if (result.stopReason !== "completed" || result.error) {
@@ -2133,7 +2230,17 @@ export class EvalCenter {
         );
       }
       return result.finalText ?? "";
+    } catch (err) {
+      failure = err;
+      if (signal?.aborted || (err instanceof Error && err.message === "已取消")) aborted = true;
+      throw err;
     } finally {
+      settleBudgetModelCall(budgetReservation, {
+        result,
+        ...(failure !== undefined ? { error: failure } : {}),
+        aborted,
+        durationMs: this.now() - startedAt,
+      });
       rmSync(scratch, { recursive: true, force: true });
     }
   }
@@ -2180,7 +2287,7 @@ export class EvalCenter {
       ...(input.problemNote?.trim() ? { problemNote: input.problemNote.trim() } : {}),
     });
     const modelRef = this.resolveAnalysisModel(scenario);
-    const text = await this.completeModelText(modelRef, systemPrompt, userPrompt, 180_000, signal);
+    const text = await this.completeModelText(modelRef, systemPrompt, userPrompt, 180_000, signal, "diagnosis");
     if (signal?.aborted) throw new Error("已取消");
     const parsed = parseAnalysisResponse(text);
     const diagnosisId = genId("diag");
@@ -2376,6 +2483,7 @@ export class EvalCenter {
         userPrompt,
         quickSuite ? 45_000 : 180_000,
         signal,
+        "reflection",
       );
       if (signal?.aborted) throw new Error("已取消");
       const draft = parseReflectionResponse(text);
@@ -2402,6 +2510,18 @@ export class EvalCenter {
         ...(draft.rationale ? { rationale: draft.rationale } : {}),
         origin: { analysisId: diagnosis.id },
       };
+      const createReservedProposal = (): EvalProposal => {
+        const reservation = reserveBudgetCandidate();
+        let proposal: EvalProposal;
+        try {
+          proposal = this.createProposal(proposalInput);
+        } catch (err) {
+          settleBudgetCandidate(reservation, { created: false, aborted: signal?.aborted });
+          throw err;
+        }
+        settleBudgetCandidate(reservation, { created: true });
+        return proposal;
+      };
       if (focus && quickSuite) {
         const baselineResult = baselineRun.results.find(result => result.taskId === focus.id)!;
         setStage("evaluation", `快速验证：隔离运行候选，仅测 ${focus.id}`, 2);
@@ -2421,7 +2541,7 @@ export class EvalCenter {
           throw new RuntimeError("INVALID_STATE", "快速验证期间任务集、环境或诊断已变更，请重试");
         }
         const gate = evaluateGate(baselineRun, candidateRun, quickSuite);
-        const proposal = this.createProposal(proposalInput);
+        const proposal = createReservedProposal();
         proposal.quickCheck = {
           taskId: focus.id, baselineScore: baselineResult.score, candidateScore: result.score,
           passed: gate.passed, reasons: gate.reasons,
@@ -2432,7 +2552,7 @@ export class EvalCenter {
         opts.onProgress?.(3, 3, "快速验证完成，候选仍为草稿");
         return proposal;
       }
-      const proposal = this.createProposal(proposalInput);
+      const proposal = createReservedProposal();
       setStage("evaluation", "评测候选（基线 + 候选对比，隔离评测中）", 2);
       const evaluated = await this.evaluateProposal(proposal.id, {}, {
         baselineRun,

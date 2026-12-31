@@ -2975,6 +2975,12 @@ export const AutomationBudgetSchema = z.object({
   maxModelRequests: z.number().int().min(0).max(1000),
   /** Explicit token ceiling; 0 means no paid token budget (never an implicit unlimited default). */
   maxTokens: z.number().int().min(0).max(1_000_000_000_000),
+  /** A02: isolated task executions (each may issue multiple model requests). */
+  maxIsolatedTasks: z.number().int().min(0).max(1000).optional(),
+  /** A02: temporary quick baseline executions charged separately from formal suite runs. */
+  maxQuickBaselineRuns: z.number().int().min(0).max(20).optional(),
+  /** A02: upper bound of upstream model requests per isolated task used for reservations. */
+  maxModelRequestsPerIsolatedTask: z.number().int().min(1).max(100).optional(),
 });
 export type AutomationBudget = z.infer<typeof AutomationBudgetSchema>;
 
@@ -2989,6 +2995,10 @@ export const AutomationUsageSchema = z.object({
   tokens: z.number().int().nonnegative().nullable().default(null),
   durationMs: z.number().int().nonnegative().default(0),
   usageUnknown: z.boolean().default(false),
+  /** A02: distinct isolated task executions. */
+  isolatedTasks: z.number().int().nonnegative().optional(),
+  /** A02: temporary quick baseline runs. */
+  quickBaselineRuns: z.number().int().nonnegative().optional(),
 });
 export type AutomationUsage = z.infer<typeof AutomationUsageSchema>;
 
@@ -3107,6 +3117,149 @@ export const AutomationRequestRecordSchema = z.object({
   updatedAt: z.number(),
 });
 export type AutomationRequestRecord = z.infer<typeof AutomationRequestRecordSchema>;
+
+// ---------------------------------------------------------------------------
+// M7.2 A02 — automation budget ledger protocol (attempt + scenario UTC day).
+// ---------------------------------------------------------------------------
+
+export const BUDGET_ENTRY_KINDS = [
+  "attempt_start",
+  "diagnosis",
+  "reflection",
+  "candidate",
+  "suite_run",
+  "quick_run",
+  "quick_baseline",
+  "isolated_task",
+  "model_request",
+  "post_check",
+] as const;
+export const BudgetEntryKindSchema = z.enum(BUDGET_ENTRY_KINDS);
+export type BudgetEntryKind = z.infer<typeof BudgetEntryKindSchema>;
+
+/** Numeric counters shared by reservations, actuals, daily totals and attempt totals. */
+export const BudgetCountersSchema = z.object({
+  attempts: z.number().int().nonnegative().default(0),
+  diagnoses: z.number().int().nonnegative().default(0),
+  reflections: z.number().int().nonnegative().default(0),
+  candidates: z.number().int().nonnegative().default(0),
+  suiteRuns: z.number().int().nonnegative().default(0),
+  quickRuns: z.number().int().nonnegative().default(0),
+  quickBaselineRuns: z.number().int().nonnegative().default(0),
+  isolatedTasks: z.number().int().nonnegative().default(0),
+  modelRequests: z.number().int().nonnegative().default(0),
+  tokens: z.number().int().nonnegative().default(0),
+  durationMs: z.number().int().nonnegative().default(0),
+});
+export type BudgetCounters = z.infer<typeof BudgetCountersSchema>;
+
+/** Per-attempt budget limits include the A01 fields plus A02 distinct counters. */
+export const BudgetAttemptBudgetSchema = AutomationBudgetSchema.extend({
+  maxIsolatedTasks: z.number().int().min(0).max(1000),
+  maxQuickBaselineRuns: z.number().int().min(0).max(20),
+  maxModelRequestsPerIsolatedTask: z.number().int().min(1).max(100),
+});
+export type BudgetAttemptBudget = z.infer<typeof BudgetAttemptBudgetSchema>;
+
+export const AutomationDailyBudgetSchema = z.object({
+  maxAttempts: z.number().int().min(0).max(1000),
+  maxDiagnoses: z.number().int().min(0).max(1000),
+  maxReflections: z.number().int().min(0).max(1000),
+  maxCandidates: z.number().int().min(0).max(1000),
+  maxSuiteRuns: z.number().int().min(0).max(1000),
+  maxQuickRuns: z.number().int().min(0).max(1000),
+  maxQuickBaselineRuns: z.number().int().min(0).max(1000),
+  maxIsolatedTasks: z.number().int().min(0).max(10_000),
+  maxModelRequests: z.number().int().min(0).max(10_000),
+  /** Explicit paid token ceiling per scenario UTC day; never defaults to unlimited. */
+  maxTokens: z.number().int().min(0).max(1_000_000_000_000),
+  maxDurationMs: z.number().int().min(1000).max(86_400_000),
+});
+export type AutomationDailyBudget = z.infer<typeof AutomationDailyBudgetSchema>;
+
+export const AutomationBudgetQuickLimitsSchema = z.object({
+  /** Upper bounds can only be tightened from existing quick limits (90s task, 45s reflection, 150s total). */
+  maxSingleTaskMs: z.number().int().min(1000).max(90_000),
+  maxReflectionMs: z.number().int().min(1000).max(45_000),
+  maxTotalMs: z.number().int().min(1000).max(150_000),
+});
+export type AutomationBudgetQuickLimits = z.infer<typeof AutomationBudgetQuickLimitsSchema>;
+
+export const AUTOMATION_TOKEN_ACCOUNTING_MODES = ["post_metered", "hard_capped"] as const;
+export const AutomationTokenAccountingSchema = z.enum(AUTOMATION_TOKEN_ACCOUNTING_MODES);
+export type AutomationTokenAccounting = z.infer<typeof AutomationTokenAccountingSchema>;
+
+export const AutomationBudgetPolicySchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    scenarioId: z.string().trim().regex(SCENARIO_ID_PATTERN, "无效的场景 ID"),
+    revision: z.number().int().min(1),
+    maxConcurrentAttempts: z.number().int().min(1).max(10),
+    perAttempt: BudgetAttemptBudgetSchema,
+    daily: AutomationDailyBudgetSchema,
+    quickLimits: AutomationBudgetQuickLimitsSchema,
+    tokenAccounting: AutomationTokenAccountingSchema,
+    /** Required true for hard_capped; provider-enforced token limit must be verified. */
+    providerTokenLimitVerified: z.boolean(),
+    updatedAt: z.number(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.tokenAccounting === "hard_capped" && !value.providerTokenLimitVerified) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["providerTokenLimitVerified"],
+        message: "hard_capped 需要已验证的提供方 token 限额",
+      });
+    }
+  });
+export type AutomationBudgetPolicy = z.infer<typeof AutomationBudgetPolicySchema>;
+
+export const BudgetLedgerEntryStateSchema = z.enum(["reserved", "settled", "cancelled", "unknown"]);
+export type BudgetLedgerEntryState = z.infer<typeof BudgetLedgerEntryStateSchema>;
+
+export const BudgetLedgerEntrySchema = z.object({
+  schemaVersion: z.literal(1),
+  entryId: z.string().trim().min(1).max(120),
+  operationKey: z.string().trim().min(1).max(240),
+  attemptId: z.string().trim().min(1).max(120),
+  scenarioId: z.string().trim().regex(SCENARIO_ID_PATTERN, "无效的场景 ID"),
+  /** Reservation UTC day bucket; settlement always updates this origin bucket. */
+  utcDay: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/),
+  kind: BudgetEntryKindSchema,
+  step: z.string().trim().min(1).max(60),
+  state: BudgetLedgerEntryStateSchema,
+  reserved: BudgetCountersSchema,
+  actual: BudgetCountersSchema.optional(),
+  usageUnknown: z.boolean().default(false),
+  reasonCode: z.string().trim().max(80).optional(),
+  reservedAt: z.number(),
+  settledAt: z.number().optional(),
+});
+export type BudgetLedgerEntry = z.infer<typeof BudgetLedgerEntrySchema>;
+
+export const BudgetLedgerRecordSchema = z.object({
+  schemaVersion: z.literal(1),
+  scenarioId: z.string().trim().regex(SCENARIO_ID_PATTERN, "无效的场景 ID"),
+  utcDay: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/),
+  entries: z.array(BudgetLedgerEntrySchema),
+  updatedAt: z.number(),
+});
+export type BudgetLedgerRecord = z.infer<typeof BudgetLedgerRecordSchema>;
+
+export const BudgetActiveAttemptSchema = z.object({
+  attemptId: z.string().trim().min(1).max(120),
+  startedAt: z.number(),
+  startedUtcDay: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/),
+});
+export type BudgetActiveAttempt = z.infer<typeof BudgetActiveAttemptSchema>;
+
+export const BudgetActiveAttemptsRecordSchema = z.object({
+  schemaVersion: z.literal(1),
+  scenarioId: z.string().trim().regex(SCENARIO_ID_PATTERN, "无效的场景 ID"),
+  attempts: z.array(BudgetActiveAttemptSchema),
+  updatedAt: z.number(),
+});
+export type BudgetActiveAttemptsRecord = z.infer<typeof BudgetActiveAttemptsRecordSchema>;
 
 // ---------------------------------------------------------------------------
 // WebSocket frames

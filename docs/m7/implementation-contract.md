@@ -38,7 +38,7 @@
 
 | 归属卡 | 建议命名空间（`$AGENT_HOME/evals/…`） |
 | --- | --- |
-| A01/A02/A03 | `automation/attempts/<attemptId>.json`、`automation/receipts/<attemptId>.json`（或内嵌）、`automation/events/<attemptId>.json`、`automation/ledger/<scenarioId>/<utc-day>.json` |
+| A01/A02/A03 | `automation/attempts/<attemptId>.json`、`automation/receipts/<attemptId>.json`（或内嵌）、`automation/events/<attemptId>.json`、`automation/ledger/<scenarioId>/{policy.json,active.json,<utc-day>.json}` |
 | D01 | `feedback/entries/<entryId>.json`、`feedback/by-session/<sessionId>.json`（可选索引，可重建） |
 | D02 | `discovery/signals/<signalId>.json`、`discovery/issues/<issueId>.json`、`discovery/links/<issueId>/<generation>.json`、`discovery/intents/<intentId>.json` |
 | V01/V02 | `versions/revisions/<revisionId>.json`、`versions/snapshots/<revisionId>/…`、`versions/tombstones/…`、`releases/<releaseId>.json`、`releases/intents/<intentId>.json` |
@@ -285,3 +285,34 @@ baseSHA + schemaVersion
 - `packages/runtime/test/evals-automation.test.ts`（20 项）：协议 schema/样例、start/续步校验、两种回放模式、analyze/prepare_suite/validate、baseline/quick/full/decide 表驱动分支、控制命令、旧数据/只读、预算停止、store 持久化/收据唯一键/事件去重/请求幂等/损坏版本 fail-closed/旧 fixture 零写入。
 - `packages/protocol/test/schemas.test.ts` 新增 A01 协议 schema 校验（总 36 项）。
 - A02 可直接在 `automation.ts` 的预算判定/usage 字段与 `automation-store.ts` 的收据/请求记录上扩展账本；A03 可复用 `decide` 与 `AutomationStore`；A04 可按 §8.1 字段读取最新 attempt 与步骤。
+
+---
+
+## 9. A02 落地回补（自动化预算账本与 EvalCenter 接入，`schemaVersion: 1`）
+
+### 9.1 协议导出（`packages/protocol/src/index.ts`）
+
+- 常量：`BUDGET_ENTRY_KINDS`（`attempt_start/diagnosis/reflection/candidate/suite_run/quick_run/quick_baseline/isolated_task/model_request/post_check`）、`AUTOMATION_TOKEN_ACCOUNTING_MODES`（`post_metered/hard_capped`）。
+- Schema：`BudgetCountersSchema`（`attempts/diagnoses/reflections/candidates/suiteRuns/quickRuns/quickBaselineRuns/isolatedTasks/modelRequests/tokens/durationMs`，缺省 0）、`AutomationBudgetSchema`/`AutomationUsageSchema` 增补可选 `maxIsolatedTasks/maxQuickBaselineRuns/maxModelRequestsPerIsolatedTask` 与 `isolatedTasks/quickBaselineRuns`（旧记录可读）、`BudgetAttemptBudgetSchema`、`AutomationDailyBudgetSchema`（全部 `max*` 字段必填，含 `maxTokens`，无默认无限值）、`AutomationBudgetQuickLimitsSchema`（单题 ≤90s、反思 ≤45s、快验总计 ≤150s）、`AutomationBudgetPolicySchema`（`schemaVersion:1, scenarioId, revision, maxConcurrentAttempts, perAttempt, daily, quickLimits, tokenAccounting, providerTokenLimitVerified, updatedAt`；`perAttempt.maxTokens` 与 `daily.maxTokens` 必须显式设置；`hard_capped` 必须 `providerTokenLimitVerified:true`，否则拒绝解析）、`BudgetLedgerEntrySchema`（`state: reserved/settled/cancelled/unknown`，`utcDay: YYYY-MM-DD`，`reserved` 必有，`actual?`，`usageUnknown`，`reservedAt/settledAt?/reasonCode?`）、`BudgetLedgerRecordSchema`、`BudgetActiveAttemptSchema`/`BudgetActiveAttemptsRecordSchema`。
+
+### 9.2 运行模块（`packages/runtime/src/evals/budget.ts`）
+
+- 账本目录：`$AGENT_HOME/evals/automation/ledger/<scenarioId>/{policy.json, active.json, <YYYY-MM-DD>.json}`；严格 `schemaVersion:1`，损坏/未知版本 fail-closed 保留原文件；同步读改写 + 同目录临时文件 rename，按场景串行；读取不建目录/不重写。键按 `scenarioId`，删循环/改名/重启不重置日额度；UTC 日按预留发生日分桶，结算始终更新原预留日文件。
+- 有效用量（`effectiveEntryCounters`）：`reserved/unknown` 保留全部 `reserved`；`settled/cancelled` 取 `actual`（无 `actual` 为零，用于排队取消）。合计永远由明细求和，不重复累加聚合 usage。
+- `AutomationBudgetLedger`：`savePolicy/getPolicy`、`beginAttempt/endAttempt/getActiveAttempts`（并发上限 `maxConcurrentAttempts`、每日 attempt 额度、`requireHardTokenCap` 时拒绝未验证硬上限策略；新 attempt 仍受每日额度）、`reserve`（未配置策略拒绝；`usage_unknown` 阻塞后续；逐维度检查 attempt/UTC 日计数、token 到限后拒绝新模型动作、时长到限拒绝新动作；`operationKey` 重复同内容幂等返回 `duplicate`、异内容冲突）、`settle`（终态唯一结算，重复同内容幂等、异内容拒绝；`settled` 必须带 `actual`）、`release`（未执行/排队取消零消费）、`markUnknown`（保留预留并标 `usage_unknown`）、`reconcileUnknown`（人工对账后转 settled）、`listUnsettled`、`getDayUsage/getAttemptUsage/listEntries/listDays`、`previewStart`（`allowed/reason/message`、`perAttempt/daily/quickLimits/dailyUsed/dailyRemaining`、`activeAttempts/maxConcurrentAttempts`、`tokenAccounting/tokenHardCapGuaranteed/requireHardTokenCap`、`reuseBaselinePlan`、`planned`、`unestimable` 含 post_metered 时“tokens（事后计量，无法保证硬封顶）”；要求硬上限但未验证时 `allowed:false, reason:"hard_token_cap_required"`）。
+- 离线试点初值助手：`createOfflinePilotAttemptBudget(maxTokens, overrides)`（并发/诊断/反思/候选/套件/快验/临时基线/隔离任务/请求/时长与单任务请求上界；`maxTokens` 必须显式传入）与 `createOfflinePilotDailyBudget(maxTokens, overrides)`；不会自动写入未设置 `maxTokens` 的策略。
+- 上下文与接缝助手：`withAutomationBudgetContext({ledger, scenarioId, attemptId, step, ordinal, quick?, signal?, maxModelRequestsPerTask?, tokenReservePerModelCall?}, fn)` 及 `getAutomationBudgetContext`；`reserveBudgetModelCall/settleBudgetModelCall`（diagnosis/reflection 计数各一、每个模型调用至少 1 次 `modelRequests` 预留、可用 `tokenReservePerModelCall` 预留 token 上界；结果带 `usage.totalTokens` 时按实际核销，缺失/取消无 usage 标 `usage_unknown` 保留预留；取消且已知实际用量按 `cancelled` 计实际）、`reserveBudgetSuiteRun/settleBudgetSuiteRun`（按 `taskCount × maxModelRequestsPerIsolatedTask` 预留 `isolatedTasks/modelRequests` 与套件/快验/临时基线计数；实际任务数/请求/tokens/时长核销；失败/取消保留已发生；零任务取消零消费）、`reserveBudgetCandidate/settleBudgetCandidate`（候选计数）、`budgetModelTimeoutMs/budgetTaskTimeoutMs`（快验 90s 单题、45s 反思、150s 总时限与 attempt 剩余时长只收紧不放松）、`assertBudgetTimeRemaining`、`assertBudgetTaskContinuation`（下一任务前按权威账本剔除当前预留后复核取消/时长/真实余量/下一任务请求上界；缺失 usage 停止后续任务）。
+- 内核接缝：`kernel/sdk.ts` 的 `KernelIsolatedRunResult` 新增可选 `modelRequests`（统计 `message.completed` 的 assistant 消息数）；未改动既有 `usage` 可选语义。`test/helpers/m7-harness.ts` FakeKernel 记录 `timeoutMs` 并默认补 `modelRequests`（aborted 为 0；trace 输出保持旧字段）。
+
+### 9.3 EvalCenter 接入（`packages/runtime/src/evals/center.ts`）
+
+- `completeModelText(..., budgetKind: "diagnosis"|"reflection"|"other")`：调用前按类型预留并应用收紧后的超时，`finally` 用实际 `usage/modelRequests/时长/取消或错误` 核销；未激活上下文时行为不变。`analyzeSession` 标 `diagnosis`，单候选快捷反思标 `reflection`（快验 45s 收紧）。
+- `executeSuiteRun`：分类 `transient && candidate === null → quick_baseline`、`transient && candidate !== null → quick_run`、其余 `suite_run`；进入执行前先按整套可执行上界预留，额度不足直接抛错（不创建 run、零内核调用）；逐任务前复核信号/时间/真实余量并收紧单任务超时（含当前套件已耗时）；任务循环记录实际尝试任务、`modelRequests`、tokens 与时长；失败/取消保留实际（任一任务 usage 缺失或请求数缺失 → `unknown` + `usage_unknown` 保留预留并停止后续任务）；取消且零任务启动 → 零消费；实际已发生但非取消的失败按实际结算；未激活上下文时既有手工流程/返回值不变。
+- `generateCandidateFromDiagnosis`：在创建草稿提案前预留 `candidates:1`，创建成功核销、失败/取消释放；`evaluateProposal` 复用锁定基线不会调用 `executeSuiteRun`，因此不重复扣基线套件次数；快验若另跑临时基线按 `quick_baseline` 单独记账，候选快验按 `quick_run`。
+- 手工 GEPA 演化预算（`cost.reflectionCalls` 等）保留不替换；`post_check` 作为独立授权动作的账本类型计入 UTC 日额度，A03/A04 接入前不会由审批自动触发付费调用。
+
+### 9.4 验证
+
+- `packages/protocol/test/automation-budget.test.ts`（2 项；protocol 总计 38 项）：显式 token 限额/硬上限校验、quick 上限、账本/活动尝试 strict schema。
+- `packages/runtime/test/evals-budget.test.ts`（20 项；runtime 总计 306 项）：假时钟 + 同步屏障覆盖刚好到限、差一个单位、两个并发申请最后一份额度、跨 UTC 日、缺 usage、重复核销/冲突、崩溃重启后预留/未知/对账、排队取消零消费、运行中取消实耗不丢、时长与 token 逐任务复核、每日 attempt 额度与 post_check、锁定基线复用不重复扣；`EvalCenter` 接入覆盖诊断/反思/候选/临时基线/快验/正式套件计数及手工流程零影响；账本合计与明细逐字段核对。
+- A03 可用 `beginAttempt/endAttempt` + `withAutomationBudgetContext` 包裹现有作业，并从 `AutomationBudgetLedger` 读取 `getDayUsage/getAttemptUsage/previewStart/listUnsettled`；A04 展示 `previewStart` 的限额/复用计划/不可估项与 `tokenAccounting` 标签（post_metered 明示“事后计量”，硬上限模式才可宣称硬封顶）。

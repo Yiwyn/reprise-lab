@@ -95,6 +95,47 @@ export type {
 } from "./evals/automation.js";
 export { AutomationStore, automationPayloadDigest, isTerminalAutomationState } from "./evals/automation-store.js";
 export type { AutomationStoreOptions } from "./evals/automation-store.js";
+export {
+  AutomationBudgetLedger,
+  BUDGET_COUNTER_FIELDS,
+  addBudgetCounters,
+  assertBudgetTaskContinuation,
+  assertBudgetTimeRemaining,
+  budgetIsQuickContext,
+  budgetModelTimeoutMs,
+  budgetQuickDeadlineAt,
+  budgetTaskTimeoutMs,
+  createOfflinePilotAttemptBudget,
+  createOfflinePilotDailyBudget,
+  effectiveEntryCounters,
+  emptyBudgetCounters,
+  entryHasUnknownUsage,
+  getAutomationBudgetContext,
+  normalizeBudgetCounters,
+  reserveBudgetCandidate,
+  reserveBudgetModelCall,
+  reserveBudgetSuiteRun,
+  settleBudgetCandidate,
+  settleBudgetModelCall,
+  settleBudgetSuiteRun,
+  utcDayFor,
+  withAutomationBudgetContext,
+} from "./evals/budget.js";
+export type {
+  AutomationBudgetContextOptions,
+  AutomationBudgetLedgerOptions,
+  BudgetCandidateReservation,
+  BudgetCounterField,
+  BudgetDenyReason,
+  BudgetDenyResult,
+  BudgetModelReservation,
+  BudgetPreviewResult,
+  BudgetReserveResult,
+  BudgetReserveResultOk,
+  BudgetSettleResult,
+  BudgetSuiteReservation,
+  PromotionBudgetState,
+} from "./evals/budget.js";
 export { McpReplaySession } from "./evals/replay.js";
 export type { ReplayToolSpec, ReplayStats } from "./evals/replay.js";
 export { extractEvalTasksFromSession } from "./evals/from-session.js";

@@ -199,6 +199,8 @@ export interface KernelIsolatedRunResult {
   replay?: { calls: number; exact: number; noArgs: number; fallback: number; misses: number };
   /** Token usage reported by the model session for this isolated run. */
   usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number; cost?: number };
+  /** Number of completed assistant model messages observed during this isolated run. */
+  modelRequests?: number;
 }
 
 /** Image input passed to the pi SDK (base64 data without a data-URL prefix). */
@@ -2620,8 +2622,10 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
       let stopReason: KernelIsolatedRunResult["stopReason"] = "completed";
       let runError: string | undefined;
       let sawRunCompleted = false;
+      let modelRequestCount = 0;
       const emit = (_sid: string, draft: SessionEventInput) => {
         if (draft.type === "message.completed") {
+          modelRequestCount += 1;
           const blocks = draft.payload.blocks;
           const text = blocks
             .filter((b): b is Extract<ContentBlock, { type: "text" }> => b.type === "text")
@@ -2729,7 +2733,7 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
         stopReason = "aborted";
         runError = "评测已取消";
       }
-      const result: KernelIsolatedRunResult = { stopReason, finalText, toolCalls };
+      const result: KernelIsolatedRunResult = { stopReason, finalText, toolCalls, modelRequests: modelRequestCount };
       if (replay) result.replay = replay.stats();
       if (usageInfo) {
         result.usage = {
