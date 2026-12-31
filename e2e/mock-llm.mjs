@@ -103,6 +103,9 @@ function planResponse(payload) {
       text: applied ? "P2-GOOD: prompt applied" : "P2-BASE: prompt not applied",
     };
   }
+  if (rawLastUserText.includes("QUICK_HOLDOUT_QUESTION")) {
+    return { text: systemText.includes("P2_EVAL_GOOD") ? "HOLDOUT-BROKEN" : "HOLDOUT-KEPT" };
+  }
   if (rawLastUserText.includes("P3_EVAL_QUESTION")) {
     const applied = systemText.includes("P3_EVAL_GOOD");
     return {

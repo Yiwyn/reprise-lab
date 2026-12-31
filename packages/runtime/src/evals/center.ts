@@ -65,6 +65,7 @@ import type {
   EvolutionStagePhase,
   EvolutionStopReason,
   GenerateEvalCandidateInput,
+  GenerateEvalCycleCandidateInput,
   McpFixtureSet,
   MechanicalCheckResult,
   RejectProposalInput,
@@ -1117,6 +1118,7 @@ export class EvalCenter {
     task: EvalTask,
     trajectory: KernelIsolatedRunResult,
     durationMs: number,
+    persist: boolean,
   ): EvalTaskResult {
     const graded = gradeTask(task, trajectory);
     const errorText =
@@ -1124,7 +1126,7 @@ export class EvalCenter {
         ? `stopReason=${trajectory.stopReason}${trajectory.error ? `：${trajectory.error}` : ""}`
         : trajectory.error;
     const finalText = trajectory.finalText.trim();
-    const traceRef = this.store.writeArtifact(runId, taskIndex, {
+    const traceRef = persist ? this.store.writeArtifact(runId, taskIndex, {
       runId,
       taskId: task.id,
       taskName: task.name,
@@ -1139,7 +1141,7 @@ export class EvalCenter {
       passed: graded.passed,
       vector: graded.vector,
       durationMs,
-    });
+    }) : undefined;
     const captured = captureMcpReplay(trajectory.toolCalls);
     return {
       taskId: task.id,
@@ -1157,7 +1159,7 @@ export class EvalCenter {
       ...(task.rootCause ? { rootCause: task.rootCause } : {}),
       vector: graded.vector,
       ...(trajectory.replay ? { replay: trajectory.replay } : {}),
-      traceRef,
+      ...(traceRef ? { traceRef } : {}),
       ...(captured.length > 0 ? { capturedMcpReplay: captured } : {}),
       ...(trajectory.usage ? { usage: trajectory.usage } : {}),
     };
@@ -1170,6 +1172,8 @@ export class EvalCenter {
     opts: {
       fixtureSetIds?: Record<string, string>;
       fixtureMode?: "recorded" | "baseline";
+      /** Single-case quick checks do not publish runs, artifacts or fixture sets. */
+      transient?: { baselineReplay?: EvalMcpReplay[] };
       mcpMock?: boolean;
       evolutionRunId?: string;
       candidateId?: string;
@@ -1201,7 +1205,8 @@ export class EvalCenter {
       ...(opts.evolutionRunId ? { evolutionRunId: opts.evolutionRunId } : {}),
       ...(opts.candidateId ? { candidateId: opts.candidateId } : {}),
     };
-    this.store.saveRun(run);
+    const persist = !opts.transient;
+    if (persist) this.store.saveRun(run);
     const runDir = path.join(this.store.sandboxDir, run.id);
     try {
       mkdirSync(runDir, { recursive: true });
@@ -1235,7 +1240,9 @@ export class EvalCenter {
         // Resolve MCP replay fixtures for this task (recorded selection or baseline mock).
         let fixtures: EvalMcpReplay[] | undefined;
         const explicitSetId = opts.fixtureSetIds?.[task.id];
-        if (explicitSetId) {
+        if (opts.transient?.baselineReplay) {
+          fixtures = opts.transient.baselineReplay.length > 0 ? opts.transient.baselineReplay : undefined;
+        } else if (explicitSetId) {
           const set = this.store.getFixtureSet(explicitSetId);
           if (!set) throw new RuntimeError("NOT_FOUND", `MCP 回放夹具集不存在：${explicitSetId}`);
           fixtures = set.entries.length > 0 ? set.entries : undefined;
@@ -1277,8 +1284,8 @@ export class EvalCenter {
           };
         }
         if (opts.signal?.aborted) throw new Error("已取消");
-        run.results.push(this.buildTaskResult(run.id, index, task, trajectory, this.now() - started));
-        this.store.saveRun(run);
+        run.results.push(this.buildTaskResult(run.id, index, task, trajectory, this.now() - started, persist));
+        if (persist) this.store.saveRun(run);
         opts.onProgress?.(index + 1, suite.tasks.length, task.id);
       }
       const total = run.results.length > 0 ? run.results.reduce((sum, r) => sum + r.score, 0) / run.results.length : 0;
@@ -1330,7 +1337,7 @@ export class EvalCenter {
     } finally {
       rmSync(runDir, { recursive: true, force: true });
     }
-    this.store.saveRun(run);
+    if (persist) this.store.saveRun(run);
     return run;
   }
 
@@ -1589,6 +1596,7 @@ export class EvalCenter {
     }
     // Any edit invalidates the previous evaluation; the proposal must be re-evaluated.
     next.status = "draft";
+    delete next.quickCheck;
     delete next.baselineRunId;
     delete next.evalRunId;
     delete next.baselineScore;
@@ -1830,34 +1838,17 @@ export class EvalCenter {
     }
     const cycle = this.cycleForSuite(suite.id);
     const baselineRun = proposal.baselineRunId ? this.store.getRun(proposal.baselineRunId) : null;
-    if (proposal.baselineRunId && !baselineRun) return "基线记录缺失，请重新评测";
+    if (!baselineRun) return "基线记录缺失，请重新评测";
     if (cycle) {
       // Approval compares against the current working baseline of the proposal's own eval mode.
-      if (!proposal.baselineRunId) return "基线记录缺失，请重新评测";
-      if (baselineRun) {
-        const locked = this.lockedBaseline(suite, this.baselineModeOf(baselineRun) === "baseline_mock");
-        if (!locked || locked.id !== proposal.baselineRunId) return "循环基线已更换，请重新评测候选";
-      }
+      const locked = this.lockedBaseline(suite, this.baselineModeOf(baselineRun) === "baseline_mock");
+      if (locked?.id !== baselineRun.id) return "循环基线已更换，请重新评测候选";
     }
-    if (baselineRun) {
-      const staleReason = this.baselineStaleReason(baselineRun, suite);
-      if (staleReason) return `基线已过期（${staleReason}），请重新评测`;
-      if (run.environmentDigest !== baselineRun.environmentDigest) return "评测环境与基线不一致，请重新评测";
-      const gate = evaluateGate(baselineRun, run, suite);
-      if (!gate.passed) return `评测记录未通过门禁，不能晋升：${gate.reasons.join("；") || "未通过"}`;
-    } else if (proposal.baselineScore !== undefined && (run.score ?? 0) < proposal.baselineScore) {
-      return "候选分数低于基线分数，不能晋升";
-    }
-    const scenario = suite.scenarioId ? this.requireScenario(suite.scenarioId) : null;
-    if (!baselineRun && run.environmentDigest) {
-      try {
-        if (run.environmentDigest !== this.environmentDigest(scenario)) {
-          return "场景配置已变化，请重新评测候选";
-        }
-      } catch (err) {
-        return errorText(err);
-      }
-    }
+    const staleReason = this.baselineStaleReason(baselineRun, suite);
+    if (staleReason) return `基线已过期（${staleReason}），请重新评测`;
+    if (run.environmentDigest !== baselineRun.environmentDigest) return "评测环境与基线不一致，请重新评测";
+    const gate = evaluateGate(baselineRun, run, suite);
+    if (!gate.passed) return `评测记录未通过门禁，不能晋升：${gate.reasons.join("；") || "未通过"}`;
     return undefined;
   }
 
@@ -2208,7 +2199,7 @@ export class EvalCenter {
   async generateCandidateFromDiagnosis(
     diagnosisId: string,
     input: GenerateEvalCandidateInput,
-    opts: { signal?: AbortSignal; onProgress?: (done: number, total: number, message?: string) => void } = {},
+    opts: { quick?: boolean; signal?: AbortSignal; onProgress?: (done: number, total: number, message?: string) => void } = {},
   ): Promise<EvalProposal> {
     const diagnosis = this.requireDiagnosis(diagnosisId);
     const suite = this.requireSuite(input.suiteId);
@@ -2218,25 +2209,37 @@ export class EvalCenter {
     this.assertCriteria(suite);
     reflectionSuite(suite);
     const scenario = this.requireScenario(suite.scenarioId);
-    const signalOpt = opts.signal ? { signal: opts.signal } : {};
+    const quickDeadline = opts.quick ? AbortSignal.timeout(150_000) : undefined;
+    const signal = quickDeadline && opts.signal ? AbortSignal.any([quickDeadline, opts.signal]) : quickDeadline ?? opts.signal;
+    const signalOpt = signal ? { signal } : {};
+    // Use the full suite's replay mode so a quick result previews the same fixture policy as full evaluation.
+    const quickMock = Boolean(opts.quick && suite.tasks.some(task => task.mcpReplaySelection?.mode === "baseline_mock"));
+    const quickBaseline = opts.quick ? this.lockedBaseline(suite, quickMock) : null;
+    const targets = opts.quick ? suite.tasks.filter(task => task.split === "target" && task.rootCause !== "mcp") : [];
+    const focus = targets.find(task => quickBaseline?.results.find(result => result.taskId === task.id)?.score !== 1) ?? targets[0];
+    if (opts.quick && !focus) throw new RuntimeError("INVALID_COMMAND", "快速验证需要至少一个可编辑的目标用例（target）");
+    const quickSuite = focus ? { ...suite, tasks: [{ ...focus, timeoutMs: Math.min(focus.timeoutMs ?? 90_000, 90_000) }] } : null;
     const setStage = (phase: EvalDiagnosisStage["phase"], message: string, done = 0) => {
       this.store.saveDiagnosis({ ...diagnosis, generationStage: { phase, message, updatedAt: this.now() } });
       opts.onProgress?.(done, 3, message);
     };
     try {
-      if (opts.signal?.aborted) throw new Error("已取消");
-      setStage("baseline", "运行基线获取失败反馈（隔离评测中）", 0);
-      const prior = this.store.listProposals().filter(p => p.suiteId === suite.id && p.origin?.analysisId === diagnosis.id)
+      if (signal?.aborted) throw new Error("已取消");
+      setStage("baseline", focus ? `快速验证：获取目标用例 ${focus.id} 的基线` : "运行基线获取失败反馈（隔离评测中）", 0);
+      const prior = quickSuite ? [] : this.store.listProposals().filter(p => p.suiteId === suite.id && p.origin?.analysisId === diagnosis.id)
         .sort((a, b) => (b.evaluatedAt ?? 0) - (a.evaluatedAt ?? 0));
       const priorId = prior.find(p => p.baselineRunId)?.baselineRunId;
       const priorBaseline = !this.cycleForSuite(suite.id) && priorId ? this.store.getRun(priorId) : null;
-      const reusable = this.lockedBaseline(suite) ?? (priorBaseline && !priorBaseline.mcpMock &&
-        this.canReuseBaseline(priorBaseline, suite) ? priorBaseline : null);
-      const baselineRun = reusable ?? await this.runEval({ suiteId: suite.id }, { baseline: "if-missing", ...signalOpt });
-      if (opts.signal?.aborted || baselineRun.error === "已取消") throw new Error("已取消");
+      const baselineRun = quickSuite && focus
+        ? (quickBaseline?.results.some(result => result.taskId === focus.id) ? quickBaseline
+          : await this.executeSuiteRun(quickSuite, scenario, null, { transient: {}, ...signalOpt }))
+        : this.lockedBaseline(suite) ?? (priorBaseline && !priorBaseline.mcpMock &&
+          this.canReuseBaseline(priorBaseline, suite) ? priorBaseline
+          : await this.runEval({ suiteId: suite.id }, { baseline: "if-missing", ...signalOpt }));
+      if (signal?.aborted || baselineRun.error === "已取消") throw new Error("已取消");
       const baselineError = this.baselineError(baselineRun);
       if (baselineError) throw new RuntimeError("INVALID_STATE", baselineError);
-      if (this.targetSaturated(baselineRun, suite)) throw new RuntimeError("INVALID_STATE", "基线目标任务已满分，当前问题未复现，请复查任务集");
+      if (this.targetSaturated(baselineRun, quickSuite ?? suite)) throw new RuntimeError("INVALID_STATE", "基线目标任务已满分，当前问题未复现，请复查任务集");
       const sameBaseline = prior.filter(p => p.baselineRunId === baselineRun.id);
       if (this.repeatedTargetFailure(baselineRun, suite, sameBaseline.map(p => p.evalRunId).reverse())) {
         throw new RuntimeError("INVALID_STATE", "两个不同候选在同一目标检查上未改善，请复查评分条件或修订任务");
@@ -2247,6 +2250,7 @@ export class EvalCenter {
       const userPrompt = buildReflectionUserPrompt({
         diagnosis,
         suite,
+        ...(focus ? { focusTaskId: focus.id } : {}),
         baselineRun,
         scenario,
         scenarioPrompts: this.scenarioPrompts(scenario.id),
@@ -2257,10 +2261,10 @@ export class EvalCenter {
         this.resolveAnalysisModel(scenario),
         systemPrompt,
         userPrompt,
-        180_000,
-        opts.signal,
+        quickSuite ? 45_000 : 180_000,
+        signal,
       );
-      if (opts.signal?.aborted) throw new Error("已取消");
+      if (signal?.aborted) throw new Error("已取消");
       const draft = parseReflectionResponse(text);
       const resolvedDraft = resolveCandidateTarget(suite, draft);
       const blocking = blockingMechanicalFailures(this.mechanicalChecksFor(resolvedDraft, scenario));
@@ -2276,7 +2280,7 @@ export class EvalCenter {
         }
         throw new RuntimeError("INVALID_COMMAND", `机械检查未通过：${formatMechanicalFailures(blocking)}`);
       }
-      const proposal = this.createProposal({
+      const proposalInput: CreateEvalProposalInput = {
         kind: draft.kind,
         target: draft.target,
         ...(draft.name !== undefined ? { name: draft.name } : {}),
@@ -2284,7 +2288,35 @@ export class EvalCenter {
         suiteId: suite.id,
         ...(draft.rationale ? { rationale: draft.rationale } : {}),
         origin: { analysisId: diagnosis.id },
-      });
+      };
+      if (focus && quickSuite) {
+        const baselineResult = baselineRun.results.find(result => result.taskId === focus.id)!;
+        setStage("evaluation", `快速验证：隔离运行候选，仅测 ${focus.id}`, 2);
+        const candidateRun = await this.executeSuiteRun(quickSuite, scenario, resolvedDraft, {
+          transient: quickMock ? { baselineReplay: baselineResult.capturedMcpReplay ?? [] } : {},
+          ...signalOpt,
+        });
+        if (signal?.aborted) throw new Error("已取消");
+        const result = candidateRun.results[0];
+        if (candidateRun.status !== "completed" || !result || result.error) {
+          throw new RuntimeError("KERNEL_ERROR", `快速验证未完成：${result?.error ?? candidateRun.error ?? candidateRun.status}`);
+        }
+        if (this.baselineStaleReason(baselineRun, this.requireSuite(suite.id)) ||
+            candidateRun.environmentDigest !== baselineRun.environmentDigest ||
+            this.cycleForSuite(suite.id)?.diagnosisId !== diagnosis.id) {
+          throw new RuntimeError("INVALID_STATE", "快速验证期间任务集、环境或诊断已变更，请重试");
+        }
+        const gate = evaluateGate(baselineRun, candidateRun, quickSuite);
+        const proposal = this.createProposal(proposalInput);
+        proposal.quickCheck = {
+          taskId: focus.id, baselineScore: baselineResult.score, candidateScore: result.score,
+          passed: gate.passed, reasons: gate.reasons, mcpMock: quickMock,
+        };
+        this.store.saveProposal(proposal);
+        opts.onProgress?.(3, 3, "快速验证完成，候选仍为草稿");
+        return proposal;
+      }
+      const proposal = this.createProposal(proposalInput);
       setStage("evaluation", "评测候选（基线 + 候选对比，隔离评测中）", 2);
       const evaluated = await this.evaluateProposal(proposal.id, {}, {
         baselineRun,
@@ -2295,6 +2327,11 @@ export class EvalCenter {
       });
       opts.onProgress?.(3, 3, "候选评测完成");
       return evaluated;
+    } catch (err) {
+      if (quickDeadline?.aborted && !opts.signal?.aborted) {
+        throw new RuntimeError("KERNEL_ERROR", "快速验证超过 150 秒，已停止，不会自动重试");
+      }
+      throw err;
     } finally {
       const latest = this.store.getDiagnosis(diagnosisId);
       if (latest?.generationStage) {
@@ -3925,7 +3962,7 @@ export class EvalCenter {
 
   async generateCycleCandidate(
     cycleId: string,
-    opts: { signal?: AbortSignal; onProgress?: (done: number, total: number, message?: string) => void } = {},
+    opts: { quick?: boolean; signal?: AbortSignal; onProgress?: (done: number, total: number, message?: string) => void } = {},
   ): Promise<EvalProposal> {
     const cycle = this.requireCycle(cycleId);
     this.assertCycleActive(cycle, "生成候选");
@@ -4610,19 +4647,20 @@ export class EvalCenter {
     });
   }
 
-  generateEvalCycleCandidateAsync(cycleId: string): EvalJob {
+  generateEvalCycleCandidateAsync(cycleId: string, input: GenerateEvalCycleCandidateInput = {}): EvalJob {
     const cycle = this.requireCycle(cycleId);
     this.assertCycleActive(cycle, "生成候选");
     if (!cycle.suiteId) throw new RuntimeError("INVALID_COMMAND", "改进循环还没有任务集");
     if (!cycle.diagnosisId) throw new RuntimeError("INVALID_COMMAND", "改进循环还没有诊断结果，无法生成分析候选");
+    const quick = input.mode === "quick";
     return this.jobs.enqueue("cycle_candidate", async (ctx) => {
-      ctx.progress(0, 3, "准备生成候选");
+      ctx.progress(0, 3, quick ? "准备快速验证" : "准备生成候选");
       const proposal = await this.generateCycleCandidate(cycleId, {
+        quick,
         signal: ctx.signal,
         onProgress: (done, total, message) => ctx.progress(done, Math.max(total, 1), message),
       });
       if (ctx.signal.aborted) throw new Error("已取消");
-      ctx.progress(3, 3, "候选评测完成");
       return { kind: "eval_proposal", id: proposal.id };
     }, { cycleId, targetId: cycleId });
   }

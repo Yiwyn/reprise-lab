@@ -396,8 +396,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify(input),
     }),
-  generateEvalCycleCandidate: (id: string) =>
-    apiFetch<{ job: EvalJob }>(`/api/evals/cycles/${encodeURIComponent(id)}/candidates`, { method: "POST" }),
+  generateEvalCycleCandidate: (id: string, mode: "quick" | "full") =>
+    apiFetch<{ job: EvalJob }>(`/api/evals/cycles/${encodeURIComponent(id)}/candidates`, {
+      method: "POST",
+      body: JSON.stringify({ mode }),
+    }),
   startEvalCycleEvolution: (id: string, input: StartEvalCycleEvolutionInput) =>
     apiFetch<{ job: EvalJob; evolution: EvolutionRun }>(`/api/evals/cycles/${encodeURIComponent(id)}/evolutions`, {
       method: "POST",

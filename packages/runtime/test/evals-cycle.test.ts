@@ -13,7 +13,7 @@ import {
   runMechanicalChecks,
   type EvalCenterKernel,
 } from "../src/index.js";
-import type { KernelIsolatedRunResult } from "../src/kernel/sdk.js";
+import type { KernelIsolatedRunInput, KernelIsolatedRunResult } from "../src/kernel/sdk.js";
 
 function trajectory(partial: Partial<KernelIsolatedRunResult>): KernelIsolatedRunResult {
   return { stopReason: "completed", finalText: "", toolCalls: [], ...partial };
@@ -72,6 +72,7 @@ function diagnosis(partial: Partial<EvalDiagnosis> = {}): EvalDiagnosis {
 interface SetupOptions {
   replies?: string[];
   seedReply?: string;
+  isolatedOverride?: (input: KernelIsolatedRunInput) => KernelIsolatedRunResult | undefined;
   maxRuns?: number;
   disabledSkills?: string[];
 }
@@ -90,6 +91,8 @@ function setup(options: SetupOptions = {}) {
     defaultModel: "mock/mock-1",
     disabledSkillNames: () => options.disabledSkills ?? [],
     async runIsolated(input) {
+      const override = options.isolatedOverride?.(input);
+      if (override) return override;
       const prompt = input.prompt ?? "";
       if (prompt.includes("EVAL_REFLECT_REQUEST")) {
         return trajectory({
@@ -1529,6 +1532,66 @@ describe("async eval jobs", () => {
     expect(done.resultRef?.kind).toBe("eval_proposal");
     expect(done.progress?.done).toBe(3);
     expect(center.getProposal(done.resultRef!.id).status).toBe("passed");
+  });
+
+  it.each([false, true])("quick-checks one target without publishing evidence (warm baseline: %s)", async (warm) => {
+    const calls: KernelIsolatedRunInput[] = [];
+    const { center, store } = setup({ isolatedOverride(input) {
+      calls.push(input);
+      if (input.prompt === "HOLDOUT_CASE" && input.promptAppend?.includes("CAND_GOOD")) return trajectory({ finalText: "BROKEN" });
+      return undefined;
+    } });
+    const { cycle, suiteId } = createCycleWithSuite(center, store, "quick-suite");
+    const suite = center.getCycleReport(cycle.id).suite!;
+    center.updateSuite(suiteId, { ...suite, tasks: [
+      ...suite.tasks,
+      { id: "extra", split: "target", prompt: "EXTRA_CASE", checks: [{ type: "contains", value: "EXTRA_CASE" }] },
+      { id: "reg", split: "regression", prompt: "REGRESSION_CASE", checks: [{ type: "contains", value: "REGRESSION_CASE" }] },
+      { id: "hold", split: "holdout", prompt: "HOLDOUT_CASE", checks: [{ type: "contains", value: "HOLDOUT_CASE" }],
+        source: { sessionId: "s_cycle", importedAt: 10 } },
+    ] });
+    const baseline = warm ? await center.runEval({ suiteId }) : null;
+    calls.length = 0;
+    const job = await center.waitForJob(center.generateEvalCycleCandidateAsync(cycle.id, { mode: "quick" }).id);
+    expect(job.status, job.error).toBe("completed");
+    const reflection = calls.find(call => call.prompt.includes("EVAL_REFLECT_REQUEST"))!;
+    expect(reflection.prompt).not.toMatch(/REGRESSION_CASE|HOLDOUT_CASE|EXTRA_CASE|回答缺少 GOOD 结论/);
+    expect(reflection.timeoutMs).toBe(45_000);
+    const evals = calls.filter(call => call !== reflection);
+    expect(evals.map(call => [call.prompt, call.timeoutMs])).toEqual(
+      Array.from({ length: warm ? 1 : 2 }, () => ["T_QUESTION", 90_000]),
+    );
+    const proposal = center.getProposal(job.resultRef!.id);
+    expect(proposal).toMatchObject({ status: "draft", quickCheck: { taskId: "target", passed: true, baselineScore: 0, candidateScore: 1 } });
+    expect(proposal).not.toHaveProperty("evalRunId");
+    expect(proposal).not.toHaveProperty("gatePassed");
+    expect(store.listRuns().map(run => run.id)).toEqual(baseline ? [baseline.id] : []);
+    expect(center.getCycle(cycle.id).baselineRunId ?? null).toBe(baseline?.id ?? null);
+    await expect(center.approveProposal(proposal.id)).rejects.toThrow(/未通过评测门禁/);
+
+    const full = await center.evaluateProposal(proposal.id);
+    expect(full.status).toBe("failed");
+    expect(full.gateReasons?.join(" ")).toContain("任务 hold 退化");
+    const updated = center.updateProposal(proposal.id, { content: "updated" });
+    expect(updated.quickCheck).toBeUndefined();
+  });
+
+  it("stops a timed-out quick check without creating a proposal or a run", async () => {
+    const calls: KernelIsolatedRunInput[] = [];
+    const { center, store } = setup({ isolatedOverride(input) {
+      calls.push(input);
+      if (input.prompt === "T_QUESTION" && input.promptAppend?.includes("CAND_GOOD")) {
+        return trajectory({ stopReason: "timeout", error: "评测任务超时" });
+      }
+      return undefined;
+    } });
+    const { cycle } = createCycleWithSuite(center, store, "quick-timeout-suite");
+    const job = await center.waitForJob(center.generateEvalCycleCandidateAsync(cycle.id, { mode: "quick" }).id);
+    expect(job).toMatchObject({ status: "failed", error: expect.stringContaining("超时") });
+    expect(calls).toHaveLength(3);
+    expect(store.listRuns()).toEqual([]);
+    expect(store.listProposals()).toEqual([]);
+    expect(store.getDiagnosis(diagId)?.generationStage).toBeUndefined();
   });
 
   it("cancelling an active run aborts the isolated task and leaves the baseline untouched", async () => {

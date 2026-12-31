@@ -647,6 +647,7 @@ export function suggestedTargetsForFinding(
 // ---------------------------------------------------------------------------
 
 export interface ReflectionPromptInput {
+  focusTaskId?: string;
   diagnosis: EvalDiagnosis;
   suite: EvalSuite;
   baselineRun: EvalRun;
@@ -726,8 +727,10 @@ export function formatRunFeedback(suite: EvalSuite, run: EvalRun): string {
 export function buildReflectionUserPrompt(input: ReflectionPromptInput): string {
   const { diagnosis, baselineRun, scenario } = input;
   const suite = reflectionSuite(input.suite);
+  const tasks = input.focusTaskId ? suite.tasks.filter(task => task.id === input.focusTaskId) : suite.tasks;
   const parts: string[] = [];
   parts.push(EVAL_REFLECT_MARKER);
+  if (input.focusTaskId) parts.push("仅针对本次目标用例提一个最小修改：保留与问题无关的行为和现有内容，不扩大修改范围。");
   if (canUseReflectionDiagnosis(input.suite, diagnosis)) {
     parts.push("## 链路诊断");
     parts.push(`- 诊断 ID：${diagnosis.id}，场景：${diagnosis.scenarioId}，会话：${diagnosis.source.sessionId}`);
@@ -748,14 +751,14 @@ export function buildReflectionUserPrompt(input: ReflectionPromptInput): string 
   }
   parts.push("## 评测任务集");
   parts.push(`- 任务集 ID：${suite.id}，名称：${suite.name}，绑定场景：${suite.scenarioId ?? "（全局）"}`);
-  for (const task of suite.tasks) {
+  for (const task of tasks) {
     parts.push(
       `- ${task.id}${task.split ? ` [${task.split}]` : ""}${task.rootCause ? ` rootCause=${task.rootCause}` : ""}：${clip(task.prompt, 500)}` +
         `｜检查项：${task.checks.map((c) => JSON.stringify(c)).join(", ")}`,
     );
   }
   parts.push("## 基线运行反馈");
-  parts.push(formatRunFeedback(suite, baselineRun));
+  parts.push(formatRunFeedback({ ...suite, tasks }, baselineRun));
   parts.push("## 当前场景配置");
   if (scenario) {
     parts.push(`- systemPrompt：\n${scenario.systemPrompt ? clip(scenario.systemPrompt, 4000) : "（空）"}`);

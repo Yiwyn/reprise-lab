@@ -71,7 +71,7 @@ export function evalJobNotice(job: EvalJob): { status: "success" | "danger"; tex
             ? zh.evalJobDoneCyclePostCheck
             : job.kind === "cycle_analyze"
               ? zh.evalJobDoneCycleAnalyze
-              : zh.evalJobDoneCycleCandidate;
+              : job.progress?.message ?? zh.evalJobDoneCycleCandidate;
   return { status: "success", text: done };
 }
 

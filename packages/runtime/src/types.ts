@@ -33,6 +33,7 @@ import type {
   EvaluateProposalInput,
   EvolutionRun,
   GenerateEvalCandidateInput,
+  GenerateEvalCycleCandidateInput,
   ExportFormat,
   ForkSessionInput,
   McpFixtureSet,
@@ -204,7 +205,7 @@ export interface AgentService {
   createEvalCycleSuite(cycleId: string, input?: CreateEvalCycleSuiteInput): Promise<EvalSuite>;
   importEvalCycleSession(cycleId: string, input: ImportEvalCycleSessionInput): Promise<EvalSuite>;
   createEvalCycleProposal(cycleId: string, input: CreateEvalCycleProposalInput): Promise<EvalProposal>;
-  generateEvalCycleCandidateAsync(cycleId: string): Promise<EvalJob>;
+  generateEvalCycleCandidateAsync(cycleId: string, input?: GenerateEvalCycleCandidateInput): Promise<EvalJob>;
   startEvalCycleEvolution(cycleId: string, input: StartEvalCycleEvolutionInput): Promise<{ job: EvalJob; evolution: EvolutionRun }>;
   getEvalCycleReport(id: string, options?: { baselineRunId?: string }): Promise<EvalCycleReport>;
   startEvalCyclePostCheck(id: string): Promise<{ job: EvalJob; cycle: EvalCycle }>;

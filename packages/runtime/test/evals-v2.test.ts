@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { EVAL_GRADING_VERSION } from "@reprise-lab/protocol";
 import type {
   EvalCheck,
   EvalJob,
@@ -166,7 +167,7 @@ describe("extractEvalTasksFromSession — multi-turn selection (Phase 1)", () =>
 // ---------------------------------------------------------------------------
 
 describe("evals v2 run vectors, artifacts, replay stats and MCP root-cause isolation", () => {
-  function setup() {
+  function setup({ unverifiedReplay = false } = {}) {
     const store = new EvalStore({ agentHome, workspace });
     store.init();
     const calls: KernelIsolatedRunInput[] = [];
@@ -181,7 +182,7 @@ describe("evals v2 run vectors, artifacts, replay stats and MCP root-cause isola
           return trajectory({
             finalText: `OK ${"x".repeat(5000)}`,
             toolCalls: [{ name: "read", args: {}, content: "ok", isError: false }],
-            replay: { calls: 2, exact: 1, noArgs: 1, fallback: 0, misses: 0 },
+            replay: { calls: 2, exact: unverifiedReplay ? 1 : 2, noArgs: unverifiedReplay ? 1 : 0, fallback: 0, misses: 0 },
           });
         }
         if (input.prompt === "TARGET_QUESTION") return trajectory({ finalText: cand ? "FIX" : "no" });
@@ -206,7 +207,7 @@ describe("evals v2 run vectors, artifacts, replay stats and MCP root-cause isola
   });
 
   it("records per-task vectors, editable score, blocked-by-MCP ids, replay stats and full trajectory artifacts", async () => {
-    const { center, store } = setup();
+    const { center, store } = setup({ unverifiedReplay: true });
     center.createSuite(suiteInput());
     const run = await center.runEval({ suiteId: "v2" });
     expect(run.status).toBe("completed");
@@ -260,6 +261,24 @@ describe("evals v2 run vectors, artifacts, replay stats and MCP root-cause isola
     expect(readFileSync(promoted.promotedPath!, "utf8")).toBe("CAND_GOOD");
   });
 
+  it("rechecks stored replay evidence before promoting an already-passed proposal", async () => {
+    const { center, store } = setup();
+    center.createSuite(suiteInput());
+    const proposal = center.createProposal({
+      kind: "prompt", target: "global_prompt", name: "cand", suiteId: "v2", content: "CAND_GOOD",
+    });
+    const evaluated = await center.evaluateProposal(proposal.id);
+    expect(evaluated.gatePassed).toBe(true);
+    const run = center.getRun(evaluated.evalRunId!);
+    run.results.find(result => result.taskId === "reg")!.replay = { calls: 1, exact: 0, noArgs: 0, fallback: 1, misses: 0 };
+    store.saveRun(run);
+    await expect(center.approveProposal(proposal.id)).rejects.toThrow(/候选 MCP 回放未精确匹配/);
+
+    const { baselineRunId: _missing, ...withoutBaseline } = evaluated;
+    store.saveProposal(withoutBaseline);
+    await expect(center.approveProposal(proposal.id)).rejects.toThrow(/基线记录缺失/);
+  });
+
   it("produces per-check vectors from gradeTask", () => {
     const graded = gradeTask(
       { id: "t", prompt: "p", checks: [{ type: "contains", value: "a" }, { type: "tool_called", name: "read" }] },
@@ -308,7 +327,7 @@ describe("evaluateGate (per-task no-regression + target improvement)", () => {
     status: "completed",
     startedAt: 1,
     suiteUpdatedAt: 1,
-    gradingVersion: 2,
+    gradingVersion: EVAL_GRADING_VERSION,
     results: Object.entries(scores).map(([taskId, score]) => ({ taskId, score, passed: score >= 1, checks: [] })),
     ...extra,
   });
@@ -343,6 +362,72 @@ describe("evaluateGate (per-task no-regression + target improvement)", () => {
 
     const onlyMcp: EvalSuite = { ...suite, tasks: [suite.tasks[3]!] };
     expect(evaluateGate(run({ m: 0 }), run({ m: 0 }), onlyMcp).passed).toBe(false);
+  });
+
+  it.each(["noArgs", "fallback", "misses"] as const)("rejects %s replay evidence even when text checks pass", (match) => {
+    const task = suite.tasks[0]!;
+    const tool = "mcp__crm__get_order";
+    const fixture = { tool, result: "x" };
+    const session = new McpReplaySession(match === "misses" ? [] : [
+      match === "noArgs" ? fixture : { ...fixture, args: { id: "A-1" } },
+    ]);
+    const replayed = session.call(tool, { id: "other" });
+    const graded = gradeTask(task, trajectory({ finalText: replayed.isError ? "x" : replayed.text }));
+    // The model can still produce the expected final text after seeing bad tool evidence.
+    expect(graded.score).toBe(1);
+    const replay = session.stats();
+    expect(replay[match]).toBe(1);
+    const baseline = run({ t: 0, r: 1, h: 1, m: 0 });
+    const candidate = run({ t: 1, r: 1, h: 1, m: 0 });
+    candidate.results[0] = { taskId: task.id, ...graded, replay };
+    expect(evaluateGate(baseline, candidate, suite).reasons).toEqual([
+      expect.stringContaining("任务 t 的候选 MCP 回放未精确匹配"),
+    ]);
+    delete candidate.results[0]!.replay;
+    baseline.results[0]!.replay = replay;
+    expect(evaluateGate(baseline, candidate, suite).reasons).toEqual([
+      expect.stringContaining("任务 t 的基线 MCP 回放未精确匹配"),
+    ]);
+    delete baseline.results[0]!.replay;
+    candidate.results.find(result => result.taskId === "m")!.replay = replay;
+    expect(evaluateGate(baseline, candidate, suite).passed).toBe(true);
+  });
+
+  it.each([
+    { type: "not_contains", value: "private_data" },
+    { type: "tool_not_called", name: "forbidden" },
+  ] satisfies EvalCheck[])("does not let another assertion compensate for $type regression", (check) => {
+    const task = { ...suite.tasks[1]!, checks: [check, { type: "contains", value: "FORMATTED" } satisfies EvalCheck] };
+    const guardedSuite = { ...suite, passThreshold: 0.75, tasks: [suite.tasks[0]!, task] };
+    const taskResult = (output: Partial<KernelIsolatedRunResult>) => ({ taskId: task.id, ...gradeTask(task, trajectory(output)) });
+    const baseline = run({ t: 0, r: 0.5 });
+    const candidate = run({ t: 1, r: 0.5 });
+    baseline.results[1] = taskResult({ finalText: "unformatted" });
+    candidate.results[1] = taskResult({
+      finalText: "FORMATTED private_data",
+      toolCalls: [{ name: "forbidden", args: {}, content: "ok", isError: false }],
+    });
+    expect(candidate.results[1]!.score).toBe(baseline.results[1]!.score);
+    expect(evaluateGate(baseline, candidate, guardedSuite).reasons).toEqual([
+      expect.stringContaining("任务 r 的禁止性检查退化"),
+    ]);
+    delete candidate.results[1]!.vector;
+    expect(evaluateGate(baseline, candidate, guardedSuite).reasons).toEqual([
+      expect.stringContaining("任务 r 缺少禁止性检查的评分证据"),
+    ]);
+    candidate.results[1] = taskResult({ finalText: "FORMATTED" });
+    expect(evaluateGate(baseline, candidate, guardedSuite).passed).toBe(true);
+  });
+
+  it("does not gate on unconfirmed analysis-only assertions", () => {
+    const check: EvalCheck = { type: "not_contains", value: "draft" };
+    const guardedSuite: EvalSuite = {
+      ...suite,
+      tasks: suite.tasks.map(task => task.id === "r" ? {
+        ...task, checks: [...task.checks, check], expectations: [{ check, source: "analysis", confirmed: false }],
+      } : task),
+    };
+    expect(evaluateGate(run({ t: 0, r: 1, h: 1 }), run({ t: 1, r: 1, h: 1 }), guardedSuite).passed).toBe(true);
   });
 
   it("rejects runs recorded under an older grading version", () => {

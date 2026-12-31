@@ -31,6 +31,7 @@ import {
   EvaluateProposalInputSchema,
   ExportFormatSchema,
   GenerateEvalCandidateInputSchema,
+  GenerateEvalCycleCandidateInputSchema,
   ForkSessionInputSchema,
   ImportEvalCycleSessionInputSchema,
   MAX_WS_PAYLOAD_BYTES,
@@ -1248,8 +1249,10 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
 
   app.post("/api/evals/cycles/:id/candidates", async (request, reply) => {
     const { id } = request.params as { id: string };
+    const parsed = parseJsonSafe(GenerateEvalCycleCandidateInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
     try {
-      return { job: await runtime.generateEvalCycleCandidateAsync(id) };
+      return { job: await runtime.generateEvalCycleCandidateAsync(id, parsed.data) };
     } catch (err) {
       return sendError(reply, err);
     }

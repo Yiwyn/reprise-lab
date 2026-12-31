@@ -1101,6 +1101,15 @@ export const EvalProposalSchema = z.object({
   baselineScore: z.number().optional(),
   evalScore: z.number().optional(),
   gatePassed: z.boolean().optional(),
+  /** Advisory result from one isolated target case; never approval evidence. */
+  quickCheck: z.object({
+    taskId: z.string(),
+    baselineScore: z.number(),
+    candidateScore: z.number(),
+    passed: z.boolean(),
+    reasons: z.array(z.string()),
+    mcpMock: z.boolean(),
+  }).optional(),
   /** Gate failure reasons recorded at evaluation time (empty/undefined when passed). */
   gateReasons: z.array(z.string()).optional(),
   /** Deterministic mechanical checks run before evaluation. */
@@ -1695,6 +1704,11 @@ export const CreateEvalCycleProposalInputSchema = z
   })
   .superRefine(refineCandidateShape);
 export type CreateEvalCycleProposalInput = z.infer<typeof CreateEvalCycleProposalInputSchema>;
+
+export const GenerateEvalCycleCandidateInputSchema = z.object({
+  mode: z.enum(["full", "quick"]).optional(),
+});
+export type GenerateEvalCycleCandidateInput = z.infer<typeof GenerateEvalCycleCandidateInputSchema>;
 
 export const StartEvalCycleEvolutionInputSchema = z.object({
   seeds: z.array(EvolutionSeedCandidateSchema).min(1).max(20).optional(),

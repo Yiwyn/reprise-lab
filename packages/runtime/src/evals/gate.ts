@@ -1,12 +1,12 @@
 // ---------------------------------------------------------------------------
-// Eval gate (Phase 1 / evals v2): per-task vector comparison with per-task
-// no-regression (Pareto non-domination by the baseline) and target improvement.
+// Eval gate (evals v2): trusted replay evidence, blocking assertion regression,
+// per-task score regression and target improvement.
 // Tasks whose rootCause is "mcp" are not editable by skill/prompt candidates
 // and are excluded from the gate (D8).
 // ---------------------------------------------------------------------------
-import type { EvalRun, EvalSuite, EvalTask } from "@reprise-lab/protocol";
+import { countsForScore, type EvalRun, type EvalSuite, type EvalTask } from "@reprise-lab/protocol";
 
-import { gradingIsCurrent } from "./grader.js";
+import { describeCheck, gradingIsCurrent } from "./grader.js";
 
 /** Regression tolerance ε used to compare per-task scores (noise allowance). */
 export const EVAL_GATE_EPSILON = 0.02;
@@ -52,14 +52,37 @@ export function evaluateGate(
       reasons.push(`候选缺少任务结果：${task.id}`);
       continue;
     }
+    if (!base) {
+      reasons.push(`基线缺少任务结果：${task.id}`);
+      continue;
+    }
+    for (const [label, result] of [["基线", base], ["候选", cand]] as const) {
+      const replay = result.replay;
+      if (replay && (replay.noArgs > 0 || replay.fallback > 0 || replay.misses > 0)) {
+        reasons.push(`任务 ${task.id} 的${label} MCP 回放未精确匹配（无录制参数 ${replay.noArgs}，参数错配 ${replay.fallback}，无匹配记录 ${replay.misses}），请补齐匹配的回放记录后重跑`);
+      }
+    }
+    // A previously satisfied prohibition must not be traded for a better score
+    // elsewhere in the task. Use the persisted check index, not the task mean.
+    for (const [index, check] of task.checks.entries()) {
+      if ((check.type !== "not_contains" && check.type !== "tool_not_called") || !countsForScore(task, check)) continue;
+      const key = `${index}:${check.type}`;
+      const before = base.vector?.[key];
+      const after = cand.vector?.[key];
+      if (before === undefined || after === undefined) {
+        reasons.push(`任务 ${task.id} 缺少禁止性检查的评分证据，请重新运行评测：${describeCheck(check)}`);
+      } else if (before === 1 && after !== 1) {
+        reasons.push(`任务 ${task.id} 的禁止性检查退化：${describeCheck(check)}`);
+      }
+    }
     if (cand.error) hasError = true;
     sum += cand.score;
-    if (base && cand.score < base.score - epsilon) {
+    if (cand.score < base.score - epsilon) {
       reasons.push(`任务 ${task.id} 退化（基线 ${base.score.toFixed(2)} → 候选 ${cand.score.toFixed(2)}）`);
     }
     if (task.split === "target") {
       targetCount += 1;
-      targetBase += base?.score ?? 0;
+      targetBase += base.score;
       targetCand += cand.score;
     }
   }

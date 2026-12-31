@@ -100,7 +100,9 @@ function resolveCandidate(candidate: EvalReportCandidate, proposals: EvalProposa
     statusLabel = zh.candidateNeedsReevaluate;
     statusColor = "warning";
   } else if (proposal) {
-    statusLabel = proposalStatusLabel(proposal.status);
+    statusLabel = proposal.status === "draft" && proposal.quickCheck
+      ? (proposal.quickCheck.passed ? zh.evalsQuickCheckPassed : zh.evalsQuickCheckFailed)
+      : proposalStatusLabel(proposal.status);
     statusColor = proposalStatusColor(proposal.status);
   } else if (candidate.status === "feasible") {
     statusLabel = approvalIssue ? zh.candidateNeedsReevaluate : canApprove ? zh.candidateStatusApprovable : zh.candidateStatusInfeasible;
@@ -210,7 +212,7 @@ function CandidateActions({
           {evaluating
             ? zh.candidateEvaluating
             : proposal.status === "draft"
-              ? zh.candidateEvaluate
+              ? (proposal.quickCheck ? zh.evalsQuickCheckEvaluateFull : zh.candidateEvaluate)
               : zh.candidateReevaluate}
         </Button>
       )}
@@ -733,6 +735,12 @@ export function CandidateDetailDrawer({
         {candidate.approvalIssue && !resolved.canApprove && (
           <div data-testid="candidate-detail-approval-issue" className="rounded-xl border border-warning/40 bg-warning-soft px-3 py-2 text-[11px] text-warning-soft-foreground">
             {`${zh.candidateApprovalBlockedHint} ${candidate.approvalIssue}`}
+          </div>
+        )}
+        {resolved.proposal?.status === "draft" && resolved.proposal.quickCheck && (
+          <div data-testid="candidate-quick-check" className="rounded-xl border border-border px-3 py-2 text-xs text-muted">
+            <p>{`${zh.evalsQuickCheck} · ${resolved.proposal.quickCheck.taskId}: ${fmtScore(resolved.proposal.quickCheck.baselineScore)} → ${fmtScore(resolved.proposal.quickCheck.candidateScore)}`}</p>
+            {resolved.proposal.quickCheck.reasons.map((reason, index) => <p key={index}>{reason}</p>)}
           </div>
         )}
         <CandidateDetailBody candidate={candidate} />

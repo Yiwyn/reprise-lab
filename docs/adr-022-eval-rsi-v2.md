@@ -37,7 +37,8 @@ M5 的评测是「黄金任务集 → 隔离评测 → 提案 → 人工审批�
 
 ### 3. 门禁与机械检查
 
-- `evaluateGate(base, candidate, suite, ε=0.02)`：在可编辑任务上逐任务无回归 + 可编辑均分 ≥ `passThreshold` + 存在 `split=target` 时 target 均分严格提升；`approveProposal` 回查评测记录并复算门禁。
+- `evaluateGate(base, candidate, suite, ε=0.02)`：在可编辑任务上逐任务无回归 + 可编辑均分 ≥ `passThreshold` + 存在 `split=target` 时 target 均分严格提升。基线已通过的计分禁止项（`not_contains` / `tool_not_called`）必须继续通过，不能被同题其他检查的加分抵消；缺少对应逐项评分证据时需重跑。
+- 可编辑任务上的 MCP 回放必须精确匹配录制参数。基线或候选出现无录制参数、参数错配或无匹配记录时，运行分数仍可用于排查，但不能作为门禁通过证据。`approveProposal` 要求保留基线与候选运行记录，按当前规则复算门禁，不直接采信历史通过状态。
 - `mechanical.ts` 确定性检查：
   - **阻断**：正文非空；长度限制（prompt / systemPrompt ≤ 8000，skill ≤ 100000）；与当前生效内容**去除全部空白**后不同；SKILL.md frontmatter 合法（name 与候选一致或省略、description 非空）。
   - **警告**：当前版本一 / 二级标题保留 ≥ 50%。
@@ -47,6 +48,7 @@ M5 的评测是「黄金任务集 → 隔离评测 → 提案 → 人工审批�
 
 - **链路分析**：底层 `analyzeSession` 读取会话 JSONL 的 `SessionEntryView`（文本、`tool_call` / `tool_result`），以一次性隔离会话调用模型（`EVAL_ANALYSIS_REQUEST` 标记），提示词包含当前生效技能清单与内容，手动解析 / 校验 JSON（支持代码围栏），落盘 `EvalDiagnosis`（`diag_<12hex>`，`$AGENT_HOME/evals/analyses/`）。可编辑发现（skill / prompt / mixed）按 `turnIndex` 匹配选区任务草稿；mcp / mixed 发现生成 `EvalAdvice`（`source.analysisId + findingId`）；unactionable 仅保留在诊断。循环通过 `POST /api/evals/cycles/:id/analyze` 编排：`beginCycleAnalysis` → 校验会话存在且场景一致 → `analyzeSession`（goal 作为 `problemNote`，使用循环来源的轮次 / 时间段）→ `linkCycleDiagnosis`；失败调用 `abortCycleAnalysis` 恢复状态。通用 `/api/evals/analyses` 仅保留为内部能力，不再隐式创建循环。
 - **单候选反思**：`generateCandidateFromDiagnosis` 先跑基线获取失败反馈（`baseline: "if-missing"`），再由反思模型（`EVAL_REFLECT_REQUEST`）输出单个候选；通过机械检查后物化为提案并评测；阶段写入 `EvalDiagnosis.generationStage`（baseline / reflection / evaluation），结束或异常时清除。循环通过 `POST /api/evals/cycles/:id/candidates` 调用。
+- **快速验证**：循环候选接口接受 `{ "mode": "quick" }`，默认完整模式不变。快验优先从有效的工作基线选一道未满分的可编辑目标题；缺少该题的有效基线时只跑该题。反思提出一个最小改动，候选只复跑该题，单题最多 90 秒、反思最多 45 秒、整次快验 150 秒触发中止，不重试。快验不写正式运行、轨迹或工作基线，只把结果存在候选草稿上；完整回归和留出用例仍是晋升前必经步骤。
 - **GEPA 演化**：`POST /api/evals/evolutions` 或 `POST /api/evals/cycles/:id/evolutions`（异步作业 `evolution_run`）持久化 `EvolutionRun`（`evo_<12hex>`，`$AGENT_HOME/evals/evolutions/`，循环内启动的带 `cycleId`）。每个候选在全部任务（target / regression / holdout）上隔离评测（固定消耗 1 次 `evalRuns`）；按可编辑任务逐任务分数向量计算非支配前沿（可行候选优先，同分互不支配）；奇数代前沿 ≥ 2 时合并（merge），否则变异（reflection）；`perTask` / `editableScore` / `metrics` / `replay` / `mechanicalChecks` 随候选落盘；`stage`（baseline / seed / reflection / evaluation / finalizing + message + evalRuns/maxEvalRuns）与 `evaluating` 标记实时更新；预算硬上限 `maxGenerations / maxEvalRuns / maxCandidates / maxReflectionCalls / wallClockMs`，连续 2 代前沿不变早停（`plateau`）；支持取消与检查点恢复（复用基线、不重评已评测候选）。物化 `POST .../candidates/:candidateId/proposal` 仅允许可行且无 error 的已评测候选，复用其运行记录重新校验门禁并创建 `status=passed` 提案。
 
 ### 5. MCP 回放与 MCP mock

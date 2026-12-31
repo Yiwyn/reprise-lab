@@ -6067,6 +6067,64 @@ try {
   );
 
 
+  // Quick mode fixes the target but the same candidate breaks a held-out case.
+  const quickCycle = await http(baseUrl, "/api/evals/cycles", {
+    method: "POST", body: { scenarioId: "cycle-async", sessionId: asyncSessionId, title: "快速验证循环" },
+  });
+  const quickCyclePath = `/api/evals/cycles/${quickCycle.json?.id}`;
+  const quickAnalysis = await evalJobRequest(`${quickCyclePath}/analyze`, { method: "POST" });
+  const quickSuiteDraft = await http(baseUrl, `${quickCyclePath}/suite`, { method: "POST", body: {} });
+  const quickSuitePath = `/api/evals/suites/${quickSuiteDraft.json?.id}`;
+  const quickTarget = quickSuiteDraft.json?.tasks?.find((task) => task.split === "target");
+  const quickConfirmed = await http(baseUrl, `${quickSuitePath}/tasks/${quickTarget?.id}/expectations`, { method: "PATCH", body: {} });
+  const quickHoldout = {
+    id: "quick-holdout", prompt: "QUICK_HOLDOUT_QUESTION", split: "holdout",
+    checks: [{ type: "contains", value: "HOLDOUT-KEPT" }],
+  };
+  const quickSuite = await http(baseUrl, quickSuitePath, {
+    method: "PUT", body: { ...quickConfirmed.json, tasks: [...(quickConfirmed.json?.tasks ?? []), quickHoldout] },
+  });
+  const quickBaseline = await evalJobRequest("/api/evals/runs", { method: "POST", body: { suiteId: quickSuite.json?.id } });
+  const quickBefore = await http(baseUrl, quickCyclePath);
+  const quickRunsPath = `/api/evals/runs?cycleId=${quickCycle.json?.id}`;
+  const quickCandidate = await evalJobRequest(`${quickCyclePath}/candidates`, { method: "POST", body: { mode: "quick" } });
+  const quickProposal = quickCandidate.json;
+  const quickProposalPath = `/api/evals/proposals/${quickProposal?.id}`;
+  const quickAfter = await http(baseUrl, quickCyclePath);
+  const quickRuns = await http(baseUrl, quickRunsPath);
+  const quickApproval = await http(baseUrl, `${quickProposalPath}/approve`, { method: "POST" });
+  check(
+    "quick candidate passes the target as a draft without publishing a run, changing the working baseline or allowing approval",
+    quickAnalysis.status === 200 && quickSuite.status === 200 && quickBaseline.status === 200 &&
+      quickBefore.json?.workingBaselineRunIds?.recorded === quickBaseline.json?.id &&
+      quickBaseline.json?.results?.find((result) => result.taskId === quickHoldout.id)?.score === 1 &&
+      quickCandidate.status === 200 && quickProposal?.status === "draft" &&
+      quickProposal?.quickCheck?.taskId === quickTarget?.id && quickProposal?.quickCheck?.passed === true &&
+      quickProposal?.quickCheck?.baselineScore === 0 && quickProposal?.quickCheck?.candidateScore === 1 &&
+      quickProposal?.evalRunId === undefined && quickProposal?.gatePassed === undefined &&
+      quickAfter.json?.baselineRunId === quickBefore.json?.baselineRunId &&
+      quickAfter.json?.workingBaselineRunIds?.recorded === quickBaseline.json?.id &&
+      quickRuns.status === 200 && quickRuns.json?.length === 1 && quickRuns.json[0]?.id === quickBaseline.json?.id &&
+      quickApproval.status === 409 && quickApproval.json?.code === "INVALID_STATE",
+    JSON.stringify({ analysis: quickAnalysis.status, suite: quickSuite.status, baseline: quickBaseline.json?.results, candidate: quickCandidate.json, working: quickAfter.json?.workingBaselineRunIds, runs: quickRuns.json?.length, approve: quickApproval.json }),
+  );
+
+  const quickFull = await evalJobRequest(`${quickProposalPath}/evaluate`, { method: "POST", body: {} });
+  const quickFullRun = await http(baseUrl, `/api/evals/runs/${quickFull.json?.evalRunId}`);
+  const quickFullApproval = await http(baseUrl, `${quickProposalPath}/approve`, { method: "POST" });
+  check(
+    "full evaluation of the same quick candidate finds the holdout regression and still blocks approval",
+    quickFull.status === 200 && quickFull.json?.id === quickProposal?.id &&
+      quickFull.json?.baselineRunId === quickBaseline.json?.id &&
+      quickFull.json?.status === "failed" && quickFull.json?.gatePassed === false &&
+      quickFull.json?.gateReasons?.some((reason) => reason.includes(`任务 ${quickHoldout.id} 退化`)) &&
+      quickFullRun.status === 200 &&
+      quickFullRun.json?.results?.find((result) => result.taskId === quickTarget?.id)?.score === 1 &&
+      quickFullRun.json?.results?.find((result) => result.taskId === quickHoldout.id)?.score === 0 &&
+      quickFullApproval.status === 409 && quickFullApproval.json?.code === "INVALID_STATE",
+    JSON.stringify({ full: quickFull.json, results: quickFullRun.json?.results, approve: quickFullApproval.json }),
+  );
+
   // Cycle lifecycle: abandon/archive/reopen/delete and read-only enforcement.
   const cycle2Create = await http(baseUrl, "/api/evals/cycles", {
     method: "POST",

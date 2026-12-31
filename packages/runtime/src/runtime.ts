@@ -34,6 +34,7 @@ import type {
   EvolutionRun,
   ExportFormat,
   GenerateEvalCandidateInput,
+  GenerateEvalCycleCandidateInput,
   ForkSessionInput,
   ImageAttachmentRef,
   ImportEvalCycleSessionInput,
@@ -2431,8 +2432,8 @@ export class Runtime implements AgentService {
     return this.evals.createCycleProposal(cycleId, input);
   }
 
-  async generateEvalCycleCandidateAsync(cycleId: string): Promise<EvalJob> {
-    return this.evals.generateEvalCycleCandidateAsync(cycleId);
+  async generateEvalCycleCandidateAsync(cycleId: string, input: GenerateEvalCycleCandidateInput = {}): Promise<EvalJob> {
+    return this.evals.generateEvalCycleCandidateAsync(cycleId, input);
   }
 
   async startEvalCycleEvolution(

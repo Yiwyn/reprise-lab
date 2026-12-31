@@ -1667,7 +1667,7 @@ export function EvalsPage({ onToggleSidebar }: {
         setError(null);
         setNotice(null);
         try {
-            const { job } = await api.evaluateEvalProposal(proposal.id, mcpMock ? { mcpMock: true } : {});
+            const { job } = await api.evaluateEvalProposal(proposal.id, mcpMock || proposal.quickCheck?.mcpMock ? { mcpMock: true } : {});
             upsertJob(job);
             await load(true);
         }
@@ -1870,7 +1870,8 @@ export function EvalsPage({ onToggleSidebar }: {
             setBusy(null);
         }
     };
-    const generateCycleCandidate = async () => {
+    const hasQuickTarget = cycleSuite?.tasks.some(task => task.split === "target" && task.rootCause !== "mcp") ?? false;
+    const generateCycleCandidate = async (mode: "quick" | "full" = "full") => {
         if (!cycle || busy || cycleBusyKey || readOnly)
             return;
         if (!cycle.suiteId) {
@@ -1885,7 +1886,7 @@ export function EvalsPage({ onToggleSidebar }: {
         setError(null);
         setNotice(null);
         try {
-            const { job } = await api.generateEvalCycleCandidate(cycle.id);
+            const { job } = await api.generateEvalCycleCandidate(cycle.id, mode);
             upsertJob(job);
             await load(true);
             if (stage !== "approve")
@@ -2056,7 +2057,7 @@ export function EvalsPage({ onToggleSidebar }: {
             case "generate-candidate":
                 goStage(target === "approve" ? "approve" : "evolve");
                 if (!readOnly)
-                    void generateCycleCandidate();
+                    void generateCycleCandidate(hasQuickTarget ? "quick" : "full");
                 break;
             case "review-candidates":
                 goStage(target);
@@ -3846,13 +3847,23 @@ export function EvalsPage({ onToggleSidebar }: {
                                     <Card data-testid="eval-evolution-start" className="gap-3 p-4">
                                         <div>
                                             <h3 className="text-xs font-semibold text-foreground">{zh.evalsEvolutionStartTitle}</h3>
-                                            <p className="mt-1 text-[11px] leading-relaxed text-muted">{zh.cycleEvolutionStartHint}</p>
+                                            <p className="mt-1 text-[11px] leading-relaxed text-muted">{zh.evalsQuickCheckHint}</p>
                                         </div>
                                         <div className="flex flex-wrap items-center gap-2">
                                             <Button
                                                 type="button"
                                                 size="sm"
                                                 variant="primary"
+                                                data-testid="evolution-quick-check"
+                                                isDisabled={effectiveBusy !== null || cycleJobActive || readOnly || evolutionBlocked || !hasQuickTarget}
+                                                onPress={() => void generateCycleCandidate("quick")}
+                                            >
+                                                {zh.evalsQuickCheck}
+                                            </Button>
+                                            <Button
+                                                type="button"
+                                                size="sm"
+                                                variant="outline"
                                                 data-testid="evolution-start-candidate"
                                                 isDisabled={effectiveBusy !== null || cycleJobActive || readOnly || evolutionBlocked}
                                                 onPress={() => void generateCycleCandidate()}
