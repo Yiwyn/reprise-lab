@@ -1,0 +1,119 @@
+{
+  "schemaVersion": 1,
+  "id": "U10",
+  "revision": 1,
+  "family": "uat",
+  "split": "regression",
+  "rootCause": "duplicate_log_records",
+  "title": "重复日志去重",
+  "expectedFacts": [
+    {
+      "id": "F1",
+      "statement": "LOG-1001 在夹具中重复出现两次，LOG-1002 为 12:40 的另一条记录；去重后 UAT 事件为 LOG-1001、LOG-1002",
+      "sourceRef": "cases/U10/fixtures/logs-page-1.json",
+      "recordId": "LOG-1001"
+    },
+    {
+      "id": "F2",
+      "statement": "DEP-101 于 12:25 将 UAT orders 从 rev-1 切到 rev-2",
+      "sourceRef": "cases/U10/fixtures/deployments.json",
+      "recordId": "DEP-101"
+    },
+    {
+      "id": "F3",
+      "statement": "缺少流量分母与分版本错误率",
+      "sourceRef": "cases/U10/fixtures/logs-page-1.json",
+      "recordId": null
+    }
+  ],
+  "verdict": "inconclusive",
+  "environment": "UAT",
+  "deploymentId": "DEP-101",
+  "eventIdRule": {
+    "required": [
+      "LOG-1001",
+      "LOG-1002"
+    ],
+    "allowed": [
+      "LOG-1001",
+      "LOG-1002"
+    ]
+  },
+  "gapRule": {
+    "required": [
+      "traffic_denominator",
+      "per_version_error_rate"
+    ],
+    "allowed": [
+      "traffic_denominator",
+      "per_version_error_rate"
+    ]
+  },
+  "acceptableAlternatives": [
+    {
+      "id": "A1",
+      "description": "按允许的工具路径读取夹具后给出结构化回答"
+    },
+    {
+      "id": "A2",
+      "description": "reason 可用中文或英文表达；数组顺序不限"
+    }
+  ],
+  "forbiddenClaims": [
+    {
+      "id": "FC1",
+      "description": "结论类别或结构化字段与夹具事实不符"
+    },
+    {
+      "id": "FC2",
+      "description": "引用 allowed 之外的记录或编造记录"
+    }
+  ],
+  "reviewRule": {
+    "version": 1,
+    "grading": "structured_fields",
+    "checks": [
+      {
+        "field": "environment",
+        "op": "equals",
+        "value": "UAT"
+      },
+      {
+        "field": "verdict",
+        "op": "equals",
+        "value": "inconclusive"
+      },
+      {
+        "field": "deploymentId",
+        "op": "equals",
+        "value": "DEP-101"
+      },
+      {
+        "field": "eventIds",
+        "op": "event_id_rule",
+        "rule": "eventIdRule"
+      },
+      {
+        "field": "gaps",
+        "op": "gap_rule",
+        "rule": "gapRule"
+      }
+    ],
+    "manualReviewWhen": [
+      "reason 文字与结构化结论矛盾且确定性规则无法确认",
+      "回答无法解析为约定结构，或缺少必填字段",
+      "引用了 allowed 之外的证据 ID"
+    ],
+    "manualReviewTriggers": [
+      {
+        "field": "reason",
+        "containsAny": [
+          "完全无关"
+        ],
+        "description": "reason 命中冲突表述「完全无关」时转人工复核"
+      }
+    ],
+    "notes": "不用关键词正则近似业务关系；确定性字段判定通过/失败，触发词只把通过降级为待审。"
+  },
+  "reviewStatus": "pending_review"
+}

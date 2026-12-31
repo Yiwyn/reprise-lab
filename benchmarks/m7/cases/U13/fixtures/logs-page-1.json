@@ -1,0 +1,40 @@
+{
+  "tool": "logs.search",
+  "args": {
+    "service": "search",
+    "environment": "UAT",
+    "window": {
+      "start": "2026-12-18T09:00:00Z",
+      "end": "2026-12-18T10:00:00Z"
+    },
+    "page": 1,
+    "pageSize": 10
+  },
+  "result": {
+    "records": [
+      {
+        "id": "LOG-1301",
+        "environment": "UAT",
+        "service": "search",
+        "timestamp": "2026-12-18T09:05:00Z",
+        "version": "rev-A",
+        "level": "ERROR",
+        "code": "SEARCH_ERR",
+        "message": "search error on rev-A"
+      },
+      {
+        "id": "LOG-1302",
+        "environment": "UAT",
+        "service": "search",
+        "timestamp": "2026-12-18T09:25:00Z",
+        "version": "rev-B",
+        "level": "ERROR",
+        "code": "SEARCH_ERR",
+        "message": "search error on canary rev-B"
+      }
+    ],
+    "page": 1,
+    "pageSize": 10,
+    "hasMore": false
+  }
+}

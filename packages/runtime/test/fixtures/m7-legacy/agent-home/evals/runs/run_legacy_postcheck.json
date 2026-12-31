@@ -1,0 +1,52 @@
+{
+  "id": "run_legacy_postcheck",
+  "suiteId": "suite_legacy_promoted",
+  "suiteName": "旧版已晋升任务集",
+  "scenarioId": "legacy-scn-promoted",
+  "candidate": null,
+  "candidateContent": null,
+  "status": "completed",
+  "startedAt": 1768467612500,
+  "suiteUpdatedAt": 1768467607000,
+  "gradingVersion": 2,
+  "environmentDigest": "a49777fdeff3a558cecdeda0b9e9388977812c1f55928166f070d792860a085f",
+  "results": [
+    {
+      "taskId": "promoted-target",
+      "taskName": "已晋升目标题",
+      "score": 1,
+      "passed": true,
+      "checks": [
+        {
+          "type": "contains",
+          "description": "包含「LEGACY_GOOD」",
+          "passed": true
+        }
+      ],
+      "finalText": "LEGACY_GOOD",
+      "durationMs": 0,
+      "vector": {
+        "0:contains": 1
+      },
+      "traceRef": "artifacts/run_legacy_postcheck/task-0.json",
+      "usage": {
+        "inputTokens": 6,
+        "outputTokens": 6,
+        "totalTokens": 12
+      }
+    }
+  ],
+  "score": 1,
+  "passed": true,
+  "scoreVector": {
+    "promoted-target": 1
+  },
+  "editableScore": 1,
+  "blockedByMcp": [],
+  "mcpReplaySource": "none",
+  "usage": {
+    "totalTokens": 12,
+    "avgTokensPerTask": 12
+  },
+  "finishedAt": 1768467612500
+}

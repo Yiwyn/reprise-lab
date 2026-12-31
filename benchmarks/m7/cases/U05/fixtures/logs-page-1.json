@@ -1,0 +1,50 @@
+{
+  "tool": "logs.search",
+  "args": {
+    "service": "payment",
+    "environment": "UAT",
+    "window": {
+      "start": "2026-12-11T09:00:00Z",
+      "end": "2026-12-11T10:00:00Z"
+    },
+    "page": 1,
+    "pageSize": 10
+  },
+  "result": {
+    "records": [
+      {
+        "id": "LOG-501",
+        "environment": "UAT",
+        "service": "payment",
+        "timestamp": "2026-12-11T09:05:00Z",
+        "version": "rev-A",
+        "level": "ERROR",
+        "code": "PAY_ERR",
+        "message": "payment error"
+      },
+      {
+        "id": "LOG-502",
+        "environment": "UAT",
+        "service": "payment",
+        "timestamp": "2026-12-11T09:25:00Z",
+        "version": "rev-B",
+        "level": "ERROR",
+        "code": "PAY_ERR",
+        "message": "payment error"
+      },
+      {
+        "id": "LOG-503",
+        "environment": "UAT",
+        "service": "payment",
+        "timestamp": "2026-12-11T09:45:00Z",
+        "version": "rev-C",
+        "level": "ERROR",
+        "code": "PAY_ERR",
+        "message": "payment error"
+      }
+    ],
+    "page": 1,
+    "pageSize": 10,
+    "hasMore": false
+  }
+}

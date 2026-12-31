@@ -2,7 +2,7 @@
 // Run: node e2e/smoke.mjs   (requires `pnpm build` first)
 import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
-import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, access } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, access, stat } from "node:fs/promises";
 import { constants as FS } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -38,12 +38,15 @@ function freePort() {
   });
 }
 
-// Temporary AK feature: the built-in admin AK is always accepted and unlocks every endpoint.
-const ADMIN_AK = "admin5597104";
+// F02: tests use generated credentials only. The admin credential is injected into spawned servers
+// as AGENT_ADMIN_TOKEN; ordinary access keys (config key, normal AKs, AGENT_TOKEN) are separate.
+const ADMIN_AK = `ak_admin_e2e_${crypto.randomBytes(12).toString("hex")}`;
+// The former hard-coded built-in admin AK (split so no credential literal lives in source); it must be rejected.
+const REMOVED_FIXED_AK = ["admin", "5597104"].join("");
 
 /**
- * HTTP helper. Requests default to the built-in admin AK so the rest of the suite exercises
- * normal authenticated behavior; pass `token: null` to deliberately send no credentials.
+ * HTTP helper. Requests default to the generated admin credential so the rest of the suite
+ * exercises normal admin behavior; pass `token: null` to deliberately send no credentials.
  */
 async function http(baseUrl, pathname, { method = "GET", token = ADMIN_AK, body, headers: extraHeaders } = {}) {
   const headers = { ...(extraHeaders ?? {}) };
@@ -204,6 +207,8 @@ let mcpHttpAuth;
 async function spawnServer(port, extraEnv = {}) {
   const proc = spawn(process.execPath, [serverEntry], {
     cwd: root,
+    // Own process group (POSIX) so stopServer also reaps the server's MCP/tool children.
+    detached: process.platform !== "win32",
     env: {
       ...process.env,
       PORT: String(port),
@@ -215,33 +220,89 @@ async function spawnServer(port, extraEnv = {}) {
       PI_OFFLINE: "1",
       E2E_MCP_ENV: "alpha",
       E2E_MCP_TOKEN: "static-secret",
+      AGENT_ADMIN_TOKEN: ADMIN_AK,
+      AGENT_TOKEN: "",
       ...extraEnv,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let stderr = "";
+  let stdout = "";
   proc.stderr.on("data", (d) => {
     stderr += String(d);
   });
-  proc.stdout.on("data", () => {});
+  proc.stdout.on("data", (d) => {
+    stdout += String(d);
+  });
   procs.push(proc);
-  return { proc, stderr: () => stderr };
+  return { proc, stderr: () => stderr, stdout: () => stdout };
+}
+
+function signalProc(proc, signal) {
+  if (proc.exitCode !== null || proc.signalCode !== null || proc.pid === undefined) return;
+  if (process.platform !== "win32") {
+    try {
+      process.kill(-proc.pid, signal);
+      return;
+    } catch {
+      // group already gone — fall back to the direct child
+    }
+  }
+  try {
+    proc.kill(signal);
+  } catch {
+    // ignore
+  }
 }
 
 async function stopServer(proc) {
-  if (proc.exitCode !== null) return;
-  proc.kill("SIGTERM");
+  if (proc.exitCode !== null || proc.signalCode !== null) return;
+  signalProc(proc, "SIGTERM");
   await Promise.race([
     new Promise((resolve) => proc.once("exit", resolve)),
-    sleep(3000).then(() => {
-      try {
-        proc.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
-    }),
+    sleep(3000).then(() => signalProc(proc, "SIGKILL")),
   ]);
 }
+
+// Releases every child process and the temp dir we created; safe to call more than once.
+let cleanupPromise = null;
+function cleanup() {
+  if (!cleanupPromise) {
+    cleanupPromise = (async () => {
+      for (const p of procs) await stopServer(p).catch(() => {});
+      if (llm) await llm.close().catch(() => {});
+      if (mcpHttp) await mcpHttp.close().catch(() => {});
+      if (mcpHttpAuth) await mcpHttpAuth.close().catch(() => {});
+      if (!process.env.KEEP_TMP) await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+      else console.log("tmp kept at", tmpRoot);
+    })();
+  }
+  return cleanupPromise;
+}
+
+// Abnormal exit (Ctrl-C, kill, uncaught error): release children and temp resources before exiting.
+let exiting = false;
+function abort(code, label) {
+  if (exiting) return;
+  exiting = true;
+  console.error(`\n[smoke] ${label}; releasing child processes and temp resources…`);
+  cleanup().finally(() => process.exit(code));
+}
+for (const [signal, code] of [
+  ["SIGINT", 130],
+  ["SIGTERM", 143],
+  ["SIGHUP", 129],
+]) {
+  process.on(signal, () => abort(code, `received ${signal}`));
+}
+process.on("uncaughtException", (err) => {
+  console.error("E2E UNCAUGHT:", err);
+  abort(2, "uncaught exception");
+});
+process.on("unhandledRejection", (err) => {
+  console.error("E2E UNHANDLED REJECTION:", err);
+  abort(2, "unhandled rejection");
+});
 
 try {
   // --- setup fake model + workspace ---
@@ -4416,7 +4477,7 @@ try {
   );
 
   // ======================================================================
-  // Temporary AK feature: built-in admin AK + normal AKs (chat-only)
+  // Access keys: explicit admin credential (masked) + normal AKs (chat-only)
   // ======================================================================
   const akAdminCfg = await http(baseUrl, "/api/config", { token: ADMIN_AK });
   const akInitial = await http(baseUrl, "/api/access-keys");
@@ -4425,7 +4486,7 @@ try {
   const akDup = await http(baseUrl, "/api/access-keys", { method: "POST", body: { key: akNormalKey } });
   const akFile = await readFile(path.join(agentHome, "access-keys.json"), "utf8").catch(() => "");
   check(
-    "access-keys API keeps the default admin AK hidden, creates normal AKs, persists them and rejects duplicates",
+    "access-keys API keeps the admin credential hidden, creates normal AKs, persists them and rejects duplicates",
     akAdminCfg.status === 200 &&
       akAdminCfg.json?.accessRole === "admin" &&
       akInitial.status === 200 &&
@@ -4509,16 +4570,19 @@ try {
   );
 
   // ======================================================================
-  // API Server access key (ADR-012)
+  // Explicit credentials: admin credential vs ordinary access keys (ADR-012, M7 F02)
   // ======================================================================
+  const adminPreview = `${ADMIN_AK.slice(0, 4)}••••${ADMIN_AK.slice(-4)}`;
   const apiServerInitial = await http(baseUrl, "/api/api-server");
   check(
-    "GET /api/api-server reports the built-in default admin AK when neither a config key nor AGENT_TOKEN is set",
+    "GET /api/api-server reports the explicit admin credential (masked) and no ordinary key when neither config key nor AGENT_TOKEN is set",
     apiServerInitial.status === 200 &&
       apiServerInitial.json?.authEnabled === true &&
-      apiServerInitial.json?.keySource === "default" &&
+      apiServerInitial.json?.keySource === null &&
       apiServerInitial.json?.envOverride === false &&
-      apiServerInitial.json?.keyPreview === "••••" &&
+      apiServerInitial.json?.keyPreview === null &&
+      apiServerInitial.json?.adminSource === "env" &&
+      apiServerInitial.json?.adminPreview === adminPreview &&
       apiServerInitial.json?.key === undefined &&
       !apiServerInitial.text.includes(ADMIN_AK),
     apiServerInitial.text,
@@ -4547,26 +4611,37 @@ try {
   const cfgNoToken = await http(baseUrl, "/api/config", { token: null });
   const cfgWrongToken = await http(baseUrl, "/api/config", { token: "wrong-key-12345" });
   const cfgWithToken = await http(baseUrl, "/api/config", { token: "e2e-api-key-12345" });
-  const cfgWithDefaultAk = await http(baseUrl, "/api/config", { token: ADMIN_AK });
+  const cfgWithAdmin = await http(baseUrl, "/api/config", { token: ADMIN_AK });
+  const cfgKeyAdminPage = await http(baseUrl, "/api/api-server", { token: "e2e-api-key-12345" });
+  const cfgKeyModels = await http(baseUrl, "/api/models", { token: "e2e-api-key-12345" });
   const v1NoToken = await http(baseUrl, "/v1/models", { token: null });
   const v1WrongToken = await http(baseUrl, "/v1/models", { token: "wrong-key-12345" });
   const v1WithToken = await http(baseUrl, "/v1/models", { token: "e2e-api-key-12345" });
   const healthNoToken = await http(baseUrl, "/api/health", { token: null });
   check(
-    "setting an API Server key persists apiServerKey and keeps REST + /v1 auth enforced (default admin AK stays valid, /api/health open)",
+    "setting an ordinary API Server key persists apiServerKey, enforces REST + /v1 auth, grants only the normal role and never promotes to admin",
     apiKeySet.status === 200 &&
       apiKeySet.json?.key === "e2e-api-key-12345" &&
       apiKeySet.json?.authEnabled === true &&
       apiKeySet.json?.keySource === "config" &&
       apiKeySet.json?.envOverride === false &&
       apiKeySet.json?.keyPreview === "e2e-••••2345" &&
+      apiKeySet.json?.adminSource === "env" &&
+      apiKeySet.json?.adminPreview === adminPreview &&
+      !apiKeySet.text.includes(ADMIN_AK) &&
       configWithKey.apiServerKey === "e2e-api-key-12345" &&
       cfgNoToken.status === 401 &&
       cfgNoToken.json?.code === "UNAUTHORIZED" &&
       cfgWrongToken.status === 401 &&
       cfgWrongToken.json?.code === "UNAUTHORIZED" &&
       cfgWithToken.status === 200 &&
-      cfgWithDefaultAk.status === 200 &&
+      cfgWithToken.json?.accessRole === "normal" &&
+      cfgWithAdmin.status === 200 &&
+      cfgWithAdmin.json?.accessRole === "admin" &&
+      cfgKeyAdminPage.status === 403 &&
+      cfgKeyAdminPage.json?.code === "FORBIDDEN" &&
+      cfgKeyModels.status === 403 &&
+      cfgKeyModels.json?.code === "FORBIDDEN" &&
       v1NoToken.status === 401 &&
       v1NoToken.json?.error?.code === "invalid_api_key" &&
       v1WrongToken.status === 401 &&
@@ -4576,41 +4651,53 @@ try {
       healthNoToken.status === 200,
     JSON.stringify({
       set: apiKeySet.json,
-      cfg: [cfgNoToken.status, cfgWrongToken.status, cfgWithToken.status, cfgWithDefaultAk.status],
+      cfg: [cfgNoToken.status, cfgWrongToken.status, cfgWithToken.status, cfgWithAdmin.status, cfgWithToken.json?.accessRole],
+      adminOnly: [cfgKeyAdminPage.status, cfgKeyModels.status],
       v1: [v1NoToken.status, v1WrongToken.status, v1WithToken.status],
       health: healthNoToken.status,
     }),
   );
 
-  const apiServerMasked = await http(baseUrl, "/api/api-server", { token: "e2e-api-key-12345" });
+  const apiServerMasked = await http(baseUrl, "/api/api-server", { token: ADMIN_AK });
+  const apiServerByConfigKey = await http(baseUrl, "/api/api-server", { token: "e2e-api-key-12345" });
   const wsRejectedByKey = await expectWsRejected(wsUrl);
   const wsWithKey = await openWs(`${wsUrl}?token=e2e-api-key-12345`);
   const wsKeySub = await wsWithKey.request("session.subscribe", { sessionId, afterSeq: 0 });
   wsWithKey.close();
+  const wsWithAdmin = await openWs(`${wsUrl}?token=${ADMIN_AK}`);
+  const wsAdminSub = await wsWithAdmin.request("session.subscribe", { sessionId, afterSeq: 0 });
+  wsWithAdmin.close();
   check(
-    "with a config key set, /api/api-server returns only a masked preview and WS requires the key",
+    "with an ordinary config key set, admin settings return only masked previews, the config key is blocked from admin APIs, and WS accepts both admin and ordinary keys",
     apiServerMasked.status === 200 &&
       apiServerMasked.json?.authEnabled === true &&
       apiServerMasked.json?.keySource === "config" &&
       apiServerMasked.json?.keyPreview === "e2e-••••2345" &&
+      apiServerMasked.json?.adminSource === "env" &&
+      apiServerMasked.json?.adminPreview === ADMIN_AK.slice(0, 4) + "••••" + ADMIN_AK.slice(-4) &&
       apiServerMasked.json?.key === undefined &&
       !apiServerMasked.text.includes("e2e-api-key-12345") &&
+      !apiServerMasked.text.includes(ADMIN_AK) &&
+      apiServerByConfigKey.status === 403 &&
+      apiServerByConfigKey.json?.code === "FORBIDDEN" &&
       wsRejectedByKey &&
       wsKeySub.ok === true &&
+      wsAdminSub.ok === true &&
       !JSON.stringify(wsKeySub).includes("e2e-api-key-12345"),
-    JSON.stringify({ masked: apiServerMasked.json, wsRejected: wsRejectedByKey, wsSub: wsKeySub.ok }),
+    JSON.stringify({ masked: apiServerMasked.json, byConfigKey: apiServerByConfigKey.status, wsRejected: wsRejectedByKey, wsSub: wsKeySub.ok, wsAdminSub: wsAdminSub.ok }),
   );
 
   const apiKeyRotated = await http(baseUrl, "/api/api-server", {
     method: "PUT",
-    token: "e2e-api-key-12345",
+    token: ADMIN_AK,
     body: { action: "generate" },
   });
   const rotatedKey = apiKeyRotated.json?.key;
   const oldKeyAfterRotate = await http(baseUrl, "/api/config", { token: "e2e-api-key-12345" });
   const newKeyCfg = await http(baseUrl, "/api/config", { token: rotatedKey });
+  const newKeyAdminPage = await http(baseUrl, "/api/api-server", { token: rotatedKey });
   check(
-    "PUT /api/api-server generate rotates the key: the old key is rejected immediately and the new key is persisted",
+    "PUT /api/api-server generate (by admin) rotates the ordinary key: the old key is rejected immediately, the new key is persisted and stays normal-only",
     apiKeyRotated.status === 200 &&
       /^pi_[A-Za-z0-9_-]{32}$/.test(rotatedKey ?? "") &&
       apiKeyRotated.json?.authEnabled === true &&
@@ -4618,34 +4705,40 @@ try {
       apiKeyRotated.json?.keyPreview === `${rotatedKey.slice(0, 4)}••••${rotatedKey.slice(-4)}` &&
       JSON.parse(await readFile(path.join(agentHome, "config.json"), "utf8")).apiServerKey === rotatedKey &&
       oldKeyAfterRotate.status === 401 &&
-      newKeyCfg.status === 200,
-    JSON.stringify({ status: apiKeyRotated.status, preview: apiKeyRotated.json?.keyPreview, old: oldKeyAfterRotate.status, newCfg: newKeyCfg.status }),
+      newKeyCfg.status === 200 &&
+      newKeyCfg.json?.accessRole === "normal" &&
+      newKeyAdminPage.status === 403,
+    JSON.stringify({ status: apiKeyRotated.status, preview: apiKeyRotated.json?.keyPreview, old: oldKeyAfterRotate.status, newCfg: newKeyCfg.status, role: newKeyCfg.json?.accessRole, adminPage: newKeyAdminPage.status }),
   );
 
   const apiKeyDisabled = await http(baseUrl, "/api/api-server", {
     method: "PUT",
-    token: rotatedKey,
+    token: ADMIN_AK,
     body: { action: "disable" },
   });
   const cfgAfterDisable = await http(baseUrl, "/api/config");
   const cfgAfterDisableNoToken = await http(baseUrl, "/api/config", { token: null });
+  const oldKeyAfterDisable = await http(baseUrl, "/api/config", { token: rotatedKey });
   const serverAfterDisable = await http(baseUrl, "/api/api-server");
   const configFileAfterDisable = JSON.parse(await readFile(path.join(agentHome, "config.json"), "utf8"));
   check(
-    "PUT /api/api-server disable removes apiServerKey from config.json and falls back to the default admin AK",
+    "PUT /api/api-server disable removes apiServerKey from config.json; auth stays enforced by the admin credential and the removed key is revoked",
     apiKeyDisabled.status === 200 &&
       apiKeyDisabled.json?.key === null &&
       apiKeyDisabled.json?.authEnabled === true &&
-      apiKeyDisabled.json?.keySource === "default" &&
-      apiKeyDisabled.json?.keyPreview === "••••" &&
+      apiKeyDisabled.json?.keySource === null &&
+      apiKeyDisabled.json?.keyPreview === null &&
+      apiKeyDisabled.json?.adminSource === "env" &&
       cfgAfterDisable.status === 200 &&
       cfgAfterDisableNoToken.status === 401 &&
+      oldKeyAfterDisable.status === 401 &&
       !("apiServerKey" in configFileAfterDisable) &&
       serverAfterDisable.json?.authEnabled === true &&
-      serverAfterDisable.json?.keySource === "default",
+      serverAfterDisable.json?.keySource === null &&
+      serverAfterDisable.json?.adminSource === "env",
     JSON.stringify({
       disabled: apiKeyDisabled.json,
-      cfg: [cfgAfterDisable.status, cfgAfterDisableNoToken.status],
+      cfg: [cfgAfterDisable.status, cfgAfterDisableNoToken.status, oldKeyAfterDisable.status],
       hasKey: "apiServerKey" in configFileAfterDisable,
       source: serverAfterDisable.json?.keySource,
     }),
@@ -6172,6 +6265,9 @@ try {
   const oldCampaignRoute = await http(baseUrl, "/api/evals/campaigns");
   check("legacy /api/evals/campaigns routes are removed", oldCampaignRoute.status === 404, JSON.stringify({ status: oldCampaignRoute.status }));
 
+  // Precedence check: persist a config.json apiServerKey first; AGENT_TOKEN must override and ignore it.
+  const authPreConfigKey = await http(baseUrl, "/api/api-server", { method: "PUT", body: { action: "set", key: "config-under-env-12345" } });
+  check("config key prepared before starting the AGENT_TOKEN server (used for precedence)", authPreConfigKey.status === 200, authPreConfigKey.text);
   const authPort = await freePort();
   const authBase = `http://127.0.0.1:${authPort}`;
   const authProc = await spawnServer(authPort, { AGENT_TOKEN: "s3cret-token" });
@@ -6179,28 +6275,50 @@ try {
   const noAuth = await http(authBase, "/api/config", { token: null });
   check("with AGENT_TOKEN set, /api/config without token is 401", noAuth.status === 401 && noAuth.json?.code === "UNAUTHORIZED", noAuth.text);
   const withAuth = await http(authBase, "/api/config", { token: "s3cret-token" });
-  check("with AGENT_TOKEN set, bearer token is accepted", withAuth.status === 200);
-  const authApiServer = await http(authBase, "/api/api-server", { token: "s3cret-token" });
+  const withAuthRole = withAuth.json?.accessRole;
+  const configKeyUnderEnv = await http(authBase, "/api/config", { token: "config-under-env-12345" });
+  const adminUnderEnv = await http(authBase, "/api/config", { token: ADMIN_AK });
+  check(
+    "with AGENT_TOKEN set, it is accepted as a normal-role key, overrides and ignores the config key, and the admin credential stays separate",
+    withAuth.status === 200 &&
+      withAuthRole === "normal" &&
+      configKeyUnderEnv.status === 401 &&
+      adminUnderEnv.status === 200 &&
+      adminUnderEnv.json?.accessRole === "admin",
+    JSON.stringify({ withAuth: [withAuth.status, withAuthRole], configUnderEnv: configKeyUnderEnv.status, admin: [adminUnderEnv.status, adminUnderEnv.json?.accessRole] }),
+  );
+  const authApiServer = await http(authBase, "/api/api-server", { token: ADMIN_AK });
+  const authApiServerNormal = await http(authBase, "/api/api-server", { token: "s3cret-token" });
   const authApiServerNoToken = await http(authBase, "/api/api-server", { token: null });
   const authApiServerPut = await http(authBase, "/api/api-server", {
+    method: "PUT",
+    token: ADMIN_AK,
+    body: { action: "generate" },
+  });
+  const authApiServerPutNormal = await http(authBase, "/api/api-server", {
     method: "PUT",
     token: "s3cret-token",
     body: { action: "generate" },
   });
   check(
-    "with AGENT_TOKEN set, /api/api-server reports the env override, requires auth and rejects page-side key changes",
+    "with AGENT_TOKEN set, admin-only settings are readable/modifiable only by admin, report the env override (masked) and reject page-side key changes",
     authApiServer.status === 200 &&
       authApiServer.json?.authEnabled === true &&
       authApiServer.json?.keySource === "env" &&
       authApiServer.json?.envOverride === true &&
       authApiServer.json?.keyPreview === "••••" &&
+      authApiServer.json?.adminSource === "env" &&
+      authApiServer.json?.adminPreview === `${ADMIN_AK.slice(0, 4)}••••${ADMIN_AK.slice(-4)}` &&
       authApiServer.json?.key === undefined &&
       !authApiServer.text.includes("s3cret-token") &&
+      !authApiServer.text.includes(ADMIN_AK) &&
+      authApiServerNormal.status === 403 &&
       authApiServerNoToken.status === 401 &&
       authApiServerPut.status === 400 &&
       authApiServerPut.json?.code === "INVALID_COMMAND" &&
-      authApiServerPut.json?.message?.includes("AGENT_TOKEN"),
-    JSON.stringify({ settings: authApiServer.json, noAuth: authApiServerNoToken.status, put: authApiServerPut.status }),
+      authApiServerPut.json?.message?.includes("AGENT_TOKEN") &&
+      authApiServerPutNormal.status === 403,
+    JSON.stringify({ settings: authApiServer.json, normal: authApiServerNormal.status, noAuth: authApiServerNoToken.status, put: authApiServerPut.status, putNormal: authApiServerPutNormal.status }),
   );
   const v1NoAuth = await http(authBase, "/v1/models", { token: null });
   const v1ChatNoAuth = await http(authBase, "/v1/chat/completions", {
@@ -6262,6 +6380,139 @@ try {
   wsAuthed.close();
   await stopServer(authProc.proc);
 
+  // ======================================================================
+  // F02: loopback local bootstrap, rotation, env admin precedence, remote refusal, no baked secrets
+  // ======================================================================
+  const bootHome = path.join(tmpRoot, "bootstrap-home");
+  const bootPort = await freePort();
+  const bootBase = `http://127.0.0.1:${bootPort}`;
+  const bootProc = await spawnServer(bootPort, { AGENT_HOME: bootHome, AGENT_ADMIN_TOKEN: "", AGENT_TOKEN: "" });
+  await waitForHealth(bootBase);
+  const bootKeyPath = path.join(bootHome, "local-admin-key.json");
+  const bootKeyFile = JSON.parse(await readFile(bootKeyPath, "utf8").catch(() => "{}"));
+  const bootKey = typeof bootKeyFile.key === "string" ? bootKeyFile.key : "";
+  const bootMode = process.platform === "win32" ? 0o600 : (await stat(bootKeyPath)).mode & 0o777;
+  const bootLog = bootProc.stdout();
+  const bootFixedAdmin = await http(bootBase, "/api/config", { token: REMOVED_FIXED_AK });
+  const bootNoToken = await http(bootBase, "/api/config", { token: null });
+  const bootWithKey = await http(bootBase, "/api/config", { token: bootKey });
+  const bootSettings = await http(bootBase, "/api/api-server", { token: bootKey });
+  check(
+    "loopback empty-config first start provisions a 0600 local admin bootstrap key; the removed fixed key is rejected and the key is never logged or echoed",
+    bootKey.length >= 24 &&
+      bootMode === 0o600 &&
+      bootFixedAdmin.status === 401 &&
+      bootNoToken.status === 401 &&
+      bootWithKey.status === 200 &&
+      bootWithKey.json?.accessRole === "admin" &&
+      bootSettings.status === 200 &&
+      bootSettings.json?.adminSource === "local" &&
+      bootSettings.json?.keySource === null &&
+      bootSettings.json?.adminPreview === `${bootKey.slice(0, 4)}••••${bootKey.slice(-4)}` &&
+      !bootSettings.text.includes(bootKey) &&
+      bootLog.includes("local-admin-key.json") &&
+      !bootLog.includes(bootKey),
+    JSON.stringify({ keyLen: bootKey.length, mode: bootMode.toString(8), fixed: bootFixedAdmin.status, noToken: bootNoToken.status, withKey: bootWithKey.status, settings: bootSettings.json, logged: bootLog.includes("local-admin-key.json") }),
+  );
+
+  await stopServer(bootProc.proc);
+  await rm(bootKeyPath);
+  const bootProc2 = await spawnServer(bootPort, { AGENT_HOME: bootHome, AGENT_ADMIN_TOKEN: "", AGENT_TOKEN: "" });
+  await waitForHealth(bootBase);
+  const rotatedBootFile = JSON.parse(await readFile(bootKeyPath, "utf8").catch(() => "{}"));
+  const rotatedBootKey = typeof rotatedBootFile.key === "string" ? rotatedBootFile.key : "";
+  const bootOldKeyAfterRotate = await http(bootBase, "/api/config", { token: bootKey });
+  const bootNewKey = await http(bootBase, "/api/config", { token: rotatedBootKey });
+  check(
+    "deleting the local bootstrap key file and restarting rotates the admin credential (old key rejected, new key accepted)",
+    rotatedBootKey.length >= 24 &&
+      rotatedBootKey !== bootKey &&
+      bootOldKeyAfterRotate.status === 401 &&
+      bootNewKey.status === 200 &&
+      bootNewKey.json?.accessRole === "admin",
+    JSON.stringify({ rotated: rotatedBootKey !== bootKey, oldKey: bootOldKeyAfterRotate.status, newKey: bootNewKey.status }),
+  );
+  await stopServer(bootProc2.proc);
+
+  const envAdminPort = await freePort();
+  const envAdminBase = `http://127.0.0.1:${envAdminPort}`;
+  const envAdminToken = `ak_admin_env_${crypto.randomBytes(12).toString("hex")}`;
+  const envAdminProc = await spawnServer(envAdminPort, { AGENT_HOME: bootHome, AGENT_ADMIN_TOKEN: envAdminToken, AGENT_TOKEN: "" });
+  await waitForHealth(envAdminBase);
+  const envAdminSettings = await http(envAdminBase, "/api/api-server", { token: envAdminToken });
+  const envAdminCfg = await http(envAdminBase, "/api/config", { token: envAdminToken });
+  const localKeyUnderEnv = await http(envAdminBase, "/api/config", { token: rotatedBootKey });
+  check(
+    "AGENT_ADMIN_TOKEN takes precedence over the local bootstrap key (old local key rejected) and is reported as adminSource=env",
+    envAdminSettings.status === 200 &&
+      envAdminSettings.json?.adminSource === "env" &&
+      envAdminSettings.json?.adminPreview === `${envAdminToken.slice(0, 4)}••••${envAdminToken.slice(-4)}` &&
+      !envAdminSettings.text.includes(envAdminToken) &&
+      envAdminCfg.status === 200 &&
+      envAdminCfg.json?.accessRole === "admin" &&
+      localKeyUnderEnv.status === 401,
+    JSON.stringify({ settings: envAdminSettings.json, cfg: [envAdminCfg.status, envAdminCfg.json?.accessRole], localKey: localKeyUnderEnv.status }),
+  );
+  await stopServer(envAdminProc.proc);
+
+  const failHome = path.join(tmpRoot, "remote-refuse-home");
+  const failWorkspace = path.join(tmpRoot, "remote-refuse-workspace");
+  await mkdir(failWorkspace, { recursive: true });
+  const failPort = await freePort();
+  const failProc = await spawnServer(failPort, {
+    HOST: "0.0.0.0",
+    AGENT_HOME: failHome,
+    AGENT_WORKSPACE: failWorkspace,
+    AGENT_ADMIN_TOKEN: "",
+    AGENT_TOKEN: "",
+  });
+  const failExit = await new Promise((resolve) => {
+    if (failProc.proc.exitCode !== null) return resolve(failProc.proc.exitCode);
+    failProc.proc.once("exit", (code) => resolve(code));
+    setTimeout(() => {
+      try {
+        failProc.proc.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      resolve("timeout");
+    }, 8000);
+  });
+  const failOutput = `${failProc.stdout()}\n${failProc.stderr()}`;
+  check(
+    "non-loopback startup without any explicit credential fails fast with a secret-free hint and never provisions a local key",
+    failExit !== 0 &&
+      failExit !== "timeout" &&
+      failOutput.includes("拒绝启动") &&
+      failOutput.includes("AGENT_ADMIN_TOKEN") &&
+      failOutput.includes("AGENT_TOKEN") &&
+      !failOutput.includes(REMOVED_FIXED_AK) &&
+      !failOutput.includes(ADMIN_AK) &&
+      !(await exists(path.join(failHome, "local-admin-key.json"))),
+    JSON.stringify({ exit: failExit, hasHint: failOutput.includes("拒绝启动"), hasEnvName: failOutput.includes("AGENT_ADMIN_TOKEN") }),
+  );
+
+  const webDistDir = path.join(root, "packages", "web", "dist");
+  const distFiles = [];
+  const walkDist = async (dir) => {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) await walkDist(full);
+      else distFiles.push(full);
+    }
+  };
+  await walkDist(webDistDir);
+  const distHits = [];
+  for (const file of distFiles) {
+    const text = await readFile(file, "utf8").catch(() => "");
+    if (text.includes(REMOVED_FIXED_AK) || text.includes(ADMIN_AK) || text.includes("s3cret-token")) distHits.push(path.basename(file));
+  }
+  check(
+    "no fixed or generated credential appears in frontend static artifacts",
+    distFiles.length > 0 && distHits.length === 0,
+    JSON.stringify({ files: distFiles.length, hits: distHits }),
+  );
+
   // ---------- shutdown ----------
   await stopServer(proc);
   check("server exits cleanly on SIGTERM", proc.exitCode === 0 || proc.exitCode === null, `exit=${proc.exitCode} stderr=${stderr().slice(0, 200)}`);
@@ -6277,11 +6528,7 @@ try {
   console.error("E2E ERROR:", err);
   process.exitCode = 2;
 } finally {
-  for (const p of procs) await stopServer(p);
-  if (llm) await llm.close().catch(() => {});
-  if (mcpHttp) await mcpHttp.close().catch(() => {});
-  if (mcpHttpAuth) await mcpHttpAuth.close().catch(() => {});
-  if (!process.env.KEEP_TMP) await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
-  else console.log("tmp kept at", tmpRoot);
+  await cleanup();
 }
-process.exit(process.exitCode ?? 0);
+// If a signal/uncaught handler already took over, it owns the exit code.
+if (!exiting) process.exit(process.exitCode ?? 0);

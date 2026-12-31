@@ -1,0 +1,12 @@
+{
+  "tool": "deployments.list",
+  "args": {
+    "environment": "UAT",
+    "service": "payment",
+    "date": "2026-12-14"
+  },
+  "result": {
+    "records": [],
+    "total": 0
+  }
+}

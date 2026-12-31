@@ -1,0 +1,44 @@
+{
+  "id": "prop_legacy_promoted",
+  "kind": "prompt",
+  "target": "scenario_prompt",
+  "name": "style",
+  "content": "LEGACY_NEW_PROMPT",
+  "rationale": "旧版已晋升候选（仅记录 previousContent）",
+  "suiteId": "suite_legacy_promoted",
+  "cycleId": "cyc_legacy_promoted",
+  "scenarioId": "legacy-scn-promoted",
+  "status": "promoted",
+  "createdAt": 1768467609000,
+  "updatedAt": 1768467611000,
+  "baselineRunId": "run_legacy_promoted_baseline",
+  "evalRunId": "run_legacy_promoted_candidate",
+  "baselineScore": 0,
+  "evalScore": 1,
+  "gatePassed": true,
+  "mechanicalChecks": [
+    {
+      "id": "content_nonempty",
+      "label": "正文非空",
+      "level": "block",
+      "passed": true
+    },
+    {
+      "id": "content_length",
+      "label": "长度不超过 8000 字符",
+      "level": "block",
+      "passed": true,
+      "detail": "当前 17 字符"
+    },
+    {
+      "id": "changed_from_active",
+      "label": "与当前生效版本不同",
+      "level": "block",
+      "passed": true
+    }
+  ],
+  "evaluatedAt": 1768467610000,
+  "promotedAt": 1768467611000,
+  "promotedPath": "$AGENT_HOME/scenarios/legacy-scn-promoted/prompts/style.md",
+  "previousContent": "LEGACY_OLD_PROMPT"
+}

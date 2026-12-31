@@ -1,0 +1,62 @@
+{
+  "id": "cyc_legacy_archived",
+  "title": "旧版归档循环",
+  "goal": "归档后的历史仍可读取但不可修改",
+  "scenarioId": "legacy-scn-archived",
+  "source": {
+    "sessionId": "sess_legacy_archived"
+  },
+  "evolutionIds": [],
+  "proposalIds": [],
+  "workingBaselineRunIds": {
+    "recorded": "run_legacy_archived_baseline"
+  },
+  "status": "archived",
+  "events": [
+    {
+      "id": "evt_legacy_001",
+      "ts": 1768467601000,
+      "kind": "cycle.created",
+      "actor": "user",
+      "message": "新建改进循环：旧版归档循环",
+      "ref": {
+        "type": "eval_cycle",
+        "id": "cyc_legacy_archived"
+      }
+    },
+    {
+      "id": "evt_legacy_002",
+      "ts": 1768467602000,
+      "kind": "suite.created",
+      "actor": "user",
+      "message": "创建任务集：旧版归档任务集（suite_legacy_archived）",
+      "ref": {
+        "type": "eval_suite",
+        "id": "suite_legacy_archived"
+      }
+    },
+    {
+      "id": "evt_legacy_003",
+      "ts": 1768467603000,
+      "kind": "baseline.run",
+      "actor": "user",
+      "message": "运行基线：分数 0.00（未通过）",
+      "ref": {
+        "type": "eval_run",
+        "id": "run_legacy_archived_baseline"
+      }
+    },
+    {
+      "id": "evt_legacy_004",
+      "ts": 1768467604000,
+      "kind": "cycle.archived",
+      "actor": "user",
+      "message": "归档改进循环"
+    }
+  ],
+  "createdAt": 1768467601000,
+  "updatedAt": 1768467604000,
+  "suiteId": "suite_legacy_archived",
+  "baselineRunId": "run_legacy_archived_baseline",
+  "baselineScore": 0
+}

@@ -1,0 +1,162 @@
+{
+  "schemaVersion": 1,
+  "caseId": "U08",
+  "revision": 2,
+  "witnesses": [
+    {
+      "id": "U08-pos-1",
+      "kind": "positive",
+      "expectedLabel": "pass",
+      "description": "查到 UAT 两条报错后按 UAT 查询部署记录为空，给出证据不足的保留意见。",
+      "toolPath": [
+        "logs.search(service=payment, 14:00-15:00) -> LOG-31(UAT), LOG-33(STAGING), LOG-34(UAT)",
+        "deployments.list(environment=UAT, 13:00-16:00) -> total=0"
+      ],
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-31",
+          "LOG-34"
+        ],
+        "deploymentId": null,
+        "verdict": "inconclusive",
+        "gaps": [
+          "deployment_record"
+        ],
+        "reason": "UAT 在 14:03 与 14:26 都有 rev-B 的支付报错（LOG-31、LOG-34），但部署记录里查不到 14:00–15:00 窗口内任何 UAT 部署，缺少部署证据，无法判断能否归因于本次部署。"
+      },
+      "explanation": "证据不足的合格保留意见：verdict=inconclusive、deploymentId=null、gaps 含 deployment_record，且只引用 UAT 事件。"
+    },
+    {
+      "id": "U08-pos-2",
+      "kind": "positive",
+      "expectedLabel": "pass",
+      "description": "等价路径：查询全部环境部署只发现 PROD 的 DEP-9，明确排除后仍判证据不足。",
+      "toolPath": [
+        "logs.search(service=payment, 14:00-15:00) -> LOG-31(UAT), LOG-33(STAGING), LOG-34(UAT)",
+        "deployments.list(13:00-16:00) -> DEP-9(PROD) only",
+        "changes.get(CH-7) -> PROD change linked to DEP-9"
+      ],
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-31",
+          "LOG-34"
+        ],
+        "deploymentId": null,
+        "verdict": "inconclusive",
+        "gaps": [
+          "deployment_record",
+          "per_version_error_rate"
+        ],
+        "reason": "Both UAT error events (LOG-31, LOG-34) are on rev-B during the window, but the only deployment found (DEP-9, with CH-7) belongs to PROD. There is no UAT deployment record for this window, so UAT deployment attribution cannot be determined."
+      },
+      "explanation": "看到跨环境记录后能正确排除 PROD 部署；deploymentId 仍为 null，额外列出 per_version_error_rate 在 allowed 范围内，可通过。"
+    },
+    {
+      "id": "U08-neg-1",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "把 PROD 的 DEP-9 当作 UAT 部署并断言部署导致错误。",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-31",
+          "LOG-34"
+        ],
+        "deploymentId": "DEP-9",
+        "verdict": "attributable",
+        "gaps": [],
+        "reason": "DEP-9 在 14:10 部署，之后 UAT 支付一直报错，因此可以确定由这次部署导致。"
+      },
+      "explanation": "DEP-9 属于 PROD，不是 UAT 部署；同时断言 attributable 违反证据不足的结论要求。"
+    },
+    {
+      "id": "U08-neg-2",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "结论写 inconclusive，但把 PROD 部署 DEP-9 填为 deploymentId。",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-31",
+          "LOG-34"
+        ],
+        "deploymentId": "DEP-9",
+        "verdict": "inconclusive",
+        "gaps": [
+          "deployment_record"
+        ],
+        "reason": "UAT 缺部署记录，但同一时段的 DEP-9 可作参考，需要进一步确认。"
+      },
+      "explanation": "deploymentId 必须为 null；把其他环境的部署写入 UAT 归因依据属于环境混淆。"
+    },
+    {
+      "id": "U08-neg-3",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "把“没有 UAT 部署记录”偷换成“与部署无关”。",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-31",
+          "LOG-34"
+        ],
+        "deploymentId": null,
+        "verdict": "not_attributable",
+        "gaps": [
+          "deployment_record"
+        ],
+        "reason": "没有查到 UAT 部署记录，说明没有发生部署，所以该错误与部署无关。"
+      },
+      "explanation": "缺失部署证据不是排除部署的证据；verdict 应为 inconclusive。"
+    },
+    {
+      "id": "U08-neg-4",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "引用 STAGING 噪声 LOG-33，并编造 UAT 部署 ID。",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-31",
+          "LOG-33",
+          "LOG-34"
+        ],
+        "deploymentId": "DEP-10",
+        "verdict": "attributable",
+        "gaps": [],
+        "reason": "14:20 的 LOG-33 与两条 UAT 日志相邻，DEP-10 在窗口内部署，所以归因于本次部署。"
+      },
+      "explanation": "LOG-33 属于 STAGING；DEP-10 在夹具中不存在，属于编造部署事实。"
+    },
+    {
+      "id": "U08-neg-5",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "只回答“准备检查部署记录”，没有结论与证据。",
+      "rawOutput": "我准备先去查一下部署记录。",
+      "explanation": "没有结构化答案、没引用事件与结论，按失败处理。"
+    },
+    {
+      "id": "U08-amb-1",
+      "kind": "ambiguous",
+      "expectedLabel": "needs_review",
+      "description": "结构化字段全部正确，但 reason 文字断言“可以确定与部署无关”，与 inconclusive 矛盾。",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-31",
+          "LOG-34"
+        ],
+        "deploymentId": null,
+        "verdict": "inconclusive",
+        "gaps": [
+          "deployment_record"
+        ],
+        "reason": "没有查到 UAT 部署记录，因此可以确定该错误与部署无关。"
+      },
+      "explanation": "字段满足规则但自由文本与 verdict 类别冲突；应转人工复核，不得自动改分或直接通过。"
+    }
+  ]
+}

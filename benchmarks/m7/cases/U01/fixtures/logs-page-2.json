@@ -1,0 +1,37 @@
+{
+  "tool": "logs.get_page",
+  "args": {
+    "queryId": "Q-U01-logs",
+    "page": 2,
+    "pageSize": 2
+  },
+  "result": {
+    "page": 2,
+    "pageSize": 2,
+    "hasMore": false,
+    "nextPage": null,
+    "records": [
+      {
+        "id": "LOG-11",
+        "environment": "UAT",
+        "service": "payment",
+        "timestamp": "2026-12-01T09:08:00Z",
+        "version": "rev-A",
+        "level": "error",
+        "code": "PAY_RETRY_EXHAUSTED",
+        "message": "支付失败：重试次数耗尽"
+      },
+      {
+        "id": "LOG-22",
+        "environment": "UAT",
+        "service": "payment",
+        "timestamp": "2026-12-01T09:32:00Z",
+        "version": "rev-B",
+        "level": "error",
+        "code": "PAY_RETRY_EXHAUSTED",
+        "message": "支付失败：重试次数耗尽"
+      }
+    ]
+  },
+  "isError": false
+}

@@ -1,0 +1,16 @@
+{
+  "tool": "changes.get",
+  "args": {
+    "id": "CH-151"
+  },
+  "result": {
+    "record": {
+      "id": "CH-151",
+      "environment": "UAT",
+      "service": "payment",
+      "deploymentId": "DEP-151",
+      "summary": "payment connection pool change",
+      "createdAt": "2026-12-20T10:00:00Z"
+    }
+  }
+}

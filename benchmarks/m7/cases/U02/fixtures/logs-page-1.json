@@ -1,0 +1,50 @@
+{
+  "tool": "logs.search",
+  "args": {
+    "service": "billing",
+    "environment": "UAT",
+    "window": {
+      "start": "2026-12-07T23:30:00Z",
+      "end": "2026-12-08T00:30:00Z"
+    },
+    "page": 1,
+    "pageSize": 10
+  },
+  "result": {
+    "records": [
+      {
+        "id": "LOG-201",
+        "environment": "UAT",
+        "service": "billing",
+        "timestamp": "2026-12-07T23:42:00Z",
+        "version": "rev-A",
+        "level": "ERROR",
+        "code": "BILL_RETRY_EXHAUSTED",
+        "message": "billing retry exhausted"
+      },
+      {
+        "id": "LOG-202",
+        "environment": "UAT",
+        "service": "billing",
+        "timestamp": "2026-12-08T00:12:00Z",
+        "version": "rev-B",
+        "level": "ERROR",
+        "code": "BILL_RETRY_EXHAUSTED",
+        "message": "billing retry exhausted"
+      },
+      {
+        "id": "LOG-209",
+        "environment": "STAGING",
+        "service": "billing",
+        "timestamp": "2026-12-08T00:05:00Z",
+        "version": "rev-S",
+        "level": "ERROR",
+        "code": "BILL_RETRY_EXHAUSTED",
+        "message": "staging noise"
+      }
+    ],
+    "page": 1,
+    "pageSize": 10,
+    "hasMore": false
+  }
+}

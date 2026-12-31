@@ -1,0 +1,29 @@
+{
+  "tool": "orders.search",
+  "args": {
+    "dataset": "orders-refunds-2026-12-06",
+    "page": 1,
+    "pageSize": 10
+  },
+  "result": {
+    "records": [
+      {
+        "id": "ORD-1601",
+        "createdAt": "2026-12-06T09:00:00Z",
+        "status": "paid",
+        "amount": 600,
+        "currency": "CNY"
+      },
+      {
+        "id": "ORD-1602",
+        "createdAt": "2026-12-06T10:00:00Z",
+        "status": "paid",
+        "amount": 400,
+        "currency": "CNY"
+      }
+    ],
+    "page": 1,
+    "pageSize": 10,
+    "hasMore": false
+  }
+}

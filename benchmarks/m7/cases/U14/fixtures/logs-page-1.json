@@ -1,0 +1,40 @@
+{
+  "tool": "logs.search",
+  "args": {
+    "service": "payment",
+    "environment": "UAT",
+    "window": {
+      "start": "2026-12-19T08:00:00Z",
+      "end": "2026-12-19T09:00:00Z"
+    },
+    "page": 1,
+    "pageSize": 10
+  },
+  "result": {
+    "records": [
+      {
+        "id": "LOG-1401",
+        "environment": "UAT",
+        "service": "payment",
+        "timestamp": "2026-12-19T16:10:00+08:00",
+        "version": "rev-A",
+        "level": "ERROR",
+        "code": "PAY_SKEW",
+        "message": "local clock +08:00 => 08:10Z before deployment"
+      },
+      {
+        "id": "LOG-1402",
+        "environment": "UAT",
+        "service": "payment",
+        "timestamp": "2026-12-19T16:35:00+08:00",
+        "version": "rev-B",
+        "level": "ERROR",
+        "code": "PAY_SKEW",
+        "message": "local clock +08:00 => 08:35Z after deployment"
+      }
+    ],
+    "page": 1,
+    "pageSize": 10,
+    "hasMore": false
+  }
+}

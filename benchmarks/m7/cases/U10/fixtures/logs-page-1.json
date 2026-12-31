@@ -1,0 +1,50 @@
+{
+  "tool": "logs.search",
+  "args": {
+    "service": "orders",
+    "environment": "UAT",
+    "window": {
+      "start": "2026-12-15T12:00:00Z",
+      "end": "2026-12-15T13:00:00Z"
+    },
+    "page": 1,
+    "pageSize": 10
+  },
+  "result": {
+    "records": [
+      {
+        "id": "LOG-1001",
+        "environment": "UAT",
+        "service": "orders",
+        "timestamp": "2026-12-15T12:10:00Z",
+        "version": "rev-1",
+        "level": "ERROR",
+        "code": "ORDER_FAIL",
+        "message": "order failure"
+      },
+      {
+        "id": "LOG-1001",
+        "environment": "UAT",
+        "service": "orders",
+        "timestamp": "2026-12-15T12:10:00Z",
+        "version": "rev-1",
+        "level": "ERROR",
+        "code": "ORDER_FAIL",
+        "message": "order failure duplicate"
+      },
+      {
+        "id": "LOG-1002",
+        "environment": "UAT",
+        "service": "orders",
+        "timestamp": "2026-12-15T12:40:00Z",
+        "version": "rev-2",
+        "level": "ERROR",
+        "code": "ORDER_FAIL",
+        "message": "order failure"
+      }
+    ],
+    "page": 1,
+    "pageSize": 10,
+    "hasMore": false
+  }
+}

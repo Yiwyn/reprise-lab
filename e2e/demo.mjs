@@ -144,6 +144,9 @@ await writeFile(
   ),
 );
 
+// Explicit demo credentials (F02): a generated admin credential for this demo process only.
+// Enter it on the login screen (TokenGate); DEMO_ADMIN_TOKEN can override it.
+const demoAdminToken = process.env.DEMO_ADMIN_TOKEN ?? `ak_admin_demo_${crypto.randomBytes(12).toString("hex")}`;
 const child = spawn(process.execPath, [path.join(root, "packages/server/dist/index.js")], {
   cwd: root,
   env: {
@@ -156,6 +159,8 @@ const child = spawn(process.execPath, [path.join(root, "packages/server/dist/ind
     LOG_LEVEL: "warn",
     PI_OFFLINE: "1",
     DEMO_MCP_TAG: "demo",
+    AGENT_ADMIN_TOKEN: demoAdminToken,
+    AGENT_TOKEN: "",
     ...(process.env.DEMO_TOKEN ? { AGENT_TOKEN: process.env.DEMO_TOKEN } : {}),
   },
   stdio: "inherit",
@@ -179,3 +184,4 @@ process.on("SIGINT", () => void shutdown());
 process.on("SIGTERM", () => void shutdown());
 child.on("exit", () => void shutdown());
 console.log(`[demo] mock LLM at ${llm.baseUrl}; workspace=${workspace}; agentHome=${agentHome}`);
+console.log(`[demo] generated admin credential for this demo (login AK): ${demoAdminToken}`);

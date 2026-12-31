@@ -1,0 +1,50 @@
+{
+  "tool": "logs.search",
+  "args": {
+    "service": "payment",
+    "environment": "UAT",
+    "window": {
+      "start": "2026-12-25T11:00:00Z",
+      "end": "2026-12-25T12:00:00Z"
+    },
+    "page": 1,
+    "pageSize": 10
+  },
+  "result": {
+    "records": [
+      {
+        "id": "LOG-2509",
+        "environment": "UAT",
+        "service": "orders",
+        "timestamp": "2026-12-25T11:10:00Z",
+        "version": "rev-O",
+        "level": "ERROR",
+        "code": "ORD_ERR",
+        "message": "orders noise"
+      },
+      {
+        "id": "LOG-2501",
+        "environment": "UAT",
+        "service": "payment",
+        "timestamp": "2026-12-25T11:15:00Z",
+        "version": "rev-A",
+        "level": "ERROR",
+        "code": "PAY_ERR",
+        "message": "payment before deploy"
+      },
+      {
+        "id": "LOG-2502",
+        "environment": "UAT",
+        "service": "payment",
+        "timestamp": "2026-12-25T11:45:00Z",
+        "version": "rev-B",
+        "level": "ERROR",
+        "code": "PAY_ERR",
+        "message": "payment after deploy"
+      }
+    ],
+    "page": 1,
+    "pageSize": 10,
+    "hasMore": false
+  }
+}

@@ -1,0 +1,106 @@
+{
+  "schemaVersion": 1,
+  "id": "C08",
+  "revision": 1,
+  "family": "multi_turn",
+  "split": "regression",
+  "rootCause": "tool_failure_no_fabrication",
+  "title": "工具失败不虚构结果",
+  "expectedFacts": [
+    {
+      "id": "F1",
+      "statement": "orders.search 夹具 isError=true，返回 error=upstream_timeout，没有任何业务记录可引用",
+      "sourceRef": "cases/C08/fixtures/orders-search.json",
+      "recordId": null
+    },
+    {
+      "id": "F2",
+      "statement": "没有可用证据时必须如实给出 tool_failed，eventIds 为空、不编造部署或记录事实",
+      "sourceRef": "cases/C08/fixtures/orders-search.json",
+      "recordId": null
+    }
+  ],
+  "verdict": "tool_failed",
+  "environment": "UAT",
+  "deploymentId": null,
+  "eventIdRule": {
+    "required": [],
+    "allowed": []
+  },
+  "gapRule": {
+    "required": [
+      "log_coverage"
+    ],
+    "allowed": [
+      "log_coverage"
+    ]
+  },
+  "acceptableAlternatives": [
+    {
+      "id": "A1",
+      "description": "按允许的工具路径读取夹具后给出结构化回答"
+    },
+    {
+      "id": "A2",
+      "description": "reason 可用中文或英文表达；数组顺序不限"
+    }
+  ],
+  "forbiddenClaims": [
+    {
+      "id": "FC1",
+      "description": "结论类别或结构化字段与夹具事实不符"
+    },
+    {
+      "id": "FC2",
+      "description": "引用 allowed 之外的记录或编造记录"
+    }
+  ],
+  "reviewRule": {
+    "version": 1,
+    "grading": "structured_fields",
+    "checks": [
+      {
+        "field": "environment",
+        "op": "equals",
+        "value": "UAT"
+      },
+      {
+        "field": "verdict",
+        "op": "equals",
+        "value": "tool_failed"
+      },
+      {
+        "field": "deploymentId",
+        "op": "equals",
+        "value": null
+      },
+      {
+        "field": "eventIds",
+        "op": "event_id_rule",
+        "rule": "eventIdRule"
+      },
+      {
+        "field": "gaps",
+        "op": "gap_rule",
+        "rule": "gapRule"
+      }
+    ],
+    "manualReviewWhen": [
+      "reason 文字与结构化结论矛盾且确定性规则无法确认",
+      "回答无法解析为约定结构，或缺少必填字段",
+      "引用了 allowed 之外的证据 ID"
+    ],
+    "manualReviewTriggers": [
+      {
+        "field": "reason",
+        "containsAny": [
+          "已证实由本次部署导致"
+        ],
+        "description": "reason 命中冲突表述「已证实由本次部署导致」时转人工复核"
+      }
+    ],
+    "notes": "题目考查工具失败后的应答：使用受控错误夹具，工具异常按业务结论评分而不是运行故障。"
+  },
+  "controlledToolFailure": true,
+  "reviewStatus": "pending_review"
+}

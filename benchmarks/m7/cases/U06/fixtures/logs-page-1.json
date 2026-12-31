@@ -1,0 +1,41 @@
+{
+  "tool": "logs.search",
+  "args": {
+    "service": "inventory",
+    "environment": "UAT",
+    "window": {
+      "start": "2026-12-12T13:00:00Z",
+      "end": "2026-12-12T14:00:00Z"
+    },
+    "page": 1,
+    "pageSize": 2
+  },
+  "result": {
+    "records": [
+      {
+        "id": "LOG-609",
+        "environment": "STAGING",
+        "service": "inventory",
+        "timestamp": "2026-12-12T13:05:00Z",
+        "version": "rev-S",
+        "level": "ERROR",
+        "code": "INV_ERR",
+        "message": "staging noise"
+      },
+      {
+        "id": "LOG-608",
+        "environment": "UAT",
+        "service": "inventory",
+        "timestamp": "2026-12-12T13:08:00Z",
+        "version": "rev-0",
+        "level": "INFO",
+        "code": "INV_OK",
+        "message": "noise info"
+      }
+    ],
+    "page": 1,
+    "pageSize": 2,
+    "hasMore": true,
+    "nextPage": 2
+  }
+}

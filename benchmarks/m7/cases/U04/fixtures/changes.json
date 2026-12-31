@@ -1,0 +1,16 @@
+{
+  "tool": "changes.get",
+  "args": {
+    "id": "CH-41"
+  },
+  "result": {
+    "record": {
+      "id": "CH-41",
+      "environment": "PROD",
+      "service": "payment",
+      "deploymentId": "DEP-41",
+      "summary": "prod payment decline rule",
+      "createdAt": "2026-12-10T09:05:00Z"
+    }
+  }
+}

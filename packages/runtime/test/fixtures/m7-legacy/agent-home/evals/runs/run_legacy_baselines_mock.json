@@ -1,0 +1,45 @@
+{
+  "id": "run_legacy_baselines_mock",
+  "suiteId": "suite_legacy_baselines",
+  "suiteName": "旧版双基线任务集",
+  "scenarioId": "legacy-scn-baselines",
+  "candidate": null,
+  "candidateContent": null,
+  "status": "completed",
+  "startedAt": 1768467617500,
+  "suiteUpdatedAt": 1768467615500,
+  "gradingVersion": 2,
+  "environmentDigest": "28f083aff1c38a22df9347e12b62efcfadeff4225f2d39ec0a1d39146d98fb85",
+  "results": [
+    {
+      "taskId": "baselines-target",
+      "taskName": "双基线目标题",
+      "score": 0,
+      "passed": false,
+      "checks": [
+        {
+          "type": "contains",
+          "description": "包含「LEGACY_GOOD」",
+          "passed": false,
+          "detail": "实际输出：LEGACY_BAD"
+        }
+      ],
+      "finalText": "LEGACY_BAD",
+      "durationMs": 0,
+      "vector": {
+        "0:contains": 0
+      },
+      "traceRef": "artifacts/run_legacy_baselines_mock/task-0.json"
+    }
+  ],
+  "mcpMock": true,
+  "score": 0,
+  "passed": false,
+  "scoreVector": {
+    "baselines-target": 0
+  },
+  "editableScore": 0,
+  "blockedByMcp": [],
+  "mcpReplaySource": "none",
+  "finishedAt": 1768467617500
+}

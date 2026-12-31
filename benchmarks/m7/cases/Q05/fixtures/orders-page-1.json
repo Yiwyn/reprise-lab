@@ -1,0 +1,37 @@
+{
+  "tool": "orders.search",
+  "args": {
+    "dataset": "orders-2026-12-05",
+    "page": 1,
+    "pageSize": 10
+  },
+  "result": {
+    "records": [
+      {
+        "id": "ORD-1501",
+        "createdAt": "2026-12-05T09:00:00Z",
+        "status": "paid",
+        "amount": 0,
+        "currency": "CNY"
+      },
+      {
+        "id": "ORD-1502",
+        "createdAt": "2026-12-05T10:00:00Z",
+        "status": "cancelled",
+        "amount": null,
+        "currency": "CNY",
+        "note": "amount not applicable"
+      },
+      {
+        "id": "ORD-1503",
+        "createdAt": "2026-12-05T11:00:00Z",
+        "status": "paid",
+        "amount": 120,
+        "currency": "CNY"
+      }
+    ],
+    "page": 1,
+    "pageSize": 10,
+    "hasMore": false
+  }
+}

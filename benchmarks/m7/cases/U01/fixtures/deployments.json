@@ -1,0 +1,25 @@
+{
+  "tool": "deployments.list",
+  "args": {
+    "environment": "UAT",
+    "from": "2026-12-01T00:00:00Z",
+    "to": "2026-12-01T23:59:59Z"
+  },
+  "result": {
+    "total": 1,
+    "records": [
+      {
+        "kind": "deployment",
+        "id": "DEP-7",
+        "environment": "UAT",
+        "service": "payment",
+        "deployedAt": "2026-12-01T09:20:00Z",
+        "fromVersion": "rev-A",
+        "toVersion": "rev-B",
+        "changeIds": ["CH-4"],
+        "operator": "release-bot"
+      }
+    ]
+  },
+  "isError": false
+}

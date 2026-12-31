@@ -1,0 +1,29 @@
+{
+  "id": "cyc_legacy_manual_draft",
+  "title": "旧版手建草稿",
+  "goal": "手工创建的草稿循环（无新字段）",
+  "scenarioId": "legacy-scn-off",
+  "source": {
+    "sessionId": "sess_legacy_manual_001",
+    "sessionTitle": "旧会话-手工草稿"
+  },
+  "evolutionIds": [],
+  "proposalIds": [],
+  "workingBaselineRunIds": {},
+  "status": "draft",
+  "events": [
+    {
+      "id": "evt_legacy_manual_001",
+      "ts": 1768032000000,
+      "kind": "cycle.created",
+      "actor": "user",
+      "message": "新建改进循环：旧版手建草稿",
+      "ref": {
+        "type": "eval_cycle",
+        "id": "cyc_legacy_manual_draft"
+      }
+    }
+  ],
+  "createdAt": 1768032000000,
+  "updatedAt": 1768032000000
+}

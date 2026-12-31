@@ -1,0 +1,16 @@
+{
+  "tool": "changes.get",
+  "args": {
+    "id": "CH-21"
+  },
+  "result": {
+    "record": {
+      "id": "CH-21",
+      "environment": "UAT",
+      "service": "billing",
+      "deploymentId": "DEP-21",
+      "summary": "billing retry policy change",
+      "createdAt": "2026-12-07T23:50:00Z"
+    }
+  }
+}

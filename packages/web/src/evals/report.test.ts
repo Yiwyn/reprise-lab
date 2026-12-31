@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { EvalRun, EvalSuite } from "@reprise-lab/protocol";
+import { EVAL_GRADING_VERSION } from "@reprise-lab/protocol";
 import { editableDelta, isReportBaselineOption, reportBaselineComparableToSuite } from "./report";
 
 const suite = {
@@ -23,7 +24,7 @@ const run = {
   results: [{ taskId: "t1", taskName: "t1", score: 0, passed: false, checks: [] }],
   scoreVector: { t1: 0 },
   suiteUpdatedAt: 10,
-  gradingVersion: 2,
+  gradingVersion: EVAL_GRADING_VERSION,
 } as unknown as EvalRun;
 
 describe("report baseline helpers", () => {

@@ -1,0 +1,18 @@
+{
+  "tool": "changes.get",
+  "args": {
+    "id": "CH-4"
+  },
+  "result": {
+    "record": {
+      "kind": "change",
+      "id": "CH-4",
+      "environment": "UAT",
+      "service": "payment",
+      "deploymentId": "DEP-7",
+      "summary": "支付重试策略调整：重试次数上限由 2 次改为 3 次",
+      "createdAt": "2026-12-01T08:55:00Z"
+    }
+  },
+  "isError": false
+}

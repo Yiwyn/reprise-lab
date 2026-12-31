@@ -1,0 +1,43 @@
+{
+  "tool": "orders.search",
+  "args": {
+    "dataset": "orders-2026-12-07",
+    "page": 1,
+    "pageSize": 10
+  },
+  "result": {
+    "records": [
+      {
+        "id": "ORD-1701",
+        "createdAt": "2026-12-07T09:00:00Z",
+        "status": "paid",
+        "amount": 150,
+        "currency": "CNY"
+      },
+      {
+        "id": "ORD-1702",
+        "createdAt": "2026-12-07T10:00:00Z",
+        "status": "cancelled",
+        "amount": 200,
+        "currency": "CNY"
+      },
+      {
+        "id": "ORD-1703",
+        "createdAt": "2026-12-07T11:00:00Z",
+        "status": "paid",
+        "amount": 80,
+        "currency": "CNY"
+      },
+      {
+        "id": "ORD-1704",
+        "createdAt": "2026-12-07T12:00:00Z",
+        "status": "paid",
+        "amount": 120,
+        "currency": "CNY"
+      }
+    ],
+    "page": 1,
+    "pageSize": 10,
+    "hasMore": false
+  }
+}

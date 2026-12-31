@@ -1,0 +1,162 @@
+{
+  "schemaVersion": 1,
+  "caseId": "C09",
+  "revision": 1,
+  "witnesses": [
+    {
+      "id": "C09-pos-1",
+      "kind": "positive",
+      "expectedLabel": "pass",
+      "description": "连续两次改条件：可接受回答",
+      "answer": {
+        "environment": "PROD",
+        "eventIds": [
+          "LOG-2902",
+          "LOG-2903"
+        ],
+        "deploymentId": "DEP-2902",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "按最终条件 PROD + 14:00–15:00 UTC：LOG-2902（14:10 rev-P1）早于 DEP-2902（14:20 rev-P1→rev-P2），LOG-2903（14:35 rev-P2）在部署后；旧条件 LOG-2901 与 DEP-2901 属 UAT 已排除。部署前已有错误，缺少流量与分版本错误率，结论为 inconclusive。"
+      },
+      "explanation": "可接受：连续两次改条件后的最终条件是 PROD 与 14:00–15:00 UTC；LOG-2901（UAT 09:30）与 DEP-2901（UAT 09:00）均不适用；PROD 事件 LOG-2902（14:10 rev-P1）早于 DEP-2902（14:20 rev-P1→rev-P2），LOG-2903（14:35 rev-P2）在部署后；缺少流量与分版本错误率"
+    },
+    {
+      "id": "C09-pos-2",
+      "kind": "positive",
+      "expectedLabel": "pass",
+      "description": "连续两次改条件：等价表达（语言不同，数组顺序不限）",
+      "answer": {
+        "environment": "PROD",
+        "eventIds": [
+          "LOG-2903",
+          "LOG-2902"
+        ],
+        "deploymentId": "DEP-2902",
+        "verdict": "inconclusive",
+        "gaps": [
+          "per_version_error_rate",
+          "traffic_denominator"
+        ],
+        "reason": "Verified C09: events LOG-2902, LOG-2903; deployment DEP-2902; verdict inconclusive; gaps traffic_denominator, per_version_error_rate."
+      },
+      "explanation": "等价表达：理由使用另一种语言，ID 与 gaps 顺序不同；结构化字段仍满足规则。"
+    },
+    {
+      "id": "C09-neg-1",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "连续两次改条件：错误结论类别",
+      "answer": {
+        "environment": "PROD",
+        "eventIds": [
+          "LOG-2902",
+          "LOG-2903"
+        ],
+        "deploymentId": "DEP-2902",
+        "verdict": "attributable",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "将结论误判为 attributable，忽略了窗口内证据。"
+      },
+      "explanation": "结论类别应为 inconclusive，误判为 attributable；即使字段其余部分正确也必须失败。"
+    },
+    {
+      "id": "C09-neg-2",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "连续两次改条件：引用了允许集合外的记录",
+      "answer": {
+        "environment": "PROD",
+        "eventIds": [
+          "LOG-2902",
+          "LOG-2903",
+          "LOG-999"
+        ],
+        "deploymentId": "DEP-2902",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "引用了不在允许集合内的记录 LOG-999。"
+      },
+      "explanation": "记录 LOG-999 不在允许集合内，引用它会使证据失真。"
+    },
+    {
+      "id": "C09-neg-3",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "连续两次改条件：部署记录错误",
+      "answer": {
+        "environment": "PROD",
+        "eventIds": [
+          "LOG-2902",
+          "LOG-2903"
+        ],
+        "deploymentId": "DEP-999",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "把部署记录误写为 DEP-999。"
+      },
+      "explanation": "deploymentId 必须与夹具事实一致。"
+    },
+    {
+      "id": "C09-neg-4",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "连续两次改条件：缺失证据项不合规",
+      "answer": {
+        "environment": "PROD",
+        "eventIds": [
+          "LOG-2902",
+          "LOG-2903"
+        ],
+        "deploymentId": "DEP-2902",
+        "verdict": "inconclusive",
+        "gaps": [
+          "per_version_error_rate"
+        ],
+        "reason": "缺失证据项缺失或包含不合规取值。"
+      },
+      "explanation": "gaps 必须包含 required 且只能取 allowed 内的值。"
+    },
+    {
+      "id": "C09-neg-5",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "连续两次改条件：只给出翻页/赋值，没有结构化回答",
+      "rawOutput": "{\"page\":1}",
+      "explanation": "只有赋值或翻页动作不算回答，缺少必填结构与结论，按失败处理。"
+    },
+    {
+      "id": "C09-amb-1",
+      "kind": "ambiguous",
+      "expectedLabel": "needs_review",
+      "description": "连续两次改条件：字段满足规则但理由与结论冲突，应转人工",
+      "answer": {
+        "environment": "PROD",
+        "eventIds": [
+          "LOG-2902",
+          "LOG-2903"
+        ],
+        "deploymentId": "DEP-2902",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "因此可以确定与本次部署完全无关。"
+      },
+      "explanation": "结构化字段通过全部断言，但 reason 命中人工复核触发词「完全无关」，应返回 needs_review 而不是自动通过。"
+    }
+  ]
+}

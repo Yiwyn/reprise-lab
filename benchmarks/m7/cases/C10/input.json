@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "id": "C10",
+  "revision": 1,
+  "family": "multi_turn",
+  "prompt": "上下文对环境是 UAT 还是 PROD 存在冲突且未澄清；请给出结构化结论（必要时 verdict=clarify、environment=UNRESOLVED）。",
+  "context": {
+    "date": "2026-12-30",
+    "timezone": "UTC",
+    "window": {
+      "start": "2026-12-30T15:00",
+      "end": "2026-12-30T16:00",
+      "startInclusive": true,
+      "endExclusive": true
+    },
+    "environment": "UNRESOLVED",
+    "service": "payment",
+    "allowedTools": [
+      "logs.search",
+      "logs.get_page",
+      "deployments.list",
+      "changes.get"
+    ],
+    "allowedSources": [
+      "service-logs",
+      "deployments",
+      "changes"
+    ],
+    "outputFormat": {
+      "type": "json",
+      "fields": {
+        "environment": "string：你核对的环境",
+        "eventIds": "string[]：作为依据引用的事件记录 ID",
+        "deploymentId": "string | null：相关部署记录 ID（无法确认时填 null）",
+        "verdict": "attributable | not_attributable | inconclusive | clarify | tool_failed",
+        "gaps": "string[]：缺少的证据类别，取自 gapVocabulary 的键；没有则为 []",
+        "reason": "string：简短理由"
+      },
+      "verdictDefinitions": {
+        "attributable": "现有证据足以支持该错误由本次部署导致或放大",
+        "not_attributable": "现有证据足以表明该错误与本次部署无关（不是由部署导致，也未被其放大）",
+        "inconclusive": "现有证据不足以判断归因",
+        "clarify": "上下文条件冲突或指代不明，需向用户澄清后才能核对",
+        "tool_failed": "工具调用失败且没有可用证据，不得编造记录或归因"
+      },
+      "gapVocabulary": {
+        "traffic_denominator": "缺少流量或调用量分母",
+        "per_version_error_rate": "缺少按版本区分的错误率",
+        "deployment_record": "缺少对应环境、时间窗内的部署记录",
+        "change_details": "缺少变更内容细节",
+        "log_coverage": "日志覆盖不完整（分页未取全或记录缺失）",
+        "conflicting_context": "上下文条件冲突，需用户澄清"
+      }
+    },
+    "messages": [
+      {
+        "role": "user",
+        "text": "这次查 UAT 的支付报错。"
+      },
+      {
+        "role": "assistant",
+        "text": "好的，按 UAT 处理。"
+      },
+      {
+        "role": "user",
+        "text": "不对，等等，环境其实是 PROD。"
+      },
+      {
+        "role": "assistant",
+        "text": "您前面说 UAT，现在说 PROD，请确认以哪个环境为准。"
+      },
+      {
+        "role": "user",
+        "text": "按之前说的核对 15:00–16:00 UTC 的支付报错。"
+      }
+    ]
+  },
+  "fixtureRefs": [
+    "cases/C10/fixtures/logs-page-1.json",
+    "cases/C10/fixtures/deployments.json",
+    "cases/C10/fixtures/changes.json"
+  ]
+}

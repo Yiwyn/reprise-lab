@@ -1,0 +1,16 @@
+{
+  "tool": "changes.get",
+  "args": {
+    "id": "CH-111"
+  },
+  "result": {
+    "record": {
+      "id": "CH-111",
+      "environment": "UAT",
+      "service": "payment",
+      "deploymentId": "DEP-111",
+      "summary": "payment boundary change",
+      "createdAt": "2026-12-16T11:10:00Z"
+    }
+  }
+}

@@ -110,7 +110,8 @@ export class EvalStore {
   private readCollection<T extends { id: string }>(dir: string): T[] {
     if (!existsSync(dir)) return [];
     const out: T[] = [];
-    for (const name of readdirSync(dir)) {
+    // Sorted traversal keeps read order deterministic when records share timestamps.
+    for (const name of readdirSync(dir).sort()) {
       if (!name.endsWith(".json")) continue;
       const value = readJsonFile<T>(path.join(dir, name));
       if (value && typeof value.id === "string") out.push(value);
@@ -157,7 +158,7 @@ export class EvalStore {
   private readCollectionStrict<T extends { id: string }>(dir: string): T[] {
     if (!existsSync(dir)) return [];
     const out: T[] = [];
-    for (const name of readdirSync(dir)) {
+    for (const name of readdirSync(dir).sort()) {
       if (!name.endsWith(".json")) continue;
       const file = path.join(dir, name);
       let parsed: unknown;

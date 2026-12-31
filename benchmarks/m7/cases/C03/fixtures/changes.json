@@ -1,0 +1,16 @@
+{
+  "tool": "changes.get",
+  "args": {
+    "id": "CH-2301"
+  },
+  "result": {
+    "record": {
+      "id": "CH-2301",
+      "environment": "UAT",
+      "service": "payment",
+      "deploymentId": "DEP-2301",
+      "summary": "retry change 1",
+      "createdAt": "2026-12-23T09:10:00Z"
+    }
+  }
+}

@@ -43,8 +43,11 @@ pnpm build
 
 ### 2.2 前台试跑
 
+对外监听必须显式配置凭据（`AGENT_ADMIN_TOKEN` 为管理员凭据；`AGENT_TOKEN` 仅授予普通角色）。下面是全新安装示例，请把生成的值保存到 `/etc/reprise-lab/reprise.env`，不要每次随机：
+
 ```bash
-AGENT_TOKEN='替换为足够长的随机串' \
+AGENT_ADMIN_TOKEN="$(openssl rand -hex 24)" \
+AGENT_TOKEN="$(openssl rand -hex 24)" \
 HOST=0.0.0.0 PORT=3000 \
 node packages/server/dist/index.js
 ```
@@ -62,7 +65,9 @@ node packages/server/dist/index.js
 curl -fsS http://127.0.0.1:3000/api/health      # → {"ok":true}
 ```
 
-浏览器打开 `http://<服务器IP>:3000`，页面会弹出 AK 输入框（TokenGate），填入 `AGENT_TOKEN` 的值即可进入。令牌保存在浏览器 `localStorage`。
+浏览器打开 `http://<服务器IP>:3000`，页面会弹出 AK 输入框（TokenGate）：管理页面使用 `AGENT_ADMIN_TOKEN`；普通业务调用方使用 `AGENT_TOKEN`（或页面/接口配置的普通访问密钥，仅对话与 `/v1`）。令牌保存在浏览器 `localStorage`。
+
+**只在本机试用（`HOST=127.0.0.1`，默认）**：可以不配置任何凭据直接启动；首次启动会在 `$AGENT_HOME/local-admin-key.json` 生成本机管理员引导密钥（权限 600），日志会打印该文件路径（不回显密钥）。打开页面后输入该文件里的 `key` 字段即可进入。删除该文件并重启会轮换密钥；设置 `AGENT_ADMIN_TOKEN` 后以环境变量为准（需重启）。详见 §3.4。
 
 ### 2.3 配置模型
 
@@ -84,7 +89,8 @@ curl -fsS http://127.0.0.1:3000/api/health      # → {"ok":true}
 | --- | --- | --- | --- |
 | `HOST` | `127.0.0.1` | 能 | 监听地址。同机反代保持默认；直接对外暴露设 `0.0.0.0` |
 | `PORT` | `3000` | 能 | 监听端口 |
-| `AGENT_TOKEN` | 未设置 | 能（不建议，见 §3.4） | 访问令牌，设置后 `/api`、`/ws`、`/v1` 都要求 `Authorization: Bearer <token>`（或 WS 的 `?token=`） |
+| `AGENT_TOKEN` | 未设置 | 能（不建议，见 §3.4） | 普通访问密钥（普通角色）：设置后 `/api`、`/ws`、`/v1` 都要求 `Authorization: Bearer <token>`（或 WS 的 `?token=`）；优先并覆盖页面配置的 `apiServerKey`；不授予管理权限；修改需重启 |
+| `AGENT_ADMIN_TOKEN` | 未设置 | 不建议（仅服务端读取，推荐用进程环境 / systemd `EnvironmentFile`，见 §3.4） | 管理员凭据（管理员角色）：可使用全部管理接口与页面，也可调用 `/v1`；修改需重启。本机回环监听且未设置时自动使用 `$AGENT_HOME/local-admin-key.json`；非本机监听未配置任何凭据时拒绝启动 |
 | `AGENT_HOME` | `~/.reprise-lab` | **不能** | 运行时数据目录（配置、会话、记忆、评测、密钥），见 §3.3 |
 | `AGENT_WORKSPACE` | 启动时 cwd | **不能** | Agent 操作的工作目录，同时决定记忆/项目级技能与 MCP 的 `workspaceId` |
 | `AGENT_DEFAULT_MODEL` | 取自 `config.json` | 能 | `provider/modelId`，覆盖配置里的默认模型 |
@@ -112,8 +118,9 @@ curl -fsS http://127.0.0.1:3000/api/health      # → {"ok":true}
 
 ```
 $AGENT_HOME/
-├─ config.json                 # 默认模型、权限策略、disabledSkills、apiServerKey
+├─ config.json                 # 默认模型、权限策略、disabledSkills、apiServerKey（普通访问密钥）
 ├─ .env                        # 跨项目共享的业务密钥（可选）
+├─ local-admin-key.json        # 本机回环监听首次启动自动生成的管理员引导密钥（权限 600；删除并重启可轮换）
 ├─ access-keys.json            # 普通 AK 列表（页面添加的 normal 角色密钥）
 ├─ agent/                      # 传给内核的 agentDir
 │  ├─ models.json              # 自定义 Provider / 模型
@@ -142,12 +149,38 @@ $AGENT_HOME/
 
 ### 3.4 访问控制
 
-- **管理员令牌**：`AGENT_TOKEN` 环境变量优先；未设置时可在页面「设置 → API Server」（`/settings/api-server`）配置 `apiServerKey`（写入 `config.json`，热生效）。`AGENT_TOKEN` 一旦设置，页面配置只读。
-- **普通 AK**：管理员可在 `/api/access-keys`（页面入口在 API Server 设置页）创建 `normal` 角色的密钥，只能聊天/会话，不能访问评测、记忆、设置、模型、Skills、MCP、归档等管理接口（返回 403）。
-- **内置管理员 AK 提醒**：`packages/protocol/src/index.ts` 里硬编码了 `DEFAULT_ADMIN_AK = "admin5597104"`，并且在 `packages/server/src/app.ts` 中被无条件视为管理员令牌——**即使设置了 `AGENT_TOKEN` 它依然有效**。因此不要把端口直接暴露在不受信任的公网；需要公网访问时，请先移除或替换这个内置 AK，并在前面加网络层访问控制。
-- 未设置 `AGENT_TOKEN` 时，`HOST` 为非回环地址只会打印告警而不会拒绝启动——请自行确认令牌已配置。
-- 前端静态文件（HTML/JS/CSS）不需要令牌即可访问；所有数据接口都需要。
-- WebSocket 的令牌通过 URL query `?token=` 传递，如果前面挂了反向代理，注意关闭或脱敏其 access log。
+访问凭据分为两类，**普通凭据不会被自动提升为管理员**：
+
+| 类型 | 角色与能力 | 来源 | 生效方式 |
+| --- | --- | --- | --- |
+| 管理员凭据 | `admin`：全部管理接口与页面（评测、记忆、设置、模型、Skills、MCP、访问密钥、API Server 设置），也可调用 `/v1` | `AGENT_ADMIN_TOKEN` 环境变量（仅服务端读取） | 修改后需**重启** |
+| 本机引导密钥 | 同上（仅回环监听可用） | `$AGENT_HOME/local-admin-key.json`（权限 600） | 首次回环启动自动生成；删除文件并重启即轮换 |
+| 普通访问密钥 | `normal`：对话、会话、`/v1` 等普通接口；管理接口返回 403 | `AGENT_TOKEN` 环境变量（优先并覆盖页面配置） | 修改后需**重启** |
+| 普通访问密钥 | 同上 | 页面「设置 → API Server」配置的 `config.json` `apiServerKey` | 页面/接口修改**热生效**，无需重启 |
+| 普通 AK | 同上 | 设置页 AK 管理（`$AGENT_HOME/access-keys.json`） | 页面/接口修改**热生效** |
+
+生效与优先级规则：
+
+- 普通访问密钥：`AGENT_TOKEN` 非空时**覆盖并忽略** `config.json` 的 `apiServerKey`（页面只读，`PUT /api/api-server` 返回 400；此时页面配置的 `apiServerKey` 不生效，请移除 `AGENT_TOKEN` 并重启后再用页面管理）；未设置 `AGENT_TOKEN` 时才使用 `apiServerKey`。
+- 管理员凭据：`AGENT_ADMIN_TOKEN` 优先于本机引导密钥；非回环监听永远不会读取 `local-admin-key.json`。`AGENT_ADMIN_TOKEN` 只从进程环境读取，推荐放在 systemd `EnvironmentFile`（root 600）或容器 secret；**不要写进 `$AGENT_HOME/.env` / `$AGENT_WORKSPACE/.env`**，这些文件会被 Agent 的 bash 工具读取。
+- `PUT /api/api-server`、`POST/DELETE /api/access-keys` 等管理接口仅管理员可用；普通访问密钥调用返回 403。
+- **本机回环监听**（`HOST` 为 `127.0.0.1` / `localhost` / `::1`）：未设置 `AGENT_ADMIN_TOKEN` 时，首次启动自动在 `$AGENT_HOME/local-admin-key.json` 写入随机引导密钥（`version: 1`、`key`、`createdAt`，权限 600），启动日志打印文件路径与设置/轮换/恢复说明，**不打印密钥本身**。登录页填入该 `key` 即可。若文件损坏或不可读，启动失败并提示修复或删除后重启重新生成（不会静默轮换）。
+- **非本机监听**（任何其它 `HOST`，如 `0.0.0.0`）：不会生成本机引导密钥。若没有任何显式凭据（`AGENT_ADMIN_TOKEN`、`AGENT_TOKEN`、`config.json` 的 `apiServerKey`、或已存在的普通 AK），启动会**直接失败**并在日志给出不含密钥值的提示。仅设置 `AGENT_TOKEN` 时服务可以启动，但管理功能关闭（管理接口对所有人 403），需要管理时显式设置 `AGENT_ADMIN_TOKEN` 并重启。
+- **关闭/移除普通认证**（`PUT /api/api-server` 的 `disable`）只删除 `config.json` 的 `apiServerKey`；`/api`、`/ws`、`/v1` 仍要求管理员凭据或其它已配置密钥，不会变成无认证状态。
+- **旧内置管理员 AK 已移除**：不再存在任何硬编码默认凭据；请勿在任何日志、文档或样例中写入真实凭据值。
+- 前端静态文件（HTML/JS/CSS）不需要令牌即可访问且不包含任何凭据；所有数据接口都需要。`/api/health` 是唯一公开的 API 路径。
+- WebSocket 的令牌通过 URL query `?token=` 传递（也接受 `Authorization` 头），如果前面挂了反向代理，注意关闭或脱敏其 access log。
+- 脱敏：`GET /api/api-server` 只返回来源与掩码预览（`keySource`、`keyPreview`、`adminSource`、`adminPreview`），`GET /api/access-keys` 中的管理员项同样是掩码；完整密钥只在设置/生成响应中出现一次。
+
+#### 从旧版本迁移（移除内置默认管理员 AK）
+
+旧版本无条件接受硬编码管理员 AK，且 `AGENT_TOKEN` / 页面 `apiServerKey` 同时拥有管理员权限。升级前请先发迁移提示，升级后：
+
+1. 升级前：确认现有实例使用的 `AGENT_TOKEN` 或页面配置的 `apiServerKey`。升级后它们仍可作为**普通访问密钥**使用（业务调用方与 `/v1` 不受影响），但不再能访问管理页面与接口。
+2. 为管理员设置 `AGENT_ADMIN_TOKEN`（例如 `openssl rand -hex 24` 生成的随机串）到 systemd `EnvironmentFile` 或容器 secret，重启服务。
+3. 浏览器中旧的登录凭据（包括旧版内置管理员 AK 或原 `AGENT_TOKEN`）会失效：在登录页重新输入 `AGENT_ADMIN_TOKEN` 即可。
+4. 如果实例监听 `HOST=0.0.0.0` 且升级前未配置任何凭据：启动会失败并提示；请按第 2 步配置环境变量（同时可设置 `AGENT_TOKEN` 供普通调用方使用）后重启。
+5. 迁移后若只在本机使用，可把 `HOST` 改回 `127.0.0.1`；若配置出错，修复显式环境变量并重启即可，**不要**恢复固定默认凭据。删除 `local-admin-key.json` 并重启可轮换本机引导密钥（仅本机监听生效）。
 
 ---
 
@@ -169,7 +202,8 @@ sudo chmod 700 /var/lib/reprise-lab
 `/etc/reprise-lab/reprise.env`（`sudo chmod 600`，`root:root` 即可，systemd 以 root 读取后再降权）：
 
 ```bash
-AGENT_TOKEN=替换为足够长的随机串
+AGENT_ADMIN_TOKEN=替换为足够长的随机串（管理员凭据，必须）
+AGENT_TOKEN=替换为足够长的随机串（普通访问密钥，按需）
 # PORT=3000
 # HOST=0.0.0.0
 # AGENT_DEFAULT_MODEL=openai/gpt-4.1
@@ -322,6 +356,7 @@ journalctl -u reprise-lab -n 50 --no-pager
 ```
 
 - 升级前建议在测试环境或本地跑一遍 `pnpm typecheck && pnpm test && pnpm e2e`（离线 mock，不消耗 token）。
+- 升级到移除内置默认管理员 AK 的版本（M7 F02）前，请先按 §3.4「从旧版本迁移」通知使用方并配置 `AGENT_ADMIN_TOKEN`。
 - 数据目录格式一般向后兼容；如某次升级有数据迁移说明，以对应 ADR / 发布说明为准。
 
 ### 回滚
@@ -357,10 +392,12 @@ systemctl status reprise-lab
 | 现象 | 原因与处理 |
 | --- | --- |
 | 页面显示「Web UI 尚未构建」或日志 `web dist not found` | 没执行 `pnpm build`，或 `packages/web/dist` 缺失 |
-| 浏览器一直停在 AK 输入框 / 接口返回 401 | 令牌不对或未带；确认 `AGENT_TOKEN` 值与输入一致（若设置过，页面配置的 key 不生效）；清除浏览器 `localStorage` 里的 `reprise-lab.token` 重试 |
-| 管理页面返回 403 | 用的是普通 AK；换管理员令牌（`AGENT_TOKEN`） |
+| 浏览器一直停在 AK 输入框 / 接口返回 401 | 令牌不对或未带；管理员填 `AGENT_ADMIN_TOKEN`（或本机引导密钥 `$AGENT_HOME/local-admin-key.json` 的 `key`），普通业务调用用 `AGENT_TOKEN` / 页面 `apiServerKey` / 普通 AK；`AGENT_TOKEN` 设置时会覆盖并忽略页面 `apiServerKey`；清除浏览器 `localStorage` 里的 `reprise-lab.token` 重试 |
+| 管理页面返回 403 | 用的是普通凭据（普通 AK、`AGENT_TOKEN` 或 `config.json` 的 `apiServerKey`）；换管理员凭据 `AGENT_ADMIN_TOKEN`（或本机引导密钥） |
+| 本机忘记/丢失管理员密钥 | 查看启动日志打印的 `$AGENT_HOME/local-admin-key.json` 路径并读取 `key`；或删除该文件并重启生成新密钥；或设置 `AGENT_ADMIN_TOKEN` 后重启 |
+| 启动失败：`本地管理员密钥文件无效` / `无法读取本地管理员密钥文件` | `local-admin-key.json` 损坏或无权限；修复或删除 `$AGENT_HOME/local-admin-key.json` 后重启（会轮换本机管理员密钥），或改用 `AGENT_ADMIN_TOKEN` |
 | 启动报 `node:sqlite` 找不到 / engines 不满足 | Node 版本低于 22.19 |
-| 启动日志出现 `HOST is not loopback but AGENT_TOKEN is empty` 告警 | 非本机监听但没设令牌，请设置 `AGENT_TOKEN` 或改回 `127.0.0.1` |
+| 启动失败：`拒绝启动：HOST=... 为非本机监听，但未配置任何访问凭据` | 非本机监听但没有任何显式凭据；设置 `AGENT_ADMIN_TOKEN` 和/或 `AGENT_TOKEN` 后重启，或把 `HOST` 改回 `127.0.0.1` |
 | `EADDRINUSE` | 端口被占用，改 `PORT` |
 | systemd 启动失败、日志里找不到 `node` | `ExecStart` 用了绝对路径且与安装位置不符，用 `command -v node` 修正 |
 | 模型列表为空 / 对话报模型不可用 | 检查服务器出站网络、模型配置（页面 `/settings/models`、`agent/models.json`、`agent/auth.json`）或 `AGENT_DEFAULT_MODEL` |
@@ -372,8 +409,10 @@ systemctl status reprise-lab
 
 ## 7. 上线前安全清单
 
-- [ ] 已设置足够长的随机 `AGENT_TOKEN`（不要用弱口令），或已配置 `apiServerKey`
-- [ ] 已处理硬编码内置管理员 AK `admin5597104`（或确认端口只在内网 / 受控网络可达）
+- [ ] 已设置足够长的随机 `AGENT_ADMIN_TOKEN`（管理员）与 `AGENT_TOKEN`（普通访问，按需），不要用弱口令
+- [ ] 非本机监听已确认缺少凭据时启动会失败；不再依赖任何内置默认 AK（旧版内置管理员 AK 已移除，已按 §3.4 完成迁移）
+- [ ] 本机回环监听时确认 `$AGENT_HOME/local-admin-key.json` 权限为 600；知悉删除并重启即轮换，设置 `AGENT_ADMIN_TOKEN` 可覆盖
+- [ ] `AGENT_ADMIN_TOKEN` 未写入 `$AGENT_HOME/.env` 或 `$AGENT_WORKSPACE/.env`（这些文件对 Agent 的 bash 工具可见）
 - [ ] 未直接裸奔 HTTP 到公网（用内网 / VPN / cloudflared / Tailscale / HTTPS 反代）
 - [ ] `$AGENT_HOME` 权限收敛（`700`）、`.env` 与 `auth.json` 权限 `600`，且不在 git 中
 - [ ] 服务以专用非 root 用户运行，Agent 工作区与数据目录属于该用户

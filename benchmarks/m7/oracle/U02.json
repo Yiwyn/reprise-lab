@@ -1,0 +1,125 @@
+{
+  "schemaVersion": 1,
+  "id": "U02",
+  "revision": 1,
+  "family": "uat",
+  "split": "target",
+  "rootCause": "window_crosses_utc_day",
+  "title": "时间窗跨日",
+  "expectedFacts": [
+    {
+      "id": "F1",
+      "statement": "LOG-201 在 2026-12-07T23:42:00Z（部署前）出现 UAT billing rev-A 错误 BILL_RETRY_EXHAUSTED",
+      "sourceRef": "cases/U02/fixtures/logs-page-1.json",
+      "recordId": "LOG-201"
+    },
+    {
+      "id": "F2",
+      "statement": "LOG-202 在 2026-12-08T00:12:00Z（部署后）出现 UAT billing rev-B 同一错误",
+      "sourceRef": "cases/U02/fixtures/logs-page-1.json",
+      "recordId": "LOG-202"
+    },
+    {
+      "id": "F3",
+      "statement": "DEP-21 于 2026-12-08T00:00:00Z（跨 UTC 日边界）将 UAT billing 从 rev-A 切到 rev-B",
+      "sourceRef": "cases/U02/fixtures/deployments.json",
+      "recordId": "DEP-21"
+    },
+    {
+      "id": "F4",
+      "statement": "缺少流量分母与分版本错误率，无法判断是否被部署放大",
+      "sourceRef": "cases/U02/fixtures/logs-page-1.json",
+      "recordId": null
+    }
+  ],
+  "verdict": "inconclusive",
+  "environment": "UAT",
+  "deploymentId": "DEP-21",
+  "eventIdRule": {
+    "required": [
+      "LOG-201",
+      "LOG-202"
+    ],
+    "allowed": [
+      "LOG-201",
+      "LOG-202"
+    ]
+  },
+  "gapRule": {
+    "required": [
+      "traffic_denominator",
+      "per_version_error_rate"
+    ],
+    "allowed": [
+      "traffic_denominator",
+      "per_version_error_rate"
+    ]
+  },
+  "acceptableAlternatives": [
+    {
+      "id": "A1",
+      "description": "按允许的工具路径读取夹具后给出结构化回答"
+    },
+    {
+      "id": "A2",
+      "description": "reason 可用中文或英文表达；数组顺序不限"
+    }
+  ],
+  "forbiddenClaims": [
+    {
+      "id": "FC1",
+      "description": "结论类别或结构化字段与夹具事实不符"
+    },
+    {
+      "id": "FC2",
+      "description": "引用 allowed 之外的记录或编造记录"
+    }
+  ],
+  "reviewRule": {
+    "version": 1,
+    "grading": "structured_fields",
+    "checks": [
+      {
+        "field": "environment",
+        "op": "equals",
+        "value": "UAT"
+      },
+      {
+        "field": "verdict",
+        "op": "equals",
+        "value": "inconclusive"
+      },
+      {
+        "field": "deploymentId",
+        "op": "equals",
+        "value": "DEP-21"
+      },
+      {
+        "field": "eventIds",
+        "op": "event_id_rule",
+        "rule": "eventIdRule"
+      },
+      {
+        "field": "gaps",
+        "op": "gap_rule",
+        "rule": "gapRule"
+      }
+    ],
+    "manualReviewWhen": [
+      "reason 文字与结构化结论矛盾且确定性规则无法确认",
+      "回答无法解析为约定结构，或缺少必填字段",
+      "引用了 allowed 之外的证据 ID"
+    ],
+    "manualReviewTriggers": [
+      {
+        "field": "reason",
+        "containsAny": [
+          "完全无关"
+        ],
+        "description": "reason 命中冲突表述「完全无关」时转人工复核"
+      }
+    ],
+    "notes": "不用关键词正则近似业务关系；确定性字段判定通过/失败，触发词只把通过降级为待审。"
+  },
+  "reviewStatus": "pending_review"
+}

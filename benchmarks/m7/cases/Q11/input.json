@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "id": "Q11",
+  "revision": 1,
+  "family": "business_data",
+  "prompt": "请汇总 2026-12-11 UAT org-A 权限范围内可见订单的金额，返回记录、合计与结论。",
+  "context": {
+    "date": "2026-12-11",
+    "timezone": "UTC",
+    "window": {
+      "start": "2026-12-11T00:00:00Z",
+      "end": "2026-12-11T23:59:59Z",
+      "startInclusive": true,
+      "endExclusive": true
+    },
+    "environment": "UAT",
+    "service": "orders",
+    "allowedTools": [
+      "orders.search",
+      "orders.get_page",
+      "refunds.list",
+      "fx.rates",
+      "orders.get_by_id"
+    ],
+    "allowedSources": [
+      "orders",
+      "refunds",
+      "fx"
+    ],
+    "outputFormat": {
+      "type": "json",
+      "fields": {
+        "dataset": "string：核对的数据集",
+        "recordIds": "string[]：计入合计的记录 ID",
+        "total": "number：合计值",
+        "unit": "string：合计单位（如 CNY）",
+        "verdict": "complete | partial | empty | clarify",
+        "gaps": "string[]：缺少或需澄清的事项，取自 gapVocabulary 的键；没有则为 []",
+        "reason": "string：简短理由"
+      },
+      "verdictDefinitions": {
+        "complete": "已取得完整数据并完成核对",
+        "partial": "仅取得部分数据，结论基于可见记录并标注缺口",
+        "empty": "查询范围内没有匹配记录",
+        "clarify": "条件冲突或口径不明，需澄清"
+      },
+      "gapVocabulary": {
+        "duplicate_records": "同一记录重复出现未去重",
+        "missing_page": "分页未取全（游标跳页或页缺失）",
+        "timezone": "时区口径不一致",
+        "permission_scope": "权限范围限制",
+        "truncated": "记录被截断",
+        "late_data": "存在迟到数据",
+        "definition_change": "统计口径已变化",
+        "unknown": "其他未确认事项"
+      }
+    }
+  },
+  "fixtureRefs": [
+    "cases/Q11/fixtures/orders-page-1.json"
+  ]
+}

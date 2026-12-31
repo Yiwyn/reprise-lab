@@ -1,0 +1,40 @@
+{
+  "tool": "logs.search",
+  "args": {
+    "service": "search",
+    "environment": "UAT",
+    "window": {
+      "start": "2026-12-09T10:00:00Z",
+      "end": "2026-12-09T11:00:00Z"
+    },
+    "page": 1,
+    "pageSize": 10
+  },
+  "result": {
+    "records": [
+      {
+        "id": "LOG-301",
+        "environment": "UAT",
+        "service": "search",
+        "timestamp": "2026-12-09T10:05:00Z",
+        "version": "rev-legacy",
+        "level": "ERROR",
+        "code": "SEARCH_TIMEOUT",
+        "message": "search timeout"
+      },
+      {
+        "id": "LOG-302",
+        "environment": "UAT",
+        "service": "search",
+        "timestamp": "2026-12-09T10:25:00Z",
+        "version": "rev-legacy",
+        "level": "ERROR",
+        "code": "SEARCH_TIMEOUT",
+        "message": "search timeout"
+      }
+    ],
+    "page": 1,
+    "pageSize": 10,
+    "hasMore": false
+  }
+}

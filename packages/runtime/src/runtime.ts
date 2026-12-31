@@ -26,6 +26,7 @@ import type {
   EvalCycleReport,
   EvalDiagnosis,
   EvalJob,
+  EvalPrecheckResult,
   EvalProposal,
   EvalRun,
   EvalSuite,
@@ -2430,6 +2431,10 @@ export class Runtime implements AgentService {
 
   async createEvalCycleProposal(cycleId: string, input: CreateEvalCycleProposalInput): Promise<EvalProposal> {
     return this.evals.createCycleProposal(cycleId, input);
+  }
+
+  async precheckEvalSuite(suiteId: string): Promise<EvalPrecheckResult> {
+    return this.evals.precheckSuite(suiteId);
   }
 
   async generateEvalCycleCandidateAsync(cycleId: string, input: GenerateEvalCycleCandidateInput = {}): Promise<EvalJob> {

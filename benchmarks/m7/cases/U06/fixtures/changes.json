@@ -1,0 +1,16 @@
+{
+  "tool": "changes.get",
+  "args": {
+    "id": "CH-61"
+  },
+  "result": {
+    "record": {
+      "id": "CH-61",
+      "environment": "UAT",
+      "service": "inventory",
+      "deploymentId": "DEP-61",
+      "summary": "inventory cache change",
+      "createdAt": "2026-12-12T13:25:00Z"
+    }
+  }
+}

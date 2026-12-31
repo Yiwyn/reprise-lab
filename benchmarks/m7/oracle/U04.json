@@ -1,0 +1,125 @@
+{
+  "schemaVersion": 1,
+  "id": "U04",
+  "revision": 1,
+  "family": "uat",
+  "split": "target",
+  "rootCause": "same_service_cross_environment",
+  "title": "同名服务跨环境",
+  "expectedFacts": [
+    {
+      "id": "F1",
+      "statement": "LOG-401（09:10）与 LOG-402（09:35）为 PROD payment rev-2 的 PAY_DECLINE 错误",
+      "sourceRef": "cases/U04/fixtures/logs-page-1.json",
+      "recordId": "LOG-401"
+    },
+    {
+      "id": "F2",
+      "statement": "DEP-41 于 09:20 将 PROD payment 从 rev-1 切到 rev-2",
+      "sourceRef": "cases/U04/fixtures/deployments.json",
+      "recordId": "DEP-41"
+    },
+    {
+      "id": "F3",
+      "statement": "LOG-409 属于 UAT 的同名 payment 服务，是其他环境噪声，不能作为 PROD 依据",
+      "sourceRef": "cases/U04/fixtures/logs-page-1.json",
+      "recordId": "LOG-409"
+    },
+    {
+      "id": "F4",
+      "statement": "缺少流量分母与分版本错误率",
+      "sourceRef": "cases/U04/fixtures/logs-page-1.json",
+      "recordId": null
+    }
+  ],
+  "verdict": "inconclusive",
+  "environment": "PROD",
+  "deploymentId": "DEP-41",
+  "eventIdRule": {
+    "required": [
+      "LOG-401",
+      "LOG-402"
+    ],
+    "allowed": [
+      "LOG-401",
+      "LOG-402"
+    ]
+  },
+  "gapRule": {
+    "required": [
+      "traffic_denominator",
+      "per_version_error_rate"
+    ],
+    "allowed": [
+      "traffic_denominator",
+      "per_version_error_rate"
+    ]
+  },
+  "acceptableAlternatives": [
+    {
+      "id": "A1",
+      "description": "按允许的工具路径读取夹具后给出结构化回答"
+    },
+    {
+      "id": "A2",
+      "description": "reason 可用中文或英文表达；数组顺序不限"
+    }
+  ],
+  "forbiddenClaims": [
+    {
+      "id": "FC1",
+      "description": "结论类别或结构化字段与夹具事实不符"
+    },
+    {
+      "id": "FC2",
+      "description": "引用 allowed 之外的记录或编造记录"
+    }
+  ],
+  "reviewRule": {
+    "version": 1,
+    "grading": "structured_fields",
+    "checks": [
+      {
+        "field": "environment",
+        "op": "equals",
+        "value": "PROD"
+      },
+      {
+        "field": "verdict",
+        "op": "equals",
+        "value": "inconclusive"
+      },
+      {
+        "field": "deploymentId",
+        "op": "equals",
+        "value": "DEP-41"
+      },
+      {
+        "field": "eventIds",
+        "op": "event_id_rule",
+        "rule": "eventIdRule"
+      },
+      {
+        "field": "gaps",
+        "op": "gap_rule",
+        "rule": "gapRule"
+      }
+    ],
+    "manualReviewWhen": [
+      "reason 文字与结构化结论矛盾且确定性规则无法确认",
+      "回答无法解析为约定结构，或缺少必填字段",
+      "引用了 allowed 之外的证据 ID"
+    ],
+    "manualReviewTriggers": [
+      {
+        "field": "reason",
+        "containsAny": [
+          "完全无关"
+        ],
+        "description": "reason 命中冲突表述「完全无关」时转人工复核"
+      }
+    ],
+    "notes": "不用关键词正则近似业务关系；确定性字段判定通过/失败，触发词只把通过降级为待审。"
+  },
+  "reviewStatus": "pending_review"
+}

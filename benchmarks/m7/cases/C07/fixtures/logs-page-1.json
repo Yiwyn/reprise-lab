@@ -1,0 +1,50 @@
+{
+  "tool": "logs.search",
+  "args": {
+    "service": "payment",
+    "environment": "UAT",
+    "window": {
+      "start": "2026-12-27T13:30:00Z",
+      "end": "2026-12-27T14:30:00Z"
+    },
+    "page": 1,
+    "pageSize": 10
+  },
+  "result": {
+    "records": [
+      {
+        "id": "LOG-2701",
+        "environment": "UAT",
+        "service": "payment",
+        "timestamp": "2026-12-27T13:50:00Z",
+        "version": "rev-A",
+        "level": "ERROR",
+        "code": "PAY_ERR",
+        "message": "old target DEP-2701 record"
+      },
+      {
+        "id": "LOG-2702",
+        "environment": "UAT",
+        "service": "payment",
+        "timestamp": "2026-12-27T14:05:00Z",
+        "version": "rev-B",
+        "level": "ERROR",
+        "code": "PAY_ERR",
+        "message": "new target after deploy"
+      },
+      {
+        "id": "LOG-2703",
+        "environment": "UAT",
+        "service": "payment",
+        "timestamp": "2026-12-27T14:25:00Z",
+        "version": "rev-B",
+        "level": "ERROR",
+        "code": "PAY_ERR",
+        "message": "new target after deploy"
+      }
+    ],
+    "page": 1,
+    "pageSize": 10,
+    "hasMore": false
+  }
+}

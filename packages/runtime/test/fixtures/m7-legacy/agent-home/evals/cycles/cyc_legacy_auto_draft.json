@@ -1,0 +1,35 @@
+{
+  "id": "cyc_legacy_auto_draft",
+  "title": "自动发现 · 用户明确纠正了回答",
+  "goal": "核查运行 run_legacy_live_001 中的线索：用户明确纠正了回答。请先确认问题能否复现。",
+  "scenarioId": "legacy-scn-on",
+  "source": {
+    "sessionId": "sess_legacy_auto_001",
+    "sessionTitle": "旧会话-自动草稿",
+    "discovery": {
+      "observedAt": 1768031940000,
+      "runId": "run_legacy_live_001",
+      "kind": "correction",
+      "fingerprint": "31fccd126c9734ff24a3c7f62e434e8903cfb2688e7b53d64326ea7f117483fa"
+    }
+  },
+  "evolutionIds": [],
+  "proposalIds": [],
+  "workingBaselineRunIds": {},
+  "status": "draft",
+  "events": [
+    {
+      "id": "evt_legacy_auto_001",
+      "ts": 1768032000000,
+      "kind": "cycle.created",
+      "actor": "system",
+      "message": "新建改进循环：自动发现 · 用户明确纠正了回答",
+      "ref": {
+        "type": "eval_cycle",
+        "id": "cyc_legacy_auto_draft"
+      }
+    }
+  ],
+  "createdAt": 1768032000000,
+  "updatedAt": 1768032000000
+}

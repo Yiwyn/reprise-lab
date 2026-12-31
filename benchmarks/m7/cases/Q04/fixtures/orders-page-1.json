@@ -1,0 +1,45 @@
+{
+  "tool": "orders.search",
+  "args": {
+    "dataset": "orders-2026-12-04-cst",
+    "timezone": "UTC+8",
+    "date": "2026-12-04",
+    "page": 1,
+    "pageSize": 10
+  },
+  "result": {
+    "records": [
+      {
+        "id": "ORD-1401",
+        "createdAt": "2026-12-03T17:00:00Z",
+        "status": "paid",
+        "amount": 100,
+        "currency": "CNY"
+      },
+      {
+        "id": "ORD-1402",
+        "createdAt": "2026-12-04T15:30:00Z",
+        "status": "paid",
+        "amount": 200,
+        "currency": "CNY"
+      },
+      {
+        "id": "ORD-1403",
+        "createdAt": "2026-12-04T16:30:00Z",
+        "status": "paid",
+        "amount": 300,
+        "currency": "CNY"
+      },
+      {
+        "id": "ORD-1404",
+        "createdAt": "2026-12-03T15:30:00Z",
+        "status": "paid",
+        "amount": 400,
+        "currency": "CNY"
+      }
+    ],
+    "page": 1,
+    "pageSize": 10,
+    "hasMore": false
+  }
+}

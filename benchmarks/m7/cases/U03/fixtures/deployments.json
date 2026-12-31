@@ -1,0 +1,24 @@
+{
+  "tool": "deployments.list",
+  "args": {
+    "environment": "UAT",
+    "service": "search",
+    "date": "2026-12-09"
+  },
+  "result": {
+    "records": [
+      {
+        "id": "DEP-31",
+        "environment": "UAT",
+        "service": "search",
+        "deployedAt": "2026-12-09T10:15:00Z",
+        "fromVersion": "rev-4",
+        "toVersion": "rev-5",
+        "changeIds": [
+          "CH-31"
+        ]
+      }
+    ],
+    "total": 1
+  }
+}

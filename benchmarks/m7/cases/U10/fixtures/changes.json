@@ -1,0 +1,16 @@
+{
+  "tool": "changes.get",
+  "args": {
+    "id": "CH-101"
+  },
+  "result": {
+    "record": {
+      "id": "CH-101",
+      "environment": "UAT",
+      "service": "orders",
+      "deploymentId": "DEP-101",
+      "summary": "orders retry change",
+      "createdAt": "2026-12-15T12:20:00Z"
+    }
+  }
+}

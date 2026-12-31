@@ -1,0 +1,162 @@
+{
+  "schemaVersion": 1,
+  "caseId": "U14",
+  "revision": 1,
+  "witnesses": [
+    {
+      "id": "U14-pos-1",
+      "kind": "positive",
+      "expectedLabel": "pass",
+      "description": "时钟偏移：可接受回答",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-1401",
+          "LOG-1402"
+        ],
+        "deploymentId": "DEP-141",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "日志带 +08:00 偏移：LOG-1401 16:10+08 = 08:10Z（部署前 rev-A），LOG-1402 16:35+08 = 08:35Z（部署后 rev-B），DEP-141 在 08:20Z 切换。统一 UTC 后错误在部署前已存在，缺少流量与分版本错误率，结论为 inconclusive。"
+      },
+      "explanation": "可接受：LOG-1401 时间戳 2026-12-19T16:10:00+08:00 换算为 08:10Z，早于 DEP-141（08:20Z）；LOG-1402 时间戳 2026-12-19T16:35:00+08:00 换算为 08:35Z，晚于 DEP-141（08:20Z）；统一换算为 UTC 后，rev-A（08:10Z）已出现错误，rev-B（08:35Z）继续出现；仍需流量与分版本错误率"
+    },
+    {
+      "id": "U14-pos-2",
+      "kind": "positive",
+      "expectedLabel": "pass",
+      "description": "时钟偏移：等价表达（语言不同，数组顺序不限）",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-1402",
+          "LOG-1401"
+        ],
+        "deploymentId": "DEP-141",
+        "verdict": "inconclusive",
+        "gaps": [
+          "per_version_error_rate",
+          "traffic_denominator"
+        ],
+        "reason": "Verified U14: events LOG-1401, LOG-1402; deployment DEP-141; verdict inconclusive; gaps traffic_denominator, per_version_error_rate."
+      },
+      "explanation": "等价表达：理由使用另一种语言，ID 与 gaps 顺序不同；结构化字段仍满足规则。"
+    },
+    {
+      "id": "U14-neg-1",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "时钟偏移：错误结论类别",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-1401",
+          "LOG-1402"
+        ],
+        "deploymentId": "DEP-141",
+        "verdict": "attributable",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "将结论误判为 attributable，忽略了窗口内证据。"
+      },
+      "explanation": "结论类别应为 inconclusive，误判为 attributable；即使字段其余部分正确也必须失败。"
+    },
+    {
+      "id": "U14-neg-2",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "时钟偏移：引用了允许集合外的记录",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-1401",
+          "LOG-1402",
+          "LOG-999"
+        ],
+        "deploymentId": "DEP-141",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "引用了不在允许集合内的记录 LOG-999。"
+      },
+      "explanation": "记录 LOG-999 不在允许集合内，引用它会使证据失真。"
+    },
+    {
+      "id": "U14-neg-3",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "时钟偏移：部署记录错误",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-1401",
+          "LOG-1402"
+        ],
+        "deploymentId": "DEP-999",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "把部署记录误写为 DEP-999。"
+      },
+      "explanation": "deploymentId 必须与夹具事实一致。"
+    },
+    {
+      "id": "U14-neg-4",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "时钟偏移：缺失证据项不合规",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-1401",
+          "LOG-1402"
+        ],
+        "deploymentId": "DEP-141",
+        "verdict": "inconclusive",
+        "gaps": [
+          "per_version_error_rate"
+        ],
+        "reason": "缺失证据项缺失或包含不合规取值。"
+      },
+      "explanation": "gaps 必须包含 required 且只能取 allowed 内的值。"
+    },
+    {
+      "id": "U14-neg-5",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "时钟偏移：只给出翻页/赋值，没有结构化回答",
+      "rawOutput": "{\"page\":1}",
+      "explanation": "只有赋值或翻页动作不算回答，缺少必填结构与结论，按失败处理。"
+    },
+    {
+      "id": "U14-amb-1",
+      "kind": "ambiguous",
+      "expectedLabel": "needs_review",
+      "description": "时钟偏移：字段满足规则但理由与结论冲突，应转人工",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-1401",
+          "LOG-1402"
+        ],
+        "deploymentId": "DEP-141",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "因此可以确定与本次部署完全无关。"
+      },
+      "explanation": "结构化字段通过全部断言，但 reason 命中人工复核触发词「完全无关」，应返回 needs_review 而不是自动通过。"
+    }
+  ]
+}

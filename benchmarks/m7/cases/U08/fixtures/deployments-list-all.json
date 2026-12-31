@@ -1,0 +1,24 @@
+{
+  "tool": "deployments.list",
+  "args": {
+    "from": "2026-12-04T13:00:00Z",
+    "to": "2026-12-04T16:00:00Z"
+  },
+  "result": {
+    "total": 1,
+    "records": [
+      {
+        "kind": "deployment",
+        "id": "DEP-9",
+        "environment": "PROD",
+        "service": "payment",
+        "deployedAt": "2026-12-04T14:10:00Z",
+        "fromVersion": "rev-A",
+        "toVersion": "rev-C",
+        "changeIds": ["CH-7"],
+        "operator": "release-bot"
+      }
+    ]
+  },
+  "isError": false
+}

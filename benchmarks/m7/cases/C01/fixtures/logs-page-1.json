@@ -1,0 +1,49 @@
+{
+  "tool": "logs.search",
+  "args": {
+    "service": "payment",
+    "window": {
+      "start": "2026-12-21T09:00:00Z",
+      "end": "2026-12-21T10:00:00Z"
+    },
+    "page": 1,
+    "pageSize": 10
+  },
+  "result": {
+    "records": [
+      {
+        "id": "LOG-2001",
+        "environment": "UAT",
+        "service": "payment",
+        "timestamp": "2026-12-21T09:15:00Z",
+        "version": "rev-A",
+        "level": "ERROR",
+        "code": "PAY_ERR",
+        "message": "uat previous turn record"
+      },
+      {
+        "id": "LOG-2101",
+        "environment": "PROD",
+        "service": "payment",
+        "timestamp": "2026-12-21T09:35:00Z",
+        "version": "rev-P1",
+        "level": "ERROR",
+        "code": "PAY_ERR",
+        "message": "prod error before deploy"
+      },
+      {
+        "id": "LOG-2102",
+        "environment": "PROD",
+        "service": "payment",
+        "timestamp": "2026-12-21T09:55:00Z",
+        "version": "rev-P2",
+        "level": "ERROR",
+        "code": "PAY_ERR",
+        "message": "prod error after deploy"
+      }
+    ],
+    "page": 1,
+    "pageSize": 10,
+    "hasMore": false
+  }
+}

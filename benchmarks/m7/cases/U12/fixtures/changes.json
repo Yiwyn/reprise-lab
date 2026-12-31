@@ -1,0 +1,16 @@
+{
+  "tool": "changes.get",
+  "args": {
+    "id": "CH-121"
+  },
+  "result": {
+    "record": {
+      "id": "CH-121",
+      "environment": "UAT",
+      "service": "payment",
+      "deploymentId": "DEP-121",
+      "summary": "payment retry policy update matching PAY_RETRY",
+      "createdAt": "2026-12-17T14:00:00Z"
+    }
+  }
+}

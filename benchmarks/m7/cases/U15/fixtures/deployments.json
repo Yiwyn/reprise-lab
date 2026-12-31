@@ -1,0 +1,24 @@
+{
+  "tool": "deployments.list",
+  "args": {
+    "environment": "UAT",
+    "service": "payment",
+    "date": "2026-12-20"
+  },
+  "result": {
+    "records": [
+      {
+        "id": "DEP-151",
+        "environment": "UAT",
+        "service": "payment",
+        "deployedAt": "2026-12-20T10:10:00Z",
+        "fromVersion": "rev-A",
+        "toVersion": "rev-B",
+        "changeIds": [
+          "CH-151"
+        ]
+      }
+    ],
+    "total": 1
+  }
+}

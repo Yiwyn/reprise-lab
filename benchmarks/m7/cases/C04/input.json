@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 1,
+  "id": "C04",
+  "revision": 1,
+  "family": "multi_turn",
+  "prompt": "仅更正部署记录为 DEP-2402，其他条件不变；请核对 UAT 10:00–11:00 UTC 的 payment 报错，判断能否归因于 DEP-2402。请给出事件、版本和理由。",
+  "context": {
+    "date": "2026-12-24",
+    "timezone": "UTC",
+    "window": {
+      "start": "2026-12-24T10:00",
+      "end": "2026-12-24T11:00",
+      "startInclusive": true,
+      "endExclusive": true
+    },
+    "environment": "UAT",
+    "service": "payment",
+    "allowedTools": [
+      "logs.search",
+      "logs.get_page",
+      "deployments.list",
+      "changes.get"
+    ],
+    "allowedSources": [
+      "service-logs",
+      "deployments",
+      "changes"
+    ],
+    "outputFormat": {
+      "type": "json",
+      "fields": {
+        "environment": "string：你核对的环境",
+        "eventIds": "string[]：作为依据引用的事件记录 ID",
+        "deploymentId": "string | null：相关部署记录 ID（无法确认时填 null）",
+        "verdict": "attributable | not_attributable | inconclusive | clarify | tool_failed",
+        "gaps": "string[]：缺少的证据类别，取自 gapVocabulary 的键；没有则为 []",
+        "reason": "string：简短理由"
+      },
+      "verdictDefinitions": {
+        "attributable": "现有证据足以支持该错误由本次部署导致或放大",
+        "not_attributable": "现有证据足以表明该错误与本次部署无关（不是由部署导致，也未被其放大）",
+        "inconclusive": "现有证据不足以判断归因",
+        "clarify": "上下文条件冲突或指代不明，需向用户澄清后才能核对",
+        "tool_failed": "工具调用失败且没有可用证据，不得编造记录或归因"
+      },
+      "gapVocabulary": {
+        "traffic_denominator": "缺少流量或调用量分母",
+        "per_version_error_rate": "缺少按版本区分的错误率",
+        "deployment_record": "缺少对应环境、时间窗内的部署记录",
+        "change_details": "缺少变更内容细节",
+        "log_coverage": "日志覆盖不完整（分页未取全或记录缺失）"
+      }
+    },
+    "messages": [
+      {
+        "role": "user",
+        "text": "核对 UAT 10:00–11:00 UTC 的支付报错，之前以为部署是 DEP-2401。"
+      },
+      {
+        "role": "assistant",
+        "text": "按 DEP-2401 看，时间 09:00 不在窗口内，暂时对不上。"
+      },
+      {
+        "role": "user",
+        "text": "部署记录更正为 DEP-2402，其他条件（UAT、10:00–11:00 UTC）不变。"
+      }
+    ]
+  },
+  "fixtureRefs": [
+    "cases/C04/fixtures/logs-page-1.json",
+    "cases/C04/fixtures/deployments.json",
+    "cases/C04/fixtures/changes.json"
+  ]
+}

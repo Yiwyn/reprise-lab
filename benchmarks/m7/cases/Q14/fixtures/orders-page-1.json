@@ -1,0 +1,34 @@
+{
+  "tool": "orders.search",
+  "args": {
+    "dataset": "orders-2026-12-14",
+    "cutoff": "2026-12-14T23:59:59Z",
+    "page": 1,
+    "pageSize": 10
+  },
+  "result": {
+    "records": [
+      {
+        "id": "ORD-14001",
+        "createdAt": "2026-12-14T10:00:00Z",
+        "status": "paid",
+        "amount": 100,
+        "currency": "CNY",
+        "arrivedAt": "2026-12-14T10:00:05Z"
+      },
+      {
+        "id": "ORD-14002",
+        "createdAt": "2026-12-14T23:59:50Z",
+        "status": "paid",
+        "amount": 200,
+        "currency": "CNY",
+        "arrivedAt": "2026-12-15T00:05:00Z",
+        "lateArrival": true
+      }
+    ],
+    "page": 1,
+    "pageSize": 10,
+    "hasMore": false,
+    "lateCount": 1
+  }
+}

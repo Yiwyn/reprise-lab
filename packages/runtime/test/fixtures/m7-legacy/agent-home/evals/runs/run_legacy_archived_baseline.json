@@ -1,0 +1,53 @@
+{
+  "id": "run_legacy_archived_baseline",
+  "suiteId": "suite_legacy_archived",
+  "suiteName": "旧版归档任务集",
+  "scenarioId": "legacy-scn-archived",
+  "candidate": null,
+  "candidateContent": null,
+  "status": "completed",
+  "startedAt": 1768467603000,
+  "suiteUpdatedAt": 1768467602000,
+  "gradingVersion": 2,
+  "environmentDigest": "b712da41aba77989ba64ee2d369ad06df1eb86897effdb477b181cb6af88b586",
+  "results": [
+    {
+      "taskId": "archived-target",
+      "taskName": "归档目标题",
+      "score": 0,
+      "passed": false,
+      "checks": [
+        {
+          "type": "contains",
+          "description": "包含「LEGACY_GOOD」",
+          "passed": false,
+          "detail": "实际输出：LEGACY_BAD"
+        }
+      ],
+      "finalText": "LEGACY_BAD",
+      "durationMs": 0,
+      "vector": {
+        "0:contains": 0
+      },
+      "traceRef": "artifacts/run_legacy_archived_baseline/task-0.json",
+      "usage": {
+        "inputTokens": 6,
+        "outputTokens": 6,
+        "totalTokens": 12
+      }
+    }
+  ],
+  "score": 0,
+  "passed": false,
+  "scoreVector": {
+    "archived-target": 0
+  },
+  "editableScore": 0,
+  "blockedByMcp": [],
+  "mcpReplaySource": "none",
+  "usage": {
+    "totalTokens": 12,
+    "avgTokensPerTask": 12
+  },
+  "finishedAt": 1768467603000
+}

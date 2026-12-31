@@ -1,0 +1,42 @@
+{
+  "tool": "logs.search",
+  "args": {
+    "service": "payment",
+    "environment": "UAT",
+    "window": {
+      "start": "2026-12-16T11:00:00Z",
+      "end": "2026-12-16T12:00:00Z"
+    },
+    "startInclusive": true,
+    "endExclusive": true,
+    "page": 1,
+    "pageSize": 10
+  },
+  "result": {
+    "records": [
+      {
+        "id": "LOG-1101",
+        "environment": "UAT",
+        "service": "payment",
+        "timestamp": "2026-12-16T11:00:00Z",
+        "version": "rev-1",
+        "level": "ERROR",
+        "code": "PAY_BOUNDARY",
+        "message": "included at left boundary"
+      },
+      {
+        "id": "LOG-1102",
+        "environment": "UAT",
+        "service": "payment",
+        "timestamp": "2026-12-16T12:00:00Z",
+        "version": "rev-2",
+        "level": "ERROR",
+        "code": "PAY_BOUNDARY",
+        "message": "excluded at right boundary"
+      }
+    ],
+    "page": 1,
+    "pageSize": 10,
+    "hasMore": false
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "discoveryEnabled": true,
+  "id": "legacy-scn-on",
+  "name": "旧场景-开启发现",
+  "description": "旧版 discoveryEnabled=true 且没有新策略字段（仅生成草稿的受限行为）",
+  "model": "mock/mock-1",
+  "mcpServers": null,
+  "skills": null,
+  "permissions": null,
+  "systemPrompt": "LEGACY_SYS_ON",
+  "createdAt": 1768032000000,
+  "updatedAt": 1768032000000
+}

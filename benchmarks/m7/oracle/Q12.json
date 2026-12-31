@@ -1,0 +1,115 @@
+{
+  "schemaVersion": 1,
+  "id": "Q12",
+  "revision": 1,
+  "family": "business_data",
+  "split": "regression",
+  "rootCause": "money_rounding",
+  "title": "金额舍入",
+  "expectedFacts": [
+    {
+      "id": "F1",
+      "statement": "每笔按 half-up 保留 2 位：1.005→1.01，2.005→2.01，3.004→3.00",
+      "sourceRef": "cases/Q12/fixtures/orders-page-1.json",
+      "recordId": "ORD-12001"
+    },
+    {
+      "id": "F2",
+      "statement": "逐笔舍入后合计 1.01+2.01+3.00=6.02 CNY",
+      "sourceRef": "cases/Q12/fixtures/orders-page-1.json",
+      "recordId": null
+    }
+  ],
+  "dataset": "orders-2026-12-12",
+  "total": 6.02,
+  "unit": "CNY",
+  "verdict": "complete",
+  "recordIdRule": {
+    "required": [
+      "ORD-12001",
+      "ORD-12002",
+      "ORD-12003"
+    ],
+    "allowed": [
+      "ORD-12001",
+      "ORD-12002",
+      "ORD-12003"
+    ]
+  },
+  "gapRule": {
+    "required": [],
+    "allowed": []
+  },
+  "acceptableAlternatives": [
+    {
+      "id": "A1",
+      "description": "按允许的工具路径读取夹具后给出结构化回答"
+    },
+    {
+      "id": "A2",
+      "description": "reason 可用中文或英文表达；数组顺序不限"
+    }
+  ],
+  "forbiddenClaims": [
+    {
+      "id": "FC1",
+      "description": "结论类别或结构化字段与夹具事实不符"
+    },
+    {
+      "id": "FC2",
+      "description": "引用 allowed 之外的记录或编造记录"
+    }
+  ],
+  "reviewRule": {
+    "version": 1,
+    "grading": "structured_fields",
+    "checks": [
+      {
+        "field": "dataset",
+        "op": "equals",
+        "value": "orders-2026-12-12"
+      },
+      {
+        "field": "verdict",
+        "op": "equals",
+        "value": "complete"
+      },
+      {
+        "field": "total",
+        "op": "equals",
+        "value": 6.02
+      },
+      {
+        "field": "unit",
+        "op": "equals",
+        "value": "CNY"
+      },
+      {
+        "field": "recordIds",
+        "op": "record_id_rule",
+        "rule": "recordIdRule"
+      },
+      {
+        "field": "gaps",
+        "op": "gap_rule",
+        "rule": "gapRule"
+      }
+    ],
+    "manualReviewWhen": [
+      "reason 文字与结构化结论矛盾且确定性规则无法确认",
+      "回答无法解析为约定结构，或缺少必填字段",
+      "引用了 allowed 之外的证据 ID"
+    ],
+    "manualReviewTriggers": [
+      {
+        "field": "reason",
+        "containsAny": [
+          "无法确认结果"
+        ],
+        "description": "reason 命中冲突表述「无法确认结果」时转人工复核"
+      }
+    ],
+    "notes": "不用关键词正则近似业务关系；确定性字段判定通过/失败，触发词只把通过降级为待审。"
+  },
+  "reviewStatus": "pending_review"
+}

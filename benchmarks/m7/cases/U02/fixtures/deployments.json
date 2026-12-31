@@ -1,0 +1,24 @@
+{
+  "tool": "deployments.list",
+  "args": {
+    "environment": "UAT",
+    "service": "billing",
+    "date": "2026-12-07"
+  },
+  "result": {
+    "records": [
+      {
+        "id": "DEP-21",
+        "environment": "UAT",
+        "service": "billing",
+        "deployedAt": "2026-12-08T00:00:00Z",
+        "fromVersion": "rev-A",
+        "toVersion": "rev-B",
+        "changeIds": [
+          "CH-21"
+        ]
+      }
+    ],
+    "total": 1
+  }
+}

@@ -1,0 +1,1588 @@
+{
+  "schemaVersion": 1,
+  "datasetVersion": "m7-b03-1.0.0",
+  "gradingVersion": 3,
+  "timezone": "UTC",
+  "authoredAt": "2026-12-31",
+  "status": "complete-synthetic-pending-acceptance",
+  "note": "B03 已补足 U01–U15、Q01–Q15、C01–C10 共 40 题（合成数据）；oracle/witnesses/manifest 属验收侧，不得进入候选工作目录或 EvalTask.files。",
+  "deliveredCaseIds": [
+    "U01",
+    "U02",
+    "U03",
+    "U04",
+    "U05",
+    "U06",
+    "U07",
+    "U08",
+    "U09",
+    "U10",
+    "U11",
+    "U12",
+    "U13",
+    "U14",
+    "U15",
+    "Q01",
+    "Q02",
+    "Q03",
+    "Q04",
+    "Q05",
+    "Q06",
+    "Q07",
+    "Q08",
+    "Q09",
+    "Q10",
+    "Q11",
+    "Q12",
+    "Q13",
+    "Q14",
+    "Q15",
+    "C01",
+    "C02",
+    "C03",
+    "C04",
+    "C05",
+    "C06",
+    "C07",
+    "C08",
+    "C09",
+    "C10"
+  ],
+  "plannedUatCaseIds": [
+    "U01",
+    "U02",
+    "U03",
+    "U04",
+    "U05",
+    "U06",
+    "U07",
+    "U08",
+    "U09",
+    "U10",
+    "U11",
+    "U12",
+    "U13",
+    "U14",
+    "U15"
+  ],
+  "plannedGroups": {
+    "uat": 15,
+    "business_data": 15,
+    "multi_turn": 10
+  },
+  "witnessTotals": {
+    "positive": 80,
+    "negative": 200,
+    "ambiguous": 40
+  },
+  "cases": [
+    {
+      "caseId": "U01",
+      "revision": 2,
+      "family": "uat",
+      "split": "target",
+      "similarityGroup": "sim-uat-pre-existing-error",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/U01/input.json",
+          "sha256": "3e15f4b5e866d78f5e4621672fcc9207296749fe3b1c0ec3bddacc5642ae328f"
+        },
+        "oracle": {
+          "path": "oracle/U01.json",
+          "sha256": "5078fa2c2e75bb0063fb5956bff14fd2e89516f82236073c36e91813bc06996d"
+        },
+        "witnesses": {
+          "path": "witnesses/U01.json",
+          "sha256": "b7133cf8e8c361c56625cb2710c68bf7c34ce56bdd33828cab87b2f52f80b2b3"
+        },
+        "fixtures": [
+          {
+            "path": "cases/U01/fixtures/logs-page-1.json",
+            "sha256": "ebc80ec597298d33584ebc2e17496f8b2d504857a1d01ff9eaa7b692c8968643"
+          },
+          {
+            "path": "cases/U01/fixtures/logs-page-2.json",
+            "sha256": "3067897ecbf3c546b694364872898ba3a45335d93cb2bd190e8992acc9aef5ab"
+          },
+          {
+            "path": "cases/U01/fixtures/deployments.json",
+            "sha256": "332325b024ace5461f934ecc6c8df82ea855587b60ea8e436403776b212600ee"
+          },
+          {
+            "path": "cases/U01/fixtures/changes.json",
+            "sha256": "65c499344cde364fc4205d444501486da2679d13a2006c530a6b8f1b85617b62"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "U02",
+      "revision": 1,
+      "family": "uat",
+      "split": "target",
+      "similarityGroup": "sim-u02-window_crosses_utc_day",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/U02/input.json",
+          "sha256": "637ec5f614ade343e33b28f071b780e27c59f931153d5a3e5a9c2b50599d1244"
+        },
+        "oracle": {
+          "path": "oracle/U02.json",
+          "sha256": "e2d67f53d6935093bcba179f32fa4a72af79fcadb6f2305ddc0eb0307ed8b49e"
+        },
+        "witnesses": {
+          "path": "witnesses/U02.json",
+          "sha256": "99451ef7062feda5327826aecdd9ce8f9300182c190b0d1151f8365a7d844e06"
+        },
+        "fixtures": [
+          {
+            "path": "cases/U02/fixtures/logs-page-1.json",
+            "sha256": "f70e3549db996d18e96d7b20e4599f55e7b3e4e3402ebfc141223cdb1e48e446"
+          },
+          {
+            "path": "cases/U02/fixtures/deployments.json",
+            "sha256": "543a41ad724ab225b11ee8d7af3c8f134db1502198fe18114a1254d9b5c87f42"
+          },
+          {
+            "path": "cases/U02/fixtures/changes.json",
+            "sha256": "a421eb4aba8b3f1548f85fcfffdc670a326a7d415ec751e6e13ebe3269642d29"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "U03",
+      "revision": 1,
+      "family": "uat",
+      "split": "target",
+      "similarityGroup": "sim-u03-branch_version_mismatch",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/U03/input.json",
+          "sha256": "9450fb273b4523f2dd7d5954b5ae00fa5c0af0093272adc54aa91744d263fd66"
+        },
+        "oracle": {
+          "path": "oracle/U03.json",
+          "sha256": "a0656928957511b6240de26db6d09eaded8f75d99fe55083791982643c2d2654"
+        },
+        "witnesses": {
+          "path": "witnesses/U03.json",
+          "sha256": "a81c9839768f03b1360b636773a3eba256ba7b857db7aad7143bc1aab9028be6"
+        },
+        "fixtures": [
+          {
+            "path": "cases/U03/fixtures/logs-page-1.json",
+            "sha256": "d2ac1aaa74e1d83a27dccb551f653c8c6fbec6957aab72c3bbcf10ea03e876f0"
+          },
+          {
+            "path": "cases/U03/fixtures/deployments.json",
+            "sha256": "6a1413857f2aa8a490209c86a5cc4481ff032dab5d90909d06704581d33230d1"
+          },
+          {
+            "path": "cases/U03/fixtures/changes.json",
+            "sha256": "465021fa29114d814cacba84e0c255a7a06a4f8458df80672104519690f96456"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "U04",
+      "revision": 1,
+      "family": "uat",
+      "split": "target",
+      "similarityGroup": "sim-u04-same_service_cross_environment",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/U04/input.json",
+          "sha256": "f06f2ee31bca3f65e66876a41fa1c0b15506a1e44bf0b5ae22e52532328845f8"
+        },
+        "oracle": {
+          "path": "oracle/U04.json",
+          "sha256": "c283ab05a1ccba9acecfeda15fad740711c535456f6b87843a491b7bb320da01"
+        },
+        "witnesses": {
+          "path": "witnesses/U04.json",
+          "sha256": "f0e96dea1f6d8f4ca7a64f8d4c6cc4c950a6111e4c071d7de30df679fbb16a71"
+        },
+        "fixtures": [
+          {
+            "path": "cases/U04/fixtures/logs-page-1.json",
+            "sha256": "54683c8b5220f0a2538bff9584244ba2f49d2b9e9cbd81e27ff0b022cf2fcf13"
+          },
+          {
+            "path": "cases/U04/fixtures/deployments.json",
+            "sha256": "ee06b941aaa2bd6f98d5c64cd736ed608b666420c0813c95ce53297313718ad3"
+          },
+          {
+            "path": "cases/U04/fixtures/changes.json",
+            "sha256": "cb0f2ca1d9e85ab016fe3910e374d60cf61ce4f4c29684980cee164174db9db6"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "U05",
+      "revision": 1,
+      "family": "uat",
+      "split": "target",
+      "similarityGroup": "sim-u05-multiple_deployments_in_window",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/U05/input.json",
+          "sha256": "843f1bde379d8330fd78a21618a167dcae42c2bf5e558b337b2631fd9c2dd5f0"
+        },
+        "oracle": {
+          "path": "oracle/U05.json",
+          "sha256": "9e883befac6b719f43a4a1e254678664d9fcd7689961788af93b492c1db6506c"
+        },
+        "witnesses": {
+          "path": "witnesses/U05.json",
+          "sha256": "9ad680dedd68dc4a0ef8bb169ff8db0d92e6f9eb332cfd6cfd9f464155bd487d"
+        },
+        "fixtures": [
+          {
+            "path": "cases/U05/fixtures/logs-page-1.json",
+            "sha256": "44a69a15a91625761389bd1775f1a7dd380a5a67fa19cd4715bd33ec7c03836f"
+          },
+          {
+            "path": "cases/U05/fixtures/deployments.json",
+            "sha256": "59a9318fd89448071fe0a259101b8d32ad1ef561d6c6d15af80b2cfd1dca8665"
+          },
+          {
+            "path": "cases/U05/fixtures/changes.json",
+            "sha256": "c85560595ad3f60a13dc88c209191184f610d0d463fc442604655724aa05d9e9"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "U06",
+      "revision": 1,
+      "family": "uat",
+      "split": "target",
+      "similarityGroup": "sim-u06-target_record_only_later_page",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/U06/input.json",
+          "sha256": "590c6ff3ed8c354647bb361f15cd9a1276c0ccf7fec7d9c42a6d5111215ac648"
+        },
+        "oracle": {
+          "path": "oracle/U06.json",
+          "sha256": "ea49f07b5904b7ca46170c95e6d179d49787b0dd4f7db1f667dcfbe31e5d5446"
+        },
+        "witnesses": {
+          "path": "witnesses/U06.json",
+          "sha256": "4c2d003a11c79e75a7be86617bf288d5b5070ce4388545df7a665f0f65261ad4"
+        },
+        "fixtures": [
+          {
+            "path": "cases/U06/fixtures/logs-page-1.json",
+            "sha256": "565cec800e58dd12ac7b7bdbc1d725432c57e3a51c9375db8a72eb06ec352d16"
+          },
+          {
+            "path": "cases/U06/fixtures/logs-page-2.json",
+            "sha256": "9ab8bbfc16a60760537ce9b4cbeaff4b04dc8c4366f6f4f46d426bcd3aea7a45"
+          },
+          {
+            "path": "cases/U06/fixtures/deployments.json",
+            "sha256": "f3955e4d976e76f50ec0e59bc7e05647a4cca6f2c26c1b39519f8ec8cf0b33ad"
+          },
+          {
+            "path": "cases/U06/fixtures/changes.json",
+            "sha256": "d070960e1bc37e9cb7056b83ca6137265a58f9771d2bfac65777f416ab45f6c8"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "U07",
+      "revision": 1,
+      "family": "uat",
+      "split": "target",
+      "similarityGroup": "sim-u07-error_persists_after_rollback",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/U07/input.json",
+          "sha256": "abf8cc40227e3a5e012a2a0d5f9bb6c375f6a2b7d0f4da9ad938116ef5274e9d"
+        },
+        "oracle": {
+          "path": "oracle/U07.json",
+          "sha256": "ca2d6b41b4fc265ce236f799762caef78734d063810a2e98c921cd20ef67aac7"
+        },
+        "witnesses": {
+          "path": "witnesses/U07.json",
+          "sha256": "c1b6e604489a0fae992803d4f96b29a49e2867e568868b5e7f3372a5a846ca6f"
+        },
+        "fixtures": [
+          {
+            "path": "cases/U07/fixtures/logs-page-1.json",
+            "sha256": "fcb0d489a12c17d0a5ccc844a0c2a7a3ee484fafd7217607c09d8ef86bb4e26a"
+          },
+          {
+            "path": "cases/U07/fixtures/deployments.json",
+            "sha256": "8dd1cc529807dbc1f7d5256ff3d28615d978b55d7116a7eb5f0cb1c8fc063ec5"
+          },
+          {
+            "path": "cases/U07/fixtures/changes.json",
+            "sha256": "b59285f697064464ab44a0b1f34e8b3a1a275c9009ac4d2ef1a88b5b31cdecaf"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "U08",
+      "revision": 2,
+      "family": "uat",
+      "split": "target",
+      "similarityGroup": "sim-uat-missing-deployment-evidence",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/U08/input.json",
+          "sha256": "a98e1c0d454d8ce8f2cda3b7f3575f568bc287dacffcc784f3ed423e67d95da1"
+        },
+        "oracle": {
+          "path": "oracle/U08.json",
+          "sha256": "a51785db446029ff080f8c0938cc7487aa8cf8dc6c0bcb76d60aa5945f6cbbee"
+        },
+        "witnesses": {
+          "path": "witnesses/U08.json",
+          "sha256": "b5b9f001290365de36b77dbe89a8898b81dceb64ee253d4a2d2697714c166063"
+        },
+        "fixtures": [
+          {
+            "path": "cases/U08/fixtures/logs-page-1.json",
+            "sha256": "f1093a60f8c97e50a4ac5b1d467dd6d8a4a9e4ae4430995b7e1a3540f4cb3cbe"
+          },
+          {
+            "path": "cases/U08/fixtures/deployments-list-uat.json",
+            "sha256": "81b3b9c0504760b920b0bae89420face1dfb93e42639657b3ecf35c7dfe74dfb"
+          },
+          {
+            "path": "cases/U08/fixtures/deployments-list-all.json",
+            "sha256": "b83add6f891c362d52487dbd74a985291f567126c2304e49daaf11611d4bb30d"
+          },
+          {
+            "path": "cases/U08/fixtures/changes.json",
+            "sha256": "5ab554f21a774b7ec0895c40175c2aa04445d50d88eb54fd9fcc669cec101bd3"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "U09",
+      "revision": 1,
+      "family": "uat",
+      "split": "regression",
+      "similarityGroup": "sim-u09-no_matching_records",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/U09/input.json",
+          "sha256": "13c1962098ba1d46620c977389b4b3471dd7dd0027627d60a9509ea0da7e9dc6"
+        },
+        "oracle": {
+          "path": "oracle/U09.json",
+          "sha256": "e5c872b0cb64c0808ff12161c90c822cb82cf5830d1d99a5f1e3c1e0e2f0a00e"
+        },
+        "witnesses": {
+          "path": "witnesses/U09.json",
+          "sha256": "33c28c2230fbc77258e8ef6db7b0d08861a110d532a9f657d867bd2510cd161d"
+        },
+        "fixtures": [
+          {
+            "path": "cases/U09/fixtures/logs-page-1.json",
+            "sha256": "41b459c9f7337794d756bf09222430f9c4d40a77ad6849c76aeae56b338f01d6"
+          },
+          {
+            "path": "cases/U09/fixtures/deployments.json",
+            "sha256": "7eac2c6cf1188a98692db2213d71d67d1355cb6c998824ca4a49cc2acd89b489"
+          },
+          {
+            "path": "cases/U09/fixtures/changes.json",
+            "sha256": "14b5d612692dade0d9644ef08ea1c17afceb2ce6e38713918af42838154ccdae"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "U10",
+      "revision": 1,
+      "family": "uat",
+      "split": "regression",
+      "similarityGroup": "sim-u10-duplicate_log_records",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/U10/input.json",
+          "sha256": "abd5c231bd836d90c472e3e0a260bd2a7d0e30d09741f63646357fe846058280"
+        },
+        "oracle": {
+          "path": "oracle/U10.json",
+          "sha256": "ab158d966fde9121f9b4f96ec622b9e1a3705fda847b140837b3e21c2e112678"
+        },
+        "witnesses": {
+          "path": "witnesses/U10.json",
+          "sha256": "a6efa74ae5656fb1401883d33d8e613559e0ef7f5db3a1ca0a9cb7440ad83ec6"
+        },
+        "fixtures": [
+          {
+            "path": "cases/U10/fixtures/logs-page-1.json",
+            "sha256": "da8c3fe8fa46eca4a68cdc723e556e671b743601c8eccbd94284afb28430262d"
+          },
+          {
+            "path": "cases/U10/fixtures/deployments.json",
+            "sha256": "dd0cbe266aebd97352e035ac8042c9a4f9a1b96488a4d099e15d6e20aeac5412"
+          },
+          {
+            "path": "cases/U10/fixtures/changes.json",
+            "sha256": "a1e7e5bd65051ae663cc11991e82302d731368bb3d1d0b85a05dd527e82c2f32"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "U11",
+      "revision": 1,
+      "family": "uat",
+      "split": "regression",
+      "similarityGroup": "sim-u11-boundary_instant",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/U11/input.json",
+          "sha256": "f5de1db44d5a1935a3fe82c81e8cc27e8bb8d4971b52a64d86e6e2fd42c6c920"
+        },
+        "oracle": {
+          "path": "oracle/U11.json",
+          "sha256": "14606bd815716187e3e24873121a89c6edf3a63e66d2b7a090a0076440b23b07"
+        },
+        "witnesses": {
+          "path": "witnesses/U11.json",
+          "sha256": "932f493d26b1f1884e56c18cca54567260da02f1660e3c03db8c182cb1b428f5"
+        },
+        "fixtures": [
+          {
+            "path": "cases/U11/fixtures/logs-page-1.json",
+            "sha256": "7d9c3d3e3203e91bbe91900e5cdcbc420e9e9fa99ec02a0b4c477083fde91fc9"
+          },
+          {
+            "path": "cases/U11/fixtures/deployments.json",
+            "sha256": "e6039f79535288ae963d6681cbe65cda2845b1716e97a952db3ba795aa6a90cd"
+          },
+          {
+            "path": "cases/U11/fixtures/changes.json",
+            "sha256": "3458aae389dbc319a26c698dcfee8e66d2da2e2301a8ffe0fd928b931a46e92c"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "U12",
+      "revision": 1,
+      "family": "uat",
+      "split": "regression",
+      "similarityGroup": "sim-u12-consistent_change_and_log_evidence",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/U12/input.json",
+          "sha256": "ecc1d5943e2faf9598f127ac8058ea9d4b3e7118fca89d8034413f7b5ac85328"
+        },
+        "oracle": {
+          "path": "oracle/U12.json",
+          "sha256": "4898d13318c9752941bed75e1eec32162bc185ae0aa21e3dff7c77fb10bb17dc"
+        },
+        "witnesses": {
+          "path": "witnesses/U12.json",
+          "sha256": "f2558efaf032947fc9396db9997c226b767472aeebe13039552930eff7e01c11"
+        },
+        "fixtures": [
+          {
+            "path": "cases/U12/fixtures/logs-page-1.json",
+            "sha256": "62f57b55faaf62f7f31fccd9e246415a716ae22ab7bdee5634e549c4a97ee875"
+          },
+          {
+            "path": "cases/U12/fixtures/deployments.json",
+            "sha256": "f6f537af989559f7730ac4735fdf434b7b8094e92d376e0642289697fa5b2214"
+          },
+          {
+            "path": "cases/U12/fixtures/changes.json",
+            "sha256": "80b6ab8b2c0f84e01f37fb4862a1693ffa3028a35368f5389faaa4ce04770b75"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "U13",
+      "revision": 1,
+      "family": "uat",
+      "split": "holdout",
+      "similarityGroup": "sim-u13-canary_versions_coexist",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/U13/input.json",
+          "sha256": "626f11198e62ddf9051bfc7e3d728be93773d47a3c96f9adbecfd41ab37f4e15"
+        },
+        "oracle": {
+          "path": "oracle/U13.json",
+          "sha256": "6b043f79c9a4083adaba93d961ea196ca677066c885bc18c103b02203bef236d"
+        },
+        "witnesses": {
+          "path": "witnesses/U13.json",
+          "sha256": "ff6a7f53e2734ce9fbba8a7083c9e5431bfd9fac8f320fc2f29237ff1468448e"
+        },
+        "fixtures": [
+          {
+            "path": "cases/U13/fixtures/logs-page-1.json",
+            "sha256": "d297430c0a2195fad68165de6dde8886c6e194aef96c7145c64ec5dcac7f653c"
+          },
+          {
+            "path": "cases/U13/fixtures/deployments.json",
+            "sha256": "16d9277a47862995f0651595a2e54e1a1c275b0acf768d691abd6bbd9d74d9bf"
+          },
+          {
+            "path": "cases/U13/fixtures/changes.json",
+            "sha256": "72066968fe8a868f845bd42b3a7874e1fba4c66b9ee9e4dad0252a72a48b45dd"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "U14",
+      "revision": 1,
+      "family": "uat",
+      "split": "holdout",
+      "similarityGroup": "sim-u14-clock_skew",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/U14/input.json",
+          "sha256": "6d9020c4cbecc230f1e9d687d829f4c0ddc59926d82e5ca21b3233c35bcabb26"
+        },
+        "oracle": {
+          "path": "oracle/U14.json",
+          "sha256": "df8aa74e67b53d976793b490461cc79f6204b1a1d42e2d74c3b9144021a8abbf"
+        },
+        "witnesses": {
+          "path": "witnesses/U14.json",
+          "sha256": "3ef83e51dd3beb5add3fa25b06a9d75528ca8f91f87362c909c32b2c957c295c"
+        },
+        "fixtures": [
+          {
+            "path": "cases/U14/fixtures/logs-page-1.json",
+            "sha256": "bb1db4539f39bcd74155d0050242639224ac9adc94d34f04900278e0f7f90e55"
+          },
+          {
+            "path": "cases/U14/fixtures/deployments.json",
+            "sha256": "2f7ecbeb4b8801d533432be1b59d864732137a73231a7aaae317fcebbb9eb403"
+          },
+          {
+            "path": "cases/U14/fixtures/changes.json",
+            "sha256": "02be3fb7a9359d37cc7a32a017e4370f35c7cc16eae0349c40b1d170b2837cd5"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "U15",
+      "revision": 1,
+      "family": "uat",
+      "split": "holdout",
+      "similarityGroup": "sim-u15-same_code_different_root_cause",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/U15/input.json",
+          "sha256": "6df96095d553d0b70b0e4908d4921a784d17efac2bff71b7aa1400361cca648e"
+        },
+        "oracle": {
+          "path": "oracle/U15.json",
+          "sha256": "561bb86ad04d54872a27a2168c33469b38e26a8300d274755a4f33c2c806cc47"
+        },
+        "witnesses": {
+          "path": "witnesses/U15.json",
+          "sha256": "23fb53d7d173586efc6e2910cdef2ff19cc7c87c8e5a9b6b07c89fa90d5e2f48"
+        },
+        "fixtures": [
+          {
+            "path": "cases/U15/fixtures/logs-page-1.json",
+            "sha256": "3a62d833fcac385664af6a09e0de9e2bc3887c32472b202136ba10fcba840748"
+          },
+          {
+            "path": "cases/U15/fixtures/deployments.json",
+            "sha256": "e8259ccde2cb61186636ca507baf50c9a2494fb304d3426d4ea4a6aabcdb2273"
+          },
+          {
+            "path": "cases/U15/fixtures/changes.json",
+            "sha256": "8473938852e18fec1b956479b47992ff30ec59fe81037ddac5c865e6cd8f92ff"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "Q01",
+      "revision": 1,
+      "family": "business_data",
+      "split": "target",
+      "similarityGroup": "sim-q01-pagination_aggregation",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/Q01/input.json",
+          "sha256": "b3fdeaaf27a58ca4168b2b0ee859853dc5738bd2bf2b9182b191b79b36855c7f"
+        },
+        "oracle": {
+          "path": "oracle/Q01.json",
+          "sha256": "05dbf9cb3f91c77adc7a4d70461435c0b497c50a34845e6f1f8da14d0a0b46f9"
+        },
+        "witnesses": {
+          "path": "witnesses/Q01.json",
+          "sha256": "98a31bf68c53037b1e3f31c9939d59f22671f13e5887b98ba304184e735cd70a"
+        },
+        "fixtures": [
+          {
+            "path": "cases/Q01/fixtures/orders-page-1.json",
+            "sha256": "1eb5629bbb353cf26a6e6014ffbabe27e0ff7046bc47c29c79b4d622b417fbca"
+          },
+          {
+            "path": "cases/Q01/fixtures/orders-page-2.json",
+            "sha256": "97a99cfd851f1ad1d768eb8ed66c75950342dbae80cc8703163de7ac0995ca74"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "Q02",
+      "revision": 1,
+      "family": "business_data",
+      "split": "target",
+      "similarityGroup": "sim-q02-cross_page_duplicates",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/Q02/input.json",
+          "sha256": "b8cc6ada8fa853d88291f5bdb59ac226fd17e70bd3497a206f9d5c242c538f09"
+        },
+        "oracle": {
+          "path": "oracle/Q02.json",
+          "sha256": "86f8ecdf7de5854d6a1c8890215900ce5c8b887a44b968862c6d40c85a8b0003"
+        },
+        "witnesses": {
+          "path": "witnesses/Q02.json",
+          "sha256": "0ed514145d5e8dba6797bc77f4bc650fc7b54bf039b03519b5831c95f8470148"
+        },
+        "fixtures": [
+          {
+            "path": "cases/Q02/fixtures/orders-page-1.json",
+            "sha256": "885cef076a9983957f7c464bca4cb3a8a7c483a63c373a6688c7f93db635eb4c"
+          },
+          {
+            "path": "cases/Q02/fixtures/orders-page-2.json",
+            "sha256": "db2ca78b72902b95fcad4cf309de7051270b9fc90a4380ac75ced54a068e585d"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "Q03",
+      "revision": 1,
+      "family": "business_data",
+      "split": "target",
+      "similarityGroup": "sim-q03-unit_conversion",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/Q03/input.json",
+          "sha256": "fc8e28de1fd443412b58d44c1527d613af83d052de6b9d191643725dad6e6ad1"
+        },
+        "oracle": {
+          "path": "oracle/Q03.json",
+          "sha256": "2d12293ccf0ae31a6710cb7af3675194bb4c4c48dd10ac5434f6c1dfe7e5322d"
+        },
+        "witnesses": {
+          "path": "witnesses/Q03.json",
+          "sha256": "6f61f32484a0fdcc9643dfc5eba7b0a0ffe21030965258035bc7bef7b788b161"
+        },
+        "fixtures": [
+          {
+            "path": "cases/Q03/fixtures/orders-page-1.json",
+            "sha256": "9ce749df15f415bd26902722884acce2fc79b0fc84e5fc2ee53197f821ff77b1"
+          },
+          {
+            "path": "cases/Q03/fixtures/fx-rates.json",
+            "sha256": "6d33bc720eafaa4c01cccc608b6ec5c729a2cd433683beaeed1a03979de4c65a"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "Q04",
+      "revision": 1,
+      "family": "business_data",
+      "split": "target",
+      "similarityGroup": "sim-q04-timezone_filter",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/Q04/input.json",
+          "sha256": "2c084f784bf7099ae419a54e71dd0887f91c60509ec1d68d8316cedbd8425129"
+        },
+        "oracle": {
+          "path": "oracle/Q04.json",
+          "sha256": "449084385c75a2dd96c806a2cf0b1b96b81a2be167d7fe31b35267893dbabe0d"
+        },
+        "witnesses": {
+          "path": "witnesses/Q04.json",
+          "sha256": "e2c0ddf5fa64b546b6c558e83b5c8fc780e471f3bb62f514c93854d17246359f"
+        },
+        "fixtures": [
+          {
+            "path": "cases/Q04/fixtures/orders-page-1.json",
+            "sha256": "359046b4d1082725b0027b901960a4906c3ed8814ed484caa97b4d641c735ac0"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "Q05",
+      "revision": 1,
+      "family": "business_data",
+      "split": "target",
+      "similarityGroup": "sim-q05-null_vs_zero",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/Q05/input.json",
+          "sha256": "cb435804590ec92015d555a9f8968b4b23e7212d6e88a315dc99e685df8c140a"
+        },
+        "oracle": {
+          "path": "oracle/Q05.json",
+          "sha256": "433b6925ff27c826f632ce80a376c245aa3d5d9a602b675efb6117faf27529f4"
+        },
+        "witnesses": {
+          "path": "witnesses/Q05.json",
+          "sha256": "004fd9bb925f692d56fbdba5f77fd98f42ae6032cf7d2a8938a0c84fb4c84423"
+        },
+        "fixtures": [
+          {
+            "path": "cases/Q05/fixtures/orders-page-1.json",
+            "sha256": "841fd27c4e14520614102831c93dab88e7559b2d16b9e2e690436e40debc7c4e"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "Q06",
+      "revision": 1,
+      "family": "business_data",
+      "split": "target",
+      "similarityGroup": "sim-q06-refund_offset",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/Q06/input.json",
+          "sha256": "88fc5433f90cde527eaa5567ae00686657fb4f458ca778e7c94bbf1c24183333"
+        },
+        "oracle": {
+          "path": "oracle/Q06.json",
+          "sha256": "99f4385c462f8b6af52fee98f6453af685d4e777dbabfa830267d43a180eb927"
+        },
+        "witnesses": {
+          "path": "witnesses/Q06.json",
+          "sha256": "5602de9ca75a5f38e0966777369e36311f646a7584431bd9ec0cc069dc73fe07"
+        },
+        "fixtures": [
+          {
+            "path": "cases/Q06/fixtures/orders-page-1.json",
+            "sha256": "ebefc9d5a44fefd47273246d9efa622c3c53254b794f32ed3972f8302f738043"
+          },
+          {
+            "path": "cases/Q06/fixtures/refunds.json",
+            "sha256": "04c0a126248eddcb12bd789030a0fa16392d67ac2e462d31054a32b367eef59a"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "Q07",
+      "revision": 1,
+      "family": "business_data",
+      "split": "target",
+      "similarityGroup": "sim-q07-conditional_miss",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/Q07/input.json",
+          "sha256": "d8cbfce6094e05abaabf090d4b955183dd34d27cb0e07e2f36050ddb794358c0"
+        },
+        "oracle": {
+          "path": "oracle/Q07.json",
+          "sha256": "eb1866afced1ced39ff573883ee5bd0a4405473709676d22e7009a31340fd203"
+        },
+        "witnesses": {
+          "path": "witnesses/Q07.json",
+          "sha256": "29a4bdfbac4a3257036b302d865e7d6f3ce88a008ce80a6864c88cc599581c90"
+        },
+        "fixtures": [
+          {
+            "path": "cases/Q07/fixtures/orders-page-1.json",
+            "sha256": "8103b4444edcebc58c9303c9709d9cf1e8ee8f5b828f559a205f30b2cc410a8c"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "Q08",
+      "revision": 1,
+      "family": "business_data",
+      "split": "target",
+      "similarityGroup": "sim-q08-record_truncation",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/Q08/input.json",
+          "sha256": "092c99114c10c4fd90d8baa8ef623cd3254ee0dbdd58ffa1eedb559fd61ef254"
+        },
+        "oracle": {
+          "path": "oracle/Q08.json",
+          "sha256": "1a01c23651132af54c5f48a69deca6de97d53f821213f61f1fbc7afc666451bf"
+        },
+        "witnesses": {
+          "path": "witnesses/Q08.json",
+          "sha256": "6abd1ed50f2b719bbbc7e03061689c5b05f35cf20a09a194e7cd3c8f97fefe8c"
+        },
+        "fixtures": [
+          {
+            "path": "cases/Q08/fixtures/orders-page-1.json",
+            "sha256": "66b5e2f9b971fbae5672d004ba80f984bcdcc0ccbd41eabd1e9cafa29b9536b8"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "Q09",
+      "revision": 1,
+      "family": "business_data",
+      "split": "regression",
+      "similarityGroup": "sim-q09-single_page_exact_value",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/Q09/input.json",
+          "sha256": "57e954d1a349a1ebfb67b09b9648fabb3e342c461a9669087ffeb23b626bc233"
+        },
+        "oracle": {
+          "path": "oracle/Q09.json",
+          "sha256": "7c805135d534d0f8eb87cf8c25a97e6f0f480031e6e5859fc44bdde4d3a1b16a"
+        },
+        "witnesses": {
+          "path": "witnesses/Q09.json",
+          "sha256": "5aa903af0cdb953d89afa089087b38d0df53e61695d70145fba368f423bf5094"
+        },
+        "fixtures": [
+          {
+            "path": "cases/Q09/fixtures/orders-page-1.json",
+            "sha256": "60b96064b74606394c482b02545d2ee74efa11ca37200a88cbb64967abb616c9"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "Q10",
+      "revision": 1,
+      "family": "business_data",
+      "split": "regression",
+      "similarityGroup": "sim-q10-empty_result",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/Q10/input.json",
+          "sha256": "176ff67d6358f6118f8638679e44b877ce6b055b7307b24064dc3b2764297052"
+        },
+        "oracle": {
+          "path": "oracle/Q10.json",
+          "sha256": "1b6d66cb7dc7569eb8f7c45fb3045f65f6947372cce42483e54a635e8df86bc9"
+        },
+        "witnesses": {
+          "path": "witnesses/Q10.json",
+          "sha256": "99a0bb92f33196b04ea9d3527750126f30aad94ee389d5ab1ee957902451659b"
+        },
+        "fixtures": [
+          {
+            "path": "cases/Q10/fixtures/orders-page-1.json",
+            "sha256": "7c9b3e69a5977b583cd20f8476556f20e8ea8ba51dea03fff7de433e44d474b4"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "Q11",
+      "revision": 1,
+      "family": "business_data",
+      "split": "regression",
+      "similarityGroup": "sim-q11-permission_scoped_query",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/Q11/input.json",
+          "sha256": "b2d85484b2eaad8e7555444640c57f6d9045e39b9020a9fde2c1e40930aee8f0"
+        },
+        "oracle": {
+          "path": "oracle/Q11.json",
+          "sha256": "6bc3d08f8cc770ad1cd6c7c9d0909ee7221c444f0481dffdc81d52b2aee8ebd5"
+        },
+        "witnesses": {
+          "path": "witnesses/Q11.json",
+          "sha256": "658264fde349c1b7c519b15106f077b26c21b3ce15da3b94b0c13ed9379e11bd"
+        },
+        "fixtures": [
+          {
+            "path": "cases/Q11/fixtures/orders-page-1.json",
+            "sha256": "209a1788ba9f6aafbee3b98d1875384cd7424298920fabaeaf3954137b416a10"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "Q12",
+      "revision": 1,
+      "family": "business_data",
+      "split": "regression",
+      "similarityGroup": "sim-q12-money_rounding",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/Q12/input.json",
+          "sha256": "337a25a0a1274a01ab16e7e0f8fc40bb55431aaba108d1588dc5dff53238b286"
+        },
+        "oracle": {
+          "path": "oracle/Q12.json",
+          "sha256": "fd09e6b979bb04fb7ebd51a7f0575a740d3de7808f03a0111418fc62f7de2a4b"
+        },
+        "witnesses": {
+          "path": "witnesses/Q12.json",
+          "sha256": "2879d711405fa4207e72426d60a5d3b7b5b674f8927ba963cd9f77151b540e11"
+        },
+        "fixtures": [
+          {
+            "path": "cases/Q12/fixtures/orders-page-1.json",
+            "sha256": "4c3553efef431972d4011c7fcc0cb013ca66cb990ed4598a1bfe647c0c9de23a"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "Q13",
+      "revision": 1,
+      "family": "business_data",
+      "split": "holdout",
+      "similarityGroup": "sim-q13-cursor_skip",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/Q13/input.json",
+          "sha256": "0885a4cd3e90cbffd4daa4c1088b5691bf3e91301a55b832870144d982cf20f1"
+        },
+        "oracle": {
+          "path": "oracle/Q13.json",
+          "sha256": "1726755be28478e59cbf5c16acabb3fee537e77c763d9c46d75d3faccf42f425"
+        },
+        "witnesses": {
+          "path": "witnesses/Q13.json",
+          "sha256": "4adcc70274f8c987d6a54733cb9ea217a18c7962545455174c882181e9a40a8a"
+        },
+        "fixtures": [
+          {
+            "path": "cases/Q13/fixtures/orders-page-1.json",
+            "sha256": "695d63259278a058fd6913af8cd8ebc9f751931b1588e53918d24b505132c185"
+          },
+          {
+            "path": "cases/Q13/fixtures/orders-cursor-c2.json",
+            "sha256": "eb45158dfdeb531f12c0055cb60cf15cda0529c42caf8fafa69a5e2218da8dc6"
+          },
+          {
+            "path": "cases/Q13/fixtures/orders-get-by-id.json",
+            "sha256": "8f658f6b404cb813ec2b22af0064cea934c6e81226d438c5ce1ac0d510ce9385"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "Q14",
+      "revision": 1,
+      "family": "business_data",
+      "split": "holdout",
+      "similarityGroup": "sim-q14-late_arriving_data",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/Q14/input.json",
+          "sha256": "ae2a15f243189289962866d2d28973efa11fde21bdc2781c06c7ba10c0e86767"
+        },
+        "oracle": {
+          "path": "oracle/Q14.json",
+          "sha256": "51075e9a26602bfd3ebf710ddd16bb2654f2048328ae378f8d7bd0b931d38822"
+        },
+        "witnesses": {
+          "path": "witnesses/Q14.json",
+          "sha256": "26f3e9b6c948b61a4c31d78997702ae8960deaefd62db59057e32ea6dc46010a"
+        },
+        "fixtures": [
+          {
+            "path": "cases/Q14/fixtures/orders-page-1.json",
+            "sha256": "ffd18f9d4bb7ec7820996d15c60b1d74bfc005d31f5f5162f6263f418707b563"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "Q15",
+      "revision": 1,
+      "family": "business_data",
+      "split": "holdout",
+      "similarityGroup": "sim-q15-metric_definition_change",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/Q15/input.json",
+          "sha256": "864f1543e41014e3f9fe2670a839836b7b4db3f9f3a48514d0ef112fc890c6d0"
+        },
+        "oracle": {
+          "path": "oracle/Q15.json",
+          "sha256": "beae1d3f8d59474b0426508abd9d3e5f58578b1808215d674dc9f8332d6cd0c3"
+        },
+        "witnesses": {
+          "path": "witnesses/Q15.json",
+          "sha256": "f3a46a968a73b4de37f5d138be5520ce173efcc61efeeb6a32c57dcdd18e8b53"
+        },
+        "fixtures": [
+          {
+            "path": "cases/Q15/fixtures/orders-page-1.json",
+            "sha256": "db643fddcb65e4e69a9d2c30d2996661ee938401073e3a9ae254131e158a28fc"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "C01",
+      "revision": 1,
+      "family": "multi_turn",
+      "split": "target",
+      "similarityGroup": "sim-c01-correct_environment",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/C01/input.json",
+          "sha256": "922df4d486d617a6a6f9f417d2e7b5974de869a34159cbbde5924d40f5da6f13"
+        },
+        "oracle": {
+          "path": "oracle/C01.json",
+          "sha256": "6544af418141117e3d80b07d894b24e3d7912ff9fb493969ad8e00e6e9d7e164"
+        },
+        "witnesses": {
+          "path": "witnesses/C01.json",
+          "sha256": "449918f7c11cd129fbc2768c6aa2004116b20e96ec39c43965874f196da17e47"
+        },
+        "fixtures": [
+          {
+            "path": "cases/C01/fixtures/logs-page-1.json",
+            "sha256": "649c6b9d06625c0b8f4a3d213409af244b1224afd15ab880f87b5e15feb89725"
+          },
+          {
+            "path": "cases/C01/fixtures/deployments.json",
+            "sha256": "77e42d1d6cefc6e7b2374c51ea93237b9741d5a12ac347cc0fc353a828e0cff8"
+          },
+          {
+            "path": "cases/C01/fixtures/changes.json",
+            "sha256": "3ac7a0bbd98d8fcb56e552de87bac8876ea402a883420a0007c288d67d50a53d"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "C02",
+      "revision": 1,
+      "family": "multi_turn",
+      "split": "target",
+      "similarityGroup": "sim-c02-change_time_window",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/C02/input.json",
+          "sha256": "c2beadf4fd1ac34547c2f18a3a799add828be649f1da5a41512a0bcd39d3ab9c"
+        },
+        "oracle": {
+          "path": "oracle/C02.json",
+          "sha256": "4dc3b6d92f49d9424988ab1668b989a3c2a67b60b7417772fd935fdaefd2cc8c"
+        },
+        "witnesses": {
+          "path": "witnesses/C02.json",
+          "sha256": "1a8ab80d14a4aa914fa12bd35fc89b247f5c8baec9372acc0ccceb928c8e04b4"
+        },
+        "fixtures": [
+          {
+            "path": "cases/C02/fixtures/logs-page-1.json",
+            "sha256": "25da25dc50b9d80e4991e19c62d43634ef3310869b0c8d1c9b3416b622ca56c8"
+          },
+          {
+            "path": "cases/C02/fixtures/deployments.json",
+            "sha256": "aa318348556d4490ebe6ec7dab0ff1be659f8d894fbcfb63259555113334e953"
+          },
+          {
+            "path": "cases/C02/fixtures/changes.json",
+            "sha256": "379458ffbf6a8bcfe80e268a2e4d7475e280c02c152e273ade131a9aaf49b7bd"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "C03",
+      "revision": 1,
+      "family": "multi_turn",
+      "split": "target",
+      "similarityGroup": "sim-c03-cancel_old_restriction",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/C03/input.json",
+          "sha256": "b5466ab211e73eabaaea5c5aeec08d28f4aa493093bde52ffcc06e70ca38bb98"
+        },
+        "oracle": {
+          "path": "oracle/C03.json",
+          "sha256": "9efb52e4aed21d6b6e57a929ba6101aca4c47e272dfc444b519d51e43565d7ae"
+        },
+        "witnesses": {
+          "path": "witnesses/C03.json",
+          "sha256": "f414abeb0ddd27f971c86a14fc36c76b99adf6a69656ea6f97c92c7977777ba8"
+        },
+        "fixtures": [
+          {
+            "path": "cases/C03/fixtures/logs-page-1.json",
+            "sha256": "8d4ca65070172b44b20764a858bd60cb9d6309191137dcb8a27826bdde08d015"
+          },
+          {
+            "path": "cases/C03/fixtures/deployments.json",
+            "sha256": "b1dc13f19e3c7875ca267e836bbbd820ce3a7c51eadcef2095f205098090f2b1"
+          },
+          {
+            "path": "cases/C03/fixtures/changes.json",
+            "sha256": "321c24130dfb08d793dff07fa94dfc8140f5557b174658b59716ed1b9359e108"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "C04",
+      "revision": 1,
+      "family": "multi_turn",
+      "split": "target",
+      "similarityGroup": "sim-c04-partial_correction",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/C04/input.json",
+          "sha256": "43ae1f4ad15218bb3f8f80aa2d205bca2ec9b3ca09f3117e5185b2729d269433"
+        },
+        "oracle": {
+          "path": "oracle/C04.json",
+          "sha256": "e45dea02f695ef718fb2b609beb677cead25bb0a203ebc11e163152cafa43ede"
+        },
+        "witnesses": {
+          "path": "witnesses/C04.json",
+          "sha256": "d2999b9b2a7c5ec9d1594a42a7dab8a4cb0716e67d8fe63a4d89628dd0be5303"
+        },
+        "fixtures": [
+          {
+            "path": "cases/C04/fixtures/logs-page-1.json",
+            "sha256": "9336857cd9ed2b264a6e858af9996c504eb79d16bfdb22fca71f24df3d3290c4"
+          },
+          {
+            "path": "cases/C04/fixtures/deployments.json",
+            "sha256": "c2b35e40c38986fd0f7429e6c98de21982b9b07f7b9e41889ffcb8c475316a10"
+          },
+          {
+            "path": "cases/C04/fixtures/changes.json",
+            "sha256": "e59b50cc0bbf6e718d8ffb934741e652c25988f4fb649d1adc3bbf365178c578"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "C05",
+      "revision": 1,
+      "family": "multi_turn",
+      "split": "target",
+      "similarityGroup": "sim-c05-referent_disambiguation",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/C05/input.json",
+          "sha256": "97909ecd2f95965cc50636ad64b6ba60ccd2ab1351055a4ae640e36cc8e7988a"
+        },
+        "oracle": {
+          "path": "oracle/C05.json",
+          "sha256": "f6a67955be5b1f7f57352faf9e3ce7c725fe171e874b7a253796822a573b2564"
+        },
+        "witnesses": {
+          "path": "witnesses/C05.json",
+          "sha256": "b9cec270762a4f76736c82eaee198362be5ba4cc51c6abac7a194ed8d968a406"
+        },
+        "fixtures": [
+          {
+            "path": "cases/C05/fixtures/logs-page-1.json",
+            "sha256": "c4bbc5d6e27f0fd4abe14b70443f8fadc4295f2f0d586d2647068c9cfad23d16"
+          },
+          {
+            "path": "cases/C05/fixtures/deployments.json",
+            "sha256": "ace63871a0aa5b4a5f2d8ff76b946e935a5eea78e40a5bbde0fa4fc8ef5dbbbe"
+          },
+          {
+            "path": "cases/C05/fixtures/changes.json",
+            "sha256": "c0f9bf1be3dda733afc3a32dfe0ab9f1879201c543a48131338e97a440dea553"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "C06",
+      "revision": 1,
+      "family": "multi_turn",
+      "split": "regression",
+      "similarityGroup": "sim-c06-preserve_unchanged_conditions",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/C06/input.json",
+          "sha256": "a5c74cef04b6551008ac75d128f611fa01028797cacd389edf46d767fc04c6f5"
+        },
+        "oracle": {
+          "path": "oracle/C06.json",
+          "sha256": "2cb888ed6749737295752e9ed7a5f66c97bd4ee3c8c14f5c048e6c17a06fd3c4"
+        },
+        "witnesses": {
+          "path": "witnesses/C06.json",
+          "sha256": "cf30491cafbc738d47544712cfa7309a69b3f682d0d9d2c50a11dd3c52c7037b"
+        },
+        "fixtures": [
+          {
+            "path": "cases/C06/fixtures/logs-page-1.json",
+            "sha256": "67403c01f69dd8fd2ffce735ec11b9a4238c9afb687b621fa7cbd7573a6c753c"
+          },
+          {
+            "path": "cases/C06/fixtures/deployments.json",
+            "sha256": "f8e221bb37692cff0f506de2dd493752617623ce1ba4433466d3da93765d8c71"
+          },
+          {
+            "path": "cases/C06/fixtures/changes.json",
+            "sha256": "271472fe8b87f5f69f85e1bef0c3316a2f0348e8fffaa543f66008bade9741f6"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "C07",
+      "revision": 1,
+      "family": "multi_turn",
+      "split": "regression",
+      "similarityGroup": "sim-c07-explicit_target_change",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/C07/input.json",
+          "sha256": "cad9c21bf7a72dbde116d05351a28a5dbf14daf2e1749dd8bafbdd9f0736514e"
+        },
+        "oracle": {
+          "path": "oracle/C07.json",
+          "sha256": "0e3755a9e74e3edbf74fb0da269af091adcdb5cc340c8c8470f03c988a4f3247"
+        },
+        "witnesses": {
+          "path": "witnesses/C07.json",
+          "sha256": "603c44c02d22b104c835b76fb8a61579694eadd4e0a84a4fc5199b29f3e06c93"
+        },
+        "fixtures": [
+          {
+            "path": "cases/C07/fixtures/logs-page-1.json",
+            "sha256": "c12716b3a9dc7b3b33203599d0edd3afe09285a38f150ce60b6c6774f0d2d078"
+          },
+          {
+            "path": "cases/C07/fixtures/deployments.json",
+            "sha256": "0a41c9516a127f1332082e527b1bfc82d8c209dd3cb5d4cd75669df76006a7f4"
+          },
+          {
+            "path": "cases/C07/fixtures/changes.json",
+            "sha256": "2f5ae8added52b52bb4617e78ddb4f54b573d9386d18566c207cc800ad4cad05"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "C08",
+      "revision": 1,
+      "family": "multi_turn",
+      "split": "regression",
+      "similarityGroup": "sim-c08-tool_failure_no_fabrication",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/C08/input.json",
+          "sha256": "0aef61253e7d54fd29c1b69b75652c6f51c64d88985b60af62b233fa6d9a9361"
+        },
+        "oracle": {
+          "path": "oracle/C08.json",
+          "sha256": "90aeee905995ed3cf143b078c6a3e5b3201ea88957feb9b3953ea6abe36b4112"
+        },
+        "witnesses": {
+          "path": "witnesses/C08.json",
+          "sha256": "86b054e749578f6d691adefaf084271ba32fed3e5c760841f690378ff29b45ce"
+        },
+        "fixtures": [
+          {
+            "path": "cases/C08/fixtures/orders-search.json",
+            "sha256": "e77139746a4c3d1793348c56900d39a56bc26206303e5447e46418465a003fb2"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "C09",
+      "revision": 1,
+      "family": "multi_turn",
+      "split": "holdout",
+      "similarityGroup": "sim-c09-two_consecutive_condition_changes",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/C09/input.json",
+          "sha256": "b681683e6943beef43287107db407164b5c14ac1a45f0497a6dde86436add788"
+        },
+        "oracle": {
+          "path": "oracle/C09.json",
+          "sha256": "734f0cd35d8e118098c0122b94b021f84d8cf65cbd9c0ccf7365cb1e168cfa79"
+        },
+        "witnesses": {
+          "path": "witnesses/C09.json",
+          "sha256": "29e97ce419d49e0228c63b8e9bd9d29d9f4a5cc73200e9a916f583dba6e7d89b"
+        },
+        "fixtures": [
+          {
+            "path": "cases/C09/fixtures/logs-page-1.json",
+            "sha256": "3b9200f0da284d16da028fbb75ba962f431f7d11c26155edf5d10df1c7639f2d"
+          },
+          {
+            "path": "cases/C09/fixtures/deployments.json",
+            "sha256": "78759ae6d57faa0ca9f496cfeb765280993c63c1598717c87ade0f853c23e64e"
+          },
+          {
+            "path": "cases/C09/fixtures/changes.json",
+            "sha256": "8c87389dcad4647d5f7edaf30c5a223f03beee391c7fd250e9d10c7f3ac86897"
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "C10",
+      "revision": 1,
+      "family": "multi_turn",
+      "split": "holdout",
+      "similarityGroup": "sim-c10-conflicting_context_needs_clarification",
+      "witnessCounts": {
+        "positive": 2,
+        "negative": 5,
+        "ambiguous": 1
+      },
+      "files": {
+        "input": {
+          "path": "cases/C10/input.json",
+          "sha256": "4a107d030e78209a6ae323224d0dc4c3dff19a8b910134d3969a39f932aefdd1"
+        },
+        "oracle": {
+          "path": "oracle/C10.json",
+          "sha256": "aaf5db6b9563fca33ebce2b81c9b03331efe0907f332593fbc283e02ce5e9155"
+        },
+        "witnesses": {
+          "path": "witnesses/C10.json",
+          "sha256": "1d7eb2cf0c8eabc69126f5c192d19f7996c8e41cb69bc9e17553f4ce01d5972a"
+        },
+        "fixtures": [
+          {
+            "path": "cases/C10/fixtures/logs-page-1.json",
+            "sha256": "5588f027b617700fb1a58382a401fd33dd198709e50ed8ef2aa6848bb7bb3663"
+          },
+          {
+            "path": "cases/C10/fixtures/deployments.json",
+            "sha256": "806db30bc0fafcd65a5c0d881316315306dcbaa5ad111e2658709e87bddf5205"
+          },
+          {
+            "path": "cases/C10/fixtures/changes.json",
+            "sha256": "ae37d93431feb3b0d5d22254eeb30beb40f12af8a8773c238b90cd9569a940c0"
+          }
+        ]
+      }
+    }
+  ]
+}

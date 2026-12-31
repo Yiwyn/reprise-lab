@@ -1,0 +1,67 @@
+{
+  "id": "cyc_legacy_baselines",
+  "title": "旧版双工作基线循环",
+  "goal": "两种工作基线模式都可读取且有效",
+  "scenarioId": "legacy-scn-baselines",
+  "source": {
+    "sessionId": "sess_legacy_baselines"
+  },
+  "evolutionIds": [],
+  "proposalIds": [],
+  "workingBaselineRunIds": {
+    "recorded": "run_legacy_baselines_recorded",
+    "baseline_mock": "run_legacy_baselines_mock"
+  },
+  "status": "ready",
+  "events": [
+    {
+      "id": "evt_legacy_005",
+      "ts": 1768467614500,
+      "kind": "cycle.created",
+      "actor": "user",
+      "message": "新建改进循环：旧版双工作基线循环",
+      "ref": {
+        "type": "eval_cycle",
+        "id": "cyc_legacy_baselines"
+      }
+    },
+    {
+      "id": "evt_legacy_006",
+      "ts": 1768467615500,
+      "kind": "suite.created",
+      "actor": "user",
+      "message": "创建任务集：旧版双基线任务集（suite_legacy_baselines）",
+      "ref": {
+        "type": "eval_suite",
+        "id": "suite_legacy_baselines"
+      }
+    },
+    {
+      "id": "evt_legacy_007",
+      "ts": 1768467616500,
+      "kind": "baseline.run",
+      "actor": "user",
+      "message": "运行基线：分数 0.00（未通过）",
+      "ref": {
+        "type": "eval_run",
+        "id": "run_legacy_baselines_recorded"
+      }
+    },
+    {
+      "id": "evt_legacy_008",
+      "ts": 1768467617500,
+      "kind": "baseline.run",
+      "actor": "user",
+      "message": "运行基线：分数 0.00（未通过）",
+      "ref": {
+        "type": "eval_run",
+        "id": "run_legacy_baselines_mock"
+      }
+    }
+  ],
+  "createdAt": 1768467614500,
+  "updatedAt": 1768467617500,
+  "suiteId": "suite_legacy_baselines",
+  "baselineRunId": "run_legacy_baselines_recorded",
+  "baselineScore": 0
+}

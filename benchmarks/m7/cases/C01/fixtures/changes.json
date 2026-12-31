@@ -1,0 +1,16 @@
+{
+  "tool": "changes.get",
+  "args": {
+    "id": "CH-2101"
+  },
+  "result": {
+    "record": {
+      "id": "CH-2101",
+      "environment": "PROD",
+      "service": "payment",
+      "deploymentId": "DEP-2101",
+      "summary": "prod retry change",
+      "createdAt": "2026-12-21T09:40:00Z"
+    }
+  }
+}

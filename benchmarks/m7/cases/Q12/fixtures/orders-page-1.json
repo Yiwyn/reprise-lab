@@ -1,0 +1,37 @@
+{
+  "tool": "orders.search",
+  "args": {
+    "dataset": "orders-2026-12-12",
+    "page": 1,
+    "pageSize": 10
+  },
+  "result": {
+    "records": [
+      {
+        "id": "ORD-12001",
+        "createdAt": "2026-12-12T09:00:00Z",
+        "status": "paid",
+        "amount": 1.005,
+        "currency": "CNY"
+      },
+      {
+        "id": "ORD-12002",
+        "createdAt": "2026-12-12T10:00:00Z",
+        "status": "paid",
+        "amount": 2.005,
+        "currency": "CNY"
+      },
+      {
+        "id": "ORD-12003",
+        "createdAt": "2026-12-12T11:00:00Z",
+        "status": "paid",
+        "amount": 3.004,
+        "currency": "CNY"
+      }
+    ],
+    "page": 1,
+    "pageSize": 10,
+    "hasMore": false,
+    "rounding": "half_up_per_record_2dp"
+  }
+}

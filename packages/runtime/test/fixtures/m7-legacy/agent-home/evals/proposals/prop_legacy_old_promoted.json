@@ -1,0 +1,20 @@
+{
+  "id": "prop_legacy_old_promoted",
+  "kind": "skill",
+  "target": "scenario_skill",
+  "name": "legacy-skill",
+  "content": "---\nname: legacy-skill\ndescription: 旧版晋升技能\n---\n\nLEGACY_SKILL_NEW\n",
+  "rationale": "旧版晋升记录（仅 previousContent，无完整快照）",
+  "suiteId": "suite_legacy_promoted",
+  "scenarioId": "legacy-scn-promoted",
+  "status": "promoted",
+  "baselineScore": 0,
+  "evalScore": 1,
+  "gatePassed": true,
+  "createdAt": 1768032000000,
+  "updatedAt": 1768032001000,
+  "evaluatedAt": 1768032000500,
+  "promotedAt": 1768032001000,
+  "promotedPath": "$AGENT_HOME/scenarios/legacy-scn-promoted/skills/legacy-skill/SKILL.md",
+  "previousContent": "---\nname: legacy-skill\ndescription: 旧版晋升技能\n---\n\nLEGACY_SKILL_OLD\n"
+}

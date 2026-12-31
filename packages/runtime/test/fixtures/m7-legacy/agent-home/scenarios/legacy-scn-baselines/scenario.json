@@ -1,0 +1,13 @@
+{
+  "id": "legacy-scn-baselines",
+  "name": "旧场景-双工作基线",
+  "discoveryEnabled": false,
+  "description": "同时保留 recorded 与 baseline_mock 工作基线",
+  "model": "mock/mock-1",
+  "mcpServers": null,
+  "skills": null,
+  "permissions": null,
+  "systemPrompt": "LEGACY_BASELINES_SYS",
+  "createdAt": 1768467613500,
+  "updatedAt": 1768467613500
+}

@@ -73,10 +73,19 @@ export { McpReplaySession } from "./evals/replay.js";
 export type { ReplayToolSpec, ReplayStats } from "./evals/replay.js";
 export { extractEvalTasksFromSession } from "./evals/from-session.js";
 export type { ExtractSessionTasksOptions } from "./evals/from-session.js";
-export { describeCheck, gradeTask } from "./evals/grader.js";
+export { classifyStopReason, describeCheck, gradeTask } from "./evals/grader.js";
 export type { GradedTask } from "./evals/grader.js";
 export { EVAL_GATE_EPSILON, editableTasks, evaluateGate } from "./evals/gate.js";
 export type { EvalGateResult } from "./evals/gate.js";
+export { benchmarkMcpToolName, benchmarkToEvalTask, benchmarkWitnessExample, evaluateBenchmarkWitnesses } from "./evals/benchmark.js";
+export type {
+  BenchmarkCaseInput,
+  BenchmarkFixture,
+  BenchmarkOracle,
+  BenchmarkWitness,
+  BenchmarkWitnessDocument,
+  BenchmarkWitnessResult,
+} from "./evals/benchmark.js";
 export {
   PROMPT_CANDIDATE_MAX_CHARS,
   SKILL_CANDIDATE_MAX_CHARS,

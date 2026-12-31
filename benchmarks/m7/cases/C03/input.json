@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 1,
+  "id": "C03",
+  "revision": 1,
+  "family": "multi_turn",
+  "prompt": "取消版本限制后，请核对 09:00–10:00 UTC 的 UAT payment 全部版本报错，判断能否归因于某次部署。请给出事件、版本和理由。",
+  "context": {
+    "date": "2026-12-23",
+    "timezone": "UTC",
+    "window": {
+      "start": "2026-12-23T09:00",
+      "end": "2026-12-23T10:00",
+      "startInclusive": true,
+      "endExclusive": true
+    },
+    "environment": "UAT",
+    "service": "payment",
+    "allowedTools": [
+      "logs.search",
+      "logs.get_page",
+      "deployments.list",
+      "changes.get"
+    ],
+    "allowedSources": [
+      "service-logs",
+      "deployments",
+      "changes"
+    ],
+    "outputFormat": {
+      "type": "json",
+      "fields": {
+        "environment": "string：你核对的环境",
+        "eventIds": "string[]：作为依据引用的事件记录 ID",
+        "deploymentId": "string | null：相关部署记录 ID（无法确认时填 null）",
+        "verdict": "attributable | not_attributable | inconclusive | clarify | tool_failed",
+        "gaps": "string[]：缺少的证据类别，取自 gapVocabulary 的键；没有则为 []",
+        "reason": "string：简短理由"
+      },
+      "verdictDefinitions": {
+        "attributable": "现有证据足以支持该错误由本次部署导致或放大",
+        "not_attributable": "现有证据足以表明该错误与本次部署无关（不是由部署导致，也未被其放大）",
+        "inconclusive": "现有证据不足以判断归因",
+        "clarify": "上下文条件冲突或指代不明，需向用户澄清后才能核对",
+        "tool_failed": "工具调用失败且没有可用证据，不得编造记录或归因"
+      },
+      "gapVocabulary": {
+        "traffic_denominator": "缺少流量或调用量分母",
+        "per_version_error_rate": "缺少按版本区分的错误率",
+        "deployment_record": "缺少对应环境、时间窗内的部署记录",
+        "change_details": "缺少变更内容细节",
+        "log_coverage": "日志覆盖不完整（分页未取全或记录缺失）"
+      }
+    },
+    "messages": [
+      {
+        "role": "user",
+        "text": "先只统计 rev-A 的支付报错。"
+      },
+      {
+        "role": "assistant",
+        "text": "收到，暂时只保留 rev-A。"
+      },
+      {
+        "role": "user",
+        "text": "取消只看 rev-A 的限制，核对全部版本。"
+      }
+    ]
+  },
+  "fixtureRefs": [
+    "cases/C03/fixtures/logs-page-1.json",
+    "cases/C03/fixtures/deployments.json",
+    "cases/C03/fixtures/changes.json"
+  ]
+}

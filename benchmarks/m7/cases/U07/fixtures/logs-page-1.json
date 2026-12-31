@@ -1,0 +1,40 @@
+{
+  "tool": "logs.search",
+  "args": {
+    "service": "notify",
+    "environment": "UAT",
+    "window": {
+      "start": "2026-12-13T10:00:00Z",
+      "end": "2026-12-13T11:00:00Z"
+    },
+    "page": 1,
+    "pageSize": 10
+  },
+  "result": {
+    "records": [
+      {
+        "id": "LOG-701",
+        "environment": "UAT",
+        "service": "notify",
+        "timestamp": "2026-12-13T10:05:00Z",
+        "version": "rev-B",
+        "level": "ERROR",
+        "code": "NOTIFY_FAIL",
+        "message": "notify failed"
+      },
+      {
+        "id": "LOG-702",
+        "environment": "UAT",
+        "service": "notify",
+        "timestamp": "2026-12-13T10:25:00Z",
+        "version": "rev-A",
+        "level": "ERROR",
+        "code": "NOTIFY_FAIL",
+        "message": "notify failed after rollback"
+      }
+    ],
+    "page": 1,
+    "pageSize": 10,
+    "hasMore": false
+  }
+}

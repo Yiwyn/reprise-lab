@@ -1,0 +1,23 @@
+{
+  "id": "suite_legacy_archived",
+  "name": "旧版归档任务集",
+  "passThreshold": 1,
+  "scenarioId": "legacy-scn-archived",
+  "tasks": [
+    {
+      "id": "archived-target",
+      "name": "归档目标题",
+      "prompt": "LEGACY_ARCHIVED_PROMPT",
+      "split": "target",
+      "checks": [
+        {
+          "type": "contains",
+          "value": "LEGACY_GOOD"
+        }
+      ]
+    }
+  ],
+  "createdAt": 1768467602000,
+  "updatedAt": 1768467602000,
+  "cycleId": "cyc_legacy_archived"
+}

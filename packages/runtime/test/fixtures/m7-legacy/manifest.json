@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "fixtureVersion": 1,
+  "generatedBy": "packages/runtime/test/helpers/m7-legacy-factory.ts",
+  "note": "全部为合成数据。仅含历史记录与稳定 ID；加载时不得重写文件、不得启动模型调用。",
+  "baseTimestamp": 1768032000000,
+  "legacyScenarios": {
+    "discoveryOn": "legacy-scn-on",
+    "discoveryOff": "legacy-scn-off"
+  },
+  "legacyCycles": {
+    "manualDraft": "cyc_legacy_manual_draft",
+    "autoDraft": "cyc_legacy_auto_draft"
+  },
+  "generated": {
+    "archived": {
+      "cycleId": "cyc_legacy_archived",
+      "suiteId": "suite_legacy_archived",
+      "baselineRunId": "run_legacy_archived_baseline"
+    },
+    "promoted": {
+      "cycleId": "cyc_legacy_promoted",
+      "suiteId": "suite_legacy_promoted",
+      "baselineRunId": "run_legacy_promoted_baseline",
+      "proposalId": "prop_legacy_promoted",
+      "candidateRunId": "run_legacy_promoted_candidate",
+      "postCheckRunId": "run_legacy_postcheck",
+      "postCheckJobId": "job_legacy_post_check"
+    },
+    "baselines": {
+      "cycleId": "cyc_legacy_baselines",
+      "suiteId": "suite_legacy_baselines",
+      "recordedRunId": "run_legacy_baselines_recorded",
+      "mockRunId": "run_legacy_baselines_mock"
+    },
+    "historicalPromotedProposal": "prop_legacy_old_promoted"
+  },
+  "canonicalizedEventIds": 15
+}

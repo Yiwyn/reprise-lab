@@ -1,0 +1,30 @@
+{
+  "tool": "orders.search",
+  "args": {
+    "dataset": "orders-2026-12-02",
+    "page": 1,
+    "pageSize": 2
+  },
+  "result": {
+    "records": [
+      {
+        "id": "ORD-1201",
+        "createdAt": "2026-12-02T09:00:00Z",
+        "status": "paid",
+        "amount": 100,
+        "currency": "CNY"
+      },
+      {
+        "id": "ORD-1202",
+        "createdAt": "2026-12-02T10:00:00Z",
+        "status": "paid",
+        "amount": 250,
+        "currency": "CNY"
+      }
+    ],
+    "page": 1,
+    "pageSize": 2,
+    "hasMore": true,
+    "nextPage": 2
+  }
+}

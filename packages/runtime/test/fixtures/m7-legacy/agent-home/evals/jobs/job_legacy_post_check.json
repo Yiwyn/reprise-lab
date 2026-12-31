@@ -1,0 +1,18 @@
+{
+  "id": "job_legacy_post_check",
+  "kind": "cycle_post_check",
+  "status": "completed",
+  "cycleId": "cyc_legacy_promoted",
+  "targetId": "cyc_legacy_promoted",
+  "createdAt": 1768467612000,
+  "startedAt": 1768467612500,
+  "progress": {
+    "done": 1,
+    "total": 1
+  },
+  "resultRef": {
+    "kind": "eval_cycle",
+    "id": "cyc_legacy_promoted"
+  },
+  "finishedAt": 1768467612500
+}

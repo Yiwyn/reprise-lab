@@ -1,0 +1,24 @@
+{
+  "tool": "refunds.list",
+  "args": {
+    "dataset": "orders-refunds-2026-12-06"
+  },
+  "result": {
+    "records": [
+      {
+        "id": "RF-1601",
+        "orderId": "ORD-1601",
+        "amount": 150,
+        "currency": "CNY",
+        "status": "refunded"
+      },
+      {
+        "id": "RF-1602",
+        "orderId": "ORD-1602",
+        "amount": 100,
+        "currency": "CNY",
+        "status": "refunded"
+      }
+    ]
+  }
+}

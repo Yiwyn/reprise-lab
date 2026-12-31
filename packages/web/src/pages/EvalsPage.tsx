@@ -35,7 +35,7 @@ import type {
     SessionSummary,
     UpdateEvalProposalInput,
 } from "@reprise-lab/protocol";
-import { EvalToolSucceededCheckSchema, evalCalibrationIssue, evaluateCheck, evalCriteriaIssue, dropPlaceholderEvalChecks, isPlaceholderEvalCheck } from "@reprise-lab/protocol";
+import { EvalStructuredOutputCheckSchema, EvalToolSucceededCheckSchema, describeEvalCheck, evalCalibrationIssue, evaluateCheck, evalCriteriaIssue, dropPlaceholderEvalChecks, isPlaceholderEvalCheck } from "@reprise-lab/protocol";
 import { api } from "../api";
 import { EvalsLayout, cycleStepperItems } from "../components/EvalsLayout";
 import {
@@ -116,20 +116,7 @@ function suggestImportFields(scenarioId: string, sessionId: string, scenarios: S
     return { suiteId, name };
 }
 function checkLabel(check: EvalCheck): string {
-    switch (check.type) {
-        case "contains":
-            return `包含「${check.value}」`;
-        case "not_contains":
-            return `不包含「${check.value}」`;
-        case "regex":
-            return `匹配 /${check.pattern}/${check.flags ?? ""}`;
-        case "tool_succeeded":
-          return `成功调用工具 ${check.name}${check.args ? " " + JSON.stringify(check.args) : ""}`;
-        case "tool_called":
-            return `调用工具 ${check.name}`;
-        case "tool_not_called":
-            return `未调用工具 ${check.name}`;
-    }
+    return describeEvalCheck(check);
 }
 function candidateTargetLabel(target: EvalCandidateTarget | undefined, kind: EvalCandidateKind, scenarioId: string | null | undefined): string {
     const resolved = target ?? (scenarioId ? (kind === "skill" ? "scenario_skill" : "scenario_prompt") : (kind === "skill" ? "global_skill" : "global_prompt"));
@@ -399,7 +386,7 @@ function parseEvalsPath(pathname: string): { view: EvalsView; cycleId: string; s
     return { view: "cycles", cycleId: "", stage: null };
 }
 
-type CheckDraft = EvalCheck & { argsText?: string };
+type CheckDraft = EvalCheck & { argsText?: string; structuredText?: string };
 
 type CalibrationDraft = {
     positiveText: string;
@@ -436,6 +423,7 @@ const CHECK_TYPE_OPTIONS: EvalCheck["type"][] = [
     "tool_succeeded",
     "tool_called",
     "tool_not_called",
+    "structured_output",
 ];
 
 function checkTypeLabel(type: EvalCheck["type"]): string {
@@ -452,16 +440,28 @@ function checkTypeLabel(type: EvalCheck["type"]): string {
             return zh.taskCheckTypeToolCalled;
         case "tool_not_called":
             return zh.taskCheckTypeToolNotCalled;
+        case "structured_output":
+            return zh.taskCheckTypeStructured;
     }
 }
 
-function checkTextValue(check: EvalCheck): string {
+function structuredCheckSource(check: Extract<EvalCheck, { type: "structured_output" }>): string {
+    return JSON.stringify({
+        version: check.version,
+        assertions: check.assertions,
+        ...(check.reviewTriggers ? { reviewTriggers: check.reviewTriggers } : {}),
+    }, null, 2);
+}
+
+function checkTextValue(check: CheckDraft): string {
     switch (check.type) {
         case "contains":
         case "not_contains":
             return check.value;
         case "regex":
             return check.pattern;
+        case "structured_output":
+            return check.structuredText ?? structuredCheckSource(check);
         default:
             return check.name;
     }
@@ -471,13 +471,15 @@ function checkFlagsValue(check: EvalCheck): string {
     return check.type === "regex" ? (check.flags ?? "") : "";
 }
 
-function withCheckText(check: EvalCheck, text: string): EvalCheck {
+function withCheckText(check: CheckDraft, text: string): CheckDraft {
     switch (check.type) {
         case "contains":
         case "not_contains":
             return { ...check, value: text };
         case "regex":
             return { ...check, pattern: text };
+        case "structured_output":
+            return { ...check, structuredText: text };
         default:
             return { ...check, name: text };
     }
@@ -490,7 +492,7 @@ function withCheckFlags(check: EvalCheck, flags: string): EvalCheck {
     return trimmed ? { ...check, flags: trimmed } : { type: "regex", pattern: check.pattern };
 }
 
-function convertCheckType(check: EvalCheck, nextType: EvalCheck["type"]): EvalCheck {
+function convertCheckType(check: CheckDraft, nextType: EvalCheck["type"]): CheckDraft {
     const text = checkTextValue(check);
     switch (nextType) {
         case "contains":
@@ -502,13 +504,34 @@ function convertCheckType(check: EvalCheck, nextType: EvalCheck["type"]): EvalCh
         case "tool_called":
         case "tool_not_called":
             return { type: nextType, name: text };
+        case "structured_output": {
+            const next = { type: "structured_output" as const, version: 1, assertions: [{ field: "answer", op: "required" as const }] };
+            return { ...next, structuredText: structuredCheckSource(next) };
+        }
     }
 }
 
 function validateCheckDrafts(checks: CheckDraft[]): { checks?: EvalCheck[]; error?: string } {
     const cleaned: EvalCheck[] = [];
     for (const check of checks) {
-        if (check.type === "contains" || check.type === "not_contains") {
+        if (check.type === "structured_output") {
+            const source = check.structuredText ?? structuredCheckSource(check);
+            let raw: unknown;
+            try {
+                raw = JSON.parse(source);
+            }
+            catch {
+                return { error: zh.taskCheckStructuredInvalid };
+            }
+            const parsed = EvalStructuredOutputCheckSchema.safeParse({ type: "structured_output", ...(raw as Record<string, unknown>) });
+            if (!parsed.success)
+                return { error: zh.taskCheckStructuredInvalid };
+            const parsedCheck = parsed.data;
+            if (parsedCheck.version !== 1)
+                return { error: zh.taskCheckStructuredVersion };
+            cleaned.push(parsedCheck);
+        }
+        else if (check.type === "contains" || check.type === "not_contains") {
             if (!check.value.trim())
                 return { error: zh.taskCheckEmptyValue };
             cleaned.push({ ...check, value: check.value.trim() });
@@ -1498,6 +1521,7 @@ export function EvalsPage({ onToggleSidebar }: {
             const payload = {
                 positive: { finalText: taskDraft.calibration.positiveText, toolCalls: taskDraft.calibration.positiveToolCalls },
                 negative: { finalText: taskDraft.calibration.negativeText, toolCalls: taskDraft.calibration.negativeToolCalls },
+                ...(task.calibration?.ambiguous?.length ? { ambiguous: task.calibration.ambiguous } : {}),
             };
             const unchangedSample = task.calibration
                 && task.calibration.positive.finalText === payload.positive.finalText
@@ -2498,26 +2522,43 @@ export function EvalsPage({ onToggleSidebar }: {
                                                     <option key={type} value={type}>{checkTypeLabel(type)}</option>
                                                 ))}
                                             </select>
-                                            <Input
-                                                data-testid={`eval-task-check-value-${index}`}
-                                                type="text"
-                                                variant="secondary"
-                                                fullWidth
-                                                value={checkTextValue(check)}
-                                                onChange={(e) => {
-                                                    const next = [...taskDraft.checks];
-                                                    next[index] = withCheckText(check, e.target.value);
-                                                    setTaskDraft({ ...taskDraft, checks: next });
-                                                }}
-                                                placeholder={
-                                                    check.type === "regex"
-                                                        ? zh.taskCheckPatternLabel
-                                                        : check.type === "tool_succeeded" || check.type === "tool_called" || check.type === "tool_not_called"
-                                                            ? zh.taskCheckToolNameLabel
-                                                            : zh.taskCheckValueLabel
-                                                }
-                                                className="min-w-[160px] flex-1 text-xs"
-                                            />
+                                            {check.type !== "structured_output" && (
+                                                <Input
+                                                    data-testid={`eval-task-check-value-${index}`}
+                                                    type="text"
+                                                    variant="secondary"
+                                                    fullWidth
+                                                    value={checkTextValue(check)}
+                                                    onChange={(e) => {
+                                                        const next = [...taskDraft.checks];
+                                                        next[index] = withCheckText(check, e.target.value);
+                                                        setTaskDraft({ ...taskDraft, checks: next });
+                                                    }}
+                                                    placeholder={
+                                                        check.type === "regex"
+                                                            ? zh.taskCheckPatternLabel
+                                                            : check.type === "tool_succeeded" || check.type === "tool_called" || check.type === "tool_not_called"
+                                                                ? zh.taskCheckToolNameLabel
+                                                                : zh.taskCheckValueLabel
+                                                    }
+                                                    className="min-w-[160px] flex-1 text-xs"
+                                                />
+                                            )}
+                                            {check.type === "structured_output" && (
+                                                <textarea
+                                                    data-testid={`eval-task-check-structured-${index}`}
+                                                    aria-label={zh.taskCheckStructuredLabel}
+                                                    value={checkTextValue(check)}
+                                                    onChange={(e) => {
+                                                        const next = [...taskDraft.checks];
+                                                        next[index] = { ...check, structuredText: e.target.value };
+                                                        setTaskDraft({ ...taskDraft, checks: next });
+                                                    }}
+                                                    rows={5}
+                                                    placeholder={zh.taskCheckStructuredPlaceholder}
+                                                    className="min-h-[96px] w-full rounded-lg border border-border bg-surface p-2 font-mono text-[11px] text-foreground outline-none focus:border-accent"
+                                                />
+                                            )}
                                             {check.type === "tool_succeeded" && (
                                                 <Input
                                                     aria-label={zh.taskCheckArgsLabel}

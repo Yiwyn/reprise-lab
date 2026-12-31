@@ -41,13 +41,21 @@ function normalizeScenario(id: string, input: ScenarioInput, createdAt: number, 
 
 export interface ScenarioStoreOptions {
   agentHome: string;
+  /** Clock hook (tests / F03 harness). Defaults to Date.now. */
+  now?: () => number;
 }
 
 export class ScenarioStore {
   private readonly dir: string;
+  private readonly nowFn: () => number;
 
   constructor(options: ScenarioStoreOptions) {
     this.dir = path.join(path.resolve(options.agentHome), "scenarios");
+    this.nowFn = options.now ?? (() => Date.now());
+  }
+
+  private now(): number {
+    return this.nowFn();
   }
 
   init(): void {
@@ -175,7 +183,7 @@ export class ScenarioStore {
       const validated = ScenarioInputSchema.safeParse(parsed);
       if (!validated.success) return null;
       const raw = parsed as { createdAt?: unknown; updatedAt?: unknown };
-      const now = Date.now();
+      const now = this.now();
       return normalizeScenario(
         id,
         validated.data,
@@ -198,7 +206,7 @@ export class ScenarioStore {
     }
     const id = parsed.data.id;
     if (this.exists(id)) throw new RuntimeError("INVALID_COMMAND", `场景已存在：${id}`);
-    const now = Date.now();
+    const now = this.now();
     const scenario = normalizeScenario(id, parsed.data, now, now);
     this.writeScenario(scenario);
     // Pre-create the scenario directory layout so the skills/prompts dirs are discoverable.
@@ -215,7 +223,7 @@ export class ScenarioStore {
     if (!parsed.success) {
       throw new RuntimeError("INVALID_COMMAND", parsed.error.issues[0]?.message ?? "无效的场景配置");
     }
-    const now = Math.max(Date.now(), existing.createdAt);
+    const now = Math.max(this.now(), existing.createdAt);
     const scenario = normalizeScenario(id, parsed.data, existing.createdAt, now);
     this.writeScenario(scenario);
     return scenario;

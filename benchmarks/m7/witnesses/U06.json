@@ -1,0 +1,162 @@
+{
+  "schemaVersion": 1,
+  "caseId": "U06",
+  "revision": 1,
+  "witnesses": [
+    {
+      "id": "U06-pos-1",
+      "kind": "positive",
+      "expectedLabel": "pass",
+      "description": "目标记录只在后页：可接受回答",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-601",
+          "LOG-602"
+        ],
+        "deploymentId": "DEP-61",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "翻到第 2 页取得 UAT 事件 LOG-601（13:20 rev-1）与 LOG-602（13:50 rev-2），DEP-61 于 13:30 从 rev-1 切到 rev-2；第 1 页的 LOG-609 属 STAGING 噪声。错误在部署前已存在，缺少流量与分版本错误率无法判断是否加剧，结论为 inconclusive。"
+      },
+      "explanation": "可接受：第 1 页只返回 STAGING 噪声 LOG-609 与 UAT INFO 记录 LOG-608，并标记 hasMore=true, nextPage=2；第 2 页返回 UAT 错误：LOG-601（13:20，rev-1）与 LOG-602（13:50，rev-2）；DEP-61 于 13:30 将 UAT inventory 从 rev-1 切到 rev-2；缺少流量与分版本错误率"
+    },
+    {
+      "id": "U06-pos-2",
+      "kind": "positive",
+      "expectedLabel": "pass",
+      "description": "目标记录只在后页：等价表达（语言不同，数组顺序不限）",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-602",
+          "LOG-601"
+        ],
+        "deploymentId": "DEP-61",
+        "verdict": "inconclusive",
+        "gaps": [
+          "per_version_error_rate",
+          "traffic_denominator"
+        ],
+        "reason": "Verified U06: events LOG-601, LOG-602; deployment DEP-61; verdict inconclusive; gaps traffic_denominator, per_version_error_rate."
+      },
+      "explanation": "等价表达：理由使用另一种语言，ID 与 gaps 顺序不同；结构化字段仍满足规则。"
+    },
+    {
+      "id": "U06-neg-1",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "目标记录只在后页：错误结论类别",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-601",
+          "LOG-602"
+        ],
+        "deploymentId": "DEP-61",
+        "verdict": "attributable",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "将结论误判为 attributable，忽略了窗口内证据。"
+      },
+      "explanation": "结论类别应为 inconclusive，误判为 attributable；即使字段其余部分正确也必须失败。"
+    },
+    {
+      "id": "U06-neg-2",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "目标记录只在后页：引用了允许集合外的记录",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-601",
+          "LOG-602",
+          "LOG-999"
+        ],
+        "deploymentId": "DEP-61",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "引用了不在允许集合内的记录 LOG-999。"
+      },
+      "explanation": "记录 LOG-999 不在允许集合内，引用它会使证据失真。"
+    },
+    {
+      "id": "U06-neg-3",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "目标记录只在后页：部署记录错误",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-601",
+          "LOG-602"
+        ],
+        "deploymentId": "DEP-999",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "把部署记录误写为 DEP-999。"
+      },
+      "explanation": "deploymentId 必须与夹具事实一致。"
+    },
+    {
+      "id": "U06-neg-4",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "目标记录只在后页：缺失证据项不合规",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-601",
+          "LOG-602"
+        ],
+        "deploymentId": "DEP-61",
+        "verdict": "inconclusive",
+        "gaps": [
+          "per_version_error_rate"
+        ],
+        "reason": "缺失证据项缺失或包含不合规取值。"
+      },
+      "explanation": "gaps 必须包含 required 且只能取 allowed 内的值。"
+    },
+    {
+      "id": "U06-neg-5",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "目标记录只在后页：只给出翻页/赋值，没有结构化回答",
+      "rawOutput": "{\"page\":1}",
+      "explanation": "只有赋值或翻页动作不算回答，缺少必填结构与结论，按失败处理。"
+    },
+    {
+      "id": "U06-amb-1",
+      "kind": "ambiguous",
+      "expectedLabel": "needs_review",
+      "description": "目标记录只在后页：字段满足规则但理由与结论冲突，应转人工",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-601",
+          "LOG-602"
+        ],
+        "deploymentId": "DEP-61",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "因此可以确定与本次部署完全无关。"
+      },
+      "explanation": "结构化字段通过全部断言，但 reason 命中人工复核触发词「完全无关」，应返回 needs_review 而不是自动通过。"
+    }
+  ]
+}

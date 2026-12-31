@@ -335,7 +335,7 @@ describe("evaluateGate (per-task no-regression + target improvement)", () => {
   it("passes when target improves and regression/holdout do not regress (MCP tasks excluded)", () => {
     const baseline = run({ t: 0, r: 1, h: 1, m: 0 });
     const candidate = run({ t: 1, r: 1, h: 1, m: 0 });
-    expect(evaluateGate(baseline, candidate, suite)).toEqual({ passed: true, reasons: [] });
+    expect(evaluateGate(baseline, candidate, suite)).toEqual({ passed: true, reasons: [], reasonCodes: [] });
     // Holdout within ε tolerance still passes.
     const withinEps = run({ t: 1, r: 1, h: 1 - EVAL_GATE_EPSILON / 2, m: 0 });
     expect(evaluateGate(baseline, withinEps, suite).passed).toBe(true);

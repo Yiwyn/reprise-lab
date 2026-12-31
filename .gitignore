@@ -11,3 +11,5 @@ e2e/.tmp-*/
 !.env.example
 
 e2e/results.json
+
+artifacts/

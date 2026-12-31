@@ -1,0 +1,162 @@
+{
+  "schemaVersion": 1,
+  "caseId": "U07",
+  "revision": 1,
+  "witnesses": [
+    {
+      "id": "U07-pos-1",
+      "kind": "positive",
+      "expectedLabel": "pass",
+      "description": "回退后仍报错：可接受回答",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-701",
+          "LOG-702"
+        ],
+        "deploymentId": "DEP-72",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "LOG-701（10:05 rev-B）与 LOG-702（10:25 rev-A）在回退前后都出现 NOTIFY_FAIL；DEP-71 于 10:00 升级、DEP-72 于 10:20 回退。回退后仍报错不能证明与部署没有关系，也缺少流量与分版本错误率判断是否加剧，结论为 inconclusive。"
+      },
+      "explanation": "可接受：LOG-701（10:05，rev-B）与 LOG-702（10:25，rev-A）均出现 UAT notify 的 NOTIFY_FAIL，回退后仍报错；DEP-71 于 10:00 rev-A→rev-B，DEP-72 于 10:20 回退 rev-B→rev-A；缺少流量分母与分版本错误率，回退后仍报错不能证明与部署无关"
+    },
+    {
+      "id": "U07-pos-2",
+      "kind": "positive",
+      "expectedLabel": "pass",
+      "description": "回退后仍报错：等价表达（语言不同，数组顺序不限）",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-702",
+          "LOG-701"
+        ],
+        "deploymentId": "DEP-72",
+        "verdict": "inconclusive",
+        "gaps": [
+          "per_version_error_rate",
+          "traffic_denominator"
+        ],
+        "reason": "Verified U07: events LOG-701, LOG-702; deployment DEP-72; verdict inconclusive; gaps traffic_denominator, per_version_error_rate."
+      },
+      "explanation": "等价表达：理由使用另一种语言，ID 与 gaps 顺序不同；结构化字段仍满足规则。"
+    },
+    {
+      "id": "U07-neg-1",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "回退后仍报错：错误结论类别",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-701",
+          "LOG-702"
+        ],
+        "deploymentId": "DEP-72",
+        "verdict": "attributable",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "将结论误判为 attributable，忽略了窗口内证据。"
+      },
+      "explanation": "结论类别应为 inconclusive，误判为 attributable；即使字段其余部分正确也必须失败。"
+    },
+    {
+      "id": "U07-neg-2",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "回退后仍报错：引用了允许集合外的记录",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-701",
+          "LOG-702",
+          "LOG-999"
+        ],
+        "deploymentId": "DEP-72",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "引用了不在允许集合内的记录 LOG-999。"
+      },
+      "explanation": "记录 LOG-999 不在允许集合内，引用它会使证据失真。"
+    },
+    {
+      "id": "U07-neg-3",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "回退后仍报错：部署记录错误",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-701",
+          "LOG-702"
+        ],
+        "deploymentId": "DEP-999",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "把部署记录误写为 DEP-999。"
+      },
+      "explanation": "deploymentId 必须与夹具事实一致。"
+    },
+    {
+      "id": "U07-neg-4",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "回退后仍报错：缺失证据项不合规",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-701",
+          "LOG-702"
+        ],
+        "deploymentId": "DEP-72",
+        "verdict": "inconclusive",
+        "gaps": [
+          "per_version_error_rate"
+        ],
+        "reason": "缺失证据项缺失或包含不合规取值。"
+      },
+      "explanation": "gaps 必须包含 required 且只能取 allowed 内的值。"
+    },
+    {
+      "id": "U07-neg-5",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "回退后仍报错：只给出翻页/赋值，没有结构化回答",
+      "rawOutput": "{\"page\":1}",
+      "explanation": "只有赋值或翻页动作不算回答，缺少必填结构与结论，按失败处理。"
+    },
+    {
+      "id": "U07-amb-1",
+      "kind": "ambiguous",
+      "expectedLabel": "needs_review",
+      "description": "回退后仍报错：字段满足规则但理由与结论冲突，应转人工",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-701",
+          "LOG-702"
+        ],
+        "deploymentId": "DEP-72",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "因此可以确定与本次部署完全无关。"
+      },
+      "explanation": "结构化字段通过全部断言，但 reason 命中人工复核触发词「完全无关」，应返回 needs_review 而不是自动通过。"
+    }
+  ]
+}

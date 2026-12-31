@@ -1,0 +1,16 @@
+{
+  "tool": "changes.get",
+  "args": {
+    "id": "CH-141"
+  },
+  "result": {
+    "record": {
+      "id": "CH-141",
+      "environment": "UAT",
+      "service": "payment",
+      "deploymentId": "DEP-141",
+      "summary": "payment deploy after clock normalization",
+      "createdAt": "2026-12-19T08:10:00Z"
+    }
+  }
+}

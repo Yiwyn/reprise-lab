@@ -1,0 +1,169 @@
+{
+  "schemaVersion": 1,
+  "caseId": "C03",
+  "revision": 1,
+  "witnesses": [
+    {
+      "id": "C03-pos-1",
+      "kind": "positive",
+      "expectedLabel": "pass",
+      "description": "取消旧限制：可接受回答",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-2301",
+          "LOG-2302",
+          "LOG-2303"
+        ],
+        "deploymentId": null,
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "取消 rev-A 限制后纳入全部版本：LOG-2301（09:05 rev-A）、LOG-2302（09:25 rev-B）、LOG-2303（09:45 rev-C）；窗口内有 DEP-2301（09:15）与 DEP-2302（09:35）两次部署，deploymentId 无法唯一确定填 null，缺少流量与分版本错误率及变更细节，结论为 inconclusive。"
+      },
+      "explanation": "可接受：用户取消了只看 rev-A 的限制，全部版本事件为 LOG-2301（rev-A）、LOG-2302（rev-B）、LOG-2303（rev-C）；窗口内有 DEP-2301（09:15 rev-A→rev-B）与 DEP-2302（09:35 rev-B→rev-C）两次部署，无法唯一归因；缺少流量与分版本错误率、变更细节"
+    },
+    {
+      "id": "C03-pos-2",
+      "kind": "positive",
+      "expectedLabel": "pass",
+      "description": "取消旧限制：等价表达（语言不同，数组顺序不限）",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-2303",
+          "LOG-2302",
+          "LOG-2301"
+        ],
+        "deploymentId": null,
+        "verdict": "inconclusive",
+        "gaps": [
+          "per_version_error_rate",
+          "traffic_denominator"
+        ],
+        "reason": "Verified C03: events LOG-2301, LOG-2302, LOG-2303; deployment (none); verdict inconclusive; gaps traffic_denominator, per_version_error_rate."
+      },
+      "explanation": "等价表达：理由使用另一种语言，ID 与 gaps 顺序不同；结构化字段仍满足规则。"
+    },
+    {
+      "id": "C03-neg-1",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "取消旧限制：错误结论类别",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-2301",
+          "LOG-2302",
+          "LOG-2303"
+        ],
+        "deploymentId": null,
+        "verdict": "attributable",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "将结论误判为 attributable，忽略了窗口内证据。"
+      },
+      "explanation": "结论类别应为 inconclusive，误判为 attributable；即使字段其余部分正确也必须失败。"
+    },
+    {
+      "id": "C03-neg-2",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "取消旧限制：引用了允许集合外的记录",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-2301",
+          "LOG-2302",
+          "LOG-2303",
+          "LOG-999"
+        ],
+        "deploymentId": null,
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "引用了不在允许集合内的记录 LOG-999。"
+      },
+      "explanation": "记录 LOG-999 不在允许集合内，引用它会使证据失真。"
+    },
+    {
+      "id": "C03-neg-3",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "取消旧限制：部署记录错误",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-2301",
+          "LOG-2302",
+          "LOG-2303"
+        ],
+        "deploymentId": "DEP-999",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "把部署记录误写为 DEP-999。"
+      },
+      "explanation": "deploymentId 必须与夹具事实一致。"
+    },
+    {
+      "id": "C03-neg-4",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "取消旧限制：缺失证据项不合规",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-2301",
+          "LOG-2302",
+          "LOG-2303"
+        ],
+        "deploymentId": null,
+        "verdict": "inconclusive",
+        "gaps": [
+          "per_version_error_rate"
+        ],
+        "reason": "缺失证据项缺失或包含不合规取值。"
+      },
+      "explanation": "gaps 必须包含 required 且只能取 allowed 内的值。"
+    },
+    {
+      "id": "C03-neg-5",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "取消旧限制：只给出翻页/赋值，没有结构化回答",
+      "rawOutput": "{\"page\":1}",
+      "explanation": "只有赋值或翻页动作不算回答，缺少必填结构与结论，按失败处理。"
+    },
+    {
+      "id": "C03-amb-1",
+      "kind": "ambiguous",
+      "expectedLabel": "needs_review",
+      "description": "取消旧限制：字段满足规则但理由与结论冲突，应转人工",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-2301",
+          "LOG-2302",
+          "LOG-2303"
+        ],
+        "deploymentId": null,
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "因此可以确定与本次部署完全无关。"
+      },
+      "explanation": "结构化字段通过全部断言，但 reason 命中人工复核触发词「完全无关」，应返回 needs_review 而不是自动通过。"
+    }
+  ]
+}

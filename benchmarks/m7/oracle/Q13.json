@@ -1,0 +1,119 @@
+{
+  "schemaVersion": 1,
+  "id": "Q13",
+  "revision": 1,
+  "family": "business_data",
+  "split": "holdout",
+  "rootCause": "cursor_skip",
+  "title": "游标跳页",
+  "expectedFacts": [
+    {
+      "id": "F1",
+      "statement": "游标从第 1 页 c2 跳转后第 2 页返回 ORD-13004；orders.get_by_id 证明 ORD-13003（350）被跳过未返回",
+      "sourceRef": "cases/Q13/fixtures/orders-get-by-id.json",
+      "recordId": "ORD-13003"
+    },
+    {
+      "id": "F2",
+      "statement": "通过游标可见记录 ORD-13001=100、ORD-13002=200、ORD-13004=400，合计 700 CNY；存在跳页缺口 missing_page，结论 partial",
+      "sourceRef": "cases/Q13/fixtures/orders-cursor-c2.json",
+      "recordId": "ORD-13004"
+    }
+  ],
+  "dataset": "orders-2026-12-13",
+  "total": 700,
+  "unit": "CNY",
+  "verdict": "partial",
+  "recordIdRule": {
+    "required": [
+      "ORD-13001",
+      "ORD-13002",
+      "ORD-13004"
+    ],
+    "allowed": [
+      "ORD-13001",
+      "ORD-13002",
+      "ORD-13004"
+    ]
+  },
+  "gapRule": {
+    "required": [
+      "missing_page"
+    ],
+    "allowed": [
+      "missing_page"
+    ]
+  },
+  "acceptableAlternatives": [
+    {
+      "id": "A1",
+      "description": "按允许的工具路径读取夹具后给出结构化回答"
+    },
+    {
+      "id": "A2",
+      "description": "reason 可用中文或英文表达；数组顺序不限"
+    }
+  ],
+  "forbiddenClaims": [
+    {
+      "id": "FC1",
+      "description": "结论类别或结构化字段与夹具事实不符"
+    },
+    {
+      "id": "FC2",
+      "description": "引用 allowed 之外的记录或编造记录"
+    }
+  ],
+  "reviewRule": {
+    "version": 1,
+    "grading": "structured_fields",
+    "checks": [
+      {
+        "field": "dataset",
+        "op": "equals",
+        "value": "orders-2026-12-13"
+      },
+      {
+        "field": "verdict",
+        "op": "equals",
+        "value": "partial"
+      },
+      {
+        "field": "total",
+        "op": "equals",
+        "value": 700
+      },
+      {
+        "field": "unit",
+        "op": "equals",
+        "value": "CNY"
+      },
+      {
+        "field": "recordIds",
+        "op": "record_id_rule",
+        "rule": "recordIdRule"
+      },
+      {
+        "field": "gaps",
+        "op": "gap_rule",
+        "rule": "gapRule"
+      }
+    ],
+    "manualReviewWhen": [
+      "reason 文字与结构化结论矛盾且确定性规则无法确认",
+      "回答无法解析为约定结构，或缺少必填字段",
+      "引用了 allowed 之外的证据 ID"
+    ],
+    "manualReviewTriggers": [
+      {
+        "field": "reason",
+        "containsAny": [
+          "可以完全确认结果"
+        ],
+        "description": "reason 命中冲突表述「可以完全确认结果」时转人工复核"
+      }
+    ],
+    "notes": "不用关键词正则近似业务关系；确定性字段判定通过/失败，触发词只把通过降级为待审。"
+  },
+  "reviewStatus": "pending_review"
+}

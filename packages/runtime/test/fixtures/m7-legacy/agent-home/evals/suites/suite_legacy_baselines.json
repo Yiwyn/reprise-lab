@@ -1,0 +1,23 @@
+{
+  "id": "suite_legacy_baselines",
+  "name": "旧版双基线任务集",
+  "passThreshold": 1,
+  "scenarioId": "legacy-scn-baselines",
+  "tasks": [
+    {
+      "id": "baselines-target",
+      "name": "双基线目标题",
+      "prompt": "LEGACY_BASELINES_PROMPT",
+      "split": "target",
+      "checks": [
+        {
+          "type": "contains",
+          "value": "LEGACY_GOOD"
+        }
+      ]
+    }
+  ],
+  "createdAt": 1768467615500,
+  "updatedAt": 1768467615500,
+  "cycleId": "cyc_legacy_baselines"
+}

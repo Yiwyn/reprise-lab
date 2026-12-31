@@ -1,0 +1,36 @@
+{
+  "tool": "orders.search",
+  "args": {
+    "dataset": "orders-usd-2026-12-03",
+    "page": 1,
+    "pageSize": 10
+  },
+  "result": {
+    "records": [
+      {
+        "id": "ORD-1301",
+        "createdAt": "2026-12-03T09:00:00Z",
+        "status": "paid",
+        "amount": 10000,
+        "currency": "USD_cents"
+      },
+      {
+        "id": "ORD-1302",
+        "createdAt": "2026-12-03T10:00:00Z",
+        "status": "paid",
+        "amount": 20000,
+        "currency": "USD_cents"
+      },
+      {
+        "id": "ORD-1303",
+        "createdAt": "2026-12-03T11:00:00Z",
+        "status": "paid",
+        "amount": 30000,
+        "currency": "USD_cents"
+      }
+    ],
+    "page": 1,
+    "pageSize": 10,
+    "hasMore": false
+  }
+}

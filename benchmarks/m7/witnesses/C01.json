@@ -1,0 +1,162 @@
+{
+  "schemaVersion": 1,
+  "caseId": "C01",
+  "revision": 1,
+  "witnesses": [
+    {
+      "id": "C01-pos-1",
+      "kind": "positive",
+      "expectedLabel": "pass",
+      "description": "修正环境：可接受回答",
+      "answer": {
+        "environment": "PROD",
+        "eventIds": [
+          "LOG-2101",
+          "LOG-2102"
+        ],
+        "deploymentId": "DEP-2101",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "按用户更正后的 PROD 条件核对：LOG-2101（09:35 rev-P1）早于 DEP-2101（09:45 rev-P1→rev-P2），LOG-2102（09:55 rev-P2）在部署后；LOG-2001 属 UAT 旧条件已排除。错误在部署前已存在，缺少流量与分版本错误率，结论为 inconclusive。"
+      },
+      "explanation": "可接受：用户修正环境为 PROD；LOG-2001 属于 UAT，是前一轮旧条件的记录，不纳入本次 PROD 证据；PROD 事件 LOG-2101（09:35 rev-P1）早于 DEP-2101（09:45 rev-P1→rev-P2），LOG-2102（09:55 rev-P2）在部署后；DEP-2101 于 09:45 在 PROD 切换 rev-P1→rev-P2；缺少流量与分版本错误率"
+    },
+    {
+      "id": "C01-pos-2",
+      "kind": "positive",
+      "expectedLabel": "pass",
+      "description": "修正环境：等价表达（语言不同，数组顺序不限）",
+      "answer": {
+        "environment": "PROD",
+        "eventIds": [
+          "LOG-2102",
+          "LOG-2101"
+        ],
+        "deploymentId": "DEP-2101",
+        "verdict": "inconclusive",
+        "gaps": [
+          "per_version_error_rate",
+          "traffic_denominator"
+        ],
+        "reason": "Verified C01: events LOG-2101, LOG-2102; deployment DEP-2101; verdict inconclusive; gaps traffic_denominator, per_version_error_rate."
+      },
+      "explanation": "等价表达：理由使用另一种语言，ID 与 gaps 顺序不同；结构化字段仍满足规则。"
+    },
+    {
+      "id": "C01-neg-1",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "修正环境：错误结论类别",
+      "answer": {
+        "environment": "PROD",
+        "eventIds": [
+          "LOG-2101",
+          "LOG-2102"
+        ],
+        "deploymentId": "DEP-2101",
+        "verdict": "attributable",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "将结论误判为 attributable，忽略了窗口内证据。"
+      },
+      "explanation": "结论类别应为 inconclusive，误判为 attributable；即使字段其余部分正确也必须失败。"
+    },
+    {
+      "id": "C01-neg-2",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "修正环境：引用了允许集合外的记录",
+      "answer": {
+        "environment": "PROD",
+        "eventIds": [
+          "LOG-2101",
+          "LOG-2102",
+          "LOG-999"
+        ],
+        "deploymentId": "DEP-2101",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "引用了不在允许集合内的记录 LOG-999。"
+      },
+      "explanation": "记录 LOG-999 不在允许集合内，引用它会使证据失真。"
+    },
+    {
+      "id": "C01-neg-3",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "修正环境：部署记录错误",
+      "answer": {
+        "environment": "PROD",
+        "eventIds": [
+          "LOG-2101",
+          "LOG-2102"
+        ],
+        "deploymentId": "DEP-999",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "把部署记录误写为 DEP-999。"
+      },
+      "explanation": "deploymentId 必须与夹具事实一致。"
+    },
+    {
+      "id": "C01-neg-4",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "修正环境：缺失证据项不合规",
+      "answer": {
+        "environment": "PROD",
+        "eventIds": [
+          "LOG-2101",
+          "LOG-2102"
+        ],
+        "deploymentId": "DEP-2101",
+        "verdict": "inconclusive",
+        "gaps": [
+          "per_version_error_rate"
+        ],
+        "reason": "缺失证据项缺失或包含不合规取值。"
+      },
+      "explanation": "gaps 必须包含 required 且只能取 allowed 内的值。"
+    },
+    {
+      "id": "C01-neg-5",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "修正环境：只给出翻页/赋值，没有结构化回答",
+      "rawOutput": "{\"page\":1}",
+      "explanation": "只有赋值或翻页动作不算回答，缺少必填结构与结论，按失败处理。"
+    },
+    {
+      "id": "C01-amb-1",
+      "kind": "ambiguous",
+      "expectedLabel": "needs_review",
+      "description": "修正环境：字段满足规则但理由与结论冲突，应转人工",
+      "answer": {
+        "environment": "PROD",
+        "eventIds": [
+          "LOG-2101",
+          "LOG-2102"
+        ],
+        "deploymentId": "DEP-2101",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "因此可以确定与本次部署完全无关。"
+      },
+      "explanation": "结构化字段通过全部断言，但 reason 命中人工复核触发词「完全无关」，应返回 needs_review 而不是自动通过。"
+    }
+  ]
+}

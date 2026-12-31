@@ -1,0 +1,23 @@
+{
+  "id": "suite_legacy_promoted",
+  "name": "旧版已晋升任务集",
+  "passThreshold": 1,
+  "scenarioId": "legacy-scn-promoted",
+  "tasks": [
+    {
+      "id": "promoted-target",
+      "name": "已晋升目标题",
+      "prompt": "LEGACY_PROMOTED_PROMPT",
+      "split": "target",
+      "checks": [
+        {
+          "type": "contains",
+          "value": "LEGACY_GOOD"
+        }
+      ]
+    }
+  ],
+  "createdAt": 1768467607000,
+  "updatedAt": 1768467607000,
+  "cycleId": "cyc_legacy_promoted"
+}

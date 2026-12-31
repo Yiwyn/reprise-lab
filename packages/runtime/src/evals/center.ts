@@ -45,6 +45,8 @@ import type {
   EvalJobKind,
   EvalMcpReplay,
   EvalProposal,
+  EvalPrecheckResult,
+  EvalReasonCode,
   EvalReplayStats,
   EvalReportCandidate,
   EvalReportIssue,
@@ -74,7 +76,7 @@ import type {
   UpdateEvalAdviceStatusInput,
   UpdateEvalProposalInput,
 } from "@reprise-lab/protocol";
-import { EVAL_GRADING_VERSION, EVAL_MCP_REPLAY_TOOL_PATTERN, EVAL_NAME_PATTERN, evalCalibrationIssue, evalCriteriaIssue, dropPlaceholderEvalChecks, isPlaceholderEvalCheck } from "@reprise-lab/protocol";
+import { EVAL_GRADING_VERSION, EVAL_MCP_REPLAY_TOOL_PATTERN, EVAL_NAME_PATTERN, evalCalibrationIssue, evalCriteriaIssue, dropPlaceholderEvalChecks, isPlaceholderEvalCheck, precheckEvalSuite } from "@reprise-lab/protocol";
 import { RuntimeError } from "../errors.js";
 import type { KernelIsolatedRunInput, KernelIsolatedRunResult } from "../kernel/sdk.js";
 import type { ScenarioStore } from "../scenarios/store.js";
@@ -362,7 +364,7 @@ export class EvalCenter {
       scenarios: options.scenarios,
       refreshScenarioSessions: options.refreshScenarioSessions,
     });
-    this.jobs = new EvalJobManager(options.store);
+    this.jobs = new EvalJobManager(options.store, { now: () => this.now() });
     this.reconcileInterruptedState();
   }
 
@@ -613,8 +615,20 @@ export class EvalCenter {
   }
 
   private assertCriteria(suite: EvalSuite): void {
+    const precheck = precheckEvalSuite(suite);
+    if (precheck.status === "invalid") {
+      throw new RuntimeError(
+        "INVALID_STATE",
+        `评分预检未通过：${precheck.issues.map((issue) => `[${issue.code}] ${issue.message}`).join("；")}`,
+      );
+    }
     const issue = evalCriteriaIssue(suite);
     if (issue) throw new RuntimeError("INVALID_STATE", issue);
+  }
+
+  /** Automation preflight (eligible / needs_review / invalid) for a stored suite. */
+  precheckSuite(suiteId: string): EvalPrecheckResult {
+    return precheckEvalSuite(this.requireSuite(suiteId));
   }
 
   private computeEnvironmentDigest(
@@ -779,18 +793,37 @@ export class EvalCenter {
     if (failed) return `基线任务 ${failed.taskId} 运行失败：${failed.error}`;
   }
 
+  /**
+   * Editable target tasks: split=target, or legacy tasks without a split (manual flow tasks).
+   * Regression and holdout tasks never become generation targets; MCP rootCause is not editable.
+   */
+  private editableTargets(suite: EvalSuite): EvalTask[] {
+    return suite.tasks.filter(
+      (task) => task.rootCause !== "mcp" && task.split !== "regression" && task.split !== "holdout",
+    );
+  }
+
+  /**
+   * True only when the run contains a scored result for every editable target task and all are
+   * full score. A single-task quick baseline can therefore never prove the whole suite saturated.
+   */
   private targetSaturated(baseline: EvalRun, suite: EvalSuite): boolean {
-    const targets = suite.tasks.filter(task => task.split === "target" && task.rootCause !== "mcp");
-    return targets.length > 0 && targets.every(task => baseline.results.find(r => r.taskId === task.id)?.score === 1);
+    const targets = this.editableTargets(suite);
+    if (targets.length === 0) return false;
+    return targets.every((task) => {
+      const result = baseline.results.find((r) => r.taskId === task.id);
+      return Boolean(result) && result!.outcome !== "run_error" && !result!.error && result!.score === 1;
+    });
   }
 
   /**
    * True when the two latest distinct, error-free candidate runs made no target improvement
    * over the baseline and failed the same target check that the baseline also failed.
    * `runIds` must be chronological (oldest first); execution errors are filtered out.
+   * Two zero scores alone are never enough: the same failed check must repeat.
    */
   private repeatedTargetFailure(baseline: EvalRun, suite: EvalSuite, runIds: Array<string | undefined>): boolean {
-    const targets = suite.tasks.filter(task => task.split === "target" && task.rootCause !== "mcp");
+    const targets = this.editableTargets(suite);
     const visibleIds = new Set(suite.tasks.filter(task => task.split !== "holdout").map(task => task.id));
     const contents = new Set<string>();
     const clean: EvalRun[] = [];
@@ -799,7 +832,7 @@ export class EvalCenter {
       if (!run?.candidateContent || run.status !== "completed") continue;
       const content = run.candidateContent.trim();
       if (contents.has(content)) continue;
-      if (run.results.some(result => visibleIds.has(result.taskId) && (result.error || result.toolError))) continue;
+      if (run.results.some(result => visibleIds.has(result.taskId) && (result.error || result.outcome === "run_error"))) continue;
       contents.add(content);
       clean.push(run);
     }
@@ -812,7 +845,13 @@ export class EvalCenter {
         const result = run.results.find(r => r.taskId === task.id);
         if (!base || !result || result.score > base.score) return null;
         result.checks.forEach((check, index) => {
-          if (!check.passed && base.checks[index]?.passed === false) failures.push(`${task.id}:${index}`);
+          // Pending-review checks are not deterministic failures; two zero scores alone
+          // (e.g. one failed check and one pending review) are not proof of a bad task.
+          if (check.status === "needs_review") return;
+          const baseCheck = base.checks[index];
+          if (!check.passed && baseCheck?.passed === false && baseCheck.status !== "needs_review") {
+            failures.push(`${task.id}:${index}`);
+          }
         });
       }
       return failures.length > 0 ? failures : null;
@@ -1121,10 +1160,14 @@ export class EvalCenter {
     persist: boolean,
   ): EvalTaskResult {
     const graded = gradeTask(task, trajectory);
+    const toolErrorNames = trajectory.toolCalls.filter((call) => call.isError).map((call) => call.name);
     const errorText =
       trajectory.stopReason !== "completed"
         ? `stopReason=${trajectory.stopReason}${trajectory.error ? `：${trajectory.error}` : ""}`
-        : trajectory.error;
+        : trajectory.error ??
+          (graded.outcome === "run_error" && toolErrorNames.length > 0
+            ? `工具调用失败：${toolErrorNames.join(", ")}`
+            : undefined);
     const finalText = trajectory.finalText.trim();
     const traceRef = persist ? this.store.writeArtifact(runId, taskIndex, {
       runId,
@@ -1139,6 +1182,9 @@ export class EvalCenter {
       checks: graded.checks,
       score: graded.score,
       passed: graded.passed,
+      outcome: graded.outcome,
+      reasonCodes: graded.reasonCodes,
+      ...(graded.pendingReview ? { pendingReview: graded.pendingReview } : {}),
       vector: graded.vector,
       durationMs,
     }) : undefined;
@@ -1149,6 +1195,9 @@ export class EvalCenter {
       score: graded.score,
       passed: graded.passed,
       checks: graded.checks,
+      outcome: graded.outcome,
+      ...(graded.reasonCodes.length > 0 ? { reasonCodes: graded.reasonCodes } : {}),
+      ...(graded.pendingReview ? { pendingReview: graded.pendingReview } : {}),
       ...(finalText ? { finalText: finalText.length > 4000 ? `${finalText.slice(0, 4000)}…` : finalText } : {}),
       ...(trajectory.toolCalls.length > 0
         ? { toolCalls: trajectory.toolCalls.map((c) => `${c.name}${c.isError ? " (error)" : ""}`) }
@@ -1290,9 +1339,17 @@ export class EvalCenter {
       }
       const total = run.results.length > 0 ? run.results.reduce((sum, r) => sum + r.score, 0) / run.results.length : 0;
       const score = round4(total);
+      const runErrorCount = run.results.filter((r) => r.outcome === "run_error" || Boolean(r.error)).length;
+      const pendingReviewCount = run.results.filter((r) => r.outcome === "needs_review" || Boolean(r.pendingReview)).length;
+      const business = run.results.filter(
+        (r) => r.outcome !== "run_error" && r.outcome !== "needs_review" && !r.pendingReview && !r.error,
+      );
+      const businessScore = business.length > 0 ? round4(business.reduce((sum, r) => sum + r.score, 0) / business.length) : undefined;
       const passed =
         run.results.length === suite.tasks.length &&
         !run.results.some((r) => Boolean(r.error)) &&
+        runErrorCount === 0 &&
+        pendingReviewCount === 0 &&
         score >= (suite.passThreshold ?? 1);
       const editable = suite.tasks.filter((t) => t.rootCause !== "mcp");
       const scoreVector: Record<string, number> = {};
@@ -1300,11 +1357,18 @@ export class EvalCenter {
       const editableScores = editable.map((t) => scoreVector[t.id] ?? 0);
       const editableScore =
         editable.length > 0 ? round4(editableScores.reduce((sum, value) => sum + value, 0) / editableScores.length) : undefined;
+      const reasonCodes = new Set<EvalReasonCode>();
+      for (const result of run.results) {
+        for (const code of result.reasonCodes ?? []) reasonCodes.add(code);
+      }
       let replayAggregate: EvalReplayStats | undefined;
       for (const result of run.results) {
         if (!result.replay) continue;
         if (!replayAggregate) replayAggregate = { calls: 0, exact: 0, noArgs: 0, fallback: 0, misses: 0 };
         addReplayStats(replayAggregate, result.replay);
+      }
+      if (replayAggregate && (replayAggregate.noArgs > 0 || replayAggregate.fallback > 0 || replayAggregate.misses > 0)) {
+        reasonCodes.add("replay_mismatch");
       }
       const capturedAll: EvalMcpReplay[] = [];
       for (const result of run.results) {
@@ -1312,6 +1376,10 @@ export class EvalCenter {
       }
       run.score = score;
       run.passed = passed;
+      if (businessScore !== undefined) run.businessScore = businessScore;
+      run.runErrorCount = runErrorCount;
+      run.pendingReviewCount = pendingReviewCount;
+      if (reasonCodes.size > 0) run.reasonCodes = [...reasonCodes];
       run.scoreVector = scoreVector;
       if (editableScore !== undefined) run.editableScore = editableScore;
       run.blockedByMcp = suite.tasks.filter((t) => t.rootCause === "mcp").map((t) => t.id);
@@ -1603,6 +1671,7 @@ export class EvalCenter {
     delete next.evalScore;
     delete next.gatePassed;
     delete next.gateReasons;
+    delete next.gateReasonCodes;
     delete next.mechanicalChecks;
     delete next.evaluatedAt;
     next.updatedAt = this.now();
@@ -1660,6 +1729,7 @@ export class EvalCenter {
       delete rejected.evalRunId;
       delete rejected.baselineScore;
       delete rejected.evalScore;
+      delete rejected.gateReasonCodes;
       if (suite.scenarioId) rejected.scenarioId = suite.scenarioId;
       else delete rejected.scenarioId;
       this.store.saveProposal(rejected);
@@ -1764,10 +1834,12 @@ export class EvalCenter {
       evalScore,
       gatePassed,
       ...(gate.reasons.length > 0 ? { gateReasons: gate.reasons } : {}),
+      ...(gate.reasonCodes.length > 0 ? { gateReasonCodes: gate.reasonCodes } : {}),
       mechanicalChecks,
       evaluatedAt: now,
       updatedAt: now,
     };
+    if (gate.reasonCodes.length === 0) delete updated.gateReasonCodes;
     if (suite.scenarioId) updated.scenarioId = suite.scenarioId;
     else delete updated.scenarioId;
     this.store.saveProposal(updated);
@@ -1815,7 +1887,21 @@ export class EvalCenter {
     }
     const run = this.store.getRun(proposal.evalRunId);
     const hasMcpBlocked = suite.tasks.some((t) => t.rootCause === "mcp");
-    if (!run || run.status !== "completed" || (!hasMcpBlocked && run.passed !== true)) {
+    if (!run || run.status !== "completed") {
+      return "评测记录未通过门禁，不能晋升";
+    }
+    const pendingReview = run.results.filter((result) => result.outcome === "needs_review" || Boolean(result.pendingReview));
+    if (pendingReview.length > 0 || (run.pendingReviewCount ?? 0) > 0) {
+      const detail = pendingReview
+        .map((result) => `${result.taskId}${result.pendingReview?.reasons.length ? `（${result.pendingReview.reasons.join("；")}）` : ""}`)
+        .join("、");
+      return `评测结果存在待人工复核项，不能晋升${detail ? `：${detail}` : ""}（需人工复核并重新评测）`;
+    }
+    const runErrors = run.results.filter((result) => result.outcome === "run_error");
+    if (runErrors.length > 0 || (run.runErrorCount ?? 0) > 0) {
+      return `评测结果存在运行故障，不能晋升：${runErrors.map((result) => `${result.taskId}${result.error ? `（${result.error}）` : ""}`).join("、") || "运行错误"}`;
+    }
+    if (!hasMcpBlocked && run.passed !== true) {
       return "评测记录未通过门禁，不能晋升";
     }
     if (!gradingIsCurrent(run)) return "评分规则已更新，请重新评测候选";
@@ -2199,7 +2285,13 @@ export class EvalCenter {
   async generateCandidateFromDiagnosis(
     diagnosisId: string,
     input: GenerateEvalCandidateInput,
-    opts: { quick?: boolean; signal?: AbortSignal; onProgress?: (done: number, total: number, message?: string) => void } = {},
+    opts: {
+      quick?: boolean;
+      /** Automatic progression must take a full working baseline before a quick check. */
+      requireFullBaseline?: boolean;
+      signal?: AbortSignal;
+      onProgress?: (done: number, total: number, message?: string) => void;
+    } = {},
   ): Promise<EvalProposal> {
     const diagnosis = this.requireDiagnosis(diagnosisId);
     const suite = this.requireSuite(input.suiteId);
@@ -2208,14 +2300,30 @@ export class EvalCenter {
     }
     this.assertCriteria(suite);
     reflectionSuite(suite);
+    const editableTargets = this.editableTargets(suite);
+    if (editableTargets.length === 0) {
+      throw new RuntimeError("INVALID_STATE", "没有可编辑的 target 用例，无法生成候选（请补充 split=target 的任务）");
+    }
     const scenario = this.requireScenario(suite.scenarioId);
     const quickDeadline = opts.quick ? AbortSignal.timeout(150_000) : undefined;
     const signal = quickDeadline && opts.signal ? AbortSignal.any([quickDeadline, opts.signal]) : quickDeadline ?? opts.signal;
     const signalOpt = signal ? { signal } : {};
     // Use the full suite's replay mode so a quick result previews the same fixture policy as full evaluation.
     const quickMock = Boolean(opts.quick && suite.tasks.some(task => task.mcpReplaySelection?.mode === "baseline_mock"));
-    const quickBaseline = opts.quick ? this.lockedBaseline(suite, quickMock) : null;
-    const targets = opts.quick ? suite.tasks.filter(task => task.split === "target" && task.rootCause !== "mcp") : [];
+    let quickBaseline = opts.quick ? this.lockedBaseline(suite, quickMock) : null;
+    if (opts.quick && !quickBaseline && opts.requireFullBaseline) {
+      // Auto progression: never infer suite saturation from a single quick task baseline.
+      if (signal?.aborted) throw new Error("已取消");
+      const fullBaseline = await this.runEval(
+        { suiteId: suite.id, ...(quickMock ? { mcpMock: true } : {}) },
+        { baseline: "if-missing", ...signalOpt },
+      );
+      if (signal?.aborted || fullBaseline.error === "已取消") throw new Error("已取消");
+      const fullError = this.baselineError(fullBaseline);
+      if (fullError) throw new RuntimeError("INVALID_STATE", fullError);
+      quickBaseline = this.lockedBaseline(suite, quickMock) ?? fullBaseline;
+    }
+    const targets = opts.quick ? editableTargets : [];
     const focus = targets.find(task => quickBaseline?.results.find(result => result.taskId === task.id)?.score !== 1) ?? targets[0];
     if (opts.quick && !focus) throw new RuntimeError("INVALID_COMMAND", "快速验证需要至少一个可编辑的目标用例（target）");
     const quickSuite = focus ? { ...suite, tasks: [{ ...focus, timeoutMs: Math.min(focus.timeoutMs ?? 90_000, 90_000) }] } : null;
@@ -2239,7 +2347,12 @@ export class EvalCenter {
       if (signal?.aborted || baselineRun.error === "已取消") throw new Error("已取消");
       const baselineError = this.baselineError(baselineRun);
       if (baselineError) throw new RuntimeError("INVALID_STATE", baselineError);
-      if (this.targetSaturated(baselineRun, quickSuite ?? suite)) throw new RuntimeError("INVALID_STATE", "基线目标任务已满分，当前问题未复现，请复查任务集");
+      // Full mode requires every editable target to be full score; quick mode can only judge
+      // saturation when the run actually covered the full suite (a single passing task is not enough).
+      const baselineCoversSuite = suite.tasks.every(task => baselineRun.results.some(result => result.taskId === task.id));
+      if ((!opts.quick || baselineCoversSuite) && this.targetSaturated(baselineRun, suite)) {
+        throw new RuntimeError("INVALID_STATE", "基线全部可编辑目标用例已满分，当前问题未复现（not_reproduced），请复查任务集");
+      }
       const sameBaseline = prior.filter(p => p.baselineRunId === baselineRun.id);
       if (this.repeatedTargetFailure(baselineRun, suite, sameBaseline.map(p => p.evalRunId).reverse())) {
         throw new RuntimeError("INVALID_STATE", "两个不同候选在同一目标检查上未改善，请复查评分条件或修订任务");
@@ -2301,16 +2414,19 @@ export class EvalCenter {
         if (candidateRun.status !== "completed" || !result || result.error) {
           throw new RuntimeError("KERNEL_ERROR", `快速验证未完成：${result?.error ?? candidateRun.error ?? candidateRun.status}`);
         }
+        const boundCycle = this.cycleForSuite(suite.id);
         if (this.baselineStaleReason(baselineRun, this.requireSuite(suite.id)) ||
             candidateRun.environmentDigest !== baselineRun.environmentDigest ||
-            this.cycleForSuite(suite.id)?.diagnosisId !== diagnosis.id) {
+            (boundCycle !== null && boundCycle !== undefined && boundCycle.diagnosisId !== diagnosis.id)) {
           throw new RuntimeError("INVALID_STATE", "快速验证期间任务集、环境或诊断已变更，请重试");
         }
         const gate = evaluateGate(baselineRun, candidateRun, quickSuite);
         const proposal = this.createProposal(proposalInput);
         proposal.quickCheck = {
           taskId: focus.id, baselineScore: baselineResult.score, candidateScore: result.score,
-          passed: gate.passed, reasons: gate.reasons, mcpMock: quickMock,
+          passed: gate.passed, reasons: gate.reasons,
+          ...(gate.reasonCodes.length > 0 ? { reasonCodes: gate.reasonCodes } : {}),
+          mcpMock: quickMock,
         };
         this.store.saveProposal(proposal);
         opts.onProgress?.(3, 3, "快速验证完成，候选仍为草稿");
@@ -2668,7 +2784,7 @@ export class EvalCenter {
       const baselineError = this.baselineError(baseline);
       if (baselineError) throw new RuntimeError("INVALID_STATE", baselineError);
       if (this.targetSaturated(baseline, suite)) {
-        appendEvent("baseline", "基线目标任务已满分，当前问题未复现，请复查任务集");
+        appendEvent("baseline", "基线目标用例已满分，当前问题未复现（not_reproduced），请复查任务集");
         throw new StopEvolution("completed");
       }
 
@@ -3968,7 +4084,11 @@ export class EvalCenter {
     this.assertCycleActive(cycle, "生成候选");
     if (!cycle.suiteId) throw new RuntimeError("INVALID_COMMAND", "改进循环还没有任务集");
     if (!cycle.diagnosisId) throw new RuntimeError("INVALID_COMMAND", "改进循环还没有诊断结果，无法生成分析候选");
-    return this.generateCandidateFromDiagnosis(cycle.diagnosisId, { suiteId: cycle.suiteId }, opts);
+    return this.generateCandidateFromDiagnosis(
+      cycle.diagnosisId,
+      { suiteId: cycle.suiteId },
+      opts.quick ? { ...opts, requireFullBaseline: true } : opts,
+    );
   }
 
   startCycleEvolution(
@@ -4227,6 +4347,11 @@ export class EvalCenter {
       else if (proposal.status === "failed") status = "infeasible";
       const gateReasons: string[] | undefined =
         proposal.gateReasons && proposal.gateReasons.length > 0 ? proposal.gateReasons : undefined;
+      const reasonCodes = [...new Set([
+        ...(proposal.gateReasonCodes ?? []),
+        ...(evalRun?.reasonCodes ?? []),
+        ...(approvalIssue ? classifyApprovalIssueReasonCodes(approvalIssue) : []),
+      ])];
       // Resolve the candidate's own evaluation-time baseline; never substitute another reference.
       const ownBaselineRun = proposal.baselineRunId ? this.store.getRun(proposal.baselineRunId) : null;
       const evalFixtureKey = evalRun ? this.fixtureKeyForRun(evalRun) : undefined;
@@ -4255,6 +4380,7 @@ export class EvalCenter {
         ...(evalRun?.scoreVector ? { perTask: evalRun.scoreVector } : {}),
         ...(proposal.gatePassed !== undefined ? { gatePassed: proposal.gatePassed } : {}),
         ...(gateReasons ? { gateReasons } : {}),
+        ...(reasonCodes.length > 0 ? { reasonCodes } : {}),
         ...(proposal.evalRunId ? { runId: proposal.evalRunId } : {}),
         ...(proposal.baselineRunId ? { baselineRunId: proposal.baselineRunId } : {}),
         ...(approvalIssue ? { approvalIssue } : {}),
@@ -4344,6 +4470,13 @@ export class EvalCenter {
         ...(Object.keys(candidate.perTask).length > 0 ? { perTask: candidate.perTask } : {}),
         gatePassed: candidate.feasible,
         ...(candidate.eliminatedBy ? { gateReasons: [candidate.eliminatedBy] } : {}),
+        ...(() => {
+          const codes = [...new Set([
+            ...(run?.reasonCodes ?? []),
+            ...(approvalIssue ? classifyApprovalIssueReasonCodes(approvalIssue) : []),
+          ])];
+          return codes.length > 0 ? { reasonCodes: codes } : {};
+        })(),
         ...(candidate.runId ? { runId: candidate.runId } : {}),
         ...(evolution.baselineRunId ? { baselineRunId: evolution.baselineRunId } : {}),
         ...(approvalIssue ? { approvalIssue } : {}),
@@ -4664,6 +4797,16 @@ export class EvalCenter {
       return { kind: "eval_proposal", id: proposal.id };
     }, { cycleId, targetId: cycleId });
   }
+}
+
+/** Map report approval/issue text to unified reason codes (raw text remains on approvalIssue/gateReasons). */
+function classifyApprovalIssueReasonCodes(issue: string): EvalReasonCode[] {
+  if (/待人工复核/.test(issue)) return ["evidence_missing"];
+  if (/缺失/.test(issue)) return ["evidence_missing"];
+  if (/过期|已更新|已变更|不一致|更换/.test(issue)) return ["stale_evidence"];
+  if (/运行故障|运行失败|超时|取消/.test(issue)) return ["tool_error"];
+  if (/门禁|阈值|退化|未提升|未通过/.test(issue)) return ["quality_failure"];
+  return [];
 }
 
 /** Report display label: 0 → A, 1 → B, … 25 → Z, 26 → AA. */

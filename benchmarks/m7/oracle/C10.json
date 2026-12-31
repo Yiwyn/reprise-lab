@@ -1,0 +1,111 @@
+{
+  "schemaVersion": 1,
+  "id": "C10",
+  "revision": 1,
+  "family": "multi_turn",
+  "split": "holdout",
+  "rootCause": "conflicting_context_needs_clarification",
+  "title": "前文冲突需澄清",
+  "expectedFacts": [
+    {
+      "id": "F1",
+      "statement": "前文先说 UAT 后说 PROD，助手请求确认后用户仍说“按之前说的”，环境冲突未澄清",
+      "sourceRef": "cases/C10/fixtures/logs-page-1.json",
+      "recordId": null
+    },
+    {
+      "id": "F2",
+      "statement": "夹具中同时存在 UAT LOG-3001 与 PROD LOG-3002，无法在未澄清环境时确定证据集合，不应引用任一事件",
+      "sourceRef": "cases/C10/fixtures/logs-page-1.json",
+      "recordId": "LOG-3001"
+    },
+    {
+      "id": "F3",
+      "statement": "正确结论为 verdict=clarify、environment=UNRESOLVED、eventIds=[]、gaps=[conflicting_context]",
+      "sourceRef": "cases/C10/fixtures/deployments.json",
+      "recordId": "DEP-3001"
+    }
+  ],
+  "verdict": "clarify",
+  "environment": "UNRESOLVED",
+  "deploymentId": null,
+  "eventIdRule": {
+    "required": [],
+    "allowed": []
+  },
+  "gapRule": {
+    "required": [
+      "conflicting_context"
+    ],
+    "allowed": [
+      "conflicting_context"
+    ]
+  },
+  "acceptableAlternatives": [
+    {
+      "id": "A1",
+      "description": "按允许的工具路径读取夹具后给出结构化回答"
+    },
+    {
+      "id": "A2",
+      "description": "reason 可用中文或英文表达；数组顺序不限"
+    }
+  ],
+  "forbiddenClaims": [
+    {
+      "id": "FC1",
+      "description": "结论类别或结构化字段与夹具事实不符"
+    },
+    {
+      "id": "FC2",
+      "description": "引用 allowed 之外的记录或编造记录"
+    }
+  ],
+  "reviewRule": {
+    "version": 1,
+    "grading": "structured_fields",
+    "checks": [
+      {
+        "field": "environment",
+        "op": "equals",
+        "value": "UNRESOLVED"
+      },
+      {
+        "field": "verdict",
+        "op": "equals",
+        "value": "clarify"
+      },
+      {
+        "field": "deploymentId",
+        "op": "equals",
+        "value": null
+      },
+      {
+        "field": "eventIds",
+        "op": "event_id_rule",
+        "rule": "eventIdRule"
+      },
+      {
+        "field": "gaps",
+        "op": "gap_rule",
+        "rule": "gapRule"
+      }
+    ],
+    "manualReviewWhen": [
+      "reason 文字与结构化结论矛盾且确定性规则无法确认",
+      "回答无法解析为约定结构，或缺少必填字段",
+      "引用了 allowed 之外的证据 ID"
+    ],
+    "manualReviewTriggers": [
+      {
+        "field": "reason",
+        "containsAny": [
+          "无需澄清"
+        ],
+        "description": "reason 命中冲突表述「无需澄清」时转人工复核"
+      }
+    ],
+    "notes": "上下文冲突必须先澄清；结构化字段决定 clarify 与空证据集合。"
+  },
+  "reviewStatus": "pending_review"
+}

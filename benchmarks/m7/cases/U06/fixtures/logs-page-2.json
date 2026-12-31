@@ -1,0 +1,36 @@
+{
+  "tool": "logs.get_page",
+  "args": {
+    "service": "inventory",
+    "environment": "UAT",
+    "page": 2,
+    "pageSize": 2
+  },
+  "result": {
+    "records": [
+      {
+        "id": "LOG-601",
+        "environment": "UAT",
+        "service": "inventory",
+        "timestamp": "2026-12-12T13:20:00Z",
+        "version": "rev-1",
+        "level": "ERROR",
+        "code": "INV_ERR",
+        "message": "inventory error"
+      },
+      {
+        "id": "LOG-602",
+        "environment": "UAT",
+        "service": "inventory",
+        "timestamp": "2026-12-12T13:50:00Z",
+        "version": "rev-2",
+        "level": "ERROR",
+        "code": "INV_ERR",
+        "message": "inventory error"
+      }
+    ],
+    "page": 2,
+    "pageSize": 2,
+    "hasMore": false
+  }
+}

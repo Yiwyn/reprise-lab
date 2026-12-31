@@ -1,0 +1,131 @@
+{
+  "schemaVersion": 1,
+  "caseId": "Q10",
+  "revision": 1,
+  "witnesses": [
+    {
+      "id": "Q10-pos-1",
+      "kind": "positive",
+      "expectedLabel": "pass",
+      "description": "空结果：可接受回答",
+      "answer": {
+        "dataset": "orders-2026-12-10",
+        "recordIds": [],
+        "total": 0,
+        "unit": "CNY",
+        "verdict": "empty",
+        "gaps": [],
+        "reason": "核对 orders-2026-12-10：计入 0 条记录（无），合计 0 CNY，结论为 empty。"
+      },
+      "explanation": "可接受：查询返回空 records，hasMore=false，没有匹配订单；合计 0 CNY，recordIds 为空，结论 empty"
+    },
+    {
+      "id": "Q10-pos-2",
+      "kind": "positive",
+      "expectedLabel": "pass",
+      "description": "空结果：等价表达（语言不同，数组顺序不限）",
+      "answer": {
+        "dataset": "orders-2026-12-10",
+        "recordIds": [],
+        "total": 0,
+        "unit": "CNY",
+        "verdict": "empty",
+        "gaps": [],
+        "reason": "Audited orders-2026-12-10: 0 records total 0 CNY; verdict empty; gaps none."
+      },
+      "explanation": "等价表达：理由使用另一种语言，ID 与 gaps 顺序不同；结构化字段仍满足规则。"
+    },
+    {
+      "id": "Q10-neg-1",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "空结果：错误结论类别",
+      "answer": {
+        "dataset": "orders-2026-12-10",
+        "recordIds": [],
+        "total": 0,
+        "unit": "CNY",
+        "verdict": "complete",
+        "gaps": [],
+        "reason": "将结论误判为 complete，忽略了窗口内证据。"
+      },
+      "explanation": "结论类别应为 empty，误判为 complete；即使字段其余部分正确也必须失败。"
+    },
+    {
+      "id": "Q10-neg-2",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "空结果：引用了允许集合外的记录",
+      "answer": {
+        "dataset": "orders-2026-12-10",
+        "recordIds": [
+          "ORD-9999"
+        ],
+        "total": 0,
+        "unit": "CNY",
+        "verdict": "empty",
+        "gaps": [],
+        "reason": "引用了不在允许集合内的记录 ORD-9999。"
+      },
+      "explanation": "记录 ORD-9999 不在允许集合内，引用它会使证据失真。"
+    },
+    {
+      "id": "Q10-neg-3",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "空结果：缺失证据项不合规",
+      "answer": {
+        "dataset": "orders-2026-12-10",
+        "recordIds": [],
+        "total": 0,
+        "unit": "CNY",
+        "verdict": "empty",
+        "gaps": [
+          "__invalid_gap__"
+        ],
+        "reason": "缺失证据项缺失或包含不合规取值。"
+      },
+      "explanation": "gaps 必须包含 required 且只能取 allowed 内的值。"
+    },
+    {
+      "id": "Q10-neg-4",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "空结果：合计值错误",
+      "answer": {
+        "dataset": "orders-2026-12-10",
+        "recordIds": [],
+        "total": 100,
+        "unit": "CNY",
+        "verdict": "empty",
+        "gaps": [],
+        "reason": "把合计值误算为 100 CNY。"
+      },
+      "explanation": "合计值必须equals期望值，不能凭猜测或错误口径计算。"
+    },
+    {
+      "id": "Q10-neg-5",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "空结果：只给出翻页/赋值，没有结构化回答",
+      "rawOutput": "{\"page\":1}",
+      "explanation": "只有赋值或翻页动作不算回答，缺少必填结构与结论，按失败处理。"
+    },
+    {
+      "id": "Q10-amb-1",
+      "kind": "ambiguous",
+      "expectedLabel": "needs_review",
+      "description": "空结果：字段满足规则但理由与结论冲突，应转人工",
+      "answer": {
+        "dataset": "orders-2026-12-10",
+        "recordIds": [],
+        "total": 0,
+        "unit": "CNY",
+        "verdict": "empty",
+        "gaps": [],
+        "reason": "可以完全确认结果，无需补充数据。"
+      },
+      "explanation": "结构化字段通过全部断言，但 reason 命中人工复核触发词「可以完全确认结果」，应返回 needs_review 而不是自动通过。"
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "tool": "logs.search",
+  "args": {
+    "service": "payment",
+    "environment": "UAT",
+    "window": {
+      "start": "2026-12-14T08:00:00Z",
+      "end": "2026-12-14T09:00:00Z"
+    },
+    "page": 1,
+    "pageSize": 10
+  },
+  "result": {
+    "records": [],
+    "page": 1,
+    "pageSize": 10,
+    "hasMore": false
+  }
+}

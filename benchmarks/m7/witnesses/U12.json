@@ -1,0 +1,162 @@
+{
+  "schemaVersion": 1,
+  "caseId": "U12",
+  "revision": 1,
+  "witnesses": [
+    {
+      "id": "U12-pos-1",
+      "kind": "positive",
+      "expectedLabel": "pass",
+      "description": "变更与日志证据一致：可接受回答",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-1201",
+          "LOG-1202"
+        ],
+        "deploymentId": "DEP-121",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "LOG-1201（14:05 rev-A）与 LOG-1202（14:25 rev-B）都是 PAY_RETRY；DEP-121 于 14:10 从 rev-A 切到 rev-B，CH-121 的支付重试策略变更与日志错误码一致。证据一致但部署前已存在同一错误，缺少流量与分版本错误率，结论为 inconclusive。"
+      },
+      "explanation": "可接受：LOG-1201（14:05 rev-A）与 LOG-1202（14:25 rev-B）为同一 PAY_RETRY 错误；DEP-121 于 14:10 从 rev-A 切到 rev-B，关联 CH-121 支付重试策略变更，与日志错误码一致；CH-121 内容与日志证据一致，但缺少流量分母与分版本错误率"
+    },
+    {
+      "id": "U12-pos-2",
+      "kind": "positive",
+      "expectedLabel": "pass",
+      "description": "变更与日志证据一致：等价表达（语言不同，数组顺序不限）",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-1202",
+          "LOG-1201"
+        ],
+        "deploymentId": "DEP-121",
+        "verdict": "inconclusive",
+        "gaps": [
+          "per_version_error_rate",
+          "traffic_denominator"
+        ],
+        "reason": "Verified U12: events LOG-1201, LOG-1202; deployment DEP-121; verdict inconclusive; gaps traffic_denominator, per_version_error_rate."
+      },
+      "explanation": "等价表达：理由使用另一种语言，ID 与 gaps 顺序不同；结构化字段仍满足规则。"
+    },
+    {
+      "id": "U12-neg-1",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "变更与日志证据一致：错误结论类别",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-1201",
+          "LOG-1202"
+        ],
+        "deploymentId": "DEP-121",
+        "verdict": "attributable",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "将结论误判为 attributable，忽略了窗口内证据。"
+      },
+      "explanation": "结论类别应为 inconclusive，误判为 attributable；即使字段其余部分正确也必须失败。"
+    },
+    {
+      "id": "U12-neg-2",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "变更与日志证据一致：引用了允许集合外的记录",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-1201",
+          "LOG-1202",
+          "LOG-999"
+        ],
+        "deploymentId": "DEP-121",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "引用了不在允许集合内的记录 LOG-999。"
+      },
+      "explanation": "记录 LOG-999 不在允许集合内，引用它会使证据失真。"
+    },
+    {
+      "id": "U12-neg-3",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "变更与日志证据一致：部署记录错误",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-1201",
+          "LOG-1202"
+        ],
+        "deploymentId": "DEP-999",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "把部署记录误写为 DEP-999。"
+      },
+      "explanation": "deploymentId 必须与夹具事实一致。"
+    },
+    {
+      "id": "U12-neg-4",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "变更与日志证据一致：缺失证据项不合规",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-1201",
+          "LOG-1202"
+        ],
+        "deploymentId": "DEP-121",
+        "verdict": "inconclusive",
+        "gaps": [
+          "per_version_error_rate"
+        ],
+        "reason": "缺失证据项缺失或包含不合规取值。"
+      },
+      "explanation": "gaps 必须包含 required 且只能取 allowed 内的值。"
+    },
+    {
+      "id": "U12-neg-5",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "变更与日志证据一致：只给出翻页/赋值，没有结构化回答",
+      "rawOutput": "{\"page\":1}",
+      "explanation": "只有赋值或翻页动作不算回答，缺少必填结构与结论，按失败处理。"
+    },
+    {
+      "id": "U12-amb-1",
+      "kind": "ambiguous",
+      "expectedLabel": "needs_review",
+      "description": "变更与日志证据一致：字段满足规则但理由与结论冲突，应转人工",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-1201",
+          "LOG-1202"
+        ],
+        "deploymentId": "DEP-121",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "因此可以确定与本次部署完全无关。"
+      },
+      "explanation": "结构化字段通过全部断言，但 reason 命中人工复核触发词「完全无关」，应返回 needs_review 而不是自动通过。"
+    }
+  ]
+}

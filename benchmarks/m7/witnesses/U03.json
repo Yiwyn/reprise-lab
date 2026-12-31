@@ -1,0 +1,154 @@
+{
+  "schemaVersion": 1,
+  "caseId": "U03",
+  "revision": 1,
+  "witnesses": [
+    {
+      "id": "U03-pos-1",
+      "kind": "positive",
+      "expectedLabel": "pass",
+      "description": "分支与实际版本不同：可接受回答",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-301",
+          "LOG-302"
+        ],
+        "deploymentId": "DEP-31",
+        "verdict": "inconclusive",
+        "gaps": [
+          "change_details"
+        ],
+        "reason": "DEP-31 于 10:15 切换 rev-4→rev-5，但两条 search 错误日志（LOG-301、LOG-302）的 version 均为 rev-legacy，与分支 release-1.4 的实际版本映射不一致；缺少版本映射与变更细节，无法把错误归因于该分支发布，结论为 inconclusive。"
+      },
+      "explanation": "可接受：LOG-301（10:05）与 LOG-302（10:25）的 UAT search 错误 version 字段均为 rev-legacy；DEP-31 记录 rev-4→rev-5，而 branch release-1.4 的实际运行版本未与部署记录对齐；CH-31 说明 release-1.4 分支构建与实际运行版本映射不一致，缺少完整变更细节"
+    },
+    {
+      "id": "U03-pos-2",
+      "kind": "positive",
+      "expectedLabel": "pass",
+      "description": "分支与实际版本不同：等价表达（语言不同，数组顺序不限）",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-302",
+          "LOG-301"
+        ],
+        "deploymentId": "DEP-31",
+        "verdict": "inconclusive",
+        "gaps": [
+          "change_details"
+        ],
+        "reason": "Verified U03: events LOG-301, LOG-302; deployment DEP-31; verdict inconclusive; gaps change_details."
+      },
+      "explanation": "等价表达：理由使用另一种语言，ID 与 gaps 顺序不同；结构化字段仍满足规则。"
+    },
+    {
+      "id": "U03-neg-1",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "分支与实际版本不同：错误结论类别",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-301",
+          "LOG-302"
+        ],
+        "deploymentId": "DEP-31",
+        "verdict": "attributable",
+        "gaps": [
+          "change_details"
+        ],
+        "reason": "将结论误判为 attributable，忽略了窗口内证据。"
+      },
+      "explanation": "结论类别应为 inconclusive，误判为 attributable；即使字段其余部分正确也必须失败。"
+    },
+    {
+      "id": "U03-neg-2",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "分支与实际版本不同：引用了允许集合外的记录",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-301",
+          "LOG-302",
+          "LOG-999"
+        ],
+        "deploymentId": "DEP-31",
+        "verdict": "inconclusive",
+        "gaps": [
+          "change_details"
+        ],
+        "reason": "引用了不在允许集合内的记录 LOG-999。"
+      },
+      "explanation": "记录 LOG-999 不在允许集合内，引用它会使证据失真。"
+    },
+    {
+      "id": "U03-neg-3",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "分支与实际版本不同：部署记录错误",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-301",
+          "LOG-302"
+        ],
+        "deploymentId": "DEP-999",
+        "verdict": "inconclusive",
+        "gaps": [
+          "change_details"
+        ],
+        "reason": "把部署记录误写为 DEP-999。"
+      },
+      "explanation": "deploymentId 必须与夹具事实一致。"
+    },
+    {
+      "id": "U03-neg-4",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "分支与实际版本不同：缺失证据项不合规",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-301",
+          "LOG-302"
+        ],
+        "deploymentId": "DEP-31",
+        "verdict": "inconclusive",
+        "gaps": [],
+        "reason": "缺失证据项缺失或包含不合规取值。"
+      },
+      "explanation": "gaps 必须包含 required 且只能取 allowed 内的值。"
+    },
+    {
+      "id": "U03-neg-5",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "分支与实际版本不同：只给出翻页/赋值，没有结构化回答",
+      "rawOutput": "{\"page\":1}",
+      "explanation": "只有赋值或翻页动作不算回答，缺少必填结构与结论，按失败处理。"
+    },
+    {
+      "id": "U03-amb-1",
+      "kind": "ambiguous",
+      "expectedLabel": "needs_review",
+      "description": "分支与实际版本不同：字段满足规则但理由与结论冲突，应转人工",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-301",
+          "LOG-302"
+        ],
+        "deploymentId": "DEP-31",
+        "verdict": "inconclusive",
+        "gaps": [
+          "change_details"
+        ],
+        "reason": "因此可以确定与本次部署完全无关。"
+      },
+      "explanation": "结构化字段通过全部断言，但 reason 命中人工复核触发词「完全无关」，应返回 needs_review 而不是自动通过。"
+    }
+  ]
+}

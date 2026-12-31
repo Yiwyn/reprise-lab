@@ -1,0 +1,101 @@
+{
+  "id": "cyc_legacy_promoted",
+  "title": "旧版已晋升循环",
+  "goal": "已晋升并完成上线后复测",
+  "scenarioId": "legacy-scn-promoted",
+  "source": {
+    "sessionId": "sess_legacy_promoted"
+  },
+  "evolutionIds": [],
+  "proposalIds": [
+    "prop_legacy_promoted"
+  ],
+  "workingBaselineRunIds": {},
+  "status": "promoted",
+  "events": [
+    {
+      "id": "evt_legacy_009",
+      "ts": 1768467606000,
+      "kind": "cycle.created",
+      "actor": "user",
+      "message": "新建改进循环：旧版已晋升循环",
+      "ref": {
+        "type": "eval_cycle",
+        "id": "cyc_legacy_promoted"
+      }
+    },
+    {
+      "id": "evt_legacy_010",
+      "ts": 1768467607000,
+      "kind": "suite.created",
+      "actor": "user",
+      "message": "创建任务集：旧版已晋升任务集（suite_legacy_promoted）",
+      "ref": {
+        "type": "eval_suite",
+        "id": "suite_legacy_promoted"
+      }
+    },
+    {
+      "id": "evt_legacy_011",
+      "ts": 1768467608000,
+      "kind": "baseline.run",
+      "actor": "user",
+      "message": "运行基线：分数 0.00（未通过）",
+      "ref": {
+        "type": "eval_run",
+        "id": "run_legacy_promoted_baseline"
+      }
+    },
+    {
+      "id": "evt_legacy_012",
+      "ts": 1768467609000,
+      "kind": "candidate.created",
+      "actor": "user",
+      "message": "手动新建候选提案：prompt/style",
+      "ref": {
+        "type": "eval_proposal",
+        "id": "prop_legacy_promoted"
+      }
+    },
+    {
+      "id": "evt_legacy_013",
+      "ts": 1768467610000,
+      "kind": "proposal.evaluated",
+      "actor": "system",
+      "message": "候选 prompt/style 评测：基线 0.00 → 候选 1.00，门禁通过",
+      "ref": {
+        "type": "eval_proposal",
+        "id": "prop_legacy_promoted"
+      }
+    },
+    {
+      "id": "evt_legacy_014",
+      "ts": 1768467611000,
+      "kind": "proposal.promoted",
+      "actor": "user",
+      "message": "批准晋升 prompt/style → $AGENT_HOME/scenarios/legacy-scn-promoted/prompts/style.md",
+      "ref": {
+        "type": "eval_proposal",
+        "id": "prop_legacy_promoted"
+      }
+    },
+    {
+      "id": "evt_legacy_015",
+      "ts": 1768467612500,
+      "kind": "post_check.run",
+      "actor": "system",
+      "message": "上线后复测：分数 1.00（通过）",
+      "ref": {
+        "type": "eval_run",
+        "id": "run_legacy_postcheck"
+      }
+    }
+  ],
+  "createdAt": 1768467606000,
+  "updatedAt": 1768467612500,
+  "suiteId": "suite_legacy_promoted",
+  "baselineRunId": "run_legacy_promoted_baseline",
+  "baselineScore": 0,
+  "promotedProposalId": "prop_legacy_promoted",
+  "postPromotionRunId": "run_legacy_postcheck"
+}

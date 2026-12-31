@@ -27,15 +27,14 @@ async function main(): Promise<void> {
   const port = Number(process.env.PORT || 3000);
   const host = process.env.HOST || "127.0.0.1";
   const agentToken = (process.env.AGENT_TOKEN || "").trim();
+  // Explicit admin credential (F02): server-side env only, restart required. Ordinary access keys
+  // (AGENT_TOKEN / config.json apiServerKey / normal AKs) are never promoted to admin.
+  const agentAdminToken = (process.env.AGENT_ADMIN_TOKEN || "").trim();
   // AGENT_DEFAULT_MODEL overrides config.json; runtime itself reads config.json for
   // defaultModel and permissions (and persists updates back to it).
   const defaultModel = process.env.AGENT_DEFAULT_MODEL || undefined;
 
-  if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && !agentToken) {
-    console.warn("[reprise-lab] HOST is not loopback but AGENT_TOKEN is empty — refusing to expose without a token is recommended.");
-  }
-
-  const { app } = await buildApp({
+  const { app, startupNotices } = await buildApp({
     runtimeOptions: {
       workspace,
       agentHome,
@@ -44,8 +43,11 @@ async function main(): Promise<void> {
       ringSize: numberFromEnv("AGENT_RING_SIZE"),
     },
     agentToken,
+    agentAdminToken,
+    host,
     logger: { level: process.env.LOG_LEVEL ?? "info" },
   });
+  for (const notice of startupNotices) console.log(notice);
 
   await app.listen({ port, host });
   console.log(`[reprise-lab] listening on http://${host}:${port}`);

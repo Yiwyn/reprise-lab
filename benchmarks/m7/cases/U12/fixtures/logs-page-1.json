@@ -1,0 +1,40 @@
+{
+  "tool": "logs.search",
+  "args": {
+    "service": "payment",
+    "environment": "UAT",
+    "window": {
+      "start": "2026-12-17T14:00:00Z",
+      "end": "2026-12-17T15:00:00Z"
+    },
+    "page": 1,
+    "pageSize": 10
+  },
+  "result": {
+    "records": [
+      {
+        "id": "LOG-1201",
+        "environment": "UAT",
+        "service": "payment",
+        "timestamp": "2026-12-17T14:05:00Z",
+        "version": "rev-A",
+        "level": "ERROR",
+        "code": "PAY_RETRY",
+        "message": "payment retry failure"
+      },
+      {
+        "id": "LOG-1202",
+        "environment": "UAT",
+        "service": "payment",
+        "timestamp": "2026-12-17T14:25:00Z",
+        "version": "rev-B",
+        "level": "ERROR",
+        "code": "PAY_RETRY",
+        "message": "payment retry failure"
+      }
+    ],
+    "page": 1,
+    "pageSize": 10,
+    "hasMore": false
+  }
+}

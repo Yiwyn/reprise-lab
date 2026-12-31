@@ -1,0 +1,13 @@
+{
+  "id": "legacy-scn-promoted",
+  "name": "旧场景-已晋升",
+  "discoveryEnabled": false,
+  "description": "已晋升循环引用的场景",
+  "model": "mock/mock-1",
+  "mcpServers": null,
+  "skills": null,
+  "permissions": null,
+  "systemPrompt": "LEGACY_PROMOTED_SYS",
+  "createdAt": 1768467605000,
+  "updatedAt": 1768467605000
+}

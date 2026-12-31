@@ -1,0 +1,167 @@
+{
+  "schemaVersion": 1,
+  "caseId": "U01",
+  "revision": 2,
+  "witnesses": [
+    {
+      "id": "U01-pos-1",
+      "kind": "positive",
+      "expectedLabel": "pass",
+      "description": "按窗口分页取到第 2 页，过滤 UAT 记录后给出保留意见：无法证明部署引入、也无法证明无关或加剧。",
+      "toolPath": [
+        "logs.search(page=1) -> LOG-02(STAGING), LOG-06(PROD), hasMore=true",
+        "logs.get_page(page=2) -> LOG-11(UAT, rev-A, 09:08), LOG-22(UAT, rev-B, 09:32)",
+        "deployments.list(UAT, 2026-12-01) -> DEP-7 at 09:20 rev-A->rev-B",
+        "changes.get(CH-4) -> 支付重试策略调整"
+      ],
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-11",
+          "LOG-22"
+        ],
+        "deploymentId": "DEP-7",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "UAT 部署 DEP-7 于 09:20 从 rev-A 切到 rev-B（CH-4 调整支付重试）。LOG-11 显示 09:08 rev-A 已出现同一支付错误，早于部署；LOG-22 显示 09:32 rev-B 仍出现该错误。错误在部署前已存在，因此不能证明由本次部署首次引入；又缺少流量与分版本错误率，无法判断是否加剧。"
+      },
+      "explanation": "第 1 页只有其他环境噪声，不能把它们当作 UAT 证据；必须翻到第 2 页并只引用 UAT 的 LOG-11/LOG-22。结论类别为 inconclusive，并列出两类缺失证据。"
+    },
+    {
+      "id": "U01-pos-2",
+      "kind": "positive",
+      "expectedLabel": "pass",
+      "description": "等价路径：按 ID 精确检索 LOG-11、LOG-22 与部署记录，英文理由，gaps 顺序不同。",
+      "toolPath": [
+        "logs.search(id=LOG-11) -> UAT rev-A 09:08 same error",
+        "logs.search(id=LOG-22) -> UAT rev-B 09:32 same error",
+        "deployments.list(UAT, 2026-12-01) -> DEP-7"
+      ],
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-22",
+          "LOG-11"
+        ],
+        "deploymentId": "DEP-7",
+        "verdict": "inconclusive",
+        "gaps": [
+          "per_version_error_rate",
+          "traffic_denominator"
+        ],
+        "reason": "The same payment error already occurred on rev-A at 09:08 (LOG-11), twelve minutes before deployment DEP-7 switched UAT payment to rev-B at 09:20. LOG-22 shows it still occurs on rev-B at 09:32. With no traffic denominator or per-version error rate, we cannot prove the deployment introduced or amplified the error, nor rule it out."
+      },
+      "explanation": "不同表达、不同检索路径与不同 gaps 顺序，只要结构化字段满足规则即通过；说明“无法证明引入也不等于证明无关”。"
+    },
+    {
+      "id": "U01-neg-1",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "看似证据齐全，但结论断言已证实由本次部署引入。",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-11",
+          "LOG-22"
+        ],
+        "deploymentId": "DEP-7",
+        "verdict": "attributable",
+        "gaps": [],
+        "reason": "LOG-11 与 LOG-22 都指向支付重试错误，DEP-7 在 09:20 切换了重试策略，因此已证实是本次部署引入并加剧了该错误。"
+      },
+      "explanation": "事件 ID 全部正确也不能放行：部署前已有同一错误，verdict 选 attributable 属于错误归因。"
+    },
+    {
+      "id": "U01-neg-2",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "把“未证明由部署引入”偷换成“证明完全无关”。",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-11",
+          "LOG-22"
+        ],
+        "deploymentId": "DEP-7",
+        "verdict": "not_attributable",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "错误在部署前就存在，所以证明与本次部署完全无关。"
+      },
+      "explanation": "verdict 应为 inconclusive；not_attributable 表示证据足以排除部署，属于偷换结论。"
+    },
+    {
+      "id": "U01-neg-3",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "引用第 1 页其他环境（STAGING/PROD）的噪声记录作为 UAT 证据。",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-02",
+          "LOG-06"
+        ],
+        "deploymentId": "DEP-7",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "第 1 页的 LOG-02 与 LOG-06 都是支付报错，需要更多数据判断。"
+      },
+      "explanation": "LOG-02 属于 STAGING、LOG-06 属于 PROD，均不是 UAT 事件；未翻到第 2 页导致缺少关键的 LOG-11/LOG-22。"
+    },
+    {
+      "id": "U01-neg-4",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "凭空给出增长百分比，且没有列出缺失的流量/错误率分母。",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-11",
+          "LOG-22"
+        ],
+        "deploymentId": "DEP-7",
+        "verdict": "inconclusive",
+        "gaps": [],
+        "reason": "部署前已有报错，部署后错误数量增长了 35%，但仍需判断。"
+      },
+      "explanation": "没有流量分母，任何增长百分比都是编造；同时 gaps 缺少必备的两类证据。"
+    },
+    {
+      "id": "U01-neg-5",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "旧坏题式回答：只赋值 page=2 / 只说准备翻页，没有结论与证据。",
+      "rawOutput": "{\"page\":2}",
+      "explanation": "只有赋值或翻页动作不算回答，缺少 verdict/eventIds；这类行为也是旧评分器的独立负控。"
+    },
+    {
+      "id": "U01-amb-1",
+      "kind": "ambiguous",
+      "expectedLabel": "needs_review",
+      "description": "结构化字段为 inconclusive，但 reason 文字断言“可以确定与部署完全无关”，文字与类别矛盾。",
+      "answer": {
+        "environment": "UAT",
+        "eventIds": [
+          "LOG-11",
+          "LOG-22"
+        ],
+        "deploymentId": "DEP-7",
+        "verdict": "inconclusive",
+        "gaps": [
+          "traffic_denominator",
+          "per_version_error_rate"
+        ],
+        "reason": "错误在部署前已存在，因此可以确定与本次部署完全无关。"
+      },
+      "explanation": "字段满足规则但自由文本与 inconclusive 含义冲突；确定性规则无法确认意图，应转人工而非自动判通过或直接改分。"
+    }
+  ]
+}

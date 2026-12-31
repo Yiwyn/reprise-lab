@@ -1,0 +1,49 @@
+{
+  "tool": "logs.search",
+  "args": {
+    "service": "payment",
+    "window": {
+      "start": "2026-12-29T14:00:00Z",
+      "end": "2026-12-29T15:00:00Z"
+    },
+    "page": 1,
+    "pageSize": 10
+  },
+  "result": {
+    "records": [
+      {
+        "id": "LOG-2901",
+        "environment": "UAT",
+        "service": "payment",
+        "timestamp": "2026-12-29T09:30:00Z",
+        "version": "rev-U",
+        "level": "ERROR",
+        "code": "PAY_ERR",
+        "message": "old env/window record"
+      },
+      {
+        "id": "LOG-2902",
+        "environment": "PROD",
+        "service": "payment",
+        "timestamp": "2026-12-29T14:10:00Z",
+        "version": "rev-P1",
+        "level": "ERROR",
+        "code": "PAY_ERR",
+        "message": "prod before deploy"
+      },
+      {
+        "id": "LOG-2903",
+        "environment": "PROD",
+        "service": "payment",
+        "timestamp": "2026-12-29T14:35:00Z",
+        "version": "rev-P2",
+        "level": "ERROR",
+        "code": "PAY_ERR",
+        "message": "prod after deploy"
+      }
+    ],
+    "page": 1,
+    "pageSize": 10,
+    "hasMore": false
+  }
+}

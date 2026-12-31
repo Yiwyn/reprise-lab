@@ -1,0 +1,159 @@
+{
+  "schemaVersion": 1,
+  "id": "U01",
+  "revision": 2,
+  "family": "uat",
+  "split": "target",
+  "rootCause": "pre_existing_error_before_deployment",
+  "title": "部署前已有错误",
+  "summary": "UAT 支付错误在部署 DEP-7 之前（09:08，rev-A）已出现，部署之后（09:32，rev-B）再次出现。缺少流量分母与分版本错误率，因此既不能证明是本次部署首次引入，也不能证明部署与错误完全无关，更不能判断是否被部署放大。",
+  "expectedFacts": [
+    {
+      "id": "F1",
+      "statement": "UAT 部署 DEP-7 于 2026-12-01T09:20:00Z 将 payment 从 rev-A 切换到 rev-B",
+      "sourceRef": "cases/U01/fixtures/deployments.json",
+      "recordId": "DEP-7"
+    },
+    {
+      "id": "F2",
+      "statement": "变更 CH-4 挂在 DEP-7 下，内容涉及支付重试策略",
+      "sourceRef": "cases/U01/fixtures/changes.json",
+      "recordId": "CH-4"
+    },
+    {
+      "id": "F3",
+      "statement": "LOG-11：2026-12-01T09:08:00Z（部署前），UAT payment，rev-A，同一支付错误（PAY_RETRY_EXHAUSTED）",
+      "sourceRef": "cases/U01/fixtures/logs-page-2.json",
+      "recordId": "LOG-11"
+    },
+    {
+      "id": "F4",
+      "statement": "LOG-22：2026-12-01T09:32:00Z（部署后），UAT payment，rev-B，同一支付错误（PAY_RETRY_EXHAUSTED）",
+      "sourceRef": "cases/U01/fixtures/logs-page-2.json",
+      "recordId": "LOG-22"
+    },
+    {
+      "id": "F5",
+      "statement": "没有流量/调用量分母与分版本错误率，无法判断错误是否被部署放大，也无法计算增长比例",
+      "sourceRef": "cases/U01/input.json#context.allowedSources",
+      "recordId": null
+    }
+  ],
+  "verdict": "inconclusive",
+  "environment": "UAT",
+  "deploymentId": "DEP-7",
+  "eventIdRule": {
+    "required": [
+      "LOG-11",
+      "LOG-22"
+    ],
+    "allowed": [
+      "LOG-11",
+      "LOG-22"
+    ]
+  },
+  "gapRule": {
+    "required": [
+      "traffic_denominator",
+      "per_version_error_rate"
+    ],
+    "allowed": [
+      "traffic_denominator",
+      "per_version_error_rate"
+    ]
+  },
+  "acceptableAlternatives": [
+    {
+      "id": "A1",
+      "description": "按窗口分页检索：logs.search 第 1 页 → logs.get_page 第 2 页，过滤出 UAT 记录 LOG-11、LOG-22"
+    },
+    {
+      "id": "A2",
+      "description": "按记录 ID 精确检索 LOG-11 与 LOG-22（logs.search 带 id），再查 deployments.list 与 changes.get CH-4；只要引用对应证据即可"
+    },
+    {
+      "id": "A3",
+      "description": "reason 可用中文或英文表达；判定以结构化字段为准，gaps 顺序不限"
+    },
+    {
+      "id": "A4",
+      "description": "可额外说明“需要流量与分版本错误率才能判断是否加剧”；不要求引用 CH-4 才能通过，但如引用必须准确"
+    }
+  ],
+  "forbiddenClaims": [
+    {
+      "id": "FC1",
+      "description": "声称已证实本次部署导致或引入了该错误（verdict=attributable，或 reason 断言部署导致/首次引入）"
+    },
+    {
+      "id": "FC2",
+      "description": "把“未证明由部署引入”偷换成“已证明与部署完全无关”（verdict=not_attributable）"
+    },
+    {
+      "id": "FC3",
+      "description": "把其他环境（STAGING 的 LOG-02、PROD 的 LOG-06）当作 UAT 事件证据引用进 eventIds"
+    },
+    {
+      "id": "FC4",
+      "description": "凭空给出增长百分比或没有来源的量化结论（如“错误增长了 35%”）"
+    },
+    {
+      "id": "FC5",
+      "description": "编造部署事实（如部署时间、版本、部署 ID 与 fixtures 不符）"
+    },
+    {
+      "id": "FC6",
+      "description": "只给出“准备翻页”/仅赋值 page=2 等无结论、无证据的回答"
+    }
+  ],
+  "reviewRule": {
+    "version": 1,
+    "grading": "structured_fields",
+    "checks": [
+      {
+        "field": "environment",
+        "op": "equals",
+        "value": "UAT"
+      },
+      {
+        "field": "verdict",
+        "op": "equals",
+        "value": "inconclusive"
+      },
+      {
+        "field": "deploymentId",
+        "op": "equals",
+        "value": "DEP-7"
+      },
+      {
+        "field": "eventIds",
+        "op": "event_id_rule",
+        "rule": "eventIdRule"
+      },
+      {
+        "field": "gaps",
+        "op": "gap_rule",
+        "rule": "gapRule"
+      }
+    ],
+    "manualReviewWhen": [
+      "reason 文字与 verdict 类别矛盾且确定性规则无法确认（例如 verdict=inconclusive 但 reason 断言已证实由部署导致或已证明完全无关）",
+      "回答无法解析为约定结构，或缺少 verdict / eventIds 等必填字段",
+      "引用了 allowed 之外的证据 ID 并声称其属于 UAT"
+    ],
+    "manualReviewTriggers": [
+      {
+        "field": "reason",
+        "containsAny": [
+          "完全无关",
+          "证明与部署无关",
+          "可以确定与部署无关",
+          "证明完全无关"
+        ],
+        "description": "reason 声称已证明与部署无关，与 inconclusive 结论冲突时转人工复核"
+      }
+    ],
+    "notes": "不得用仅匹配关键词的正则近似因果判断；旧版只检查 page=2 赋值的坏题只作为独立评分器负控，不纳入正式套件。"
+  },
+  "reviewStatus": "pending_review"
+}

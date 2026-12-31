@@ -1,0 +1,40 @@
+{
+  "tool": "logs.search",
+  "args": {
+    "service": "payment",
+    "level": "error",
+    "from": "2026-12-01T09:00:00Z",
+    "to": "2026-12-01T10:00:00Z",
+    "page": 1,
+    "pageSize": 2
+  },
+  "result": {
+    "page": 1,
+    "pageSize": 2,
+    "hasMore": true,
+    "nextPage": 2,
+    "records": [
+      {
+        "id": "LOG-02",
+        "environment": "STAGING",
+        "service": "payment",
+        "timestamp": "2026-12-01T09:04:12Z",
+        "version": "rev-A",
+        "level": "error",
+        "code": "PAY_RETRY_EXHAUSTED",
+        "message": "支付失败：重试次数耗尽"
+      },
+      {
+        "id": "LOG-06",
+        "environment": "PROD",
+        "service": "payment",
+        "timestamp": "2026-12-01T09:06:40Z",
+        "version": "rev-A",
+        "level": "error",
+        "code": "PAY_RETRY_EXHAUSTED",
+        "message": "支付失败：重试次数耗尽"
+      }
+    ]
+  },
+  "isError": false
+}

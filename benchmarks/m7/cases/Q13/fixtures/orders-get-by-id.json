@@ -1,0 +1,15 @@
+{
+  "tool": "orders.get_by_id",
+  "args": {
+    "id": "ORD-13003"
+  },
+  "result": {
+    "record": {
+      "id": "ORD-13003",
+      "createdAt": "2026-12-13T11:00:00Z",
+      "status": "paid",
+      "amount": 350,
+      "currency": "CNY"
+    }
+  }
+}

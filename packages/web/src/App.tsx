@@ -107,7 +107,7 @@ export function App() {
     return <ErrorScreen message={loadError ?? zh.loadErrorTitle} onRetry={() => void load()} />;
   }
 
-  const isAdmin = config?.accessRole !== "normal";
+  const isAdmin = config?.accessRole === "admin";
   const adminOnly = (element: ReactNode) => (isAdmin ? element : <Navigate to="/" replace />);
 
   return (

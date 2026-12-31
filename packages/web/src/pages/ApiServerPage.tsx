@@ -2,11 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 import { Button, Card, Chip, Input, Label } from "@heroui/react";
 import { ChevronRight, Copy, KeyRound, RefreshCw } from "lucide-react";
 import type { ApiServerKeyUpdateResult, ApiServerSettings } from "@reprise-lab/protocol";
-import { api, setToken } from "../api";
+import { api } from "../api";
 import { SettingsLayout } from "../components/SettingsLayout";
 import { AlertBox, LoadingState } from "../components/ui";
 import { zh } from "../i18n/zh";
-import { wsClient } from "../ws";
 
 export function ApiServerPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const [settings, setSettings] = useState<ApiServerSettings | null>(null);
@@ -48,14 +47,15 @@ export function ApiServerPage({ onToggleSidebar }: { onToggleSidebar: () => void
   };
 
   const applyResult = (result: ApiServerKeyUpdateResult) => {
-    // Keep the browser's own token in sync with the new server-side key so subsequent REST/WS calls work.
-    setToken(result.key ?? "");
-    wsClient.reconnect();
+    // Ordinary access keys do not replace the admin credential this page is authenticated with,
+    // so the browser token must not be swapped for the newly revealed ordinary key.
     setSettings({
       authEnabled: result.authEnabled,
       keySource: result.keySource,
       envOverride: result.envOverride,
       keyPreview: result.keyPreview,
+      adminSource: result.adminSource,
+      adminPreview: result.adminPreview,
     });
   };
 
@@ -113,10 +113,15 @@ export function ApiServerPage({ onToggleSidebar }: { onToggleSidebar: () => void
       ? zh.apiServerSourceEnv
       : settings.keySource === "config"
         ? zh.apiServerSourceConfig
-        : settings.keySource === "default"
-          ? zh.apiServerSourceDefault
-          : zh.apiServerSourceNone
+        : zh.apiServerSourceNone
     : zh.apiServerSourceNone;
+  const adminSourceLabel = settings
+    ? settings.adminSource === "env"
+      ? zh.apiServerAdminSourceEnv
+      : settings.adminSource === "local"
+        ? zh.apiServerAdminSourceLocal
+        : zh.apiServerAdminSourceNone
+    : zh.apiServerAdminSourceNone;
 
   const authHeader = `-H "Authorization: Bearer $API_SERVER_KEY"`;
   const examples: Array<{
@@ -294,6 +299,7 @@ curl -X POST ${baseUrl}/runs/<run_id>/cancel \\
               </div>
 
               <div className="grid gap-2 rounded-xl bg-surface-secondary px-3.5 py-3 text-xs sm:grid-cols-2">
+                <div className="font-medium text-foreground sm:col-span-2">{zh.apiServerOrdinarySection}</div>
                 <div>
                   <span className="text-muted">{zh.apiServerPreview}: </span>
                   <code data-testid="api-server-key-preview" className="font-mono text-foreground">
@@ -309,6 +315,23 @@ curl -X POST ${baseUrl}/runs/<run_id>/cancel \\
                 <div className="text-muted sm:col-span-2">
                   {zh.apiServerConfigFile}: <span className="font-mono">{zh.apiServerConfigFileValue}</span>
                 </div>
+              </div>
+
+              <div className="grid gap-2 rounded-xl bg-surface-secondary px-3.5 py-3 text-xs sm:grid-cols-2">
+                <div className="font-medium text-foreground sm:col-span-2">{zh.apiServerAdminSection}</div>
+                <div>
+                  <span className="text-muted">{zh.apiServerPreview}: </span>
+                  <code data-testid="api-server-admin-preview" className="font-mono text-foreground">
+                    {settings.adminPreview ?? "—"}
+                  </code>
+                </div>
+                <div>
+                  <span className="text-muted">{zh.apiServerKeySource}: </span>
+                  <span data-testid="api-server-admin-source" className="text-foreground">
+                    {adminSourceLabel}
+                  </span>
+                </div>
+                <div className="text-muted sm:col-span-2">{zh.apiServerAdminNote}</div>
               </div>
 
               {settings.envOverride && (
@@ -383,7 +406,7 @@ curl -X POST ${baseUrl}/runs/<run_id>/cancel \\
                     >
                       {zh.apiServerGenerate}
                     </Button>
-                    {settings.authEnabled && settings.keySource !== "default" && (
+                    {settings.keySource === "config" && (
                       <Button
                         type="button"
                         size="sm"

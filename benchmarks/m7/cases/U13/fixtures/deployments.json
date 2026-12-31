@@ -1,0 +1,24 @@
+{
+  "tool": "deployments.list",
+  "args": {
+    "environment": "UAT",
+    "service": "search",
+    "date": "2026-12-18"
+  },
+  "result": {
+    "records": [
+      {
+        "id": "DEP-131",
+        "environment": "UAT",
+        "service": "search",
+        "deployedAt": "2026-12-18T09:15:00Z",
+        "fromVersion": "rev-A",
+        "toVersion": "rev-B(canary 20%)",
+        "changeIds": [
+          "CH-131"
+        ]
+      }
+    ],
+    "total": 1
+  }
+}

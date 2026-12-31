@@ -1,0 +1,52 @@
+name: verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A newer run on the same ref cancels the older CI run only; local/user processes are never touched.
+concurrency:
+  group: verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: offline verify (node 22.19 / pnpm 11.4.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CI: "true"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.4.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.19.0
+          cache: pnpm
+
+      # Install and checks are separate steps: a failed install stops the job before anything runs.
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+
+      # build -> typecheck -> unit tests -> HTTP smoke -> offline benchmark (once B03 lands it)
+      - name: Verify offline
+        run: pnpm verify:offline
+
+      # Redacted summary only (counts, steps, timings). Raw logs, .env, sessions and run dirs are never uploaded.
+      - name: Upload verify summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-summary
+          path: artifacts/verify/summary.json
+          if-no-files-found: ignore
+          retention-days: 7

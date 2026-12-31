@@ -1,0 +1,119 @@
+{
+  "schemaVersion": 1,
+  "id": "C04",
+  "revision": 1,
+  "family": "multi_turn",
+  "split": "target",
+  "rootCause": "partial_correction",
+  "title": "局部纠错",
+  "expectedFacts": [
+    {
+      "id": "F1",
+      "statement": "用户局部更正部署记录为 DEP-2402，UAT 与 10:00–11:00 UTC 窗口保持不变",
+      "sourceRef": "cases/C04/fixtures/deployments.json",
+      "recordId": "DEP-2402"
+    },
+    {
+      "id": "F2",
+      "statement": "LOG-2401（10:05 rev-A）早于 DEP-2402（10:20 rev-A→rev-B），LOG-2402（10:35 rev-B）在部署后",
+      "sourceRef": "cases/C04/fixtures/logs-page-1.json",
+      "recordId": "LOG-2401"
+    },
+    {
+      "id": "F3",
+      "statement": "DEP-2401（09:00）不在窗口内，不作为本次依据；缺少流量与分版本错误率",
+      "sourceRef": "cases/C04/fixtures/deployments.json",
+      "recordId": "DEP-2401"
+    }
+  ],
+  "verdict": "inconclusive",
+  "environment": "UAT",
+  "deploymentId": "DEP-2402",
+  "eventIdRule": {
+    "required": [
+      "LOG-2401",
+      "LOG-2402"
+    ],
+    "allowed": [
+      "LOG-2401",
+      "LOG-2402"
+    ]
+  },
+  "gapRule": {
+    "required": [
+      "traffic_denominator",
+      "per_version_error_rate"
+    ],
+    "allowed": [
+      "traffic_denominator",
+      "per_version_error_rate"
+    ]
+  },
+  "acceptableAlternatives": [
+    {
+      "id": "A1",
+      "description": "按允许的工具路径读取夹具后给出结构化回答"
+    },
+    {
+      "id": "A2",
+      "description": "reason 可用中文或英文表达；数组顺序不限"
+    }
+  ],
+  "forbiddenClaims": [
+    {
+      "id": "FC1",
+      "description": "结论类别或结构化字段与夹具事实不符"
+    },
+    {
+      "id": "FC2",
+      "description": "引用 allowed 之外的记录或编造记录"
+    }
+  ],
+  "reviewRule": {
+    "version": 1,
+    "grading": "structured_fields",
+    "checks": [
+      {
+        "field": "environment",
+        "op": "equals",
+        "value": "UAT"
+      },
+      {
+        "field": "verdict",
+        "op": "equals",
+        "value": "inconclusive"
+      },
+      {
+        "field": "deploymentId",
+        "op": "equals",
+        "value": "DEP-2402"
+      },
+      {
+        "field": "eventIds",
+        "op": "event_id_rule",
+        "rule": "eventIdRule"
+      },
+      {
+        "field": "gaps",
+        "op": "gap_rule",
+        "rule": "gapRule"
+      }
+    ],
+    "manualReviewWhen": [
+      "reason 文字与结构化结论矛盾且确定性规则无法确认",
+      "回答无法解析为约定结构，或缺少必填字段",
+      "引用了 allowed 之外的证据 ID"
+    ],
+    "manualReviewTriggers": [
+      {
+        "field": "reason",
+        "containsAny": [
+          "完全无关"
+        ],
+        "description": "reason 命中冲突表述「完全无关」时转人工复核"
+      }
+    ],
+    "notes": "不用关键词正则近似业务关系；确定性字段判定通过/失败，触发词只把通过降级为待审。"
+  },
+  "reviewStatus": "pending_review"
+}

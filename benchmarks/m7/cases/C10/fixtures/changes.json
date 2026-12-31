@@ -1,0 +1,16 @@
+{
+  "tool": "changes.get",
+  "args": {
+    "id": "CH-3001"
+  },
+  "result": {
+    "record": {
+      "id": "CH-3001",
+      "environment": "UAT",
+      "service": "payment",
+      "deploymentId": "DEP-3001",
+      "summary": "uat change",
+      "createdAt": "2026-12-30T15:00:00Z"
+    }
+  }
+}

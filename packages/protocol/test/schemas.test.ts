@@ -18,8 +18,17 @@ import {
   CreateSessionInputSchema,
   EvalCandidateSchema,
   EvalCheckSchema,
+  EvalStructuredOutputCheckSchema,
+  describeEvalCheck,
+  evalCheckIssue,
   evalCriteriaIssue,
   evaluateCheck,
+  evaluateCheckOutcome,
+  isProhibitionEvalCheck,
+  precheckEvalSuite,
+  precheckEvalTask,
+  EVAL_GRADING_VERSION,
+  EVAL_STRUCTURED_CHECK_VERSION,
   EvalAdviceSchema,
   CreateEvalAdviceInputSchema,
   EvalJobSchema,
@@ -769,10 +778,39 @@ describe("protocol schemas", () => {
     expect(parseJsonSafe(ApiServerKeyUpdateSchema, { action: "rotate" }).ok).toBe(false);
     expect(parseJsonSafe(ApiServerKeyUpdateSchema, { action: "disable", key: "extra-is-ignored" }).ok).toBe(true);
 
-    const settings = { authEnabled: true, keySource: "config", envOverride: false, keyPreview: "pi_a••••wxyz" };
+    const settings = {
+      authEnabled: true,
+      keySource: "config",
+      envOverride: false,
+      keyPreview: "pi_a••••wxyz",
+      adminSource: "env",
+      adminPreview: "ak_a••••wxyz",
+    };
     expect(parseJsonSafe(ApiServerSettingsSchema, settings).ok).toBe(true);
-    expect(parseJsonSafe(ApiServerSettingsSchema, { authEnabled: false, keySource: null, envOverride: false, keyPreview: null }).ok).toBe(true);
+    expect(
+      parseJsonSafe(ApiServerSettingsSchema, {
+        authEnabled: true,
+        keySource: null,
+        envOverride: false,
+        keyPreview: null,
+        adminSource: "local",
+        adminPreview: null,
+      }).ok,
+    ).toBe(true);
+    expect(
+      parseJsonSafe(ApiServerSettingsSchema, {
+        authEnabled: true,
+        keySource: null,
+        envOverride: false,
+        keyPreview: null,
+        adminSource: null,
+        adminPreview: null,
+      }).ok,
+    ).toBe(true);
+    // The removed built-in "default" admin key source must no longer validate.
+    expect(parseJsonSafe(ApiServerSettingsSchema, { ...settings, keySource: "default" }).ok).toBe(false);
     expect(parseJsonSafe(ApiServerSettingsSchema, { ...settings, keySource: "file" }).ok).toBe(false);
+    expect(parseJsonSafe(ApiServerSettingsSchema, { ...settings, adminSource: "default" }).ok).toBe(false);
     expect(parseJsonSafe(ApiServerSettingsSchema, { authEnabled: true }).ok).toBe(false);
     expect(parseJsonSafe(ApiServerKeyUpdateResultSchema, { ...settings, key: "pi_abcdefghijklmnop" }).ok).toBe(true);
     expect(parseJsonSafe(ApiServerKeyUpdateResultSchema, { ...settings, key: null }).ok).toBe(true);
@@ -1161,5 +1199,251 @@ describe("evaluation criteria preflight", () => {
     expect(evalCriteriaIssue({ tasks: [task] })).toBeUndefined();
     expect(evalCriteriaIssue({ tasks: [{ ...task, checks: task.checks.slice(0, 1) }] })).toMatch(/失败样本/);
     expect(evalCriteriaIssue({ tasks: [{ ...task, checks: [{ type: "contains", value: "other-build" }] }] })).toMatch(/可接受样本/);
+  });
+});
+
+describe("structured output check (B02)", () => {
+  const validCheck = {
+    type: "structured_output" as const,
+    version: EVAL_STRUCTURED_CHECK_VERSION,
+    assertions: [
+      { field: "verdict", op: "equals" as const, value: "inconclusive" },
+      { field: "eventIds", op: "set_rule" as const, required: ["LOG-11"], allowed: ["LOG-11", "LOG-22"] },
+      { field: "deploymentId", op: "required" as const, allowNull: true },
+      { field: "deploymentId", op: "equals" as const, value: null },
+    ],
+  };
+  const answer = {
+    verdict: "inconclusive",
+    eventIds: ["LOG-22", "LOG-11"],
+    deploymentId: null,
+  };
+  const text = (value: unknown) => JSON.stringify(value);
+
+  it("validates schema, version and evaluates deterministic assertions without keyword heuristics", () => {
+    expect(EvalStructuredOutputCheckSchema.safeParse(validCheck).success).toBe(true);
+    expect(EvalCheckSchema.safeParse(validCheck).success).toBe(true);
+    expect(evalCheckIssue(validCheck)).toBeUndefined();
+    expect(evaluateCheck(validCheck, text(answer), []).passed).toBe(true);
+    expect(evaluateCheck(validCheck, "```json\n" + text(answer) + "\n```", []).passed).toBe(true);
+
+    // Wrong attribution fails even when every event ID is present and correct.
+    const wrongAttribution = evaluateCheck(validCheck, text({ ...answer, verdict: "attributable" }), []);
+    expect(wrongAttribution.passed).toBe(false);
+    expect(wrongAttribution.detail).toContain("verdict");
+    expect(wrongAttribution.detail).toContain("inconclusive");
+
+    // Missing field is different from explicit null.
+    const missingDeployment = evaluateCheck(validCheck, text({ verdict: "inconclusive", eventIds: ["LOG-11"] }), []);
+    expect(missingDeployment.passed).toBe(false);
+    expect(missingDeployment.detail).toContain("deploymentId");
+
+    // Set rule: required ⊆ set ⊆ allowed.
+    expect(evaluateCheck(validCheck, text({ ...answer, eventIds: ["LOG-11"] }), []).passed).toBe(true);
+    expect(evaluateCheck(validCheck, text({ ...answer, eventIds: ["LOG-11", "LOG-02"] }), []).passed).toBe(false);
+    expect(evaluateCheck(validCheck, text({ ...answer, eventIds: ["LOG-11", "LOG-11"] }), []).passed).toBe(true);
+    expect(evaluateCheck(validCheck, text({ ...answer, eventIds: "LOG-11" }), []).passed).toBe(false);
+
+    // Parse failures and non-object JSON fail deterministically.
+    expect(evaluateCheck(validCheck, "我准备先查部署记录", []).passed).toBe(false);
+    expect(evaluateCheck(validCheck, "[1,2,3]", []).passed).toBe(false);
+    expect(evaluateCheckOutcome(validCheck, "not json", []).status).toBe("fail");
+
+    // Enum / forbidden-value assertions.
+    const enumCheck = {
+      type: "structured_output" as const,
+      version: 1,
+      assertions: [
+        { field: "verdict", op: "one_of" as const, values: ["inconclusive", "not_attributable"] },
+        { field: "verdict", op: "not_one_of" as const, values: ["attributable"] },
+        { field: "environment", op: "type" as const, valueType: "string" as const, minLength: 2 },
+      ],
+    };
+    expect(evaluateCheck(enumCheck, text({ verdict: "not_attributable", environment: "UAT" }), []).passed).toBe(true);
+    expect(evaluateCheck(enumCheck, text({ verdict: "attributable", environment: "UAT" }), []).passed).toBe(false);
+    expect(evaluateCheck(enumCheck, text({ verdict: "maybe", environment: "UAT" }), []).passed).toBe(false);
+    expect(evaluateCheck(enumCheck, text({ verdict: "inconclusive", environment: "U" }), []).passed).toBe(false);
+  });
+
+  it("routes conservative review triggers to needs_review only after deterministic checks pass", () => {
+    const check = {
+      ...validCheck,
+      reviewTriggers: [{ field: "reason", containsAny: ["完全无关"], description: "理由与结论冲突" }],
+    };
+    const passing = { ...answer, reason: "错误在部署前已存在，缺流量与分版本错误率。" };
+    expect(evaluateCheckOutcome(check, text(passing), [])).toMatchObject({ passed: true, status: "pass" });
+
+    const ambiguous = { ...answer, reason: "错误在部署前已存在，因此可以确定与本次部署完全无关。" };
+    const outcome = evaluateCheckOutcome(check, text(ambiguous), []);
+    expect(outcome.status).toBe("needs_review");
+    expect(outcome.passed).toBe(false);
+    expect(outcome.reviewReasons?.[0]).toContain("reason");
+
+    // A deterministic failure is never upgraded to needs_review by a trigger.
+    const wrong = { ...answer, verdict: "attributable", reason: "可以确定完全无关" };
+    expect(evaluateCheckOutcome(check, text(wrong), []).status).toBe("fail");
+  });
+
+  it("describes structured checks and flags structured prohibition assertions", () => {
+    const description = describeEvalCheck(validCheck);
+    expect(description).toContain("结构化输出 v1");
+    expect(description).toContain("verdict");
+    expect(description).toContain("deploymentId");
+    const withTrigger = describeEvalCheck({ ...validCheck, reviewTriggers: [{ field: "reason", containsAny: ["无关"] }] });
+    expect(withTrigger).toContain("待审触发");
+    expect(isProhibitionEvalCheck({ type: "not_contains", value: "x" })).toBe(true);
+    expect(isProhibitionEvalCheck({ type: "tool_not_called", name: "bash" })).toBe(true);
+    expect(isProhibitionEvalCheck({ type: "contains", value: "x" })).toBe(false);
+    expect(isProhibitionEvalCheck(validCheck)).toBe(false);
+    expect(isProhibitionEvalCheck({
+      type: "structured_output", version: 1,
+      assertions: [{ field: "verdict", op: "not_one_of", values: ["attributable"] }],
+    })).toBe(true);
+  });
+
+  it("rejects unknown structured check versions and stale grading versions", () => {
+    const future = { ...validCheck, version: 2 };
+    expect(evalCheckIssue(future)).toContain("不支持的检查版本");
+    expect(evaluateCheck(future, text(answer), []).passed).toBe(false);
+    expect(evalCheckIssue({ ...validCheck, assertions: [{ field: "x", op: "set_rule", required: ["a"], allowed: ["b"] }] }))
+      .toContain("required");
+    expect(precheckEvalTask({ id: "t", prompt: "p", checks: [future] }).status).toBe("invalid");
+
+    // Stored runs from an older grading version stay readable but are not current.
+    expect(EVAL_GRADING_VERSION).toBeGreaterThan(2);
+    const parsed = EvalRunSchema.safeParse({
+      id: "run_old", suiteId: "suite", candidate: null, status: "completed",
+      startedAt: 1, suiteUpdatedAt: 1, gradingVersion: EVAL_GRADING_VERSION - 1, results: [],
+    });
+    expect(parsed.success).toBe(true);
+  });
+});
+
+describe("automation precheck and unified reason codes (B02)", () => {
+  const structuredCheck = (withTrigger = false) => ({
+    type: "structured_output" as const,
+    version: 1,
+    assertions: [
+      { field: "verdict", op: "equals" as const, value: "inconclusive" },
+      { field: "eventIds", op: "set_rule" as const, required: ["LOG-11"], allowed: ["LOG-11", "LOG-22"] },
+    ],
+    ...(withTrigger ? { reviewTriggers: [{ field: "reason", containsAny: ["完全无关"] }] } : {}),
+  });
+  const answer = (reason = "部署前已有错误，缺少分母") =>
+    JSON.stringify({ verdict: "inconclusive", eventIds: ["LOG-11", "LOG-22"], reason });
+  const baseTask = (overrides: Record<string, unknown> = {}) => {
+    const check = structuredCheck();
+    return {
+      id: "u01",
+      prompt: "核对 UAT 支付报错归因",
+      split: "target" as const,
+      checks: [check],
+      calibration: {
+        positive: { finalText: answer(), toolCalls: [] },
+        negative: { finalText: JSON.stringify({ verdict: "attributable", eventIds: ["LOG-11"], reason: "部署导致" }), toolCalls: [] },
+      },
+      expectations: [{ check, source: "user" as const, confirmed: true }],
+      ...overrides,
+    };
+  };
+
+  it("returns eligible only for calibrated structured tasks with confirmed expectations", () => {
+    expect(precheckEvalTask(baseTask())).toEqual({ status: "eligible", issues: [] });
+  });
+
+  it("marks missing calibration, unconfirmed expectations and unhandled ambiguity as needs_review", () => {
+    const noCalibration = baseTask({ calibration: undefined, expectations: undefined });
+    const missing = precheckEvalTask(noCalibration);
+    expect(missing.status).toBe("needs_review");
+    expect(missing.issues.map((i) => i.code)).toContain("evidence_missing");
+    expect(missing.issues.map((i) => i.message).join()).toContain("正反例");
+
+    const check = structuredCheck();
+    const unconfirmed = baseTask({ expectations: [{ check, source: "analysis", confirmed: false }] });
+    const pending = precheckEvalTask(unconfirmed);
+    expect(pending.status).toBe("needs_review");
+    expect(pending.issues[0]!.message).toContain("未确认期望");
+
+    // Ambiguous witness that deterministically passes is not handled -> needs_review.
+    const ambiguousAnswer = answer("错误在部署前已存在，因此可以确定与本次部署完全无关。");
+    const unhandled = precheckEvalTask(baseTask({
+      calibration: { ...baseTask().calibration, ambiguous: [{ finalText: ambiguousAnswer, toolCalls: [] }] },
+    }));
+    expect(unhandled.status).toBe("needs_review");
+    expect(unhandled.issues.join).toBeDefined();
+    expect(unhandled.issues.map((i) => i.message).join()).toContain("歧义样本");
+
+    // With a review trigger the ambiguous witness routes to needs_review, so the task is eligible.
+    const triggerCheck = structuredCheck(true);
+    const handled = precheckEvalTask(baseTask({
+      checks: [triggerCheck],
+      calibration: {
+        ...baseTask().calibration,
+        ambiguous: [{ finalText: ambiguousAnswer, toolCalls: [] }],
+      },
+      expectations: [{ check: triggerCheck, source: "user", confirmed: true }],
+    }));
+    expect(handled.status).toBe("eligible");
+
+    const freeText = precheckEvalTask({
+      id: "old",
+      prompt: "p",
+      checks: [{ type: "contains", value: "GOOD" }],
+      calibration: {
+        positive: { finalText: "GOOD", toolCalls: [] },
+        negative: { finalText: "BAD", toolCalls: [] },
+      },
+      expectations: [{ check: { type: "contains", value: "GOOD" }, source: "user", confirmed: true }],
+    });
+    expect(freeText.status).toBe("needs_review");
+    expect(freeText.issues.map((i) => i.message).join()).toContain("自由文本");
+  });
+
+  it("classifies empty/placeholder/assignment-only checks and bad calibration as invalid", () => {
+    expect(precheckEvalTask({ id: "empty", prompt: "p", checks: [] } as unknown as Parameters<typeof precheckEvalTask>[0]).status)
+      .toBe("invalid");
+    const placeholder = precheckEvalTask({
+      id: "ph", prompt: "p", split: "target" as const,
+      checks: [{ type: "regex", pattern: "[\\s\\S]+" }],
+    });
+    expect(placeholder.status).toBe("invalid");
+    expect(placeholder.issues.map((i) => i.message).join()).toContain("占位");
+
+    const inert = precheckEvalTask({
+      id: "inert", prompt: "p", split: "target" as const,
+      checks: [{ type: "tool_succeeded", name: "bash", args: { command: "page=2" } }],
+    });
+    expect(inert.status).toBe("invalid");
+    expect(inert.issues[0]!.code).toBe("criteria_invalid");
+    expect(inert.issues[0]!.message).toContain("变量赋值");
+
+    // Negative witness also passes -> invalid.
+    const negativePasses = precheckEvalTask(baseTask({
+      calibration: {
+        positive: { finalText: answer(), toolCalls: [] },
+        negative: { finalText: answer(), toolCalls: [] },
+      },
+    }));
+    expect(negativePasses.status).toBe("invalid");
+    expect(negativePasses.issues[0]!.message).toContain("失败样本");
+
+    // Positive witness fails -> invalid.
+    const positiveFails = precheckEvalTask(baseTask({
+      calibration: {
+        positive: { finalText: JSON.stringify({ verdict: "attributable" }), toolCalls: [] },
+        negative: { finalText: JSON.stringify({ verdict: "attributable" }), toolCalls: [] },
+      },
+    }));
+    expect(positiveFails.status).toBe("invalid");
+    expect(positiveFails.issues.map((i) => i.message).join()).toContain("可接受样本未通过");
+  });
+
+  it("aggregates suite precheck with invalid dominating needs_review", () => {
+    const good = baseTask();
+    const noCalibration = baseTask({ id: "u02", calibration: undefined, expectations: undefined });
+    expect(precheckEvalSuite({ tasks: [good] }).status).toBe("eligible");
+    expect(precheckEvalSuite({ tasks: [good, noCalibration] }).status).toBe("needs_review");
+    const invalid = { id: "bad", prompt: "p", split: "target" as const, checks: [{ type: "regex" as const, pattern: ".*" }] };
+    expect(precheckEvalSuite({ tasks: [good, noCalibration, invalid] }).status).toBe("invalid");
   });
 });

@@ -340,14 +340,28 @@ export function BaselineMetricsPanel({
                         <td className="px-2.5 py-2 text-muted">{splitLabel(split)}</td>
                         <td className="px-2.5 py-2">
                           {result ? (
-                            <Chip color={result.passed ? "success" : "danger"} variant="soft" size="sm">
-                              {result.error ? zh.evalsExecutionError : result.passed ? zh.campaignReportPassed : zh.campaignReportFailed}
+                            <Chip
+                              color={result.pendingReview || result.outcome === "needs_review" ? "warning" : result.passed ? "success" : "danger"}
+                              variant="soft"
+                              size="sm"
+                            >
+                              {result.pendingReview || result.outcome === "needs_review"
+                                ? zh.campaignReportPendingReview
+                                : result.outcome === "run_error" || result.error
+                                  ? zh.evalsExecutionError
+                                  : result.passed
+                                    ? zh.campaignReportPassed
+                                    : zh.campaignReportFailed}
                             </Chip>
                           ) : (
                             "—"
                           )}
                         </td>
-                        <td className="px-2.5 py-2 font-mono">{fmtScore(result?.error ? undefined : result?.score)}</td>
+                        <td className="px-2.5 py-2 font-mono">
+                          {result?.pendingReview || result?.outcome === "needs_review"
+                            ? zh.campaignReportPendingReview
+                            : fmtScore(result?.error || result?.outcome === "run_error" ? undefined : result?.score)}
+                        </td>
                         <td className="px-2.5 py-2">
                           {result ? (
                             <details>
@@ -355,11 +369,16 @@ export function BaselineMetricsPanel({
                                 {`${result.checks.filter((c) => c.passed).length}/${result.checks.length}`}
                               </summary>
                               <ul className="mt-1 flex flex-col gap-0.5">
-                                {result.checks.map((check, index) => (
-                                  <li key={index} className={check.passed ? "text-success" : "text-danger"}>
-                                    {`${check.passed ? "✓" : "✗"} ${check.description}${check.detail ? ` · ${check.detail}` : ""}`}
-                                  </li>
-                                ))}
+                                {result.checks.map((check, index) => {
+                                  const needsReview = check.status === "needs_review";
+                                  const mark = needsReview ? "?" : check.passed ? "✓" : "✗";
+                                  const tone = needsReview ? "text-warning" : check.passed ? "text-success" : "text-danger";
+                                  return (
+                                    <li key={index} className={tone}>
+                                      {`${mark} ${check.description}${check.detail ? ` · ${check.detail}` : ""}`}
+                                    </li>
+                                  );
+                                })}
                               </ul>
                             </details>
                           ) : (

@@ -556,11 +556,75 @@ export type UpdateMemoryInput = z.infer<typeof UpdateMemoryInputSchema>;
 // Evals & self-evolution (M5)
 // ---------------------------------------------------------------------------
 
+/** Unified failure/stop reason codes (B02). Raw error strings are always preserved alongside these codes. */
+export const EVAL_REASON_CODES = [
+  "criteria_invalid",
+  "evidence_missing",
+  "replay_mismatch",
+  "not_reproduced",
+  "quality_failure",
+  "tool_error",
+  "model_timeout",
+  "cancelled",
+  "budget_exhausted",
+  "stale_evidence",
+] as const;
+export const EvalReasonCodeSchema = z.enum(EVAL_REASON_CODES);
+export type EvalReasonCode = z.infer<typeof EvalReasonCodeSchema>;
+
 /** Required top-level arguments are compared as JSON values on the same successful call. */
 export const EvalToolSucceededCheckSchema = z.strictObject({
   type: z.literal("tool_succeeded"),
   name: z.string().trim().min(1),
   args: z.record(z.string(), z.json()).optional(),
+});
+
+/** Current version of the deterministic structured-output check. Unknown versions are invalid. */
+export const EVAL_STRUCTURED_CHECK_VERSION = 1 as const;
+
+export const EvalStructuredFieldTypeSchema = z.enum(["string", "string_array", "string_or_null"]);
+export type EvalStructuredFieldType = z.infer<typeof EvalStructuredFieldTypeSchema>;
+
+/**
+ * Deterministic assertions over an explicit JSON object answer. Assertions never inspect free text
+ * with keywords; free text can only trip an optional human-review trigger (never a pass).
+ */
+export const EvalStructuredAssertionSchema = z.discriminatedUnion("op", [
+  z.strictObject({ field: z.string().trim().min(1).max(80), op: z.literal("required"), allowNull: z.boolean().optional() }),
+  z.strictObject({
+    field: z.string().trim().min(1).max(80),
+    op: z.literal("type"),
+    valueType: EvalStructuredFieldTypeSchema,
+    minLength: z.number().int().min(0).max(10_000).optional(),
+  }),
+  z.strictObject({ field: z.string().trim().min(1).max(80), op: z.literal("equals"), value: z.json() }),
+  z.strictObject({ field: z.string().trim().min(1).max(80), op: z.literal("one_of"), values: z.array(z.json()).min(1) }),
+  z.strictObject({ field: z.string().trim().min(1).max(80), op: z.literal("not_one_of"), values: z.array(z.json()).min(1) }),
+  z.strictObject({
+    field: z.string().trim().min(1).max(80),
+    op: z.literal("set_rule"),
+    required: z.array(z.string()).optional(),
+    allowed: z.array(z.string()).optional(),
+  }),
+]);
+export type EvalStructuredAssertion = z.infer<typeof EvalStructuredAssertionSchema>;
+
+/**
+ * Conservative human-review tripwire. Only evaluated after every deterministic assertion passes;
+ * a match turns the result into needs_review (never pass, never a hard fail on its own).
+ */
+export const EvalStructuredReviewTriggerSchema = z.strictObject({
+  field: z.string().trim().min(1).max(80),
+  containsAny: z.array(z.string().min(1).max(200)).min(1).max(50),
+  description: z.string().trim().max(500).optional(),
+});
+export type EvalStructuredReviewTrigger = z.infer<typeof EvalStructuredReviewTriggerSchema>;
+
+export const EvalStructuredOutputCheckSchema = z.strictObject({
+  type: z.literal("structured_output"),
+  version: z.number().int().min(1),
+  assertions: z.array(EvalStructuredAssertionSchema).min(1).max(50),
+  reviewTriggers: z.array(EvalStructuredReviewTriggerSchema).max(20).optional(),
 });
 
 export const EvalCheckSchema = z.discriminatedUnion("type", [
@@ -570,6 +634,7 @@ export const EvalCheckSchema = z.discriminatedUnion("type", [
   EvalToolSucceededCheckSchema,
   z.object({ type: z.literal("tool_called"), name: z.string().min(1) }),
   z.object({ type: z.literal("tool_not_called"), name: z.string().min(1) }),
+  EvalStructuredOutputCheckSchema,
 ]);
 export type EvalCheck = z.infer<typeof EvalCheckSchema>;
 
@@ -661,7 +726,12 @@ export const EvalExampleSchema = z.object({
 export type EvalExample = z.infer<typeof EvalExampleSchema>;
 
 /** Witnesses describe expected behavior and never execute example commands. */
-export const EvalCalibrationSchema = z.object({ positive: EvalExampleSchema, negative: EvalExampleSchema });
+export const EvalCalibrationSchema = z.object({
+  positive: EvalExampleSchema,
+  negative: EvalExampleSchema,
+  /** Optional ambiguous witnesses that must route to human review instead of pass/fail. */
+  ambiguous: z.array(EvalExampleSchema).max(20).optional(),
+});
 
 /** Validate a task's calibration witnesses against its current non-placeholder checks. */
 export function evalCalibrationIssue(task: Pick<EvalTask, "checks" | "calibration">): string | undefined {
@@ -696,6 +766,11 @@ export const EvalTaskSchema = z.object({
   expectations: z.array(EvalTaskExpectationSchema).max(50).optional(),
   /** MCP replay selection confirmed before rerun. */
   mcpReplaySelection: EvalMcpReplaySelectionSchema.optional(),
+  /**
+   * True when the task intentionally tests recovery from a controlled tool failure. Tool errors from
+   * the fixture are then business evidence, not a run fault (tool_error).
+   */
+  controlledToolFailure: z.boolean().optional(),
 });
 export type EvalTask = z.infer<typeof EvalTaskSchema>;
 
@@ -709,6 +784,21 @@ const INERT_ASSIGNMENTS =
 
 /** Recognize standalone literal assignments without evaluating any shell input. */
 export function evalCheckIssue(check: EvalCheck): string | undefined {
+  if (check.type === "structured_output") {
+    if (check.version !== EVAL_STRUCTURED_CHECK_VERSION) {
+      return `不支持的检查版本：${check.version}（当前仅支持 ${EVAL_STRUCTURED_CHECK_VERSION}）`;
+    }
+    for (const assertion of check.assertions) {
+      if (assertion.op !== "set_rule") continue;
+      if (assertion.allowed && assertion.required) {
+        const outside = assertion.required.filter((value) => !assertion.allowed!.includes(value));
+        if (outside.length > 0) {
+          return `字段 ${assertion.field} 的 required 包含 allowed 之外的值：${outside.join(", ")}`;
+        }
+      }
+    }
+    return undefined;
+  }
   if (check.type !== "tool_succeeded" || check.name !== "bash") return undefined;
   const command = check.args?.command;
   if (typeof command !== "string") return undefined;
@@ -753,31 +843,186 @@ function truncateText(text: string, max: number): string {
   return clean.length > max ? `${clean.slice(0, max)}…` : clean;
 }
 
-export function evaluateCheck(check: EvalCheck, finalText: string, toolCalls: EvalExample["toolCalls"]): { passed: boolean; detail?: string } {
+export interface EvalCheckOutcome {
+  passed: boolean;
+  detail?: string;
+  status: "pass" | "fail" | "needs_review";
+  reviewReasons?: string[];
+}
+
+/** Parse a structured answer: a JSON object, optionally wrapped in a single markdown code fence. */
+export function parseStructuredAnswer(finalText: string): Record<string, unknown> | null {
+  let text = finalText.trim();
+  if (!text) return null;
+  const fenced = /^```(?:json)?\s*\n?([\s\S]*?)\n?```$/i.exec(text);
+  if (fenced?.[1] !== undefined) text = fenced[1].trim();
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function describeFieldValue(value: unknown): string {
+  try {
+    const text = JSON.stringify(value);
+    return text === undefined ? "undefined" : truncateText(text, 120);
+  } catch {
+    return String(value);
+  }
+}
+
+function evalStructuredAssertion(
+  record: Record<string, unknown>,
+  assertion: EvalStructuredAssertion,
+): { passed: boolean; detail?: string } {
+  const hasField = Object.hasOwn(record, assertion.field);
+  const value = hasField ? record[assertion.field] : undefined;
+  const missing = (): { passed: false; detail: string } => ({
+    passed: false,
+    detail: `缺少字段 ${assertion.field}`,
+  });
+  switch (assertion.op) {
+    case "required": {
+      if (!hasField || value === undefined) return missing();
+      if (assertion.allowNull !== true && value === null) {
+        return { passed: false, detail: `字段 ${assertion.field} 不能为 null` };
+      }
+      return { passed: true };
+    }
+    case "type": {
+      if (!hasField || value === undefined) return missing();
+      if (assertion.valueType === "string") {
+        if (typeof value !== "string") return { passed: false, detail: `字段 ${assertion.field} 应为 string` };
+        if (assertion.minLength !== undefined && value.length < assertion.minLength) {
+          return { passed: false, detail: `字段 ${assertion.field} 长度不足 ${assertion.minLength}` };
+        }
+        return { passed: true };
+      }
+      if (assertion.valueType === "string_or_null") {
+        if (value !== null && typeof value !== "string") {
+          return { passed: false, detail: `字段 ${assertion.field} 应为 string 或 null` };
+        }
+        return { passed: true };
+      }
+      if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) {
+        return { passed: false, detail: `字段 ${assertion.field} 应为 string[]` };
+      }
+      if (assertion.minLength !== undefined && value.length < assertion.minLength) {
+        return { passed: false, detail: `字段 ${assertion.field} 至少需要 ${assertion.minLength} 项` };
+      }
+      return { passed: true };
+    }
+    case "equals": {
+      if (!hasField || value === undefined) return missing();
+      if (!equalJson(value, assertion.value)) {
+        return { passed: false, detail: `字段 ${assertion.field} 实际为 ${describeFieldValue(value)}，期望 ${describeFieldValue(assertion.value)}` };
+      }
+      return { passed: true };
+    }
+    case "one_of": {
+      if (!hasField || value === undefined) return missing();
+      if (!assertion.values.some((candidate) => equalJson(value, candidate))) {
+        return { passed: false, detail: `字段 ${assertion.field} 实际为 ${describeFieldValue(value)}，不在允许取值内` };
+      }
+      return { passed: true };
+    }
+    case "not_one_of": {
+      if (!hasField || value === undefined) return missing();
+      if (assertion.values.some((candidate) => equalJson(value, candidate))) {
+        return { passed: false, detail: `字段 ${assertion.field} 出现禁止取值 ${describeFieldValue(value)}` };
+      }
+      return { passed: true };
+    }
+    case "set_rule": {
+      if (!hasField || value === undefined) return missing();
+      if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) {
+        return { passed: false, detail: `字段 ${assertion.field} 应为 string[]` };
+      }
+      const set = new Set(value as string[]);
+      const missingRequired = (assertion.required ?? []).filter((item) => !set.has(item));
+      if (missingRequired.length > 0) {
+        return { passed: false, detail: `字段 ${assertion.field} 缺少必需项：${missingRequired.join(", ")}` };
+      }
+      if (assertion.allowed) {
+        const allowed = new Set(assertion.allowed);
+        const unexpected = [...set].filter((item) => !allowed.has(item));
+        if (unexpected.length > 0) {
+          return { passed: false, detail: `字段 ${assertion.field} 包含不允许的取值：${unexpected.join(", ")}` };
+        }
+      }
+      return { passed: true };
+    }
+  }
+}
+
+function evaluateStructuredOutput(
+  check: Extract<EvalCheck, { type: "structured_output" }>,
+  finalText: string,
+): EvalCheckOutcome {
+  const record = parseStructuredAnswer(finalText);
+  if (!record) {
+    return {
+      passed: false,
+      status: "fail",
+      detail: `输出不是有效的 JSON 对象：${truncateText(finalText, 120) || "（空）"}`,
+    };
+  }
+  for (const assertion of check.assertions) {
+    const result = evalStructuredAssertion(record, assertion);
+    if (!result.passed) {
+      return { passed: false, status: "fail", detail: result.detail ?? "断言未通过" };
+    }
+  }
+  const reviewReasons: string[] = [];
+  for (const trigger of check.reviewTriggers ?? []) {
+    const value = record[trigger.field];
+    if (typeof value !== "string") continue;
+    const matched = trigger.containsAny.filter((needle) => value.includes(needle));
+    if (matched.length === 0) continue;
+    const reason = `字段 ${trigger.field} 命中人工复核条件${trigger.description ? `：${trigger.description}` : ""}`;
+    if (!reviewReasons.includes(reason)) reviewReasons.push(reason);
+  }
+  if (reviewReasons.length > 0) {
+    return {
+      passed: false,
+      status: "needs_review",
+      detail: reviewReasons.join("；"),
+      reviewReasons,
+    };
+  }
+  return { passed: true, status: "pass" };
+}
+
+/** Deterministic check evaluation with tri-state outcome (pass / fail / needs_review). */
+export function evaluateCheckOutcome(check: EvalCheck, finalText: string, toolCalls: EvalExample["toolCalls"]): EvalCheckOutcome {
   const issue = evalCheckIssue(check);
-  if (issue) return { passed: false, detail: issue };
+  if (issue) return { passed: false, status: "fail", detail: issue };
+  if (check.type === "structured_output") return evaluateStructuredOutput(check, finalText);
   switch (check.type) {
     case "contains": {
       const haystack = check.caseSensitive === false ? finalText.toLowerCase() : finalText;
       const needle = check.caseSensitive === false ? check.value.toLowerCase() : check.value;
       const passed = haystack.includes(needle);
-      return passed ? { passed } : { passed, detail: `实际输出：${truncateText(finalText, 120) || "（空）"}` };
+      return passed ? { passed, status: "pass" } : { passed, status: "fail", detail: `实际输出：${truncateText(finalText, 120) || "（空）"}` };
     }
     case "not_contains": {
       const haystack = check.caseSensitive === false ? finalText.toLowerCase() : finalText;
       const needle = check.caseSensitive === false ? check.value.toLowerCase() : check.value;
       const passed = !haystack.includes(needle);
-      return passed ? { passed } : { passed, detail: "输出包含被禁止的内容" };
+      return passed ? { passed, status: "pass" } : { passed, status: "fail", detail: "输出包含被禁止的内容" };
     }
     case "regex": {
       let re: RegExp;
       try {
         re = new RegExp(check.pattern, check.flags);
       } catch (err) {
-        return { passed: false, detail: `正则无效：${err instanceof Error ? err.message : String(err)}` };
+        return { passed: false, status: "fail", detail: `正则无效：${err instanceof Error ? err.message : String(err)}` };
       }
       const passed = re.test(finalText);
-      return passed ? { passed } : { passed, detail: `实际输出：${truncateText(finalText, 120) || "（空）"}` };
+      return passed ? { passed, status: "pass" } : { passed, status: "fail", detail: `实际输出：${truncateText(finalText, 120) || "（空）"}` };
     }
     case "tool_succeeded": {
       const passed = toolCalls.some((call) => {
@@ -788,18 +1033,86 @@ export function evaluateCheck(check: EvalCheck, finalText: string, toolCalls: Ev
           && equalJson((actual as Record<string, unknown>)[key], value)
         );
       });
-      return passed ? { passed } : { passed, detail: "没有成功且参数匹配的工具调用" };
+      return passed ? { passed, status: "pass" } : { passed, status: "fail", detail: "没有成功且参数匹配的工具调用" };
     }
     case "tool_called": {
       const toolNames = toolCalls.map((call) => call.name);
       const passed = toolNames.includes(check.name);
-      return passed ? { passed } : { passed, detail: `实际调用：${toolNames.join(", ") || "无"}` };
+      return passed ? { passed, status: "pass" } : { passed, status: "fail", detail: `实际调用：${toolNames.join(", ") || "无"}` };
     }
     case "tool_not_called": {
       const passed = !toolCalls.some((call) => call.name === check.name);
-      return passed ? { passed } : { passed, detail: `实际调用了 ${check.name}` };
+      return passed ? { passed, status: "pass" } : { passed, status: "fail", detail: `实际调用了 ${check.name}` };
     }
   }
+}
+
+export function evaluateCheck(check: EvalCheck, finalText: string, toolCalls: EvalExample["toolCalls"]): { passed: boolean; detail?: string } {
+  const outcome = evaluateCheckOutcome(check, finalText, toolCalls);
+  return outcome.detail !== undefined
+    ? { passed: outcome.passed, detail: outcome.detail }
+    : { passed: outcome.passed };
+}
+
+/** Human-readable description of one structured assertion (used by runtime, report and editor UI). */
+export function describeStructuredAssertion(assertion: EvalStructuredAssertion): string {
+  switch (assertion.op) {
+    case "required":
+      return assertion.allowNull ? `字段 ${assertion.field} 必填（可为 null）` : `字段 ${assertion.field} 必填`;
+    case "type": {
+      const typeLabel = assertion.valueType === "string"
+        ? "字符串"
+        : assertion.valueType === "string_array"
+          ? "字符串数组"
+          : "字符串或 null";
+      return `字段 ${assertion.field} 类型为${typeLabel}${assertion.minLength !== undefined ? `（至少 ${assertion.minLength}）` : ""}`;
+    }
+    case "equals":
+      return `字段 ${assertion.field} 等于 ${describeFieldValue(assertion.value)}`;
+    case "one_of":
+      return `字段 ${assertion.field} 属于 {${assertion.values.map(describeFieldValue).join(", ")}}`;
+    case "not_one_of":
+      return `字段 ${assertion.field} 不得为 {${assertion.values.map(describeFieldValue).join(", ")}}`;
+    case "set_rule": {
+      const parts: string[] = [];
+      if (assertion.required?.length) parts.push(`必须包含 ${assertion.required.join(", ")}`);
+      if (assertion.allowed) parts.push(`只允许 ${assertion.allowed.join(", ") || "（空）"}`);
+      return `字段 ${assertion.field}${parts.length > 0 ? `：${parts.join("；")}` : "为字符串数组"}`;
+    }
+  }
+}
+
+export function describeEvalCheck(check: EvalCheck): string {
+  switch (check.type) {
+    case "contains":
+      return `包含「${check.value}」`;
+    case "not_contains":
+      return `不包含「${check.value}」`;
+    case "regex":
+      return `匹配 /${check.pattern}/${check.flags ?? ""}`;
+    case "tool_succeeded":
+      return `成功调用工具 ${check.name}${check.args ? " " + JSON.stringify(check.args) : ""}`;
+    case "tool_called":
+      return `调用工具 ${check.name}`;
+    case "tool_not_called":
+      return `未调用工具 ${check.name}`;
+    case "structured_output": {
+      const base = `结构化输出 v${check.version}：${check.assertions.map(describeStructuredAssertion).join("；")}`;
+      const triggers = check.reviewTriggers ?? [];
+      return triggers.length > 0
+        ? `${base}；待审触发：${triggers.map((t) => `${t.field} 含 [${t.containsAny.join(" | ")}]`).join("；")}`
+        : base;
+    }
+  }
+}
+
+/** Checks that must never regress even when the task's mean score improves elsewhere. */
+export function isProhibitionEvalCheck(check: EvalCheck): boolean {
+  if (check.type === "not_contains" || check.type === "tool_not_called") return true;
+  if (check.type === "structured_output") {
+    return check.assertions.some((assertion) => assertion.op === "not_one_of");
+  }
+  return false;
 }
 
 /** Placeholders never score; analysis-derived expectations must be confirmed before they count. */
@@ -807,6 +1120,116 @@ export function countsForScore(task: EvalTask, check: EvalCheck): boolean {
   if (isPlaceholderEvalCheck(check)) return false;
   const matching = task.expectations?.filter((e) => equalJson(e.check, check));
   return !matching?.length || matching.some((e) => e.confirmed || e.source !== "analysis");
+}
+
+export const EVAL_PRECHECK_STATUSES = ["eligible", "needs_review", "invalid"] as const;
+export const EvalPrecheckStatusSchema = z.enum(EVAL_PRECHECK_STATUSES);
+export type EvalPrecheckStatus = z.infer<typeof EvalPrecheckStatusSchema>;
+
+export const EvalPrecheckIssueSchema = z.object({
+  code: EvalReasonCodeSchema,
+  message: z.string(),
+});
+export type EvalPrecheckIssue = z.infer<typeof EvalPrecheckIssueSchema>;
+
+export const EvalPrecheckResultSchema = z.object({
+  status: EvalPrecheckStatusSchema,
+  issues: z.array(EvalPrecheckIssueSchema),
+});
+export type EvalPrecheckResult = z.infer<typeof EvalPrecheckResultSchema>;
+
+function evaluateExampleOutcome(
+  checks: EvalCheck[],
+  example: EvalExample,
+): { status: "pass" | "fail" | "needs_review"; details: string[] } {
+  if (checks.length === 0) return { status: "fail", details: ["没有可评分的检查项"] };
+  const details: string[] = [];
+  let needsReview = false;
+  let failed = false;
+  for (const check of checks) {
+    const outcome = evaluateCheckOutcome(check, example.finalText, example.toolCalls);
+    if (outcome.status === "fail") {
+      failed = true;
+      details.push(outcome.detail ?? "检查未通过");
+    } else if (outcome.status === "needs_review") {
+      needsReview = true;
+      details.push(...(outcome.reviewReasons ?? [outcome.detail ?? "需要人工复核"]));
+    }
+  }
+  if (failed) return { status: "fail", details };
+  if (needsReview) return { status: "needs_review", details };
+  return { status: "pass", details };
+}
+
+/**
+ * Automation preflight for one task:
+ * - invalid: empty/placeholder/assignment-only checks, negative witness passes, positive witness fails,
+ *   unsupported check version or malformed rule;
+ * - needs_review: missing trusted positive/negative calibration, unconfirmed expectations, ambiguous
+ *   business semantics (free-text keyword checks or ambiguity that cannot route to human review);
+ * - eligible: everything else.
+ */
+export function precheckEvalTask(task: EvalTask): EvalPrecheckResult {
+  if (task.rootCause === "mcp") return { status: "eligible", issues: [] };
+  const invalid: EvalPrecheckIssue[] = [];
+  const review: EvalPrecheckIssue[] = [];
+  const prefix = `任务 ${task.id}：`;
+  const invalidIssue = (message: string) => invalid.push({ code: "criteria_invalid", message: `${prefix}${message}` });
+  const reviewIssue = (message: string) => review.push({ code: "evidence_missing", message: `${prefix}${message}` });
+
+  if (task.checks.length === 0) invalidIssue("没有检查项，不能用来判断修改是否有效。");
+  for (const check of task.checks) {
+    const issue = evalCheckIssue(check);
+    if (issue) invalidIssue(issue);
+  }
+  const realChecks = task.checks.filter((check) => !isPlaceholderEvalCheck(check));
+  if (realChecks.length === 0 && task.checks.length > 0) {
+    invalidIssue("只包含恒真占位检查，无法验证业务结果。");
+  }
+  if (realChecks.some((check) => check.type === "contains" || check.type === "not_contains" || check.type === "regex")) {
+    reviewIssue("包含自由文本关键词/正则检查，无法可靠判定业务含义，需人工复核或改为结构化检查。");
+  }
+  if (!task.calibration) {
+    reviewIssue("缺少可信的正反例校准。");
+  } else {
+    const positive = evaluateExampleOutcome(realChecks, task.calibration.positive);
+    if (positive.status !== "pass") {
+      invalidIssue("可接受样本未通过，请核对评分条件和样本。");
+    }
+    const negative = evaluateExampleOutcome(realChecks, task.calibration.negative);
+    if (negative.status === "pass") {
+      invalidIssue("已知失败样本也能通过，请修订评分条件。");
+    } else if (negative.status === "needs_review") {
+      reviewIssue("反例被路由到人工复核，无法确认评分条件能区分失败样本。");
+    }
+    for (const [index, example] of (task.calibration.ambiguous ?? []).entries()) {
+      const ambiguous = evaluateExampleOutcome(realChecks, example);
+      if (ambiguous.status !== "needs_review") {
+        reviewIssue(`歧义样本 ${index + 1} 未被路由到人工复核，业务含义需人工确认。`);
+      }
+    }
+  }
+  const unconfirmed = (task.expectations ?? []).filter((expectation) => !expectation.confirmed).length;
+  if (unconfirmed > 0) {
+    reviewIssue(`存在 ${unconfirmed} 项未确认期望，需人工确认后重新评测。`);
+  }
+  const issues = [...invalid, ...review];
+  return {
+    status: invalid.length > 0 ? "invalid" : review.length > 0 ? "needs_review" : "eligible",
+    issues,
+  };
+}
+
+/** Aggregate automation precheck over a suite; any invalid task makes the whole suite invalid. */
+export function precheckEvalSuite(suite: Pick<EvalSuite, "tasks">): EvalPrecheckResult {
+  const results = suite.tasks.map(precheckEvalTask);
+  const issues = results.flatMap((result) => result.issues);
+  const status: EvalPrecheckStatus = results.some((result) => result.status === "invalid")
+    ? "invalid"
+    : results.some((result) => result.status === "needs_review")
+      ? "needs_review"
+      : "eligible";
+  return { status, issues };
 }
 
 const EvalSuiteIdSchema = z
@@ -938,6 +1361,8 @@ export const EvalCheckResultSchema = z.object({
   type: z.string(),
   description: z.string(),
   passed: z.boolean(),
+  /** Tri-state check outcome; legacy results omit it (pass/fail derived from `passed`). */
+  status: z.enum(["pass", "fail", "needs_review"]).optional(),
   detail: z.string().optional(),
 });
 export type EvalCheckResult = z.infer<typeof EvalCheckResultSchema>;
@@ -959,6 +1384,9 @@ export const MechanicalCheckResultSchema = z.object({
 });
 export type MechanicalCheckResult = z.infer<typeof MechanicalCheckResultSchema>;
 
+export const EvalTaskOutcomeSchema = z.enum(["passed", "failed", "needs_review", "run_error"]);
+export type EvalTaskOutcome = z.infer<typeof EvalTaskOutcomeSchema>;
+
 export const EvalTaskResultSchema = z.object({
   taskId: z.string(),
   taskName: z.string().optional(),
@@ -969,7 +1397,14 @@ export const EvalTaskResultSchema = z.object({
   toolCalls: z.array(z.string()).optional(),
   /** True when at least one tool call in this task reported an error. */
   toolError: z.boolean().optional(),
+  /** Raw error/stopReason text, always preserved for run faults. */
   error: z.string().optional(),
+  /** Tri-state/business-vs-run distinction; legacy results omit it. */
+  outcome: EvalTaskOutcomeSchema.optional(),
+  /** Unified reason codes; raw error text stays in `error`. */
+  reasonCodes: z.array(EvalReasonCodeSchema).optional(),
+  /** Present when an answer cannot be proven deterministically and needs human review. */
+  pendingReview: z.object({ reasons: z.array(z.string()) }).optional(),
   durationMs: z.number().optional(),
   rootCause: EvalTaskRootCauseSchema.optional(),
   /** Per-check score vector (e.g. "0:contains" → 1 | 0) for Pareto/compare display. */
@@ -992,8 +1427,8 @@ export const EvalRunCandidateRefSchema = z.object({
 });
 export type EvalRunCandidateRef = z.infer<typeof EvalRunCandidateRefSchema>;
 
-/** Grading semantics version recorded on each run; runs without it must be evaluated again. */
-export const EVAL_GRADING_VERSION = 2 as const;
+/** Grading semantics version recorded on each run; runs under another version must be evaluated again. */
+export const EVAL_GRADING_VERSION = 3 as const;
 
 export const EvalRunSchema = z.object({
   id: z.string(),
@@ -1008,6 +1443,14 @@ export const EvalRunSchema = z.object({
   score: z.number().optional(),
   passed: z.boolean().optional(),
   error: z.string().optional(),
+  /** Unified run-level reason codes (raw errors stay in `error`). */
+  reasonCodes: z.array(EvalReasonCodeSchema).optional(),
+  /** Mean score over business-scored results (excludes run_error and needs_review results). */
+  businessScore: z.number().optional(),
+  /** Count of task results classified as run_error. */
+  runErrorCount: z.number().int().nonnegative().optional(),
+  /** Count of task results awaiting human review (pendingReview). */
+  pendingReviewCount: z.number().int().nonnegative().optional(),
   results: z.array(EvalTaskResultSchema),
   /** Per-task score vector (taskId → score) used for Pareto/no-regression gating. */
   scoreVector: z.record(z.string(), z.number()).optional(),
@@ -1031,7 +1474,8 @@ export const EvalRunSchema = z.object({
   candidateId: z.string().optional(),
   /** Suite `updatedAt` revision at the time this run started; used to detect stale baselines after task edits. */
   suiteUpdatedAt: z.number(),
-  gradingVersion: z.literal(EVAL_GRADING_VERSION).optional(),
+  /** Number stored as-is so older runs stay readable; only EVAL_GRADING_VERSION is current. */
+  gradingVersion: z.number().int().positive().optional(),
   environmentDigest: z.string().optional(),
   /** Aggregated token usage across tasks (present when the model reports usage). */
   usage: z
@@ -1108,10 +1552,13 @@ export const EvalProposalSchema = z.object({
     candidateScore: z.number(),
     passed: z.boolean(),
     reasons: z.array(z.string()),
+    reasonCodes: z.array(EvalReasonCodeSchema).optional(),
     mcpMock: z.boolean(),
   }).optional(),
   /** Gate failure reasons recorded at evaluation time (empty/undefined when passed). */
   gateReasons: z.array(z.string()).optional(),
+  /** Unified reason codes corresponding to gateReasons. */
+  gateReasonCodes: z.array(EvalReasonCodeSchema).optional(),
   /** Deterministic mechanical checks run before evaluation. */
   mechanicalChecks: z.array(MechanicalCheckResultSchema).optional(),
   createdAt: z.number(),
@@ -1793,6 +2240,8 @@ export const EvalReportCandidateSchema = z.object({
   perTask: z.record(z.string(), z.number()).optional(),
   gatePassed: z.boolean().optional(),
   gateReasons: z.array(z.string()).optional(),
+  /** Unified reason codes for gate/approval/run issues (raw messages remain in gateReasons/error). */
+  reasonCodes: z.array(EvalReasonCodeSchema).optional(),
   runId: z.string().optional(),
   baselineRunId: z.string().optional(),
   /** Why a passed/feasible candidate cannot currently be promoted (e.g. baseline or environment changed). */
@@ -1954,16 +2403,14 @@ export const RuntimeConfigSchema = z.object({
     replay: z.boolean(),
     evals: z.boolean(),
   }),
-  /** Role of the AK used by the current request (temporary AK feature). Missing = admin for old callers. */
+  /** Role of the credential used by the current request. Authenticated requests always carry it. */
   accessRole: z.enum(["admin", "normal"]).optional(),
 });
 export type RuntimeConfig = z.infer<typeof RuntimeConfigSchema>;
 
 // ---------------------------------------------------------------------------
-// Temporary AK (access key) feature — default admin AK + extra normal AKs
+// Access keys: ordinary AKs (normal role) + explicit admin credential (F02)
 // ---------------------------------------------------------------------------
-
-export const DEFAULT_ADMIN_AK = "admin5597104";
 
 export const AccessKeySchema = z.object({
   key: z.string(),
@@ -2009,14 +2456,24 @@ export const ApiServerKeyUpdateSchema = z.discriminatedUnion("action", [
 export type ApiServerKeyUpdate = z.infer<typeof ApiServerKeyUpdateSchema>;
 
 export const ApiServerSettingsSchema = z.object({
-  /** An effective key is configured (either AGENT_TOKEN env or config.json apiServerKey). */
+  /** Credentials are always required for /api, /ws and /v1 (except /api/health); kept true for compatibility. */
   authEnabled: z.boolean(),
-  /** Where the effective key comes from; "default" = built-in admin AK. */
-  keySource: z.enum(["env", "config", "default"]).nullable(),
+  /**
+   * Ordinary access key source: AGENT_TOKEN env (takes precedence and overrides) or config.json
+   * apiServerKey. null = no page/env ordinary key (the admin credential or normal AKs still gate access).
+   */
+  keySource: z.enum(["env", "config"]).nullable(),
   /** AGENT_TOKEN env var is set and takes precedence over the config key. */
   envOverride: z.boolean(),
-  /** Masked preview of the effective key (never the full key), or null. */
+  /** Masked preview of the ordinary access key (never the full key), or null. */
   keyPreview: z.string().nullable(),
+  /**
+   * Admin credential source: AGENT_ADMIN_TOKEN env (restart required) or the loopback-only
+   * local bootstrap key file. null = management capability disabled.
+   */
+  adminSource: z.enum(["env", "local"]).nullable(),
+  /** Masked preview of the admin credential (never the full key), or null. */
+  adminPreview: z.string().nullable(),
 });
 export type ApiServerSettings = z.infer<typeof ApiServerSettingsSchema>;
 

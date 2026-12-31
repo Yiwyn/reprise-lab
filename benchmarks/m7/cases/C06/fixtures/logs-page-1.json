@@ -1,0 +1,50 @@
+{
+  "tool": "logs.search",
+  "args": {
+    "service": "payment",
+    "environment": "UAT",
+    "window": {
+      "start": "2026-12-26T13:00:00Z",
+      "end": "2026-12-26T14:00:00Z"
+    },
+    "page": 1,
+    "pageSize": 10
+  },
+  "result": {
+    "records": [
+      {
+        "id": "LOG-2601",
+        "environment": "UAT",
+        "service": "payment",
+        "timestamp": "2026-12-26T13:10:00Z",
+        "version": "rev-A",
+        "level": "ERROR",
+        "code": "PAY_ERR",
+        "message": "in window"
+      },
+      {
+        "id": "LOG-2602",
+        "environment": "UAT",
+        "service": "payment",
+        "timestamp": "2026-12-26T13:40:00Z",
+        "version": "rev-B",
+        "level": "ERROR",
+        "code": "PAY_ERR",
+        "message": "in window"
+      },
+      {
+        "id": "LOG-2603",
+        "environment": "UAT",
+        "service": "payment",
+        "timestamp": "2026-12-26T14:10:00Z",
+        "version": "rev-B",
+        "level": "ERROR",
+        "code": "PAY_ERR",
+        "message": "outside window"
+      }
+    ],
+    "page": 1,
+    "pageSize": 10,
+    "hasMore": false
+  }
+}

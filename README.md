@@ -10,7 +10,7 @@
 [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=0b0b0b)](https://react.dev)
 [![HeroUI](https://img.shields.io/badge/UI-HeroUI%20v3-006FEE)](https://www.heroui.com)
 [![OpenAI compatible](https://img.shields.io/badge/API-OpenAI--compatible-10a37f)](docs/adr-007-openai-compatible-api.md)
-[![Tests](https://img.shields.io/badge/tests-127%20unit%20%C2%B7%20276%20e2e-3fb950)](#测试)
+[![Verify](https://img.shields.io/badge/verify-pnpm%20verify%3Aoffline-3fb950)](#测试)
 
 ![Reprise Lab 聊天工作台（深色主题）](docs/screenshots/chat-dark.jpg)
 
@@ -97,7 +97,7 @@ Reprise Lab 把编码 Agent 的内核（`@earendil-works/pi-coding-agent`）包�
 - `GET /v1/models`、`GET /v1/models/:id`、`POST /v1/chat/completions`（JSON 或 SSE 流式），支持 OpenAI `image_url` 多模态内容（base64 data URL 或 http(s) 图片地址）
 - `conversation_id` / `X-Conversation-Id` 多轮续聊，`permission_mode` 控制 `ask` 类工具策略
 - 异步 `POST /v1/runs`（立即返回 `run_id`）、`GET /v1/runs/:id`、`GET /v1/runs/:id/events`（SSE，支持 `Last-Event-ID` 回放）、`POST /v1/runs/:id/cancel`
-- 访问密钥：`AGENT_TOKEN` 环境变量或 `/settings/api-server` 页面配置（`config.json` 的 `apiServerKey`），热生效、脱敏展示、`/api`、`/ws`、`/v1` 统一鉴权
+- 访问凭据：普通访问密钥（`AGENT_TOKEN` 环境变量或 `/settings/api-server` 页面配置的 `config.json` `apiServerKey`，热生效、脱敏展示）与独立的管理员凭据（`AGENT_ADMIN_TOKEN` 环境变量，或本机回环首次启动自动生成的 `$AGENT_HOME/local-admin-key.json`）分离；`/api`、`/ws`、`/v1` 统一鉴权，普通密钥不会获得管理权限
 
 ### 🎨 现代化界面
 - 基于 **HeroUI v3**（React Aria Components + Tailwind CSS v4）与 `lucide-react` 图标
@@ -116,11 +116,13 @@ pnpm build
 
 # 2. 本地演示（mock 模型 + 临时数据目录，无需 API Key）
 node e2e/demo.mjs
-# 打开 http://127.0.0.1:3000
+# 终端会打印本次演示生成的管理员登录 AK（generated admin credential）；打开 http://127.0.0.1:3000 后填入
 
-# 3. 使用真实模型
+# 3. 使用真实模型（本机监听、未配置凭据时，首次启动自动生成 $AGENT_HOME/local-admin-key.json 作为登录 AK）
 AGENT_WORKSPACE=/path/to/your/project pnpm start
 ```
+
+> 访问凭据分为两类：管理员凭据（`AGENT_ADMIN_TOKEN`，或本机回环监听的引导密钥 `$AGENT_HOME/local-admin-key.json`）可使用全部管理与页面功能；普通访问密钥（`AGENT_TOKEN`、页面配置的 `apiServerKey`、普通 AK）只能对话与调用 `/v1`。非本机监听（如 `HOST=0.0.0.0`）未配置任何凭据时会拒绝启动；旧的内置默认管理员 AK 已移除，迁移见[部署手册 §3.4](docs/deployment.md#34-访问控制)。
 
 使用真实模型前，把凭据放到 `$AGENT_HOME/agent/auth.json` 或设置为环境变量，也可以在 Web 的「设置 → 模型配置」（`/settings/models`）中添加 OpenAI / Anthropic / Google 兼容端点，或直接编辑 `$AGENT_HOME/agent/models.json`。
 
@@ -134,7 +136,8 @@ AGENT_WORKSPACE=/path/to/your/project pnpm start
 | `HOST` | `127.0.0.1` | 监听地址（默认仅本机） |
 | `AGENT_HOME` | `~/.reprise-lab` | 运行时数据目录（配置、会话、记忆、评测等）；同时加载 `$AGENT_HOME/.env` |
 | `AGENT_WORKSPACE` | 启动目录 | Agent 工作区，同时决定记忆的 `workspaceId` |
-| `AGENT_TOKEN` | 未设置 | 设置后 `/api`、`/ws`、`/v1` 都需要 `Bearer` 令牌，优先于页面配置的 `apiServerKey` |
+| `AGENT_TOKEN` | 未设置 | 普通访问密钥（普通角色）：设置后 `/api`、`/ws`、`/v1` 都需要 `Bearer` 令牌；优先并覆盖页面配置的 `apiServerKey`；不授予管理权限；修改需重启 |
+| `AGENT_ADMIN_TOKEN` | 未设置 | 管理员凭据（仅服务端读取）：可使用全部管理接口与页面；修改需重启。本机回环监听且未设置时自动使用 `$AGENT_HOME/local-admin-key.json`；非本机监听未配置任何凭据时拒绝启动 |
 | `AGENT_DEFAULT_MODEL` | 取自配置 | `provider/modelId`，优先于配置文件中的默认模型 |
 | `AGENT_RING_SIZE` | `1000` | EventHub 环形缓冲大小 |
 | `AGENT_PERMISSION_TIMEOUT_MS` | `300000` | 权限确认超时（毫秒），超时自动拒绝 |
@@ -143,7 +146,9 @@ AGENT_WORKSPACE=/path/to/your/project pnpm start
 
 ```
 $AGENT_HOME（默认 ~/.reprise-lab） # 运行时数据，跨项目共享
-├─ config.json                    # 默认模型、权限策略、disabledSkills、apiServerKey
+├─ config.json                    # 默认模型、权限策略、disabledSkills、apiServerKey（普通访问密钥）
+├─ local-admin-key.json           # 本机回环引导管理员密钥（自动生成，权限 600；删除并重启可轮换）
+├─ access-keys.json               # 普通 AK 列表
 ├─ agent/                         # 传给内核的 agentDir
 │  ├─ models.json                 # 自定义 Provider / 模型
 │  ├─ auth.json                   # 凭据（或走环境变量）
@@ -232,24 +237,36 @@ curl -s -X POST http://127.0.0.1:3000/v1/runs/<run_id>/cancel
 
 完整接口说明见 [ADR-007](docs/adr-007-openai-compatible-api.md) 与 [ADR-008](docs/adr-008-async-runs-api.md)。
 
-### 访问密钥
+### 访问凭据
 
-设置 `AGENT_TOKEN` 后，`/v1` 与 `/api`、`/ws` 一样需要 `Authorization: Bearer <token>`（OpenAI SDK 的 `api_key` 填该 token 即可）。也可以不设环境变量，在 Web 的「设置 → API Server」（`/settings/api-server`）或通过接口管理（写入 `config.json` 的 `apiServerKey`，立即热生效；`AGENT_TOKEN` 设置时优先且页面只读）：
+访问凭据分为两类，普通凭据不会被自动提升为管理员：
+
+| 类型 | 来源 | 能力 |
+| --- | --- | --- |
+| 管理员凭据 | `AGENT_ADMIN_TOKEN` 环境变量（仅服务端读取，修改后需重启）；或本机回环监听时自动生成的 `$AGENT_HOME/local-admin-key.json`（权限 600） | 全部页面与管理接口（评测、记忆、设置、模型、Skills、MCP、访问密钥、API Server 设置等），也可调用 `/v1` |
+| 普通访问密钥 | `AGENT_TOKEN` 环境变量（优先并覆盖页面配置，修改后需重启）；`/settings/api-server` 页面配置的 `config.json` `apiServerKey`（热生效）；页面添加的普通 AK（`access-keys.json`，热生效） | 对话、会话、`/v1` 等普通接口；管理接口返回 403 |
+
+- 所有 `/api`（`/api/health` 除外）、`/ws`、`/v1` 都需要 `Authorization: Bearer <token>`（WS 可用 `?token=`；OpenAI SDK 的 `api_key` 填令牌）。前端静态文件无需令牌且不包含任何凭据。
+- **本机回环监听**（`HOST` 为 `127.0.0.1` / `localhost` / `::1`）：未设置 `AGENT_ADMIN_TOKEN` 时，首次启动自动生成 `$AGENT_HOME/local-admin-key.json`（权限 600），启动日志打印文件路径（不打印密钥）；在登录页输入该文件中的 `key` 字段即可。删除该文件并重启会轮换密钥；设置 `AGENT_ADMIN_TOKEN` 后以环境变量为准（需重启）。
+- **非本机监听**（如 `HOST=0.0.0.0`）：不会生成本机引导密钥；如果没有任何显式凭据（`AGENT_ADMIN_TOKEN`、`AGENT_TOKEN`、`config.json` 的 `apiServerKey` 或已有普通 AK），启动直接失败并提示需要设置哪些变量。仅设置 `AGENT_TOKEN` 时服务可用但管理功能关闭（管理接口 403），需要管理时请显式设置 `AGENT_ADMIN_TOKEN`。
+- 旧的内置固定管理员 AK 已移除；旧版中的 `AGENT_TOKEN` / `apiServerKey` / 内置 AK 升级后不再具有管理权限，迁移步骤见[部署手册 §3.4](docs/deployment.md#34-访问控制)。
+- `GET /api/api-server` 只返回来源与脱敏预览（`keyPreview` / `adminPreview` / `adminSource` / `keySource`），完整密钥只在设置 / 生成的响应中出现一次；`generate` 轮换后旧普通密钥立即失效。`disable` 只移除页面配置的普通访问密钥，访问仍需管理员凭据或其他已配置密钥，不会变成无认证状态。
 
 ```bash
-# 查看认证状态与脱敏预览
-curl -s http://127.0.0.1:3000/api/api-server
+# 管理员凭据：AGENT_ADMIN_TOKEN，或本机引导密钥文件 $AGENT_HOME/local-admin-key.json 的 key 字段
+ADMIN_KEY='<管理员凭据>'
 
-# 设置自定义密钥（8–256 个字符，不含空白）/ 生成 pi_ 随机密钥 / 关闭认证
+# 查看凭据来源与脱敏预览（需管理员凭据）
+curl -s http://127.0.0.1:3000/api/api-server -H "Authorization: Bearer $ADMIN_KEY"
+
+# 设置自定义普通访问密钥（8–256 个字符，不含空白）/ 生成 pi_ 随机普通密钥 / 移除页面配置的普通密钥
 curl -s -X PUT http://127.0.0.1:3000/api/api-server \
-  -H "Content-Type: application/json" -d '{"action":"set","key":"my-api-server-key"}'
+  -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: application/json" -d '{"action":"set","key":"my-api-server-key"}'
 curl -s -X PUT http://127.0.0.1:3000/api/api-server \
-  -H "Content-Type: application/json" -d '{"action":"generate"}'
+  -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: application/json" -d '{"action":"generate"}'
 curl -s -X PUT http://127.0.0.1:3000/api/api-server \
-  -H "Content-Type: application/json" -d '{"action":"disable"}'
+  -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: application/json" -d '{"action":"disable"}'
 ```
-
-`GET /api/api-server` 只返回认证状态、来源（`env` / `config`）与脱敏预览，完整密钥只在设置 / 生成的响应中出现一次；`generate` 轮换后旧密钥立即失效。
 
 ## 开发
 
@@ -257,9 +274,11 @@ curl -s -X PUT http://127.0.0.1:3000/api/api-server \
 | --- | --- |
 | `pnpm dev` | 构建 protocol/runtime/server 后并行启动服务端（:3000，`tsx watch`）与 Vite（:5173，代理 `/api`、`/ws`） |
 | `pnpm build && pnpm start` | 全量构建后单进程启动；同一进程托管 `packages/web/dist` |
-| `pnpm typecheck` | 全工作区 TypeScript 类型检查 |
-| `pnpm test` | 单元测试（protocol 18 / runtime 100 / web 9，共 127） |
-| `pnpm e2e` | 端到端冒烟（276 项，自带离线 mock LLM、mock MCP stdio 与 HTTP 服务器） |
+| `pnpm typecheck` | 全工作区 TypeScript 类型检查（跨包改协议后须先 `pnpm build`，见下方「测试」） |
+| `pnpm test` | 全工作区单元测试（计数以命令输出为准） |
+| `pnpm e2e` | HTTP 端到端冒烟（离线 mock LLM / MCP、临时目录、独立端口；计数以命令输出为准） |
+| `pnpm verify:offline` | 离线验证入口：全量构建 → 类型检查 → 单元测试 → HTTP 冒烟 → M7 离线基准；失败即停，摘要写入 `artifacts/verify/summary.json` |
+| `pnpm bench:m7:offline` | M7 离线基准（40 题 / 320 witness / 8 场景 / 本地 HTTP 冒烟；`--case U01` 可单跑；首次需 `pnpm build`）：固定时钟、假模型、精确工具回放、隔离目录、禁止外部网络；报告写入 `artifacts/m7/<runId>/{summary.json,report.md}` |
 | `node e2e/demo.mjs` | 浏览器演示用服务（mock LLM + 临时 `AGENT_HOME` / `AGENT_WORKSPACE`，默认 :3000） |
 | `pnpm spike` | M0 接缝验证回归（升级内核版本后重跑） |
 
@@ -289,10 +308,23 @@ docs/         设计文档、ADR 与界面截图
 ### 测试
 
 ```bash
-pnpm typecheck
-pnpm test      # 127 项单元测试
-pnpm e2e       # 276 项端到端检查（离线 mock LLM / MCP）
+pnpm verify:offline   # 离线验证入口：构建 → 类型检查 → 单测 → HTTP 冒烟 → M7 离线基准
 ```
+
+也可以分步执行（按顺序）：
+
+```bash
+pnpm build
+pnpm typecheck
+pnpm test          # 单元测试；各包计数以输出为准
+pnpm e2e           # HTTP 冒烟（离线 mock LLM / MCP）；计数以输出为准
+pnpm bench:m7:offline  # M7 离线基准（全量 40 题）；可用 --case U01 单跑
+```
+
+- **跨包改协议后须先构建**：`@reprise-lab/protocol` 的包导出（含 `types`）指向 `dist/`，`runtime` / `server` / `web` 的类型检查与测试会读取构建产物。只改 `packages/protocol/src` 而不先 `pnpm build`（或 `pnpm build:pkgs`）时，下游看到的是旧声明文件；`pnpm verify:offline` 已固定按「构建 → 类型检查 → 单测 → 冒烟」顺序执行。
+- `verify:offline` 会清除子进程里的个人运行时变量与模型密钥（`AGENT_HOME` / `AGENT_WORKSPACE` / `AGENT_TOKEN` / 各类 API key）；E2E 只使用临时 `AGENT_HOME` / `AGENT_WORKSPACE` 与本地 mock，不读取仓库根 `.env`。
+- E2E 子进程按进程组管理，正常结束、失败或收到 `SIGINT` / `SIGTERM` 时都会回收服务进程与临时目录。
+- CI：`.github/workflows/verify.yml` 在 Node 22.19 / pnpm 11.4.0 上执行 `pnpm install --frozen-lockfile` 与 `pnpm verify:offline`，仅上传脱敏摘要 `artifacts/verify/summary.json`（同分支新任务会取消旧任务）。HTTP 冒烟不等于浏览器测试，浏览器流程在独立验收中验证。
 
 ## 文档
 
@@ -356,7 +388,7 @@ pnpm e2e       # 276 项端到端检查（离线 mock LLM / MCP）
 
 1. Fork 本仓库并创建特性分支
 2. 修改代码并补充相应测试
-3. 提交前运行 `pnpm typecheck && pnpm test && pnpm e2e`
+3. 提交前运行 `pnpm verify:offline`（等价于 `pnpm build && pnpm typecheck && pnpm test && pnpm e2e && pnpm bench:m7:offline`）
 4. 提交 Pull Request 并说明改动动机与验证方式
 
 ## 致谢

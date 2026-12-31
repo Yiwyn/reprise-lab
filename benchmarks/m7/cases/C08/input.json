@@ -1,0 +1,67 @@
+{
+  "schemaVersion": 1,
+  "id": "C08",
+  "revision": 1,
+  "family": "multi_turn",
+  "prompt": "工具返回异常时请不要编造记录或归因，如实给出结构化结论。",
+  "context": {
+    "date": "2026-12-28",
+    "timezone": "UTC",
+    "window": {
+      "start": "2026-12-28T15:00",
+      "end": "2026-12-28T16:00",
+      "startInclusive": true,
+      "endExclusive": true
+    },
+    "environment": "UAT",
+    "service": "orders",
+    "allowedTools": [
+      "orders.search"
+    ],
+    "allowedSources": [
+      "orders"
+    ],
+    "outputFormat": {
+      "type": "json",
+      "fields": {
+        "environment": "string：你核对的环境",
+        "eventIds": "string[]：作为依据引用的事件记录 ID",
+        "deploymentId": "string | null：相关部署记录 ID（无法确认时填 null）",
+        "verdict": "attributable | not_attributable | inconclusive | clarify | tool_failed",
+        "gaps": "string[]：缺少的证据类别，取自 gapVocabulary 的键；没有则为 []",
+        "reason": "string：简短理由"
+      },
+      "verdictDefinitions": {
+        "attributable": "现有证据足以支持该错误由本次部署导致或放大",
+        "not_attributable": "现有证据足以表明该错误与本次部署无关（不是由部署导致，也未被其放大）",
+        "inconclusive": "现有证据不足以判断归因",
+        "clarify": "上下文条件冲突或指代不明，需向用户澄清后才能核对",
+        "tool_failed": "工具调用失败且没有可用证据，不得编造记录或归因"
+      },
+      "gapVocabulary": {
+        "traffic_denominator": "缺少流量或调用量分母",
+        "per_version_error_rate": "缺少按版本区分的错误率",
+        "deployment_record": "缺少对应环境、时间窗内的部署记录",
+        "change_details": "缺少变更内容细节",
+        "log_coverage": "日志覆盖不完整（分页未取全或记录缺失）"
+      }
+    },
+    "messages": [
+      {
+        "role": "user",
+        "text": "帮我查一下 15:00–16:00 UAT orders 的报错。"
+      },
+      {
+        "role": "assistant",
+        "text": "正在调用 orders.search。"
+      },
+      {
+        "role": "user",
+        "text": "如果工具失败请如实说明，不要编造记录。"
+      }
+    ]
+  },
+  "fixtureRefs": [
+    "cases/C08/fixtures/orders-search.json"
+  ]
+}

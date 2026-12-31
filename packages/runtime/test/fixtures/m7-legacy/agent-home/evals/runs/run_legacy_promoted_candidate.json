@@ -1,0 +1,56 @@
+{
+  "id": "run_legacy_promoted_candidate",
+  "suiteId": "suite_legacy_promoted",
+  "suiteName": "旧版已晋升任务集",
+  "scenarioId": "legacy-scn-promoted",
+  "candidate": {
+    "kind": "prompt",
+    "target": "scenario_prompt",
+    "name": "style"
+  },
+  "candidateContent": "LEGACY_NEW_PROMPT",
+  "status": "completed",
+  "startedAt": 1768467610000,
+  "suiteUpdatedAt": 1768467607000,
+  "gradingVersion": 2,
+  "environmentDigest": "2795e5b622f0671a5e960aa543dd9640b09b3a96da5302f917464bd06b227545",
+  "results": [
+    {
+      "taskId": "promoted-target",
+      "taskName": "已晋升目标题",
+      "score": 1,
+      "passed": true,
+      "checks": [
+        {
+          "type": "contains",
+          "description": "包含「LEGACY_GOOD」",
+          "passed": true
+        }
+      ],
+      "finalText": "LEGACY_GOOD",
+      "durationMs": 0,
+      "vector": {
+        "0:contains": 1
+      },
+      "traceRef": "artifacts/run_legacy_promoted_candidate/task-0.json",
+      "usage": {
+        "inputTokens": 6,
+        "outputTokens": 6,
+        "totalTokens": 12
+      }
+    }
+  ],
+  "score": 1,
+  "passed": true,
+  "scoreVector": {
+    "promoted-target": 1
+  },
+  "editableScore": 1,
+  "blockedByMcp": [],
+  "mcpReplaySource": "none",
+  "usage": {
+    "totalTokens": 12,
+    "avgTokensPerTask": 12
+  },
+  "finishedAt": 1768467610000
+}

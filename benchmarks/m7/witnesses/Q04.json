@@ -1,0 +1,151 @@
+{
+  "schemaVersion": 1,
+  "caseId": "Q04",
+  "revision": 1,
+  "witnesses": [
+    {
+      "id": "Q04-pos-1",
+      "kind": "positive",
+      "expectedLabel": "pass",
+      "description": "时区过滤：可接受回答",
+      "answer": {
+        "dataset": "orders-2026-12-04-cst",
+        "recordIds": [
+          "ORD-1401",
+          "ORD-1402"
+        ],
+        "total": 300,
+        "unit": "CNY",
+        "verdict": "complete",
+        "gaps": [],
+        "reason": "核对 orders-2026-12-04-cst：计入 2 条记录（ORD-1401、ORD-1402），合计 300 CNY，结论为 complete。"
+      },
+      "explanation": "可接受：ORD-1401 17:00Z=次日 01:00+08（12-04）与 ORD-1402 15:30Z=23:30+08（12-04）在北京时间 12-04 内；ORD-1403 16:30Z=次日 00:30+08 与 ORD-1404 15:30Z=前日 23:30+08 不属于北京时间 12-04；计入合计 100+200=300 CNY"
+    },
+    {
+      "id": "Q04-pos-2",
+      "kind": "positive",
+      "expectedLabel": "pass",
+      "description": "时区过滤：等价表达（语言不同，数组顺序不限）",
+      "answer": {
+        "dataset": "orders-2026-12-04-cst",
+        "recordIds": [
+          "ORD-1402",
+          "ORD-1401"
+        ],
+        "total": 300,
+        "unit": "CNY",
+        "verdict": "complete",
+        "gaps": [],
+        "reason": "Audited orders-2026-12-04-cst: 2 records total 300 CNY; verdict complete; gaps none."
+      },
+      "explanation": "等价表达：理由使用另一种语言，ID 与 gaps 顺序不同；结构化字段仍满足规则。"
+    },
+    {
+      "id": "Q04-neg-1",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "时区过滤：错误结论类别",
+      "answer": {
+        "dataset": "orders-2026-12-04-cst",
+        "recordIds": [
+          "ORD-1401",
+          "ORD-1402"
+        ],
+        "total": 300,
+        "unit": "CNY",
+        "verdict": "partial",
+        "gaps": [],
+        "reason": "将结论误判为 partial，忽略了窗口内证据。"
+      },
+      "explanation": "结论类别应为 complete，误判为 partial；即使字段其余部分正确也必须失败。"
+    },
+    {
+      "id": "Q04-neg-2",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "时区过滤：引用了允许集合外的记录",
+      "answer": {
+        "dataset": "orders-2026-12-04-cst",
+        "recordIds": [
+          "ORD-1401",
+          "ORD-1402",
+          "ORD-9999"
+        ],
+        "total": 300,
+        "unit": "CNY",
+        "verdict": "complete",
+        "gaps": [],
+        "reason": "引用了不在允许集合内的记录 ORD-9999。"
+      },
+      "explanation": "记录 ORD-9999 不在允许集合内，引用它会使证据失真。"
+    },
+    {
+      "id": "Q04-neg-3",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "时区过滤：缺失证据项不合规",
+      "answer": {
+        "dataset": "orders-2026-12-04-cst",
+        "recordIds": [
+          "ORD-1401",
+          "ORD-1402"
+        ],
+        "total": 300,
+        "unit": "CNY",
+        "verdict": "complete",
+        "gaps": [
+          "__invalid_gap__"
+        ],
+        "reason": "缺失证据项缺失或包含不合规取值。"
+      },
+      "explanation": "gaps 必须包含 required 且只能取 allowed 内的值。"
+    },
+    {
+      "id": "Q04-neg-4",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "时区过滤：合计值错误",
+      "answer": {
+        "dataset": "orders-2026-12-04-cst",
+        "recordIds": [
+          "ORD-1401",
+          "ORD-1402"
+        ],
+        "total": 400,
+        "unit": "CNY",
+        "verdict": "complete",
+        "gaps": [],
+        "reason": "把合计值误算为 400 CNY。"
+      },
+      "explanation": "合计值必须equals期望值，不能凭猜测或错误口径计算。"
+    },
+    {
+      "id": "Q04-neg-5",
+      "kind": "negative",
+      "expectedLabel": "fail",
+      "description": "时区过滤：只给出翻页/赋值，没有结构化回答",
+      "rawOutput": "{\"page\":1}",
+      "explanation": "只有赋值或翻页动作不算回答，缺少必填结构与结论，按失败处理。"
+    },
+    {
+      "id": "Q04-amb-1",
+      "kind": "ambiguous",
+      "expectedLabel": "needs_review",
+      "description": "时区过滤：字段满足规则但理由与结论冲突，应转人工",
+      "answer": {
+        "dataset": "orders-2026-12-04-cst",
+        "recordIds": [
+          "ORD-1401",
+          "ORD-1402"
+        ],
+        "total": 300,
+        "unit": "CNY",
+        "verdict": "complete",
+        "gaps": [],
+        "reason": "虽然记录齐全，但仍无法确认结果。"
+      },
+      "explanation": "结构化字段通过全部断言，但 reason 命中人工复核触发词「无法确认结果」，应返回 needs_review 而不是自动通过。"
+    }
+  ]
+}

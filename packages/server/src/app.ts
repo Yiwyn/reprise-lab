@@ -11,7 +11,6 @@ import {
   ApiServerKeyUpdateSchema,
   AttachmentUploadSchema,
   ClientFrameSchema,
-  DEFAULT_ADMIN_AK,
   ConfirmEvalTaskExpectationsInputSchema,
   ConfirmRecordedMcpReplayInputSchema,
   CreateEvalCycleInputSchema,
@@ -66,10 +65,28 @@ import {
 import { createRuntime, RuntimeError, toErrorPayload, type AgentService, type RuntimeOptions } from "@reprise-lab/runtime";
 import { registerOpenAiRoutes } from "./openai.js";
 import { OpenAiRunManager, registerOpenAiRunRoutes } from "./openai-runs.js";
+import {
+  adminCredential,
+  isLoopbackHost,
+  loadOrCreateLocalAdminKey,
+  maskKey,
+  resolveRole,
+  settingsView,
+  startupIssue,
+  tokenEquals,
+  type AccessRole,
+  type AuthConfig,
+  type LocalAdminKeyResult,
+} from "./auth.js";
 
 export interface BuildAppOptions {
   runtimeOptions: RuntimeOptions;
+  /** AGENT_TOKEN: ordinary access key from the environment (takes precedence over config.json apiServerKey). */
   agentToken?: string;
+  /** AGENT_ADMIN_TOKEN: explicit admin credential (server-side env only; restart required). */
+  agentAdminToken?: string;
+  /** Listen address; only loopback hosts get the local bootstrap admin key. */
+  host?: string;
   webDistDir?: string;
   logger?: boolean | Record<string, unknown>;
   permissionTimeoutMs?: number;
@@ -78,6 +95,8 @@ export interface BuildAppOptions {
 export interface BuiltApp {
   app: FastifyInstance;
   runtime: AgentService;
+  /** Startup guidance (credential sources, local bootstrap key path). Never contains key values. */
+  startupNotices: string[];
 }
 
 const STATUS_BY_CODE: Record<ErrorCode, number> = {
@@ -109,28 +128,21 @@ function tokenFromRequest(request: FastifyRequest): string {
   return "";
 }
 
-/** Constant-time token comparison (hash first so lengths do not leak). */
-function tokenEquals(provided: string, expected: string): boolean {
-  const a = crypto.createHash("sha256").update(provided).digest();
-  const b = crypto.createHash("sha256").update(expected).digest();
-  return crypto.timingSafeEqual(a, b);
-}
-
 /** Never reveal the full access key: only 4 leading/trailing chars for long keys. */
 function maskApiServerKey(key: string): string {
-  if (key.length >= 16) return `${key.slice(0, 4)}••••${key.slice(-4)}`;
-  return "••••";
+  return maskKey(key);
 }
 
 export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   const runtime = await createRuntime(options.runtimeOptions);
   const envToken = (options.agentToken ?? "").trim();
+  const adminEnvToken = (options.agentAdminToken ?? "").trim();
+  const host = (options.host ?? "127.0.0.1").trim() || "127.0.0.1";
+  const isLoopback = isLoopbackHost(host);
   // Config-backed API Server key (ADR-012). AGENT_TOKEN env var takes precedence over this value.
   // Kept in sync by the /api/api-server routes below; the runtime persists it to config.json.
   let configKey: string | null = await runtime.getApiServerKey();
-  // Temporary AK feature. The built-in admin AK is always accepted; extra "normal" AKs are
-  // persisted next to config.json and only get chat access (no evals / memory / settings).
-  type AccessRole = "admin" | "normal";
+  // Ordinary AKs persisted next to config.json; they only get chat access (no evals / memory / settings).
   const accessKeysPath = path.join(path.resolve(options.runtimeOptions.agentHome), "access-keys.json");
   const loadNormalKeys = async (): Promise<string[]> => {
     try {
@@ -143,21 +155,54 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   };
   let normalKeys = await loadNormalKeys();
   const persistNormalKeys = () => writeFile(accessKeysPath, `${JSON.stringify(normalKeys, null, 2)}\n`, "utf8");
-  const adminKeys = (): string[] =>
-    [DEFAULT_ADMIN_AK, envToken, configKey ?? ""].map((k) => k.trim()).filter(Boolean);
-  const roleForToken = (token: string): AccessRole | null => {
-    if (!token) return null;
-    if (adminKeys().some((k) => tokenEquals(token, k))) return "admin";
-    if (normalKeys.some((k) => tokenEquals(token, k))) return "normal";
-    return null;
-  };
-  const accessKeyList = (created?: string) => ({
-    items: [
-      { key: maskApiServerKey(DEFAULT_ADMIN_AK), role: "admin" as const },
-      ...normalKeys.map((key) => ({ key, role: "normal" as const })),
-    ],
-    ...(created ? { created } : {}),
+
+  // Explicit admin credential (F02): AGENT_ADMIN_TOKEN env, or — on loopback only — the bootstrap
+  // key file generated on first start. Non-loopback listeners never generate or read the local key.
+  let localAdminKey: string | null = null;
+  let localAdminResult: LocalAdminKeyResult | null = null;
+  if (isLoopback && !adminEnvToken) {
+    localAdminResult = await loadOrCreateLocalAdminKey(options.runtimeOptions.agentHome);
+    localAdminKey = localAdminResult.key;
+  }
+  const authConfig = (): AuthConfig => ({
+    envToken,
+    configKey,
+    adminToken: adminEnvToken,
+    localAdminKey,
+    normalKeys,
+    isLoopback,
   });
+  const issue = startupIssue(authConfig(), host);
+  if (issue) {
+    await runtime.dispose().catch(() => {});
+    throw new Error(issue);
+  }
+  const startupNotices: string[] = [];
+  if (adminEnvToken) {
+    startupNotices.push("[reprise-lab] 管理员凭据来源：环境变量 AGENT_ADMIN_TOKEN（修改后需重启生效）。");
+  } else if (localAdminResult) {
+    startupNotices.push(
+      localAdminResult.created
+        ? `[reprise-lab] 本机首次启动：已生成本地管理员密钥（权限 600）：${localAdminResult.filePath}。请在登录页输入该文件中的 key；删除该文件并重启可轮换；设置 AGENT_ADMIN_TOKEN 可改用显式管理员令牌（需重启）。`
+        : `[reprise-lab] 本机管理员密钥文件：${localAdminResult.filePath}（权限 600）。删除该文件并重启可轮换；设置 AGENT_ADMIN_TOKEN 可改用显式管理员令牌（需重启）。`,
+    );
+  } else {
+    startupNotices.push(
+      "[reprise-lab] 管理功能已停用：未配置管理员凭据。设置 AGENT_ADMIN_TOKEN 并重启后可启用管理；普通访问密钥仅能对话与调用 API。",
+    );
+  }
+
+  const roleForToken = (token: string): AccessRole | null => resolveRole(token, authConfig());
+  const accessKeyList = (created?: string) => {
+    const admin = adminCredential(authConfig());
+    return {
+      items: [
+        ...(admin ? [{ key: maskApiServerKey(admin), role: "admin" as const }] : []),
+        ...normalKeys.map((key) => ({ key, role: "normal" as const })),
+      ],
+      ...(created ? { created } : {}),
+    };
+  };
   const ADMIN_ONLY_PREFIXES = [
     "/api/evals",
     "/api/memory",
@@ -175,17 +220,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     if (pathname === "/api/scenarios" || pathname.startsWith("/api/scenarios/")) return method !== "GET";
     return false;
   };
-  const effectiveToken = (): string => envToken || configKey || DEFAULT_ADMIN_AK;
-  const apiServerSettings = () => {
-    const effective = effectiveToken();
-    const source: "env" | "config" | "default" = envToken ? "env" : configKey ? "config" : "default";
-    return {
-      authEnabled: true,
-      keySource: source,
-      envOverride: Boolean(envToken),
-      keyPreview: maskApiServerKey(effective) ?? null,
-    };
-  };
+  const apiServerSettings = () => settingsView(authConfig());
   const app = Fastify({ logger: options.logger ?? true, bodyLimit: MAX_WS_PAYLOAD_BYTES });
 
   await app.register(websocket, {
@@ -248,7 +283,9 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     const parsed = parseJsonSafe(AccessKeyCreateInputSchema, request.body ?? {});
     if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
     const key = parsed.data.key ?? `ak_${crypto.randomBytes(8).toString("hex")}`;
-    if (adminKeys().includes(key) || normalKeys.includes(key)) {
+    const cfg = authConfig();
+    const knownKeys = [adminCredential(cfg), cfg.envToken, cfg.configKey ?? "", ...normalKeys].filter(Boolean);
+    if (knownKeys.some((existing) => tokenEquals(key, existing))) {
       return sendError(reply, new RuntimeError("INVALID_COMMAND", "该 AK 已存在"));
     }
     const prev = normalKeys;
@@ -277,7 +314,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   });
   app.get("/api/config", async (request) => ({
     ...(await runtime.getConfig()),
-    accessRole: requestRoles.get(request) ?? "admin",
+    accessRole: requestRoles.get(request) ?? "normal",
   }));
   app.get("/api/settings", async () => runtime.getConfig());
   app.put("/api/settings", async (request, reply) => {
@@ -1501,5 +1538,5 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     return reply.code(404).send({ code: "NOT_FOUND", message: "Not found" });
   });
 
-  return { app, runtime };
+  return { app, runtime, startupNotices };
 }

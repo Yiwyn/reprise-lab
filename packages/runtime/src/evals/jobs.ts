@@ -29,21 +29,32 @@ export interface EvalJobResultRef {
 
 type JobRunner = (ctx: EvalJobContext) => Promise<EvalJobResultRef>;
 
+export interface EvalJobManagerOptions {
+  /** Clock hook (tests / F03 harness). Defaults to Date.now. */
+  now?: () => number;
+}
+
 export class EvalJobManager {
   private readonly store: EvalStore;
+  private readonly nowFn: () => number;
   private readonly controllers = new Map<string, AbortController>();
   private readonly cancelled = new Set<string>();
   private readonly running = new Map<string, Promise<EvalJob>>();
   private chain: Promise<unknown> = Promise.resolve();
 
-  constructor(store: EvalStore) {
+  constructor(store: EvalStore, options: EvalJobManagerOptions = {}) {
     this.store = store;
+    this.nowFn = options.now ?? (() => Date.now());
     // Mark jobs left non-terminal by a previous process as failed.
     for (const job of store.listJobs()) {
       if (!isTerminal(job.status)) {
-        store.saveJob({ ...job, status: "failed", error: "上次进程中断，作业未完成", finishedAt: Date.now() });
+        store.saveJob({ ...job, status: "failed", error: "上次进程中断，作业未完成", finishedAt: this.now() });
       }
     }
+  }
+
+  private now(): number {
+    return this.nowFn();
   }
 
   list(): EvalJob[] {
@@ -67,7 +78,7 @@ export class EvalJobManager {
       status: "queued",
       ...(meta.cycleId ? { cycleId: meta.cycleId } : {}),
       targetId: meta.targetId,
-      createdAt: Date.now(),
+      createdAt: this.now(),
     };
     this.store.saveJob(job);
     const controller = new AbortController();
@@ -97,7 +108,7 @@ export class EvalJobManager {
 
   private async execute(job: EvalJob, runner: JobRunner, controller: AbortController): Promise<EvalJob> {
     if (this.cancelled.has(job.id)) return this.get(job.id);
-    let current: EvalJob = { ...job, status: "running", startedAt: Date.now() };
+    let current: EvalJob = { ...job, status: "running", startedAt: this.now() };
     this.save(current);
     const ctx: EvalJobContext = {
       jobId: job.id,
@@ -113,7 +124,7 @@ export class EvalJobManager {
       if (this.cancelled.has(job.id) || controller.signal.aborted) {
         return this.finishCancelled(job.id);
       }
-      current = { ...current, status: "completed", resultRef, finishedAt: Date.now() };
+      current = { ...current, status: "completed", resultRef, finishedAt: this.now() };
       return this.save(current);
     } catch (err) {
       if (this.cancelled.has(job.id) || controller.signal.aborted) {
@@ -123,7 +134,7 @@ export class EvalJobManager {
         ...current,
         status: "failed",
         error: err instanceof Error ? err.message : String(err),
-        finishedAt: Date.now(),
+        finishedAt: this.now(),
       };
       return this.save(current);
     } finally {
@@ -134,7 +145,7 @@ export class EvalJobManager {
   private finishCancelled(id: string): EvalJob {
     const existing = this.get(id);
     if (existing.status === "cancelled") return existing;
-    const next: EvalJob = { ...existing, status: "cancelled", finishedAt: existing.finishedAt ?? Date.now() };
+    const next: EvalJob = { ...existing, status: "cancelled", finishedAt: existing.finishedAt ?? this.now() };
     return this.save(next);
   }
 
@@ -143,7 +154,7 @@ export class EvalJobManager {
     if (isTerminal(job.status)) return job;
     this.cancelled.add(id);
     this.controllers.get(id)?.abort();
-    const next: EvalJob = { ...job, status: "cancelled", finishedAt: Date.now() };
+    const next: EvalJob = { ...job, status: "cancelled", finishedAt: this.now() };
     return this.save(next);
   }
 

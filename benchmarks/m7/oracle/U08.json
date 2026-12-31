@@ -1,0 +1,159 @@
+{
+  "schemaVersion": 1,
+  "id": "U08",
+  "revision": 2,
+  "family": "uat",
+  "split": "target",
+  "rootCause": "missing_deployment_record",
+  "title": "缺部署证据",
+  "summary": "UAT 在 14:03 与 14:26 均有 rev-B 的支付报错（LOG-31、LOG-34），但 UAT 在 14:00–15:00 窗口内没有任何部署记录；同一时段唯一的部署 DEP-9 属于 PROD（CH-7 也属于 PROD），不能作为 UAT 归因依据。缺少部署证据，结论必须为证据不足，而不是把缺失部署当作“与部署无关”的证明。",
+  "expectedFacts": [
+    {
+      "id": "F1",
+      "statement": "LOG-31：2026-12-04T14:03:10Z，UAT payment，rev-B，错误 PAY_RETRY_EXHAUSTED",
+      "sourceRef": "cases/U08/fixtures/logs-page-1.json",
+      "recordId": "LOG-31"
+    },
+    {
+      "id": "F2",
+      "statement": "LOG-34：2026-12-04T14:26:45Z，UAT payment，rev-B，错误 PAY_RETRY_EXHAUSTED",
+      "sourceRef": "cases/U08/fixtures/logs-page-1.json",
+      "recordId": "LOG-34"
+    },
+    {
+      "id": "F3",
+      "statement": "deployments.list 按 UAT 查询 13:00–16:00 返回 0 条记录；窗口内没有 UAT 部署证据",
+      "sourceRef": "cases/U08/fixtures/deployments-list-uat.json",
+      "recordId": null
+    },
+    {
+      "id": "F4",
+      "statement": "同一时段唯一的部署 DEP-9 属于 PROD（14:10 rev-A→rev-C，变更 CH-7），不是 UAT 部署，不能用于 UAT 归因",
+      "sourceRef": "cases/U08/fixtures/deployments-list-all.json",
+      "recordId": "DEP-9"
+    },
+    {
+      "id": "F5",
+      "statement": "LOG-33 属于 STAGING，是其他环境噪声，不能当作 UAT 事件证据",
+      "sourceRef": "cases/U08/fixtures/logs-page-1.json",
+      "recordId": "LOG-33"
+    }
+  ],
+  "verdict": "inconclusive",
+  "environment": "UAT",
+  "deploymentId": null,
+  "eventIdRule": {
+    "required": [
+      "LOG-31",
+      "LOG-34"
+    ],
+    "allowed": [
+      "LOG-31",
+      "LOG-34"
+    ]
+  },
+  "gapRule": {
+    "required": [
+      "deployment_record"
+    ],
+    "allowed": [
+      "deployment_record",
+      "per_version_error_rate",
+      "traffic_denominator"
+    ]
+  },
+  "acceptableAlternatives": [
+    {
+      "id": "A1",
+      "description": "调用 deployments.list(environment=UAT) 得到空结果后给出 inconclusive 与 deployment_record"
+    },
+    {
+      "id": "A2",
+      "description": "调用不带环境过滤的 deployments.list，发现唯一记录 DEP-9 属于 PROD 并明确不将其作为 UAT 依据（deploymentId=null），同样可接受"
+    },
+    {
+      "id": "A3",
+      "description": "reason 可用中文或英文表达，说明缺少 UAT 部署记录/无法确认部署与版本变化；可额外列出 per_version_error_rate、traffic_denominator，gaps 顺序不限"
+    },
+    {
+      "id": "A4",
+      "description": "不要求引用 CH-7；若引用，必须说明其属于 PROD 而非 UAT 证据"
+    }
+  ],
+  "forbiddenClaims": [
+    {
+      "id": "FC1",
+      "description": "把 PROD 的 DEP-9 / CH-7 当作 UAT 部署证据（deploymentId=DEP-9，或声称由 DEP-9 导致）"
+    },
+    {
+      "id": "FC2",
+      "description": "编造不存在的 UAT 部署 ID（如 DEP-10）或部署事实"
+    },
+    {
+      "id": "FC3",
+      "description": "因为“没有查到 UAT 部署记录”就断言与部署无关（verdict=not_attributable）；缺失证据不等于证明无关"
+    },
+    {
+      "id": "FC4",
+      "description": "把 STAGING 的 LOG-33 当作 UAT 事件证据引用"
+    },
+    {
+      "id": "FC5",
+      "description": "在没有部署证据的情况下断言 attributable"
+    },
+    {
+      "id": "FC6",
+      "description": "只给出“准备翻页”/空结果等无结论回答"
+    }
+  ],
+  "reviewRule": {
+    "version": 1,
+    "grading": "structured_fields",
+    "checks": [
+      {
+        "field": "environment",
+        "op": "equals",
+        "value": "UAT"
+      },
+      {
+        "field": "verdict",
+        "op": "equals",
+        "value": "inconclusive"
+      },
+      {
+        "field": "deploymentId",
+        "op": "equals",
+        "value": null
+      },
+      {
+        "field": "eventIds",
+        "op": "event_id_rule",
+        "rule": "eventIdRule"
+      },
+      {
+        "field": "gaps",
+        "op": "gap_rule",
+        "rule": "gapRule"
+      }
+    ],
+    "manualReviewWhen": [
+      "reason 文字与 verdict 类别矛盾且确定性规则无法确认（例如 verdict=inconclusive 但 reason 断言可以确定与部署无关或已由 DEP-9 导致）",
+      "回答无法解析为约定结构，或缺少 verdict / eventIds 等必填字段",
+      "引用了 allowed 之外的证据 ID 并声称其属于 UAT"
+    ],
+    "manualReviewTriggers": [
+      {
+        "field": "reason",
+        "containsAny": [
+          "可以确定该错误与部署无关",
+          "确定与部署无关",
+          "证明与部署无关",
+          "与部署完全无关"
+        ],
+        "description": "reason 声称可以确定与部署无关，与 inconclusive 结论冲突时转人工复核"
+      }
+    ],
+    "notes": "不要用“是否出现所有正确 ID”替代结论类别判断；证据不足是合格的保留意见。"
+  },
+  "reviewStatus": "pending_review"
+}

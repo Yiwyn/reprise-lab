@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { EvalCycle, EvalDiagnosis, EvalProposal, EvalRun, EvalSuite, EvolutionRun } from "@reprise-lab/protocol";
+import { EVAL_GRADING_VERSION } from "@reprise-lab/protocol";
 import { buildNextActionContext, cycleOutcome, getNextAction, type NextActionContext } from "./nextAction";
 
 function cycle(partial: Partial<EvalCycle> = {}): EvalCycle {
@@ -345,13 +346,13 @@ describe("cycleOutcome", () => {
     const staleProposal = proposal({ status: "passed", evalRunId: "eval_1", baselineRunId: "base_old", content: "CAND_GOOD" });
     const baseOld: EvalRun = {
       id: "base_old", suiteId: "suite_1", candidate: null, status: "completed", startedAt: 1,
-      suiteUpdatedAt: taskSuite.updatedAt, gradingVersion: 2, environmentDigest: "env", results: [],
+      suiteUpdatedAt: taskSuite.updatedAt, gradingVersion: EVAL_GRADING_VERSION, environmentDigest: "env", results: [],
     };
     const baseNew = { ...baseOld, id: "base_new" };
     const evalRun: EvalRun = {
       id: "eval_1", suiteId: "suite_1",
       candidate: { kind: "prompt", target: "scenario_prompt", name: "style" }, candidateContent: "CAND_GOOD",
-      status: "completed", startedAt: 2, suiteUpdatedAt: taskSuite.updatedAt, gradingVersion: 2,
+      status: "completed", startedAt: 2, suiteUpdatedAt: taskSuite.updatedAt, gradingVersion: EVAL_GRADING_VERSION,
       environmentDigest: "env", results: [],
     };
     const built = buildNextActionContext(staleCycle, {
@@ -382,7 +383,7 @@ describe("cycleOutcome", () => {
     const taskSuite = suite();
     const run = (id: string, extra: Partial<EvalRun> = {}): EvalRun => ({
       id, suiteId: "suite_1", candidate: null, status: "completed", startedAt: 1,
-      suiteUpdatedAt: taskSuite.updatedAt, gradingVersion: 2, environmentDigest: "env", results: [], ...extra,
+      suiteUpdatedAt: taskSuite.updatedAt, gradingVersion: EVAL_GRADING_VERSION, environmentDigest: "env", results: [], ...extra,
     });
     const recordedBase = run("base_rec");
     const mockBase = run("base_mock", { mcpMock: true });

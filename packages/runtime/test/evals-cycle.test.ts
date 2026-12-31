@@ -1558,15 +1558,28 @@ describe("async eval jobs", () => {
     expect(reflection.prompt).not.toMatch(/REGRESSION_CASE|HOLDOUT_CASE|EXTRA_CASE|回答缺少 GOOD 结论/);
     expect(reflection.timeoutMs).toBe(45_000);
     const evals = calls.filter(call => call !== reflection);
+    // Auto progression takes a full working baseline first (all suite tasks); a warm baseline
+    // only runs the single quick-check candidate task.
     expect(evals.map(call => [call.prompt, call.timeoutMs])).toEqual(
-      Array.from({ length: warm ? 1 : 2 }, () => ["T_QUESTION", 90_000]),
+      warm
+        ? [["T_QUESTION", 90_000]]
+        : [
+            ["T_QUESTION", undefined],
+            ["EXTRA_CASE", undefined],
+            ["REGRESSION_CASE", undefined],
+            ["HOLDOUT_CASE", undefined],
+            ["T_QUESTION", 90_000],
+          ],
     );
     const proposal = center.getProposal(job.resultRef!.id);
     expect(proposal).toMatchObject({ status: "draft", quickCheck: { taskId: "target", passed: true, baselineScore: 0, candidateScore: 1 } });
     expect(proposal).not.toHaveProperty("evalRunId");
     expect(proposal).not.toHaveProperty("gatePassed");
-    expect(store.listRuns().map(run => run.id)).toEqual(baseline ? [baseline.id] : []);
-    expect(center.getCycle(cycle.id).baselineRunId ?? null).toBe(baseline?.id ?? null);
+    // Exactly one published full baseline run; the quick candidate run stays transient.
+    expect(store.listRuns()).toHaveLength(1);
+    expect(store.listRuns()[0]).toMatchObject({ candidate: null, results: expect.any(Array) });
+    expect(store.listRuns()[0]!.results).toHaveLength(4);
+    expect(center.getCycle(cycle.id).baselineRunId).toBe(store.listRuns()[0]!.id);
     await expect(center.approveProposal(proposal.id)).rejects.toThrow(/未通过评测门禁/);
 
     const full = await center.evaluateProposal(proposal.id);
@@ -1576,7 +1589,7 @@ describe("async eval jobs", () => {
     expect(updated.quickCheck).toBeUndefined();
   });
 
-  it("stops a timed-out quick check without creating a proposal or a run", async () => {
+  it("stops a timed-out quick check without creating a proposal or a candidate run", async () => {
     const calls: KernelIsolatedRunInput[] = [];
     const { center, store } = setup({ isolatedOverride(input) {
       calls.push(input);
@@ -1589,7 +1602,9 @@ describe("async eval jobs", () => {
     const job = await center.waitForJob(center.generateEvalCycleCandidateAsync(cycle.id, { mode: "quick" }).id);
     expect(job).toMatchObject({ status: "failed", error: expect.stringContaining("超时") });
     expect(calls).toHaveLength(3);
-    expect(store.listRuns()).toEqual([]);
+    // The full working baseline run is published; the timed-out quick candidate run is not.
+    expect(store.listRuns()).toHaveLength(1);
+    expect(store.listRuns()[0]).toMatchObject({ candidate: null });
     expect(store.listProposals()).toEqual([]);
     expect(store.getDiagnosis(diagId)?.generationStage).toBeUndefined();
   });

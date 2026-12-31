@@ -1,0 +1,13 @@
+{
+  "tool": "deployments.list",
+  "args": {
+    "environment": "UAT",
+    "from": "2026-12-04T13:00:00Z",
+    "to": "2026-12-04T16:00:00Z"
+  },
+  "result": {
+    "total": 0,
+    "records": []
+  },
+  "isError": false
+}
