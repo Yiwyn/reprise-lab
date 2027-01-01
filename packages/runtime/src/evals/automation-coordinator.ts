@@ -9,6 +9,7 @@
 // receipts and the budget ledger, then pauses the attempt for explicit resume.
 // ---------------------------------------------------------------------------
 import crypto from "node:crypto";
+import { computeHoldoutIndependent, evaluationPackApprovalValid, normalizeTaskPrompt } from "./suite-integrity.js";
 import {
   AutomationAttemptSchema,
   AutomationControlEventSchema,
@@ -226,14 +227,15 @@ function fixtureRefsForSuite(suite: EvalSuite): string[] {
 }
 
 function taskSourceKey(task: EvalSuite["tasks"][number]): string {
+  const promptKey = normalizeTaskPrompt(task.prompt);
   if (task.source) {
     const range = task.source.turnRange ? `${task.source.turnRange.from}-${task.source.turnRange.to}` : "";
     const time = task.source.timeRange ? `${task.source.timeRange.from}-${task.source.timeRange.to}` : "";
     const entryIds = task.source.entryIds?.length ? task.source.entryIds.join(",") : "";
-    if (range || time || entryIds) return `${task.source.sessionId}|${range}|${time}|${entryIds}`;
-    return `${task.source.sessionId}|prompt:${task.prompt.slice(0, 120)}`;
+    if (range || time || entryIds) return `${task.source.sessionId}|${range}|${time}|${entryIds}|prompt:${promptKey}`;
+    return `${task.source.sessionId}|prompt:${promptKey}`;
   }
-  return `prompt:${task.prompt.slice(0, 120)}`;
+  return `prompt:${promptKey}`;
 }
 
 function runStatusForDecision(run: EvalRun): "running" | "completed" | "failed" | "cancelled" {
@@ -577,6 +579,21 @@ export class AutomationCoordinator {
         sourceKey: taskSourceKey(task),
       };
     });
+    const computedIndependent = computeHoldoutIndependent(suite.tasks);
+    const holdoutIndependent = computedIndependent !== undefined ? computedIndependent : suite.holdoutIndependent;
+    const packFacts = suite.evaluationPack
+      ? evaluationPackApprovalValid(suite)
+        ? {
+            ref: suite.evaluationPack.ref,
+            version: suite.evaluationPack.version,
+            reviewedBy: suite.evaluationPack.reviewedBy,
+          }
+        : {
+            ref: suite.evaluationPack.ref,
+            version: "",
+            reviewedBy: suite.evaluationPack.reviewedBy,
+          }
+      : null;
     return {
       id: suite.id,
       ...(suite.scenarioId ? { scenarioId: suite.scenarioId } : {}),
@@ -584,8 +601,8 @@ export class AutomationCoordinator {
       updatedAt: suite.updatedAt,
       precheckStatus,
       expectationsConfirmed: tasks.every((task) => task.expectationsConfirmed),
-      ...(suite.evaluationPack ? { evaluationPack: suite.evaluationPack } : {}),
-      ...(suite.holdoutIndependent !== undefined ? { holdoutIndependent: suite.holdoutIndependent } : {}),
+      ...(packFacts ? { evaluationPack: packFacts } : {}),
+      ...(holdoutIndependent !== undefined ? { holdoutIndependent } : {}),
       tasks,
     };
   }

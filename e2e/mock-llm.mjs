@@ -35,6 +35,9 @@ function planResponse(payload) {
   // Evals Phase 2: chain analysis and single-candidate reflection requests (detect before embedded transcript markers).
   const rawLastUser = [...messages].reverse().find((m) => m?.role === "user" && !textOf(m.content).startsWith("MEMORY-INJECT:"));
   const rawLastUserText = rawLastUser ? textOf(rawLastUser.content) : "";
+  // Scoped analysis prompts include `[entryId=...]` markers in the transcript; echo the first real id
+  // as evidence so out-of-scope/unknown evidence references are not fabricated.
+  const transcriptEntryId = (`${systemText}\n${rawLastUserText}`.match(/\[entryId=([^\]]+)\]/) ?? [])[1] ?? "a1";
   if (rawLastUserText.includes("EVAL_ANALYSIS_REQUEST")) {
     if (rawLastUserText.includes("AUTO_HTTP_GOAL")) {
       return {
@@ -45,7 +48,7 @@ function planResponse(payload) {
             turnIndex: 1,
             category: "prompt",
             rootCause: "回答未输出结构化 GOOD",
-            evidence: [{ entryId: "a1", excerpt: "MOCK-REPLY" }],
+            evidence: [{ entryId: transcriptEntryId, excerpt: "MOCK-REPLY" }],
             confidence: 0.9,
             suggestion: "补充提示词输出格式约束",
             expectation: "GOOD",
@@ -62,7 +65,7 @@ function planResponse(payload) {
             turnIndex: 1,
             category: "prompt",
             rootCause: "回答未以 P2-GOOD 开头",
-            evidence: [{ entryId: "a1", excerpt: "P2-BASE: prompt not applied" }],
+            evidence: [{ entryId: transcriptEntryId, excerpt: "P2-BASE: prompt not applied" }],
             confidence: 0.9,
             suggestion: "在场景提示词中要求以 P2-GOOD 开头",
             expectation: "P2-GOOD",
@@ -71,7 +74,7 @@ function planResponse(payload) {
             turnIndex: 1,
             category: "mcp",
             rootCause: "疑似工具描述不清",
-            evidence: [{ entryId: "a1", excerpt: "P2-BASE: prompt not applied" }],
+            evidence: [{ entryId: transcriptEntryId, excerpt: "P2-BASE: prompt not applied" }],
             confidence: 0.6,
             suggestion: "补充工具描述",
             advice: {

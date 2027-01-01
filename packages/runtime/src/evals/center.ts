@@ -118,7 +118,7 @@ import {
   reflectionSuite,
   parseAnalysisResponse,
   parseReflectionResponse,
-  selectAnalysisEntryIds,
+  selectAnalysisScope,
   suggestedTargetsForFinding,
 } from "./analyze.js";
 import { extractEvalTasksFromSession } from "./from-session.js";
@@ -148,6 +148,12 @@ import {
 } from "./discovery-engine.js";
 import { authorizeScenarioDiscovery } from "../scenarios/policy.js";
 import { VersionService } from "./version-service.js";
+import {
+  computeHoldoutIndependent,
+  evaluationPackApprovalValid,
+  evaluationPackDigest,
+  suiteIntegrityIssue,
+} from "./suite-integrity.js";
 import { workspaceIdFor } from "../skills/dirs.js";
 
 export interface EvalJobAutomationContext {
@@ -726,10 +732,14 @@ export class EvalCenter {
               ref: input.evaluationPack.ref ?? input.id,
               version: input.evaluationPack.version,
               reviewedBy: input.evaluationPack.reviewedBy,
+              contentDigest: evaluationPackDigest(scenarioId, input.tasks),
             },
           }
         : {}),
-      ...(input.holdoutIndependent !== undefined ? { holdoutIndependent: input.holdoutIndependent } : {}),
+      ...(() => {
+        const computed = computeHoldoutIndependent(input.tasks);
+        return computed !== undefined ? { holdoutIndependent: computed } : {};
+      })(),
       tasks: input.tasks,
       createdAt: now,
       updatedAt: now,
@@ -745,6 +755,8 @@ export class EvalCenter {
   }
 
   private assertCriteria(suite: EvalSuite): void {
+    const integrityIssue = suiteIntegrityIssue(suite);
+    if (integrityIssue) throw new RuntimeError("INVALID_STATE", integrityIssue);
     const precheck = precheckEvalSuite(suite);
     if (precheck.status === "invalid") {
       throw new RuntimeError(
@@ -1084,6 +1096,8 @@ export class EvalCenter {
       const calibrationIssue = evalCalibrationIssue(task);
       if (calibrationIssue) throw new RuntimeError("INVALID_COMMAND", `任务 ${task.id}：${calibrationIssue}`);
     }
+    const contentChanged =
+      scenarioId !== (existing.scenarioId ?? null) || !isDeepStrictEqual(existing.tasks, input.tasks);
     const suite: EvalSuite = {
       ...existing,
       id: input.id,
@@ -1096,6 +1110,21 @@ export class EvalCenter {
     if (!suite.description) delete suite.description;
     if (scenarioId) suite.scenarioId = scenarioId;
     else delete suite.scenarioId;
+    // Approval is bound to immutable content: any task/scenario edit revokes the old approval
+    // unless the update explicitly supplies a fresh review record (new version + reviewer).
+    if (input.evaluationPack) {
+      suite.evaluationPack = {
+        ref: input.evaluationPack.ref ?? input.id,
+        version: input.evaluationPack.version,
+        reviewedBy: input.evaluationPack.reviewedBy,
+        contentDigest: evaluationPackDigest(scenarioId, input.tasks),
+      };
+    } else if (contentChanged) {
+      delete suite.evaluationPack;
+    }
+    const computedIndependent = computeHoldoutIndependent(input.tasks);
+    if (computedIndependent !== undefined) suite.holdoutIndependent = computedIndependent;
+    else delete suite.holdoutIndependent;
     this.store.saveSuite(suite);
     return suite;
   }
@@ -1428,6 +1457,7 @@ export class EvalCenter {
       snapshot?: EvolutionEnvironmentSnapshot;
       signal?: AbortSignal;
       onTaskStart?: (taskId: string, index: number, total: number) => void;
+      beforeTask?: (taskId: string, index: number, total: number) => void;
       onProgress?: (done: number, total: number, taskId: string) => void;
     } = {},
   ): Promise<EvalRun> {
@@ -1500,6 +1530,9 @@ export class EvalCenter {
         const suiteElapsedMs = this.now() - run.startedAt;
         if (getAutomationBudgetContext()) assertBudgetTimeRemaining(suiteElapsedMs);
         const task = suite.tasks[index]!;
+        // Caller-supplied pre-task guard (e.g. post-check revocation/cancellation) must abort
+        // the whole run before the next task starts, outside the per-task error capture below.
+        opts.beforeTask?.(task.id, index, suite.tasks.length);
         const taskDir = path.join(runDir, `task-${index + 1}`);
         const sandbox = path.join(taskDir, "workspace");
         const sessionsDir = path.join(taskDir, "sessions");
@@ -1694,6 +1727,7 @@ export class EvalCenter {
       baseline?: "update" | "if-missing" | "skip";
       signal?: AbortSignal;
       onProgress?: (done: number, total: number, message?: string) => void;
+      beforeTask?: (taskId: string, index: number, total: number) => void;
     } = {},
   ): Promise<EvalRun> {
     const suite = this.requireSuite(input.suiteId);
@@ -1702,7 +1736,10 @@ export class EvalCenter {
     const resolved = input.candidate ? resolveCandidateTarget(suite, input.candidate) : null;
     const baselineMode = options.baseline ?? "update";
     const taskCount = suite.tasks.length;
-    const signalOpt = options.signal ? { signal: options.signal } : {};
+    const signalOpt = {
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.beforeTask ? { beforeTask: options.beforeTask } : {}),
+    };
     if (input.mcpMock && resolved) {
       // MCP mock: run baseline first, capture its MCP returns, then replay them for the candidate.
       const total = taskCount * 2;
@@ -2494,6 +2531,17 @@ export class EvalCenter {
       throw new RuntimeError("INVALID_COMMAND", "不能同时指定轮次范围与时间段");
     }
     const now = this.now();
+    const range =
+      input.turnRange || input.timeRange
+        ? {
+            ...(input.turnRange ? { turnRange: input.turnRange } : {}),
+            ...(input.timeRange ? { timeRange: input.timeRange } : {}),
+          }
+        : undefined;
+    const scope = selectAnalysisScope(entries, range);
+    if (scope.entries.length === 0) {
+      throw new RuntimeError("INVALID_COMMAND", "所选范围没有可用的对话条目，无法进行链路分析");
+    }
     const extractOptions = {
       sessionId,
       split: "target" as const,
@@ -2504,8 +2552,9 @@ export class EvalCenter {
           ? { timeRange: input.timeRange }
           : { includeAllTurns: true }),
       now,
+      turnOrdinalOffset: scope.turnOrdinalOffset,
     };
-    const selectedTasks = extractEvalTasksFromSession(entries, { ...extractOptions, includeUnchecked: true });
+    const selectedTasks = extractEvalTasksFromSession(scope.entries, { ...extractOptions, includeUnchecked: true });
     if (selectedTasks.length === 0) {
       throw new RuntimeError("INVALID_COMMAND", "会话中没有可用的用户消息，无法进行链路分析");
     }
@@ -2514,7 +2563,8 @@ export class EvalCenter {
     const userPrompt = buildAnalysisUserPrompt({
       scenario,
       prompts,
-      entries,
+      entries: scope.entries,
+      turnOrdinalOffset: scope.turnOrdinalOffset,
       sessionId,
       skills: this.skillContentsFor(scenario),
       ...(input.problemNote?.trim() ? { problemNote: input.problemNote.trim() } : {}),
@@ -2524,8 +2574,16 @@ export class EvalCenter {
     if (signal?.aborted) throw new Error("已取消");
     const parsed = parseAnalysisResponse(text);
     const diagnosisId = genId("diag");
+    const scopedEntryIds = new Set(scope.entryIds);
     const findings: EvalDiagnosisFinding[] = parsed.findings.map((item, index) => {
-      const finding: EvalDiagnosisFinding = { id: `f${index + 1}`, ...item.finding };
+      const scopedEvidence = item.finding.evidence.filter(
+        (evidence) => !evidence.entryId || scopedEntryIds.has(evidence.entryId),
+      );
+      const finding: EvalDiagnosisFinding = {
+        id: `f${index + 1}`,
+        ...item.finding,
+        evidence: scopedEvidence,
+      };
       const suggestedTargets = suggestedTargetsForFinding(item.finding, true);
       if (suggestedTargets.length > 0) finding.suggestedTargets = suggestedTargets;
       else delete finding.suggestedTargets;
@@ -2568,16 +2626,16 @@ export class EvalCenter {
       });
       adviceIds.push(created.id);
     });
-    const taskDrafts = buildDiagnosisTaskDrafts(selectedTasks, findings, diagnosisId, sessionId, now, entries);
-    const entryIds = selectAnalysisEntryIds(
-      entries,
-      input.turnRange || input.timeRange
-        ? {
-            ...(input.turnRange ? { turnRange: input.turnRange } : {}),
-            ...(input.timeRange ? { timeRange: input.timeRange } : {}),
-          }
-        : undefined,
+    const taskDrafts = buildDiagnosisTaskDrafts(
+      selectedTasks,
+      findings,
+      diagnosisId,
+      sessionId,
+      now,
+      scope.entries,
+      scope.turnOrdinalOffset,
     );
+    const entryIds = scope.entryIds;
     const diagnosis: EvalDiagnosis = {
       id: diagnosisId,
       scenarioId: scenario.id,
@@ -4571,7 +4629,7 @@ export class EvalCenter {
     tasks: EvalSuiteInput["tasks"],
   ): {
     tasks: EvalSuiteInput["tasks"];
-    evaluationPack?: { version: string; reviewedBy: string; ref: string };
+    evaluationPack?: { version: string; reviewedBy: string; ref: string; contentDigest: string };
     holdoutIndependent?: boolean;
   } {
     const ref = scenario.policy.approvedEvaluationPackRef?.trim();
@@ -4592,26 +4650,13 @@ export class EvalCenter {
     if (!meta || !meta.version.trim() || !meta.reviewedBy.trim()) {
       throw new RuntimeError("INVALID_COMMAND", `预置评测包 ${ref} 缺少版本或审核人记录，不能作为回归/留出来源`);
     }
+    if (!evaluationPackApprovalValid(pack)) {
+      throw new RuntimeError("INVALID_COMMAND", `预置评测包 ${ref} 的内容已变更或缺少审核摘要，请重新审核`);
+    }
     const packRegression = pack.tasks.filter((task) => task.split === "regression");
     const packHoldout = pack.tasks.filter((task) => task.split === "holdout");
     if (packRegression.length === 0 || packHoldout.length === 0) {
       throw new RuntimeError("INVALID_COMMAND", `预置评测包 ${ref} 必须同时包含 regression 与 holdout 用例`);
-    }
-    const sourceKeyOf = (task: EvalSuite["tasks"][number]): string => {
-      if (task.source) {
-        const range = task.source.turnRange ? `${task.source.turnRange.from}-${task.source.turnRange.to}` : "";
-        const time = task.source.timeRange ? `${task.source.timeRange.from}-${task.source.timeRange.to}` : "";
-        const entryIds = task.source.entryIds?.length ? task.source.entryIds.join(",") : "";
-        if (range || time || entryIds) return `${task.source.sessionId}|${range}|${time}|${entryIds}`;
-        return `${task.source.sessionId}|prompt:${task.prompt.slice(0, 120)}`;
-      }
-      return `prompt:${task.prompt.slice(0, 120)}`;
-    };
-    const existingKeys = new Set(tasks.map(sourceKeyOf));
-    for (const task of [...packRegression, ...packHoldout]) {
-      if (existingKeys.has(sourceKeyOf(task))) {
-        throw new RuntimeError("INVALID_COMMAND", `预置评测包 ${ref} 的任务 ${task.id} 与目标任务同源，不能作为独立留出`);
-      }
     }
     const usedIds = new Set(tasks.map((task) => task.id));
     const merged = [...tasks];
@@ -4630,9 +4675,21 @@ export class EvalCenter {
       usedIds.add(id);
       merged.push({ ...task, id });
     }
+    const independent = computeHoldoutIndependent(merged);
+    if (independent !== true) {
+      throw new RuntimeError(
+        "INVALID_COMMAND",
+        `预置评测包 ${ref} 的 holdout 与 target 同源（题面或来源/轮次重叠），不能作为独立留出`,
+      );
+    }
     return {
       tasks: merged,
-      evaluationPack: { ref: pack.id, version: meta.version, reviewedBy: meta.reviewedBy },
+      evaluationPack: {
+        ref: pack.id,
+        version: meta.version,
+        reviewedBy: meta.reviewedBy,
+        contentDigest: evaluationPackDigest(scenario.id, merged),
+      },
       holdoutIndependent: true,
     };
   }

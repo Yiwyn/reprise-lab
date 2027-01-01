@@ -602,14 +602,29 @@ function decideValidate(snapshot: AutomationDecisionSnapshot, step: AutomationSt
     if (holdouts.length === 0) {
       return stop("paused", step, "evidence_missing", "自动完整验收缺少独立 holdout 留出用例", "请补齐独立留出用例或经审核的预置评测包；不得把同题复制为留出");
     }
-    if (suite.holdoutIndependent === false) {
-      return stop("paused", step, "evidence_missing", "holdout 与 target 同源，不构成独立留出", "更换独立留出用例或经审核预置包，并记录版本与审核人");
+    const promptPart = (key: string | undefined): string | null => {
+      if (!key) return null;
+      const marker = "|prompt:";
+      const index = key.lastIndexOf(marker);
+      if (index >= 0) return key.slice(index + marker.length);
+      return key.startsWith("prompt:") ? key.slice("prompt:".length) : null;
+    };
+    const targetKeys = new Set(targets.map((task) => task.sourceKey).filter((key): key is string => Boolean(key)));
+    const targetPrompts = new Set(
+      targets.map((task) => promptPart(task.sourceKey)).filter((key): key is string => Boolean(key)),
+    );
+    const overlaps = holdouts.some((task) => {
+      if (!task.sourceKey) return false;
+      if (targetKeys.has(task.sourceKey)) return true;
+      const prompt = promptPart(task.sourceKey);
+      return Boolean(prompt && targetPrompts.has(prompt));
+    });
+    if (suite.holdoutIndependent === false || overlaps) {
+      return stop("paused", step, "evidence_missing", "holdout 与 target 同源或来源/轮次重叠，不构成独立留出", "更换独立留出用例或经审核预置包，并记录版本与审核人");
     }
     if (suite.holdoutIndependent === undefined) {
-      const targetKeys = new Set(targets.map((task) => task.sourceKey).filter((key): key is string => Boolean(key)));
-      if (targetKeys.size > 0 && holdouts.some((task) => task.sourceKey && targetKeys.has(task.sourceKey))) {
-        return stop("paused", step, "evidence_missing", "holdout 与 target 来源重叠，不构成独立留出", "更换独立留出用例或经审核预置包，并记录版本与审核人");
-      }
+      // Fallback already covered by overlaps above; keep conservative stop when independence is unknown and holdouts exist.
+      return stop("paused", step, "evidence_missing", "无法确认 holdout 独立性", "更换独立留出用例或经审核预置包，并记录版本与审核人");
     }
   }
   return action(snapshot, "baseline", "任务集校验通过（可观察目标、精确回放与所需留出满足）", "运行/复用同回放模式的有效整套基线");

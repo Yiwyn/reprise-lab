@@ -255,6 +255,7 @@ export interface AgentService {
     total: number;
     stopped: AutomationAttempt[];
     failed: Array<{ attemptId: string; error: string }>;
+    stoppedPostChecks?: string[];
   }>;
   // D01 feedback / evidence lifecycle
   getEvalFeedback(sessionId: string): Promise<EvalFeedbackSessionView>;

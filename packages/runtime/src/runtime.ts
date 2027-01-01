@@ -158,6 +158,7 @@ import { AutomationBudgetLedger } from "./evals/budget.js";
 import { AutomationCoordinator, type AutomationCoordinatorActions } from "./evals/automation-coordinator.js";
 import { AutomationStore, automationPayloadDigest, isTerminalAutomationState } from "./evals/automation-store.js";
 import { extractEvalTasksFromSession } from "./evals/from-session.js";
+import { turnOrdinalForEntryId } from "./evals/analyze.js";
 import {
   FeedbackStore,
   buildFeedbackExport,
@@ -285,6 +286,27 @@ export class Runtime implements AgentService {
   private readonly automationLocks = new Map<string, Promise<void>>();
   private readonly feedbackLocks = new Map<string, Promise<void>>();
   private readonly releasePostCheckRuns = new Map<string, Promise<void>>();
+  private readonly releasePostCheckControllers = new Map<
+    string,
+    {
+      releaseId: string;
+      scenarioId: string | null;
+      controller: AbortController;
+      manual: boolean;
+      abortReason?: "cancelled" | "revoked";
+    }
+  >();
+  private readonly releasePostCheckReservations = new Map<
+    string,
+    {
+      scenarioId: string;
+      attemptId: string;
+      operationKey: string;
+      taskCount: number;
+      perTaskUpper: number;
+      reserved: { suiteRuns: number; isolatedTasks: number; modelRequests: number };
+    }
+  >();
 
   private constructor(
     private readonly kernel: Kernel,
@@ -474,6 +496,11 @@ export class Runtime implements AgentService {
     // Startup order: EvalCenter constructed first (old jobs/cycles cleaned above), then
     // automation receipts/budget/evidence reconciliation; recovery never sends paid calls.
     automationCoordinator.recoverOnStartup();
+    try {
+      runtime.reconcileReleasePostChecksOnStartup();
+    } catch {
+      // Corrupt ledger/release records fail closed and surface through their own APIs.
+    }
     // D03 retention cleanup runs automatically on startup and periodically (unref'd timer).
     try {
       runtime.pruneEvalRetention();
@@ -1393,62 +1420,252 @@ export class Runtime implements AgentService {
     kind: "promotion" | "rollback",
     manual: boolean,
   ): Promise<ReleasePostCheck> {
-    const release = this.evals.versions.store.getRelease(releaseId);
-    if (!release) throw new RuntimeError("NOT_FOUND", `发布记录不存在：${releaseId}`);
-    if (!manual) {
-      const existing = (release.postChecks ?? []).find((item) => item.checkKind === kind);
-      if (existing) return existing;
-    }
-    const ctx = await this.releasePostCheckContext(release);
-    const manualIndex = (release.postChecks ?? []).filter((item) => item.checkKind.startsWith("manual")).length + 1;
-    const checkKind = manual ? `manual-${manualIndex}` : kind;
-    let status: ReleasePostCheck["status"] = "queued";
-    let reason = ctx.reason;
-    let comparison = ctx.comparison;
-    if (!ctx.suite) {
-      status = "waiting_manual";
-      comparison = "incomparable";
-      reason = ctx.reason ?? "没有可比套件，仅保留版本历史";
-    } else if (!manual) {
-      const scenarioId = release.resourceKey.scenarioId ?? ctx.cycle?.scenarioId ?? null;
-      const scenario = scenarioId ? this.scenarios.get(scenarioId) : null;
-      let blocked: string | undefined;
-      if (!scenario) blocked = "场景不存在，等待手动复测";
-      else if (scenario.policy.autoPostCheck !== true) blocked = "未明确启用自动复测，等待手动复测";
-      else if (scenario.policy.mode !== "assist" && scenario.policy.mode !== "improve") blocked = "场景策略未授权自动复测，等待手动复测";
-      else {
-        try {
-          if (!this.automationLedger.getPolicy(scenario.id)) blocked = "预算策略不可用，等待手动复测";
-        } catch {
-          blocked = "预算策略不可用，等待手动复测";
+    return await this.withAutomationLock(`postcheck:${releaseId}`, async () => {
+      const release = this.evals.versions.store.getRelease(releaseId);
+      if (!release) throw new RuntimeError("NOT_FOUND", `发布记录不存在：${releaseId}`);
+      if (!manual) {
+        const existing = (release.postChecks ?? []).find((item) => item.checkKind === kind);
+        if (existing) return existing;
+      }
+      const ctx = await this.releasePostCheckContext(release);
+      if (!manual) {
+        const existingAfterCtx = (release.postChecks ?? []).find((item) => item.checkKind === kind);
+        if (existingAfterCtx) return existingAfterCtx;
+      }
+      const manualIndex = (release.postChecks ?? []).filter((item) => item.checkKind.startsWith("manual")).length + 1;
+      const checkKind = manual ? `manual-${manualIndex}` : kind;
+      let status: ReleasePostCheck["status"] = "queued";
+      let reason = ctx.reason;
+      let comparison = ctx.comparison;
+      let reservationInfo: {
+        scenarioId: string;
+        attemptId: string;
+        operationKey: string;
+        taskCount: number;
+        perTaskUpper: number;
+        reserved: { suiteRuns: number; isolatedTasks: number; modelRequests: number };
+      } | null = null;
+      if (!ctx.suite) {
+        status = "waiting_manual";
+        comparison = "incomparable";
+        reason = ctx.reason ?? "没有可比套件，仅保留版本历史";
+      } else if (!manual) {
+        const scenarioId = release.resourceKey.scenarioId ?? ctx.cycle?.scenarioId ?? null;
+        const scenario = scenarioId ? this.scenarios.get(scenarioId) : null;
+        let blocked: string | undefined;
+        if (!scenario) blocked = "场景不存在，等待手动复测";
+        else if (scenario.policy.autoPostCheck !== true) blocked = "未明确启用自动复测，等待手动复测";
+        else if (scenario.policy.mode !== "assist" && scenario.policy.mode !== "improve") blocked = "场景策略未授权自动复测，等待手动复测";
+        else {
+          let ledgerPolicy: ReturnType<AutomationBudgetLedger["getPolicy"]> = null;
+          try {
+            ledgerPolicy = this.automationLedger.getPolicy(scenario.id);
+          } catch {
+            ledgerPolicy = null;
+          }
+          if (!ledgerPolicy) {
+            blocked = "预算策略不可用，等待手动复测";
+          } else {
+            const attemptId = `pc_${crypto
+              .createHash("sha256")
+              .update(`${releaseId}:${checkKind}`)
+              .digest("hex")
+              .slice(0, 24)}`;
+            const operationKey = `postcheck:${releaseId}:${checkKind}`;
+            const taskCount = ctx.suite.tasks.length;
+            const perTaskUpper = ledgerPolicy.perAttempt.maxModelRequestsPerIsolatedTask;
+            const counters = {
+              suiteRuns: 1,
+              isolatedTasks: taskCount,
+              modelRequests: taskCount * perTaskUpper,
+            };
+            try {
+              const reserved = this.automationLedger.reserve({
+                scenarioId: scenario.id,
+                attemptId,
+                step: "post_check",
+                kind: "post_check",
+                operationKey,
+                counters,
+              });
+              if (!reserved.ok) {
+                blocked = `自动复测预算不足，等待手动复测：${reserved.message}`;
+              } else if (reserved.duplicate && reserved.entry.state !== "reserved") {
+                blocked = "自动复测预算操作已完成，等待手动复测";
+              } else {
+                reservationInfo = {
+                  scenarioId: scenario.id,
+                  attemptId,
+                  operationKey,
+                  taskCount,
+                  perTaskUpper,
+                  reserved: counters,
+                };
+              }
+            } catch (err) {
+              blocked = `预算策略不可用，等待手动复测：${err instanceof Error ? err.message : String(err)}`;
+            }
+          }
+        }
+        if (blocked) {
+          status = "waiting_manual";
+          reason = blocked;
         }
       }
-      if (blocked) {
-        status = "waiting_manual";
-        reason = blocked;
+      const now = Date.now();
+      const record: ReleasePostCheck = {
+        id: `rpc_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+        releaseId,
+        checkKind,
+        status,
+        comparison,
+        ...(ctx.baselineRunId ? { baselineRunId: ctx.baselineRunId } : {}),
+        ...(reason ? { reason: reason.slice(0, 300) } : {}),
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.evals.versions.saveReleasePostCheck(releaseId, record);
+      if (status === "queued") {
+        const controller = new AbortController();
+        const scenarioId = release.resourceKey.scenarioId ?? ctx.cycle?.scenarioId ?? null;
+        this.releasePostCheckControllers.set(record.id, { releaseId, scenarioId, controller, manual });
+        if (reservationInfo) this.releasePostCheckReservations.set(record.id, reservationInfo);
+        const promise = this.runReleasePostCheck(releaseId, record.id).catch(() => undefined);
+        this.releasePostCheckRuns.set(record.id, promise);
+      }
+      return record;
+    });
+  }
+
+  /** Reconcile post-check reservations/records left by a process interruption. */
+  private reconcileReleasePostChecksOnStartup(): void {
+    const scenarioIds = new Set<string>();
+    for (const scenario of this.scenarios.list()) scenarioIds.add(scenario.id);
+    for (const release of this.evals.versions.store.listReleases()) {
+      const id = release.resourceKey.scenarioId ?? release.cycleId ?? null;
+      if (id) scenarioIds.add(id);
+    }
+    for (const scenarioId of scenarioIds) {
+      let unsettled: ReturnType<AutomationBudgetLedger["listUnsettled"]> = [];
+      try {
+        unsettled = this.automationLedger.listUnsettled(scenarioId).filter((entry) => entry.kind === "post_check");
+      } catch {
+        unsettled = [];
+      }
+      for (const entry of unsettled) {
+        try {
+          this.automationLedger.markUnknown({
+            scenarioId,
+            operationKey: entry.operationKey,
+            reasonCode: "post_check_interrupted",
+          });
+        } catch {
+          // fail closed; entry remains reserved
+        }
+        const match = /^postcheck:(.+):(promotion|rollback|manual-\d+)$/.exec(entry.operationKey);
+        const releaseId = match?.[1];
+        const kind = match?.[2];
+        if (!releaseId || !kind) continue;
+        const release = this.evals.versions.store.getRelease(releaseId);
+        const check = release?.postChecks?.find((item) => item.checkKind === kind);
+        if (release && check && (check.status === "queued" || check.status === "running")) {
+          this.evals.versions.saveReleasePostCheck(release.id, {
+            ...check,
+            status: "failed",
+            reason: "进程重启中断，自动复测未完成；预算预留已标用量未知",
+            updatedAt: Date.now(),
+          });
+        }
       }
     }
-    const now = Date.now();
-    const record: ReleasePostCheck = {
-      id: `rpc_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
-      releaseId,
-      checkKind,
-      status,
-      comparison,
-      ...(ctx.baselineRunId ? { baselineRunId: ctx.baselineRunId } : {}),
-      ...(reason ? { reason: reason.slice(0, 300) } : {}),
-      createdAt: now,
-      updatedAt: now,
-    };
-    this.evals.versions.saveReleasePostCheck(releaseId, record);
-    if (status === "queued") {
-      const promise = this.runReleasePostCheck(releaseId, record.id).catch(() => undefined);
-      this.releasePostCheckRuns.set(record.id, promise);
+  }
+
+  private async abortReleasePostChecks(
+    filter: { scenarioId?: string } = {},
+    options: { wait?: boolean; reason?: "cancelled" | "revoked" } = {},
+  ): Promise<string[]> {
+    const stopped: string[] = [];
+    const pending: Promise<void>[] = [];
+    for (const [id, info] of this.releasePostCheckControllers) {
+      if (filter.scenarioId && info.scenarioId !== filter.scenarioId) continue;
+      if (!info.controller.signal.aborted) {
+        info.abortReason = options.reason ?? "cancelled";
+        info.controller.abort();
+      }
+      stopped.push(id);
+      const promise = this.releasePostCheckRuns.get(id);
+      if (promise) pending.push(promise);
     }
-    return record;
+    if (options.wait !== false && pending.length > 0) await Promise.allSettled(pending);
+    return stopped;
   }
 
   private async runReleasePostCheck(releaseId: string, postCheckId: string): Promise<void> {
+    const controllerInfo = this.releasePostCheckControllers.get(postCheckId);
+    const signal = controllerInfo?.controller.signal;
+    const reservation = this.releasePostCheckReservations.get(postCheckId) ?? null;
+    const isManual = controllerInfo?.manual === true;
+    let budgetSettled = false;
+    const settleReservation = (
+      outcome:
+        | { kind: "zero"; aborted?: boolean; reasonCode?: string }
+        | {
+            kind: "actual";
+            run: EvalRun | null;
+            aborted?: boolean;
+            failed?: boolean;
+            reasonCode?: string;
+            startedAt: number;
+          },
+    ): void => {
+      if (!reservation || budgetSettled) return;
+      budgetSettled = true;
+      try {
+        if (outcome.kind === "zero") {
+          this.automationLedger.settle({
+            scenarioId: reservation.scenarioId,
+            operationKey: reservation.operationKey,
+            state: outcome.aborted ? "cancelled" : "settled",
+            actual: { suiteRuns: reservation.reserved.suiteRuns, isolatedTasks: 0, modelRequests: 0, durationMs: 0 },
+            reasonCode: outcome.reasonCode ?? (outcome.aborted ? "cancelled_before_start" : "failed_before_start"),
+          });
+          return;
+        }
+        const run = outcome.run;
+        const startedTasks = run?.results.length ?? 0;
+        const usageKnown =
+          startedTasks > 0 && run !== null && run.results.every((result) => typeof result.usage?.totalTokens === "number");
+        if (!usageKnown && startedTasks > 0) {
+          this.automationLedger.settle({
+            scenarioId: reservation.scenarioId,
+            operationKey: reservation.operationKey,
+            state: "unknown",
+            usageUnknown: true,
+            reasonCode: outcome.reasonCode ?? "usage_missing",
+          });
+          return;
+        }
+        const totalTokens = usageKnown
+          ? run!.results.reduce((sum, result) => sum + (result.usage?.totalTokens ?? 0), 0)
+          : 0;
+        const durationMs = run?.finishedAt !== undefined ? Math.max(0, run.finishedAt - run.startedAt) : Math.max(0, Date.now() - outcome.startedAt);
+        this.automationLedger.settle({
+          scenarioId: reservation.scenarioId,
+          operationKey: reservation.operationKey,
+          state: outcome.aborted ? "cancelled" : "settled",
+          actual: {
+            suiteRuns: reservation.reserved.suiteRuns,
+            isolatedTasks: startedTasks,
+            modelRequests: startedTasks > 0 ? reservation.reserved.modelRequests : 0,
+            tokens: totalTokens,
+            durationMs,
+          },
+          reasonCode: outcome.reasonCode ?? (outcome.aborted ? "cancelled" : outcome.failed ? "failed" : undefined),
+        });
+      } catch {
+        // Settlement failure is surfaced by ledger APIs; release/post-check status still updates below.
+      }
+    };
     const readRecord = (): ReleasePostCheck | null =>
       this.evals.versions.store.getRelease(releaseId)?.postChecks?.find((item) => item.id === postCheckId) ?? null;
     const update = (patch: Partial<ReleasePostCheck>): ReleasePostCheck | null => {
@@ -1458,21 +1675,28 @@ export class Runtime implements AgentService {
       this.evals.versions.saveReleasePostCheck(releaseId, next);
       return next;
     };
-    if (!readRecord()) return;
-    update({ status: "running" });
+    const startedAt = Date.now();
     try {
+      if (!readRecord()) {
+        settleReservation({ kind: "zero", aborted: true, reasonCode: "record_missing" });
+        return;
+      }
+      update({ status: "running" });
       const release = this.evals.versions.store.getRelease(releaseId);
       if (!release) {
+        settleReservation({ kind: "zero", aborted: true, reasonCode: "release_missing" });
         update({ status: "failed", reason: "发布记录不存在" });
         return;
       }
       const ctx = await this.releasePostCheckContext(release);
       if (!ctx.suite) {
+        settleReservation({ kind: "zero", reasonCode: "no_suite" });
         update({ status: "waiting_manual", comparison: "incomparable", reason: "没有可比套件，仅保留版本历史" });
         return;
       }
       const head = this.evals.versions.store.getHead(release.resourceKey);
       if (!release.afterRevisionId || head?.id !== release.afterRevisionId) {
+        settleReservation({ kind: "zero", aborted: true, reasonCode: "superseded_before_start" });
         update({
           status: "superseded",
           comparison: ctx.comparison,
@@ -1480,13 +1704,102 @@ export class Runtime implements AgentService {
         });
         return;
       }
+      const scenarioId = release.resourceKey.scenarioId ?? ctx.cycle?.scenarioId ?? null;
+      const policyStillAuthorized = (): boolean => {
+        if (isManual) return true;
+        const scenario = scenarioId ? this.scenarios.get(scenarioId) : null;
+        if (!scenario) return false;
+        if (scenario.policy.autoPostCheck !== true) return false;
+        if (scenario.policy.mode !== "assist" && scenario.policy.mode !== "improve") return false;
+        try {
+          return Boolean(this.automationLedger.getPolicy(scenario.id));
+        } catch {
+          return false;
+        }
+      };
+      if (!isManual && !policyStillAuthorized()) {
+        settleReservation({ kind: "zero", aborted: true, reasonCode: "policy_revoked" });
+        update({ status: "waiting_manual", comparison: ctx.comparison, reason: "自动复测授权或预算策略已撤销，等待手动复测" });
+        return;
+      }
       update({
         comparison: ctx.comparison,
         ...(ctx.baselineRunId ? { baselineRunId: ctx.baselineRunId } : {}),
       });
-      const run = await this.evals.runEval({ suiteId: ctx.suite.id }, { baseline: "skip" });
+      let revoked = controllerInfo?.abortReason === "revoked" || (!isManual && !policyStillAuthorized());
+      let run: EvalRun;
+      try {
+        run = await this.evals.runEval(
+          { suiteId: ctx.suite.id },
+          {
+            baseline: "skip",
+            ...(signal ? { signal } : {}),
+            beforeTask: () => {
+              if (!policyStillAuthorized()) {
+                revoked = true;
+                throw new Error("自动复测策略已撤权");
+              }
+              if (signal?.aborted) {
+                if (controllerInfo?.abortReason === "revoked") {
+                  revoked = true;
+                  throw new Error("自动复测策略已撤权");
+                }
+                throw new Error("已取消");
+              }
+            },
+          },
+        );
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (signal?.aborted || revoked || /已取消|撤权/.test(message)) {
+          revokeOrAbort: {
+            if (!revoked && controllerInfo?.abortReason === "revoked") revoked = true;
+            if (revoked) {
+              settleReservation({ kind: "zero", aborted: true, reasonCode: "policy_revoked" });
+              update({ status: "waiting_manual", comparison: ctx.comparison, reason: "自动复测策略已撤权，等待手动复测" });
+              break revokeOrAbort;
+            }
+            if (signal?.aborted) {
+              settleReservation({ kind: "zero", aborted: true, reasonCode: "cancelled" });
+              update({ status: "failed", comparison: ctx.comparison, reason: "自动复测已取消" });
+              break revokeOrAbort;
+            }
+            settleReservation({ kind: "zero", aborted: true, reasonCode: "cancelled" });
+            update({ status: "failed", comparison: ctx.comparison, reason: message.slice(0, 300) });
+            break revokeOrAbort;
+          }
+        }
+        settleReservation({
+          kind: "actual",
+          run: null,
+          failed: true,
+          startedAt,
+          reasonCode: "run_error",
+        });
+        update({ status: "failed", comparison: ctx.comparison, reason: message.slice(0, 300) });
+        return;
+      }
+      if (controllerInfo?.abortReason === "revoked") revoked = true;
+      const aborted = signal?.aborted === true;
+      if (aborted || revoked) {
+        settleReservation({
+          kind: "actual",
+          run,
+          aborted: true,
+          reasonCode: revoked ? "policy_revoked" : "cancelled",
+          startedAt,
+        });
+        update({
+          status: revoked ? "waiting_manual" : "failed",
+          runId: run.id,
+          comparison: ctx.comparison,
+          reason: revoked ? "自动复测策略已撤权，等待手动复测" : "自动复测已取消",
+        });
+        return;
+      }
       const afterHead = this.evals.versions.store.getHead(release.resourceKey);
       if (afterHead?.id !== release.afterRevisionId) {
+        settleReservation({ kind: "actual", run, startedAt });
         update({
           status: "superseded",
           runId: run.id,
@@ -1496,14 +1809,25 @@ export class Runtime implements AgentService {
         return;
       }
       if (run.status !== "completed") {
+        const failedReason = run.error ?? `复测运行失败：${run.status}`;
+        const policyRevoked = /撤权/.test(failedReason);
+        settleReservation({
+          kind: "actual",
+          run,
+          failed: true,
+          aborted: policyRevoked,
+          reasonCode: policyRevoked ? "policy_revoked" : "failed",
+          startedAt,
+        });
         update({
-          status: "failed",
+          status: policyRevoked ? "waiting_manual" : "failed",
           runId: run.id,
           comparison: ctx.comparison,
-          reason: (run.error ?? `复测运行失败：${run.status}`).slice(0, 300),
+          reason: (policyRevoked ? "自动复测策略已撤权，等待手动复测" : failedReason).slice(0, 300),
         });
         return;
       }
+      settleReservation({ kind: "actual", run, startedAt });
       if (release.action === "promote" && ctx.cycle && release.proposalId && ctx.cycle.promotedProposalId === release.proposalId) {
         this.evals.attachReleasePostCheckRun(ctx.cycle.id, release.proposalId, run);
       }
@@ -1515,7 +1839,11 @@ export class Runtime implements AgentService {
         ...(ctx.comparison === "incomparable" && ctx.reason ? { reason: ctx.reason } : {}),
       });
     } catch (err) {
+      settleReservation({ kind: "zero", aborted: signal?.aborted === true, reasonCode: "post_check_error" });
       update({ status: "failed", reason: (err instanceof Error ? err.message : String(err)).slice(0, 300) });
+    } finally {
+      this.releasePostCheckControllers.delete(postCheckId);
+      this.releasePostCheckReservations.delete(postCheckId);
     }
   }
 
@@ -3811,6 +4139,14 @@ export class Runtime implements AgentService {
         // Best-effort immediate revocation; coordinator recovery/decision guards still enforce revision.
       }
     }
+    const scenario = this.scenarios.get(scenarioId);
+    const postCheckAllowed =
+      scenario?.policy.autoPostCheck === true && (scenario.policy.mode === "assist" || scenario.policy.mode === "improve");
+    if (!postCheckAllowed) {
+      // Abort immediately without awaiting: revocation may be triggered from inside a post-check
+      // task (e.g. updating scenario policy from a test hook); waiting would deadlock the run.
+      await this.abortReleasePostChecks({ scenarioId }, { wait: false, reason: "revoked" });
+    }
   }
 
   /** D03 emergency action: stop all active automatic advancement attempts (policy or manual),
@@ -3821,6 +4157,7 @@ export class Runtime implements AgentService {
     total: number;
     stopped: AutomationAttempt[];
     failed: Array<{ attemptId: string; error: string }>;
+    stoppedPostChecks: string[];
   }> {
     const scenarioId = typeof input.scenarioId === "string" && input.scenarioId.trim() ? input.scenarioId.trim() : undefined;
     if (scenarioId && !this.scenarios.get(scenarioId)) {
@@ -3828,6 +4165,7 @@ export class Runtime implements AgentService {
     }
     const baseRequestId =
       input.requestId?.trim().replace(/[^A-Za-z0-9._-]/g, "-") || `stop-all-${Date.now()}`;
+    const stoppedPostChecks = await this.abortReleasePostChecks(scenarioId ? { scenarioId } : {});
     const active = this.automationStore
       .listAttempts()
       .filter((attempt) => !isTerminalAutomationState(attempt.state) && (!scenarioId || attempt.scenarioId === scenarioId));
@@ -3845,7 +4183,7 @@ export class Runtime implements AgentService {
         failed.push({ attemptId: attempt.id, error: err instanceof Error ? err.message : String(err) });
       }
     }
-    return { total: active.length, stopped, failed };
+    return { total: active.length, stopped, failed, stoppedPostChecks };
   }
 
   async listMemories(query: MemoryQuery = {}): Promise<MemoryRecord[]> {
@@ -4103,12 +4441,27 @@ export class Runtime implements AgentService {
         throw new RuntimeError("INVALID_COMMAND", `会话所属场景与改进循环不一致：${sessionScenarioId}`);
       }
       const entries = await this.readEntries(file);
+      let turnRange = cycle.source.turnRange;
+      const timeRange = cycle.source.timeRange;
+      const discoveryEntryId = cycle.source.discovery?.entryId;
+      // Automatic discovery cycles must stay within a locatable original turn: derive the turn
+      // range from the primary evidence entryId; never widen to the whole session.
+      if (cycle.source.discovery && !turnRange && !timeRange) {
+        if (!discoveryEntryId) {
+          throw new RuntimeError("INVALID_COMMAND", "自动线索缺少可定位的原始轮次，请先选择分析范围");
+        }
+        const ordinal = turnOrdinalForEntryId(entries, discoveryEntryId);
+        if (!ordinal) {
+          throw new RuntimeError("INVALID_COMMAND", "自动线索无法定位到原始轮次，请先选择分析范围");
+        }
+        turnRange = { from: ordinal, to: ordinal };
+      }
       const diagnosis = await this.evals.analyzeSession({
         input: {
           sessionId: cycle.source.sessionId,
           ...(cycle.goal ? { problemNote: cycle.goal } : {}),
-          ...(cycle.source.turnRange ? { turnRange: cycle.source.turnRange } : {}),
-          ...(cycle.source.timeRange ? { timeRange: cycle.source.timeRange } : {}),
+          ...(turnRange ? { turnRange } : {}),
+          ...(timeRange ? { timeRange } : {}),
         },
         scenario,
         entries,

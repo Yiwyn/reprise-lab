@@ -1279,7 +1279,16 @@ export const EvalSuiteSchema = z.object({
   /** Owning improvement cycle (set when the suite is created inside a cycle). */
   cycleId: z.string().optional(),
   /** Approved preset evaluation pack provenance (ref/version/reviewer). */
-  evaluationPack: z.object({ ref: z.string().trim().min(1).max(120), version: z.string().trim().min(1).max(120), reviewedBy: z.string().trim().min(1).max(120) }).strict().optional(),
+  evaluationPack: z
+    .object({
+      ref: z.string().trim().min(1).max(120),
+      version: z.string().trim().min(1).max(120),
+      reviewedBy: z.string().trim().min(1).max(120),
+      /** Immutable digest of the approved pack scenarioId + tasks; any content change revokes approval. */
+      contentDigest: z.string().trim().min(1).max(128).optional(),
+    })
+    .strict()
+    .optional(),
   holdoutIndependent: z.boolean().optional(),
   tasks: z.array(EvalTaskSchema),
   createdAt: z.number(),

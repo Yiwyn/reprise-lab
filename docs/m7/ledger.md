@@ -1,6 +1,6 @@
 # M7 任务台账与交接记录
 
-> **阶段状态：已结束（2027-01-01 归档）。** 离线开发、测试与实施方自检完成：`pnpm verify:offline` 通过（protocol 43 / web 45 / runtime 361 / server 21 = **470** 单测；e2e **351/351**；benchmark **1131/1131**），候选提交 `808edc7`。R01 独立验收尚未签收、B04/R02 因缺少负责人书面数据授权与真实样本保持阻塞；这些未关闭项随 M7 阶段结束归档，**不视为通过**，后续是否授权启动真实试点由负责人在本阶段之外决定。
+> **阶段状态：已结束（2027-01-01 归档；复核返工后更新）。** 离线开发、测试与实施方自检完成：复核报告三项阻断（P0-1 选区越界、P0-2 自动复测预算、P1-3 评测包/留出资格失效）已修复并补反例测试，`pnpm verify:offline` 通过（protocol 43 / web 45 / runtime **366** / server **22** = **476** 单测；e2e **351/351**；benchmark **1131/1131**）。R01 独立验收尚未签收、B04/R02 因缺少负责人书面数据授权与真实样本保持阻塞；这些未关闭项随 M7 阶段结束归档，**不视为通过**，后续是否授权启动真实试点由负责人在本阶段之外决定。
 
 基线：`64e6597`（main，2026-12-31 核对）。本地环境：Node v22.22.3、pnpm 11.4.0。
 状态取值：`待接 / 执行中 / 待验收 / 通过 / 阻塞 / 退回`。**实现完成不等于通过，需独立验收人复核。**
@@ -209,4 +209,11 @@
 - **`retentionDays` 自动清理**：`FeedbackStore` 支持按场景保留期；`EvalCenter.pruneDiscoveryRetention` 清理过期 dismissed/resolved 问题+链接与无引用过期 Signal，保留挂接问题的 Signal 去重引用与已采纳反馈最小审计（去备注）；`Runtime.pruneEvalRetention` 在启动时与每 6 小时 unref 定时器自动执行。
 - **`approvedEvaluationPackRef` 消费**：`EvalSuite` 支持 `evaluationPack{ref,version,reviewedBy}` 与 `holdoutIndependent`；创建循环套件时解析场景策略引用的预置包，要求同场景、版本/审核人齐全、同时含 regression 与 holdout、不得与 target 同源，冲突安全 ID 合并并写入来源；协调器透传来源供 A01 使用。
 - 验证：`pnpm verify:offline` PASSED in 31.4s — protocol 43 / web 45 / runtime 361 / server 21 = 470；e2e 351/351；benchmark 1131/1131。仍阻塞：独立验收签收、真实部署/远端 CI、B04 授权、R02 真实观察与 L1 放行。
+
+### 独立复核返工（M7-review-b0440c9）
+
+- P0-1 选区隔离：`analyze.ts` 新增 `selectAnalysisScope`/`turnOrdinalForEntryId`，诊断提示、出题、校准、证据引用只消费选区；自动发现按 `discovery.entryId` 绑定单轮，缺失/无法定位零调用失败。
+- P0-2 自动复测预算：`scheduleReleasePostCheck` 按 `postcheck:<releaseId>:<kind>` 预留 `post_check` 账本（零额度/未知用量/并发/回滚/取消/撤权/重启均覆盖）；`runReleasePostCheck` 终止时幂等结算；`stopAllAutomation` 中止在途复测，策略撤权中止后续；`reconcileReleasePostChecksOnStartup` 对账遗留预留。
+- P1-3 资格完整性：`suite-integrity.ts` 的 `evaluationPackDigest`/`computeHoldoutIndependent`/`suiteIntegrityIssue` 接入 create/update/apply/assertCriteria/协调器/decideValidate；修改评测包或复制留出即失效并需重审。
+- 验证：`pnpm verify:offline`（476 单测 / e2e 351/351 / benchmark 1131/1131）；复核补丁零预算 e2e 变体 351/351；`r01-acceptance.md` 修正 T04/T10 区分、T26、T31 及计数。仍阻塞：独立验收签收、真实部署/远端 CI、B04/R02 授权。
 

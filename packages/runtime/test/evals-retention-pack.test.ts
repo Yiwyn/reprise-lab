@@ -45,7 +45,8 @@ describe("approved evaluation pack consumption", () => {
         { id: "hold-1", prompt: "unseen", split: "holdout", checks: [check("OK")], source: { sessionId: "hold-src", importedAt: 1 } },
       ],
     });
-    expect(pack.evaluationPack).toEqual({ ref: "pack-approved", version: "2027.01", reviewedBy: "reviewer-a" });
+    expect(pack.evaluationPack).toMatchObject({ ref: "pack-approved", version: "2027.01", reviewedBy: "reviewer-a" });
+    expect(pack.evaluationPack?.contentDigest).toMatch(/^[a-f0-9]{64}$/);
     const cycle = h.center.createCycle({ scenarioId: "packed", sessionId: "sess-1" }, undefined, { id: "cyc_pack1" });
     const suite = h.center.createCycleSuiteFromTasks(cycle.id, {
       id: "cycle-pack-suite",
@@ -59,7 +60,7 @@ describe("approved evaluation pack consumption", () => {
     });
     expect(suite.tasks.map((t) => t.id)).toEqual(expect.arrayContaining(["target-1", "reg-1", "reg-1-pack", "hold-1"]));
     expect(suite.tasks.find((t) => t.id === "hold-1")?.prompt).toBe("unseen");
-    expect(suite.evaluationPack).toEqual({ ref: "pack-approved", version: "2027.01", reviewedBy: "reviewer-a" });
+    expect(suite.evaluationPack).toMatchObject({ ref: "pack-approved", version: "2027.01", reviewedBy: "reviewer-a" });
     expect(suite.holdoutIndependent).toBe(true);
 
     // Missing pack fails closed.
@@ -275,5 +276,131 @@ describe("retentionDays cleanup primitives", () => {
     expect(store.getRecord("sess", "old-adopt")?.note).toBeUndefined();
     expect(store.getRecord("sess", "old-long")?.note).toBe("secret note");
     expect(store.getRecord("sess", "old-null")).toBeNull();
+  });
+});
+
+describe("P1-3 evaluation pack and holdout integrity", () => {
+  it("revokes pack approval when content changes and computes holdout independence from current tasks", async () => {
+    const h = createM7Harness({ startMs: Date.UTC(2027, 0, 1, 9, 0, 0) });
+    harnesses.push(h);
+    const checks = [{ type: "contains" as const, value: "OK" }];
+    h.scenarios.create({
+      id: "packed2",
+      name: "Packed 2",
+      model: "mock/mock-1",
+      policy: { mode: "improve", allowedSources: ["web"], approvedEvaluationPackRef: "pack-a" },
+    });
+    const pack = h.center.createSuite({
+      id: "pack-a",
+      name: "pack",
+      scenarioId: "packed2",
+      evaluationPack: { version: "1", reviewedBy: "qa" },
+      tasks: [
+        { id: "reg", prompt: "reg", split: "regression", checks },
+        { id: "hold", prompt: "hold", split: "holdout", checks },
+      ],
+    });
+    expect(pack.evaluationPack?.contentDigest).toMatch(/^[a-f0-9]{64}$/);
+    const cycle = h.center.createCycle({ scenarioId: "packed2", sessionId: "sess-p" });
+    const bind = () =>
+      h.center.createCycleSuiteFromTasks(cycle.id, {
+        id: "cycle-pack-test",
+        name: "cycle",
+        scenarioId: "packed2",
+        tasks: [{ id: "target", prompt: "fix this", split: "target", checks }],
+      });
+    // Changing pack holdout content revokes approval; binding must fail closed.
+    h.center.updateSuite("pack-a", {
+      id: "pack-a",
+      name: "pack",
+      scenarioId: "packed2",
+      tasks: pack.tasks.map((task) => (task.split === "holdout" ? { ...task, prompt: "unreviewed new problem" } : task)),
+    });
+    expect(() => bind()).toThrow(/缺少版本或审核人|重新审核/);
+    // Fresh explicit re-review restores eligibility with a new content-bound approval.
+    h.center.updateSuite("pack-a", {
+      id: "pack-a",
+      name: "pack",
+      scenarioId: "packed2",
+      evaluationPack: { version: "2", reviewedBy: "qa2" },
+      tasks: pack.tasks.map((task) => (task.split === "holdout" ? { ...task, prompt: "unreviewed new problem" } : task)),
+    });
+    const bound = bind();
+    expect(bound.holdoutIndependent).toBe(true);
+    expect(bound.evaluationPack).toMatchObject({ ref: "pack-a", version: "2", reviewedBy: "qa2" });
+    // Editing the bound suite's holdout to copy the target invalidates independence (not trusted boolean).
+    const tampered = h.center.updateSuite(bound.id, {
+      id: bound.id,
+      name: bound.name,
+      scenarioId: "packed2",
+      tasks: bound.tasks.map((task) => (task.split === "holdout" ? { ...task, prompt: "fix this", checks } : task)),
+    });
+    expect(tampered.holdoutIndependent).not.toBe(true);
+    expect(tampered.holdoutIndependent).toBe(false);
+    await expect(
+      h.center.runEval({
+        suiteId: bound.id,
+        candidate: { kind: "prompt", target: "scenario_prompt", name: "x", content: "CAND" },
+      }),
+    ).rejects.toThrow(/同源/);
+  });
+
+  it("rejects same prompt copies, same origin, and overlapping turn ranges while allowing truly independent holdouts", () => {
+    const h = createM7Harness({ startMs: Date.UTC(2027, 0, 1, 9, 0, 0) });
+    harnesses.push(h);
+    const checks = [{ type: "contains" as const, value: "OK" }];
+    h.scenarios.create({
+      id: "indep",
+      name: "Indep",
+      model: "mock/mock-1",
+      policy: { mode: "improve", allowedSources: ["web"], approvedEvaluationPackRef: "pack-indep" },
+    });
+    const sameSource = { sessionId: "s1", turnRange: { from: 1, to: 2 }, importedAt: 1 };
+    h.center.createSuite({
+      id: "pack-indep",
+      name: "pack",
+      scenarioId: "indep",
+      evaluationPack: { version: "1", reviewedBy: "qa" },
+      tasks: [
+        { id: "reg", prompt: "reg", split: "regression", checks },
+        { id: "hold-src", prompt: "different prompt", split: "holdout", checks, source: sameSource },
+        { id: "hold-prompt", prompt: "fix this", split: "holdout", checks },
+      ],
+    });
+    const cycle = h.center.createCycle({ scenarioId: "indep", sessionId: "sess-i" });
+    // Target prompt copy and overlapping turn range both make pack holdouts non-independent.
+    expect(() =>
+      h.center.createCycleSuiteFromTasks(cycle.id, {
+        id: "cycle-indep-bad",
+        name: "bad",
+        scenarioId: "indep",
+        tasks: [{ id: "target", prompt: "fix this", split: "target", checks, source: { sessionId: "s1", turnRange: { from: 2, to: 3 }, importedAt: 1 } }],
+      }),
+    ).toThrow(/同源/);
+    // Truly independent holdout (different prompt, disjoint turn range) passes when using a clean pack.
+    h.center.createSuite({
+      id: "pack-good",
+      name: "good pack",
+      scenarioId: "indep",
+      evaluationPack: { version: "1", reviewedBy: "qa" },
+      tasks: [
+        { id: "reg-g", prompt: "reg g", split: "regression", checks },
+        { id: "hold-g", prompt: "hold g", split: "holdout", checks, source: { sessionId: "s2", turnRange: { from: 8, to: 9 }, importedAt: 1 } },
+      ],
+    });
+    h.scenarios.update("indep", {
+      id: "indep",
+      name: "Indep",
+      policy: { mode: "improve", allowedSources: ["web"], approvedEvaluationPackRef: "pack-good" },
+    });
+    const cycle2 = h.center.createCycle({ scenarioId: "indep", sessionId: "sess-i2" });
+    const good = h.center.createCycleSuiteFromTasks(cycle2.id, {
+      id: "cycle-indep-good",
+      name: "good",
+      scenarioId: "indep",
+      tasks: [{ id: "target", prompt: "fix this", split: "target", checks, source: { sessionId: "s1", turnRange: { from: 1, to: 2 }, importedAt: 1 } }],
+    });
+    expect(good.holdoutIndependent).toBe(true);
+    expect(good.evaluationPack).toMatchObject({ ref: "pack-good" });
   });
 });

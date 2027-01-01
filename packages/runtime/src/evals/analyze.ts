@@ -44,9 +44,9 @@ function blockText(entry: SessionEntryView): string {
 }
 
 /** 1-based user turn ordinal for each entry index (non-empty user text entries only, matching from-session). */
-function turnOrdinals(entries: SessionEntryView[]): Map<number, number> {
+function turnOrdinals(entries: SessionEntryView[], turnOrdinalOffset = 0): Map<number, number> {
   const out = new Map<number, number>();
-  let ordinal = 0;
+  let ordinal = turnOrdinalOffset;
   entries.forEach((entry, index) => {
     if (entry.author !== "user") return;
     if (!blockText(entry)) return;
@@ -89,8 +89,40 @@ export function selectAnalysisEntryIds(
   return entries.slice(firstIdx, end).map((e) => e.id);
 }
 
-export function formatTranscript(entries: SessionEntryView[]): string {
-  const ordinals = turnOrdinals(entries);
+/**
+ * Single authoritative scope for manual/automatic analysis: returns only the entries of the
+ * selected turns/time window plus the original turn-number offset so prompts, tasks, calibration
+ * and findings all share one scoped entry set with accurate original turn numbering.
+ */
+export function selectAnalysisScope(
+  entries: SessionEntryView[],
+  range?: { turnRange?: { from: number; to: number }; timeRange?: { from: number; to: number } },
+): { entries: SessionEntryView[]; turnOrdinalOffset: number; entryIds: string[] } {
+  const entryIds = selectAnalysisEntryIds(entries, range);
+  if (entryIds.length === 0) return { entries: [], turnOrdinalOffset: 0, entryIds: [] };
+  const idSet = new Set(entryIds);
+  const scoped = entries.filter((entry) => idSet.has(entry.id));
+  const fullOrdinals = turnOrdinals(entries);
+  const firstScopedId = entryIds[0]!;
+  let firstOrdinal = 1;
+  let found = false;
+  for (let index = 0; index < entries.length; index += 1) {
+    if (entries[index]!.id !== firstScopedId) continue;
+    for (let j = index; j < entries.length; j += 1) {
+      const ordinal = fullOrdinals.get(j);
+      if (ordinal !== undefined) {
+        firstOrdinal = ordinal;
+        found = true;
+        break;
+      }
+    }
+    break;
+  }
+  return { entries: scoped, turnOrdinalOffset: found ? firstOrdinal - 1 : 0, entryIds: scoped.map((e) => e.id) };
+}
+
+export function formatTranscript(entries: SessionEntryView[], turnOrdinalOffset = 0): string {
+  const ordinals = turnOrdinals(entries, turnOrdinalOffset);
   const lines: string[] = [];
   let total = 0;
   const push = (line: string) => {
@@ -154,10 +186,30 @@ function formatPrompts(prompts: Array<{ name: string; content: string }>): strin
 // Analysis prompt + response parsing
 // ---------------------------------------------------------------------------
 
+/**
+ * Map a single original entryId to the user-turn ordinal that owns it (a user message or the
+ * assistant/tool entries that follow it). Returns null when the entry is not present.
+ */
+export function turnOrdinalForEntryId(entries: SessionEntryView[], entryId: string): number | null {
+  let ordinal = 0;
+  for (const entry of entries) {
+    const text = entry.blocks
+      .filter((block): block is Extract<typeof block, { type: "text" }> => block.type === "text")
+      .map((block) => block.text)
+      .join("\n")
+      .trim();
+    if (entry.author === "user" && text) ordinal += 1;
+    if (entry.id === entryId) return ordinal > 0 ? ordinal : null;
+  }
+  return null;
+}
+
 export interface AnalysisPromptInput {
   scenario: Scenario;
   prompts: Array<{ name: string; content: string }>;
   entries: SessionEntryView[];
+  /** Original user-turn number of the first scoped entry minus one (keeps original turn numbers). */
+  turnOrdinalOffset?: number;
   problemNote?: string;
   sessionId: string;
   /** Effective skills visible to this scenario (name index + capped contents). */
@@ -246,7 +298,7 @@ export function buildAnalysisUserPrompt(input: AnalysisPromptInput): string {
     parts.push(clip(input.problemNote.trim(), 4000));
   }
   parts.push(`## 对话记录（sessionId=${input.sessionId}）`);
-  parts.push(formatTranscript(input.entries) || "（无内容）");
+  parts.push(formatTranscript(input.entries, input.turnOrdinalOffset ?? 0) || "（无内容）");
   parts.push("## 输出要求");
   parts.push("只输出符合上述结构的 JSON 对象（summary 与 findings），不要输出其他文本。");
   return parts.join("\n\n");
@@ -492,9 +544,9 @@ function checkKey(check: EvalCheck): string {
 }
 
 /** Reconstruct the original failed turn; a started tool call alone is not a successful result. */
-function failureExamples(entries: SessionEntryView[]): Map<number, EvalExample> {
+function failureExamples(entries: SessionEntryView[], turnOrdinalOffset = 0): Map<number, EvalExample> {
   const samples = new Map<number, EvalExample>();
-  const ordinals = turnOrdinals(entries);
+  const ordinals = turnOrdinals(entries, turnOrdinalOffset);
   let sample: EvalExample | undefined;
   const calls = new Map<string, EvalExample["toolCalls"][number]>();
   for (const [index, entry] of entries.entries()) {
@@ -535,9 +587,10 @@ export function buildDiagnosisTaskDrafts(
   sessionId: string,
   now: number,
   entries: SessionEntryView[] = [],
+  turnOrdinalOffset = 0,
 ): EvalTask[] {
   const drafts: EvalTask[] = [];
-  const observedFailures = failureExamples(entries);
+  const observedFailures = failureExamples(entries, turnOrdinalOffset);
   for (const task of tasks) {
     const match = /^turn-(\d+)$/.exec(task.id);
     if (!match) continue;
