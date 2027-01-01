@@ -194,6 +194,37 @@ describe("V01/V02/V03 release HTTP and rollback", () => {
     expect(stats.status).toBe(200);
     expect(stats.json).toMatchObject({ independentRuns: 0, feedbackRuns: 0, insufficientSample: true });
     expect(stats.json.collectionCoverage.display).toBe("无样本");
+    // Live-run duration/token attribution: only known values are counted; missing values stay unknown.
+    const liveRunsDir = path.join(env.agentHome, "evals", "versions", "live-runs");
+    mkdirSync(liveRunsDir, { recursive: true });
+    const stamp = Date.now();
+    writeFileSync(
+      path.join(liveRunsDir, "run_known.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        runId: "run_known",
+        scenarioId: "s1",
+        resourceRevisionRefs: ["rev_known"],
+        durationMs: 1200,
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+        updatedAt: stamp,
+      }),
+    );
+    writeFileSync(
+      path.join(liveRunsDir, "run_unknown.json"),
+      JSON.stringify({ schemaVersion: 1, runId: "run_unknown", scenarioId: "s1", resourceRevisionRefs: [], updatedAt: stamp }),
+    );
+    const statsAttributed = await inject(env.built, "GET", "/api/evals/versions/stats?scenarioId=s1");
+    expect(statsAttributed.json).toMatchObject({
+      independentRuns: 2,
+      knownDurationRuns: 1,
+      totalDurationMs: 1200,
+      knownTokenRuns: 1,
+      totalTokens: 15,
+      unknownVersionRuns: 1,
+      insufficientSample: true,
+    });
+    expect(statsAttributed.json.collectionCoverage.display).toBe("0/2（0%）");
     expect((await inject(env.built, "GET", "/api/evals/versions/stats", undefined, NORMAL)).status).toBe(403);
     // Cross-resource diff is rejected.
     await inject(env.built, "POST", "/api/scenarios/s1/prompts", { name: "other", content: "O1" });
@@ -247,4 +278,36 @@ describe("V01/V02/V03 release HTTP and rollback", () => {
     expect(versions.json.map((rev: any) => rev.source.kind)).toEqual(expect.arrayContaining(["initial", "create", "delete", "rollback"]));
     expect(workspaceIdFor(env.workspace)).toMatch(/^w_/);
   });
+  it("post-check execution failure is recorded as failed without rolling back the release", async () => {
+    const env = await startEnv();
+    const created = await inject(env.built, "POST", "/api/scenarios/s1/prompts", { name: "fail-check", content: "V1" });
+    expect(created.status).toBe(201);
+    const releases = await inject(env.built, "GET", "/api/evals/releases?scenarioId=s1&target=scenario_prompt");
+    const release = releases.json.items.find((r: any) => r.resourceKey.name === "fail-check");
+    expect(release).toBeTruthy();
+    const rt = env.runtime as any;
+    const center = rt.evals;
+    const suite = center.createSuite({
+      id: "fail-check-suite",
+      name: "Fail check suite",
+      scenarioId: "s1",
+      tasks: [{ id: "t1", prompt: "hello", checks: [{ type: "contains", value: "x" }] }],
+    });
+    const cycle = center.createCycle({ scenarioId: "s1", sessionId: "sess-fail" });
+    center.store.saveCycle({ ...center.getCycle(cycle.id), suiteId: suite.id });
+    const stored = center.versions.store.getRelease(release.id);
+    center.versions.store.saveRelease({ ...stored, cycleId: cycle.id });
+    center.runEval = async () => {
+      throw new Error("mock run failure");
+    };
+    const trigger = await rt.requestEvalReleasePostCheck(release.id);
+    expect(trigger.status).toBe("queued");
+    const finished = await rt.waitEvalReleasePostCheck(release.id, trigger.id);
+    expect(finished.status).toBe("failed");
+    expect(finished.reason).toContain("mock run failure");
+    const after = await inject(env.built, "GET", `/api/evals/releases/${release.id}`);
+    expect(after.json.release.status).toBe("committed");
+    expect(after.json.release.postChecks.find((c: any) => c.id === trigger.id)?.status).toBe("failed");
+  });
+
 });

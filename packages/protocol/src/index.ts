@@ -1246,6 +1246,15 @@ const EvalSuiteIdSchema = z
   .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$/, "任务集 id 只能包含字母、数字、._-，且以字母或数字开头")
   .refine((value) => !value.includes(".."), "任务集 id 不能包含 ..");
 
+export const EvaluationPackInputSchema = z
+  .object({
+    ref: z.string().trim().min(1).max(120).optional(),
+    version: z.string().trim().min(1).max(120),
+    reviewedBy: z.string().trim().min(1).max(120),
+  })
+  .strict();
+export type EvaluationPackInput = z.infer<typeof EvaluationPackInputSchema>;
+
 export const EvalSuiteInputSchema = z.object({
   id: EvalSuiteIdSchema,
   name: z.string().trim().min(1).max(120),
@@ -1253,6 +1262,10 @@ export const EvalSuiteInputSchema = z.object({
   passThreshold: z.number().min(0).max(1).optional(),
   /** Bind the suite to a scenario (ADR-013): isolated runs use its model, skills, rules/prompts and offline MCP replay. */
   scenarioId: z.string().trim().regex(SCENARIO_ID_PATTERN, "无效的场景 ID").nullable().optional(),
+  /** Human-approved preset evaluation pack metadata (version + reviewer); ref defaults to the suite id. */
+  evaluationPack: EvaluationPackInputSchema.optional(),
+  /** Explicit independence marker for preset-pack holdouts (default: inferred from source keys). */
+  holdoutIndependent: z.boolean().optional(),
   tasks: z.array(EvalTaskSchema).min(1).max(100),
 });
 export type EvalSuiteInput = z.infer<typeof EvalSuiteInputSchema>;
@@ -1265,6 +1278,9 @@ export const EvalSuiteSchema = z.object({
   scenarioId: z.string().regex(SCENARIO_ID_PATTERN).nullable().optional(),
   /** Owning improvement cycle (set when the suite is created inside a cycle). */
   cycleId: z.string().optional(),
+  /** Approved preset evaluation pack provenance (ref/version/reviewer). */
+  evaluationPack: z.object({ ref: z.string().trim().min(1).max(120), version: z.string().trim().min(1).max(120), reviewedBy: z.string().trim().min(1).max(120) }).strict().optional(),
+  holdoutIndependent: z.boolean().optional(),
   tasks: z.array(EvalTaskSchema),
   createdAt: z.number(),
   updatedAt: z.number(),

@@ -225,6 +225,10 @@ interface LiveSession {
   scenarioStale?: boolean;
   /** Resource revisions active when this live session was loaded/created (V03 attribution). */
   resourceRevisionRefs?: string[];
+  /** Per-run attribution/usage state captured between run.started and run.completed. */
+  runRefs?: string[];
+  runStartedAt?: number;
+  runUsageBaseline?: { inputTokens?: number; outputTokens?: number; totalTokens?: number } | null;
   /** Pending user inputs accepted while the session is running (steer + followUp). */
   queue: QueuedInput[];
   /** Monotonic counter assigning steer delivery order. */
@@ -470,6 +474,20 @@ export class Runtime implements AgentService {
     // Startup order: EvalCenter constructed first (old jobs/cycles cleaned above), then
     // automation receipts/budget/evidence reconciliation; recovery never sends paid calls.
     automationCoordinator.recoverOnStartup();
+    // D03 retention cleanup runs automatically on startup and periodically (unref'd timer).
+    try {
+      runtime.pruneEvalRetention();
+    } catch {
+      // Retention cleanup is best-effort on startup; corrupt records fail closed inside stores.
+    }
+    const retentionTimer = setInterval(() => {
+      try {
+        runtime.pruneEvalRetention();
+      } catch {
+        // best-effort periodic maintenance
+      }
+    }, 6 * 60 * 60 * 1000);
+    retentionTimer.unref?.();
     return runtime;
   }
 
@@ -1528,9 +1546,11 @@ export class Runtime implements AgentService {
       .listRecords()
       .filter((record) => (!scenarioId || record.scenarioId === scenarioId) && inWindow(record.updatedAt));
     const activeRecords = records.filter((record) => record.rating !== null);
-    const liveRuns = this.evals.versions.store
-      .listLiveRuns()
-      .filter((run) => (!scenarioId || run.scenarioId === scenarioId) && inWindow(run.updatedAt));
+    const allLiveRuns = this.evals.versions.store.listLiveRuns();
+    const liveRunById = new Map(allLiveRuns.map((run) => [run.runId, run]));
+    const liveRuns = allLiveRuns.filter(
+      (run) => (!scenarioId || run.scenarioId === scenarioId) && inWindow(run.updatedAt),
+    );
     const independentKeys = new Set<string>([
       ...liveRuns.map((run) => run.runId),
       ...activeRecords.map((record) => record.runId),
@@ -1552,6 +1572,22 @@ export class Runtime implements AgentService {
         (query.from === undefined || release.createdAt >= query.from) &&
         (query.to === undefined || release.createdAt <= query.to),
     );
+    let knownDurationRuns = 0;
+    let totalDurationMs = 0;
+    let knownTokenRuns = 0;
+    let totalTokens = 0;
+    for (const key of independentKeys) {
+      const attribution = liveRunById.get(key);
+      if (!attribution) continue;
+      if (typeof attribution.durationMs === "number" && Number.isFinite(attribution.durationMs)) {
+        knownDurationRuns += 1;
+        totalDurationMs += attribution.durationMs;
+      }
+      if (attribution.usage && typeof attribution.usage.totalTokens === "number" && Number.isFinite(attribution.usage.totalTokens)) {
+        knownTokenRuns += 1;
+        totalTokens += attribution.usage.totalTokens;
+      }
+    }
     return {
       scenarioId,
       from: query.from ?? null,
@@ -1566,10 +1602,10 @@ export class Runtime implements AgentService {
         denominator: coverage.denominator,
         display: coverage.display,
       },
-      knownDurationRuns: 0,
-      totalDurationMs: 0,
-      knownTokenRuns: 0,
-      totalTokens: 0,
+      knownDurationRuns,
+      totalDurationMs,
+      knownTokenRuns,
+      totalTokens,
       unknownVersionRuns: [...independentKeys].filter((key) => !knownVersionKeys.has(key)).length,
       insufficientSample: independentKeys.size < 20,
       configurationChanged,
@@ -1666,11 +1702,11 @@ export class Runtime implements AgentService {
     const active = this.live.get(sessionId);
     if (active && draft.type === "run.started") {
       delete active.discoveryRun;
-      this.evals.versions.recordLiveRun(
-        draft.payload.runId,
-        active.resourceRevisionRefs ?? this.evals.versions.currentRevisionRefs(active.scenarioId),
-        active.scenarioId,
-      );
+      const refs = active.resourceRevisionRefs ?? this.evals.versions.currentRevisionRefs(active.scenarioId);
+      active.runRefs = refs;
+      active.runStartedAt = Date.now();
+      active.runUsageBaseline = active.kernel.getUsage();
+      this.evals.versions.recordLiveRun(draft.payload.runId, refs, active.scenarioId);
       const scenario = active.scenarioId ? this.scenarios.get(active.scenarioId) : null;
       if (scenario && scenario.policy.mode !== "off") {
         active.discoveryRun = new DiscoveryRun(draft.payload.runId);
@@ -1686,6 +1722,34 @@ export class Runtime implements AgentService {
       const live = this.live.get(sessionId);
       if (live) {
         live.running = false;
+        {
+          const finishedAt = Date.now();
+          const durationMs =
+            live.runStartedAt !== undefined ? Math.max(0, finishedAt - live.runStartedAt) : undefined;
+          const finishedUsage = live.kernel.getUsage();
+          const baseline = live.runUsageBaseline ?? null;
+          let usage: { inputTokens?: number; outputTokens?: number; totalTokens?: number } | undefined;
+          if (finishedUsage) {
+            const baseTotal = baseline?.totalTokens ?? 0;
+            const totalTokens = Math.max(0, finishedUsage.totalTokens - baseTotal);
+            const baseInput = baseline?.inputTokens ?? 0;
+            const baseOutput = baseline?.outputTokens ?? 0;
+            usage = {
+              inputTokens: Math.max(0, finishedUsage.inputTokens - baseInput),
+              outputTokens: Math.max(0, finishedUsage.outputTokens - baseOutput),
+              totalTokens,
+            };
+          }
+          const runRefs =
+            live.runRefs ?? live.resourceRevisionRefs ?? this.evals.versions.currentRevisionRefs(live.scenarioId);
+          this.evals.versions.recordLiveRun(draft.payload.runId, runRefs, live.scenarioId, {
+            ...(durationMs !== undefined ? { durationMs } : {}),
+            ...(usage ? { usage } : {}),
+          });
+          delete live.runRefs;
+          delete live.runStartedAt;
+          delete live.runUsageBaseline;
+        }
         const texts = live.userTexts;
         live.userTexts = [];
         const observation = live.discoveryRun;
@@ -4272,6 +4336,58 @@ export class Runtime implements AgentService {
 
   async pruneEvalRuns(maxRuns?: number): Promise<string[]> {
     return this.evals.pruneRuns(maxRuns);
+  }
+
+  /**
+   * D03 retention: per-scenario policy.retentionDays cleanup for feedback and discovery records.
+   * Unadopted feedback older than retention is deleted (notes included); adopted feedback referenced
+   * by a remaining issue loses its note but keeps the minimal audit record. Unreferenced stale
+   * signals and stale dismissed/resolved issues (with links) are removed. Corrupt stores are left
+   * untouched and reported via errors.
+   */
+  pruneEvalRetention(now: number = Date.now()): {
+    feedbackRemoved: number;
+    feedbackRedacted: number;
+    requestsRemoved: number;
+    signalsRemoved: number;
+    issuesRemoved: number;
+    linksRemoved: number;
+    errors: number;
+  } {
+    const scenarios = this.scenarios.list();
+    const retentionDaysByScenario: Record<string, number> = {};
+    for (const scenario of scenarios) {
+      const days = scenario.policy.retentionDays;
+      if (typeof days === "number" && Number.isFinite(days) && days >= 1) {
+        retentionDaysByScenario[scenario.id] = Math.floor(days);
+      }
+    }
+    let errors = 0;
+    let discovery = { signalsRemoved: 0, issuesRemoved: 0, linksRemoved: 0, keptFeedbackIds: [] as string[] };
+    try {
+      discovery = this.evals.pruneDiscoveryRetention({ now, retentionDaysByScenario });
+    } catch {
+      errors += 1;
+    }
+    let feedback = { removed: 0, redacted: 0, requestsRemoved: 0 };
+    try {
+      feedback = this.feedbackStore.pruneExpired({
+        now,
+        retentionDaysByScenario,
+        keepFeedbackIds: discovery.keptFeedbackIds,
+      });
+    } catch {
+      errors += 1;
+    }
+    return {
+      feedbackRemoved: feedback.removed,
+      feedbackRedacted: feedback.redacted,
+      requestsRemoved: feedback.requestsRemoved,
+      signalsRemoved: discovery.signalsRemoved,
+      issuesRemoved: discovery.issuesRemoved,
+      linksRemoved: discovery.linksRemoved,
+      errors,
+    };
   }
 
   async dispose(): Promise<void> {

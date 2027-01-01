@@ -8,9 +8,9 @@
 
 | 检查 | 实际输出 |
 | --- | --- |
-| `pnpm verify:offline` | PASSED in 30.8s（见 `/tmp/verify-final.log`；最近一次代码变更后已重跑） |
-| 单测合计 | protocol 43 / web 45 / runtime 358 / server 20 = **466** 全通过 |
-| `pnpm e2e` | **350/350** 通过（含 D02 观察流程、D03 策略 CRUD/stop-all、D04 线索箱、V02/V03 发布/回滚/复测等待） |
+| `pnpm verify:offline` | PASSED in 31.4s（见 `/tmp/verify-r01.log`；2027-01-01 收尾后重跑） |
+| 单测合计 | protocol 43 / web 45 / runtime 361 / server 21 = **470** 全通过 |
+| `pnpm e2e` | **351/351** 通过（含 D02 观察流程、D03 策略 CRUD/stop-all、D04 线索箱、V02/V03 发布/回滚/复测等待与自动复测成功） |
 | `pnpm bench:m7:offline` | **1131/1131** checks，320/320 夹具断言，8/8 场景 |
 | 浏览器（隔离 demo，合成数据） | 本地预览登录，`/evals/issues` 桌面与 390×844 深色模式渲染无横向溢出；此前已实测线索箱列表、证据直达高亮、不可用禁采纳、采纳跳转，以及版本面板对比/恢复预览/确认回滚/等待手动复测（截图 `docs/screenshots/m7-v04-version-panel.jpg`） |
 | 控制台 | 仅登录前 401（预期），登录后无新增错误 |
@@ -43,19 +43,19 @@
 | T20 | PASS | D03 四模式同序列对照与旧开关移除；无兼容路径 |
 | T21 | PASS | D03 降级/紧急停止/配额/删除不恢复测试；策略 UI 渲染已核对，未自动点按保存升级确认 |
 | T22 | PASS | D04 server issues 2 项 + e2e + 浏览器实测列表/证据直达/不可用禁采纳/采纳跳转；合并/拆分语义有测试，未逐项浏览器点按 |
-| T23 | PASS | V01 `evals-versions.test.ts`：五类资源/缺省编码/摘要/保留报告 |
-| T24 | PASS | V02 runtime 4 项 + server versions 2 项（含技能文件/白名单回滚），五类目标逐个覆盖 |
+| T23 | PASS | V01 `evals-versions.test.ts`：五类资源/缺省编码/摘要/保留报告；`evals-retention-pack.test.ts` 验证按场景 `retentionDays` 清理反馈/Discovery 并保留已采纳最小审计引用 |
+| T24 | PASS | V02 runtime 4 项 + server versions（含技能文件/白名单回滚），五类目标逐个覆盖；`evals-retention-pack.test.ts` 验证 `approvedEvaluationPackRef` 合并预置包 regression/holdout、来源与审核人记录、缺失/同源 fail-closed |
 | T25 | PASS | 两次批准/陈旧 head 409/token 复用 409/重复确认幂等 |
 | T26 | PASS | prepared 中断恢复、refresh_pending 重试、recovery_required 路径测试；未做进程级 kill -9/磁盘满注入 |
-| T27 | PARTIAL | 默认 waiting_manual、手动复测不覆盖、回滚比较基线、postPromotionRunId 不被回滚覆盖已实现并有测试；`autoPostCheck=true` 的自动排队执行成功/失败 mock LLM 端到端用例未补 |
-| T28 | PARTIAL | 反馈版本归因、未知版本单列、零样本“无样本”有测试；真实耗时/token 未采集（保持未知/0） |
+| T27 | PASS | 默认 waiting_manual、手动复测不覆盖、回滚比较基线、postPromotionRunId 不被回滚覆盖；e2e 新增 `autoPostCheck=true` 自动排队成功（绑定 runId/baseline）；server 新增复测执行失败标 failed 且不撤销发布不自动回滚 |
+| T28 | PASS | 反馈版本归因、未知版本单列、零样本“无样本”；live run 完成时记录真实耗时与 token 增量，统计按已知运行汇总且缺失保持未知，server 测试断言 knownDurationRuns/knownTokenRuns/totalDurationMs/totalTokens/unknownVersionRuns |
 | T29 | PARTIAL | V04 版本面板浏览器实测对比/恢复预览/确认回滚/等待手动复测；未自动点按全部对比选项、未做亮色主题与键盘全流程截图 |
 | T30 | PARTIAL | 手工四阶段/二次晋升/重启由既有 e2e 与测试覆盖；未按 R01 脚本录制完整浏览器证据链 |
 | T31 | PARTIAL | 自动全流程、紧急停止、晋升/复测/回滚由 e2e 与服务测试覆盖；自动复测成功路径缺 mock LLM 端到端用例 |
 
 ## 3. 分层结论与未完成项
 
-- **离线可交付**：D04 与 V01–V04 实现、离线单测、E2E、benchmark、合成演练文档均已齐备；由独立验收人按本记录复跑后可签收 R01 的离线部分。
-- **不能宣称**：R01 已由独立验收人签收、B04 已通过、R02 已放行、L1+ 试点可开启、真实环境/远端 CI 已验证。T10/T32 为 `BLOCKED`，不视为通过。
-- **明确未做的小项**：`autoPostCheck` 自动复测端到端 mock LLM 成功/失败用例；真实耗时/token 采集；`retentionDays` 自动清理任务；`approvedEvaluationPackRef` 自动绑定预置评估包消费（当前仅策略保存/展示与人工绑定字段）；V04 全量浏览器键盘/明暗主题回归。
+- **离线可交付**：D04 与 V01–V04 实现、离线单测、E2E、benchmark、合成演练文档均已齐备；原列出的四个离线小项（自动复测成功/失败用例、真实耗时/token 归因、`retentionDays` 自动清理、`approvedEvaluationPackRef` 预置评估包消费）已补齐并有测试覆盖；由独立验收人按本记录复跑后可签收 R01 的离线部分。
+- **不能宣称**：R01 已由独立验收人签收、B04 已通过、R02 已放行、L1+ 试点可开启、真实部署环境/远端 CI 已验证。T10/T32 为 `BLOCKED`，不视为通过。
+- **仍待人工/外部条件**：独立验收人签收；真实部署配置与 GitHub 远端 CI 运行；V04 全量浏览器键盘/明暗主题回归与关闭页面后台推进的浏览器实测（服务端/E2E 语义已覆盖）。
 - **R02 受控放行**：未开始。需要负责人书面数据授权、指定试点责任人/保留期/关停动作，并完成 B04 与 R01 独立验收后才能进入 L1 观察；本轮不代替负责人做放行决定。

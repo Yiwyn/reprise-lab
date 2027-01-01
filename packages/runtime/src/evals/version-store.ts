@@ -240,29 +240,64 @@ export class VersionStore {
 
   // ------------------------------ live runs ------------------------------
 
-  recordLiveRun(runId: string, refs: string[], at: number, scenarioId: string | null = null): void {
+  recordLiveRun(
+    runId: string,
+    refs: string[],
+    at: number,
+    scenarioId: string | null = null,
+    meta?: { durationMs?: number; usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number } },
+  ): void {
     if (!isSafeEvalId(runId)) return;
     const file = path.join(this.liveRunsDir, `${runId}.json`);
-    let existingScenario: string | null = null;
+    let existing: Record<string, unknown> = {};
     if (existsSync(file)) {
       try {
-        const existing = JSON.parse(readFileSync(file, "utf8")) as { scenarioId?: unknown };
-        existingScenario = typeof existing.scenarioId === "string" ? existing.scenarioId : null;
+        const parsed = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object") existing = parsed;
       } catch {
-        existingScenario = null;
+        existing = {};
       }
     }
+    const existingScenario = typeof existing.scenarioId === "string" ? existing.scenarioId : null;
+    const usage =
+      meta?.usage && typeof meta.usage.totalTokens === "number" && Number.isFinite(meta.usage.totalTokens)
+        ? {
+            ...(typeof meta.usage.inputTokens === "number" ? { inputTokens: meta.usage.inputTokens } : {}),
+            ...(typeof meta.usage.outputTokens === "number" ? { outputTokens: meta.usage.outputTokens } : {}),
+            totalTokens: meta.usage.totalTokens,
+          }
+        : existing.usage;
+    const durationMs =
+      typeof meta?.durationMs === "number" && Number.isFinite(meta.durationMs) && meta.durationMs >= 0
+        ? Math.round(meta.durationMs)
+        : existing.durationMs;
     atomicWriteJson(file, {
       schemaVersion: 1,
       runId,
       scenarioId: scenarioId ?? existingScenario,
       resourceRevisionRefs: [...new Set(refs)].sort(),
+      ...(typeof durationMs === "number" ? { durationMs } : {}),
+      ...(usage && typeof usage === "object" ? { usage } : {}),
       updatedAt: at,
     });
   }
 
-  listLiveRuns(): Array<{ runId: string; scenarioId: string | null; resourceRevisionRefs: string[]; updatedAt: number }> {
-    const out: Array<{ runId: string; scenarioId: string | null; resourceRevisionRefs: string[]; updatedAt: number }> = [];
+  listLiveRuns(): Array<{
+    runId: string;
+    scenarioId: string | null;
+    resourceRevisionRefs: string[];
+    updatedAt: number;
+    durationMs?: number;
+    usage?: { inputTokens?: number; outputTokens?: number; totalTokens: number };
+  }> {
+    const out: Array<{
+      runId: string;
+      scenarioId: string | null;
+      resourceRevisionRefs: string[];
+      updatedAt: number;
+      durationMs?: number;
+      usage?: { inputTokens?: number; outputTokens?: number; totalTokens: number };
+    }> = [];
     for (const name of this.listFiles(this.liveRunsDir)) {
       const runId = name.slice(0, -".json".length);
       try {
@@ -272,6 +307,8 @@ export class VersionStore {
           scenarioId?: unknown;
           resourceRevisionRefs?: unknown;
           updatedAt?: unknown;
+          durationMs?: unknown;
+          usage?: unknown;
         };
         if (
           raw?.schemaVersion !== 1 ||
@@ -281,11 +318,24 @@ export class VersionStore {
         ) {
           continue;
         }
+        const usageRaw = raw.usage && typeof raw.usage === "object" ? (raw.usage as Record<string, unknown>) : null;
+        const usage =
+          usageRaw && typeof usageRaw.totalTokens === "number" && Number.isFinite(usageRaw.totalTokens)
+            ? {
+                ...(typeof usageRaw.inputTokens === "number" ? { inputTokens: usageRaw.inputTokens } : {}),
+                ...(typeof usageRaw.outputTokens === "number" ? { outputTokens: usageRaw.outputTokens } : {}),
+                totalTokens: usageRaw.totalTokens,
+              }
+            : undefined;
         out.push({
           runId,
           scenarioId: typeof raw.scenarioId === "string" ? raw.scenarioId : null,
           resourceRevisionRefs: [...new Set(raw.resourceRevisionRefs as string[])].sort(),
           updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : 0,
+          ...(typeof raw.durationMs === "number" && Number.isFinite(raw.durationMs) && raw.durationMs >= 0
+            ? { durationMs: raw.durationMs }
+            : {}),
+          ...(usage ? { usage } : {}),
         });
       } catch {
         // skip unreadable live run attribution record

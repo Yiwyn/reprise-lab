@@ -584,6 +584,8 @@ export class AutomationCoordinator {
       updatedAt: suite.updatedAt,
       precheckStatus,
       expectationsConfirmed: tasks.every((task) => task.expectationsConfirmed),
+      ...(suite.evaluationPack ? { evaluationPack: suite.evaluationPack } : {}),
+      ...(suite.holdoutIndependent !== undefined ? { holdoutIndependent: suite.holdoutIndependent } : {}),
       tasks,
     };
   }

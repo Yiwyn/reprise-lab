@@ -310,6 +310,15 @@ export interface AgentService {
   evaluateEvalProposalAsync(id: string, input?: EvaluateProposalInput): Promise<EvalJob>;
   waitEvalJob(id: string): Promise<EvalJob>;
   pruneEvalRuns(maxRuns?: number): Promise<string[]>;
+  pruneEvalRetention(now?: number): {
+    feedbackRemoved: number;
+    feedbackRedacted: number;
+    requestsRemoved: number;
+    signalsRemoved: number;
+    issuesRemoved: number;
+    linksRemoved: number;
+    errors: number;
+  };
   dispose(): Promise<void>;
 }
 

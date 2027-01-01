@@ -1212,8 +1212,13 @@ export class VersionService {
     return [...new Set(refs)].sort();
   }
 
-  recordLiveRun(runId: string, refs: string[], scenarioId: string | null = null): void {
-    this.store.recordLiveRun(runId, refs, this.now(), scenarioId);
+  recordLiveRun(
+    runId: string,
+    refs: string[],
+    scenarioId: string | null = null,
+    meta?: { durationMs?: number; usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number } },
+  ): void {
+    this.store.recordLiveRun(runId, refs, this.now(), scenarioId, meta);
   }
 
   getLiveRunRefs(runId: string): string[] | null {

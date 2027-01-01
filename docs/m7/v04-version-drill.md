@@ -30,9 +30,8 @@
 
 ## 4. 未做 / 未验证清单
 
-- `autoPostCheck=true` 且策略 `assist/improve` + 有效账本策略时的**自动复测排队执行成功/失败路径**未做 mock LLM 端到端用例（等待手动、幂等调度、头变化 superseded 与不可比逻辑已实现；见契约 §16.3）。
-- 真实耗时/token 版本归因未采集，统计中保持未知/0；`retentionDays` 自动清理与 `approvedEvaluationPackRef` 消费未接。
-- 真实 R02 观察与 B04 真实样本复核需负责人书面数据授权，本演练不涉及。
+- 原四项离线缺口已在收尾补齐：自动复测成功由 e2e 场景技能晋升验证、失败由 server 测试验证（标 failed 且不撤销发布不自动回滚）；live run 真实耗时/token 增量已写入版本归因并进入统计；`retentionDays` 已接启动+周期清理（反馈/Discovery）；`approvedEvaluationPackRef` 在创建循环套件时解析已审核预置包并合并 regression/holdout、记录来源与审核人。
+- 仍待人工/外部条件：真实 R02 观察与 B04 真实样本复核需负责人书面数据授权；独立验收人签收、真实部署环境与远端 CI 未执行。
 
 ## 5. 部署与回滚演练
 

@@ -586,3 +586,13 @@ baseSHA + schemaVersion
 - `pnpm verify:offline` 通过：protocol **43** / web **45** / runtime **358**（新增 `evals-versions.test.ts` 4 项；V01/V02 快照/五资源/缺省编码/回滚/外部编辑/跨资源/中断恢复/刷新重试；V03 逻辑）/ server **20**（新增 `versions.test.ts` 2 项：版本 HTTP/回滚/外部采纳/手动复测等待/技能文件+白名单恢复；`issues.test.ts` 2 项）= **466**；e2e **350/350**；benchmark **1131/1131**。
 - 未做/未验证：自动复测排队执行的成功/失败 mock LLM 端到端用例、真实耗时/token 采集、V04 浏览器点击对比选择器与合并/拆分确认的自动化点按（语义由测试/HTTP 覆盖）；真实模型/真实数据属 B04/R02；旧 `docs/m7` 兼容样本保持只读可打开。
 
+---
+
+## 17. M7 离线收尾补齐（自动复测、归因、保留期、预置评估包）
+
+- **V03 自动复测端到端**：`e2e/smoke.mjs` 在场景技能晋升前将 `rsi-demo` 策略设为 `assist + autoPostCheck:true`（预算账本策略随场景更新同步），晋升后轮询发布列表验证自动登记 `promotion` 复测并完成 `completed`、绑定 `runId` 与 `baselineRunId`（`promotion_baseline`）；`packages/server/test/versions.test.ts` 增加执行失败用例（运行抛错时复测标 `failed`、原因保留、原 release 仍 `committed` 且不自动回滚）。默认关闭/无授权/缺套件仍为 `waiting_manual`。
+- **V03 真实耗时/token 归因**：`VersionStore.recordLiveRun` 在 live run 完成时保存 `durationMs` 与基于 `kernel.getUsage()` 前后差值的 token 增量（输入/输出/总量；缺失保持未知不记 0），并在运行中保留原有修订引用；`getEvalVersionStats` 改为按独立运行汇总已知 `knownDurationRuns/totalDurationMs/knownTokenRuns/totalTokens`，未知版本运行仍单列，零反馈覆盖率不报 100%。
+- **D03 `retentionDays` 自动清理**：`FeedbackStore.pruneExpired` 支持 `retentionDaysByScenario` 按场景策略保留期清理；`EvalCenter.pruneDiscoveryRetention` 删除过期 `dismissed/resolved` 问题及链接、删除无问题引用的过期 Signal，保留仍挂在问题上的 Signal 最小去重引用并返回需保留的已采纳 `feedbackId`（只去备注保留最小审计记录）；`Runtime.pruneEvalRetention(now?)` 串联两者并在 `Runtime.create` 启动时执行一次，另每 6 小时 unref 定时器自动执行（错误 best-effort 不阻断聊天/启动，损坏记录由存储 fail-closed 保留原件）；版本快照仍只做保守占用报告不自动删除。
+- **D03 `approvedEvaluationPackRef` 预置评估包消费**：协议 `EvalSuiteInputSchema/EvalSuiteSchema` 新增可选 `evaluationPack:{ref?,version,reviewedBy}`（`ref` 缺省为套件自身 ID）与 `holdoutIndependent`；创建循环套件（`createCycleSuiteFromDiagnosis` / `createCycleSuiteFromTasks`）时若场景策略设置了 `approvedEvaluationPackRef`，解析对应已审核套件（须同场景、有版本与审核人、同时含 regression 与 holdout），拒绝与 target 同源（按 `task.source` 推导来源身份），以冲突安全 ID 合并其 regression/holdout 任务并写入 `evaluationPack` 来源与 `holdoutIndependent:true`；包缺失/缺审核人/缺留出/同源均 fail-closed 报错。协调器 `suiteFacts` 透传预置包来源与独立性供 A01 `decideValidate` 使用。
+- **验证**：`pnpm verify:offline` PASSED — protocol **43** / web **45** / runtime **361**（新增 `evals-retention-pack.test.ts` 3 项）/ server **21**（versions 新增失败复测用例与耗时/token 统计断言）= **470**；e2e **351/351**（新增自动复测成功检查）；benchmark **1131/1131**。未做/仍阻塞：独立验收人签收、真实部署/远端 CI、B04 真实样本授权、R02 真实观察与 L1 放行。
+

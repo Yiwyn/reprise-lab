@@ -4949,7 +4949,29 @@ try {
   });
   const rsiSkillEval = await evalJobRequest(`/api/evals/proposals/${rsiSkillProp.json?.id}/evaluate`, { method: "POST" });
   const rsiSkillCandSys = requestSystemText(llm.requests.at(-1));
+  // V03 auto post-check: explicitly enable autoPostCheck under an authorized assist policy with ledger policy.
+  const rsiPolicyUpdate = await http(baseUrl, "/api/scenarios/rsi-demo", {
+    method: "PUT",
+    body: {
+      ...rsiScenarioDoc,
+      policy: { mode: "assist", allowedSources: ["web", "api"], autoPostCheck: true },
+    },
+  });
   const rsiSkillApprove = await http(baseUrl, `/api/evals/proposals/${rsiSkillProp.json?.id}/approve`, { method: "POST" });
+  let rsiAutoRelease = null;
+  let rsiAutoCheck = null;
+  for (let i = 0; i < 80; i += 1) {
+    const relList = await http(baseUrl, "/api/evals/releases?scenarioId=rsi-demo&target=scenario_skill&limit=20");
+    rsiAutoRelease = relList.json?.items?.find(
+      (r) => r.action === "promote" && r.resourceKey?.target === "scenario_skill" && r.resourceKey?.name === "rsi-skill",
+    );
+    const check = rsiAutoRelease?.postChecks?.find((c) => c.checkKind === "promotion");
+    if (check && check.status !== "queued" && check.status !== "running") {
+      rsiAutoCheck = check;
+      break;
+    }
+    await sleep(100);
+  }
   const rsiSkillPath = path.join(agentHome, "scenarios", "rsi-demo", "skills", "rsi-skill", "SKILL.md");
   const rsiSkillFile = await readFile(rsiSkillPath, "utf8").catch(() => "");
   const rsiScenarioAfterSkill = await http(baseUrl, "/api/scenarios/rsi-demo");
@@ -4980,6 +5002,18 @@ try {
       detail: rsiScenarioSkillDetail.status,
       global: rsiScenarioSkillGlobal.status,
     }),
+  );
+  check(
+    "V03 autoPostCheck enqueues and completes a release post-check automatically with a bound run",
+    rsiPolicyUpdate.status === 200 &&
+      rsiPolicyUpdate.json?.policy?.autoPostCheck === true &&
+      rsiAutoRelease?.action === "promote" &&
+      rsiAutoRelease?.status === "committed" &&
+      rsiAutoCheck?.status === "completed" &&
+      typeof rsiAutoCheck?.runId === "string" &&
+      rsiAutoCheck?.comparison === "promotion_baseline" &&
+      typeof rsiAutoCheck?.baselineRunId === "string",
+    JSON.stringify({ policy: rsiPolicyUpdate.status, release: rsiAutoRelease?.id, check: rsiAutoCheck }),
   );
   check(
     "scenario skill proposal is evaluated with the candidate in the scenario whitelist and promoted into the scenario skills dir",

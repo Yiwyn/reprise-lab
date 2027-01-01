@@ -720,6 +720,16 @@ export class EvalCenter {
       ...(input.description ? { description: input.description } : {}),
       passThreshold: input.passThreshold ?? 1,
       ...(scenarioId ? { scenarioId } : {}),
+      ...(input.evaluationPack
+        ? {
+            evaluationPack: {
+              ref: input.evaluationPack.ref ?? input.id,
+              version: input.evaluationPack.version,
+              reviewedBy: input.evaluationPack.reviewedBy,
+            },
+          }
+        : {}),
+      ...(input.holdoutIndependent !== undefined ? { holdoutIndependent: input.holdoutIndependent } : {}),
       tasks: input.tasks,
       createdAt: now,
       updatedAt: now,
@@ -4036,6 +4046,58 @@ export class EvalCenter {
     return this.discovery.listIntents();
   }
 
+  /**
+   * D03 retention cleanup: remove stale dismissed/resolved issues (and links), remove unreferenced
+   * stale signals, and keep minimal dedup references for signals still attached to an issue.
+   */
+  pruneDiscoveryRetention(options: {
+    now: number;
+    retentionDaysByScenario: Record<string, number>;
+    defaultRetentionDays?: number;
+  }): { signalsRemoved: number; issuesRemoved: number; linksRemoved: number; keptFeedbackIds: string[] } {
+    const store = this.discovery.store;
+    const daysFor = (scenarioId: string): number => {
+      const configured = options.retentionDaysByScenario[scenarioId];
+      return typeof configured === "number" && Number.isFinite(configured) && configured >= 1
+        ? Math.floor(configured)
+        : options.defaultRetentionDays ?? 30;
+    };
+    const issues = store.listIssues();
+    const removedIssueIds = new Set<string>();
+    let linksRemoved = 0;
+    for (const issue of issues) {
+      if (issue.status !== "dismissed" && issue.status !== "resolved") continue;
+      const cutoff = options.now - daysFor(issue.scenarioId) * 86_400_000;
+      if (issue.updatedAt >= cutoff) continue;
+      linksRemoved += store.countLinks(issue.id);
+      if (store.deleteIssue(issue.id)) removedIssueIds.add(issue.id);
+    }
+    const remainingIssues = new Map(
+      issues.filter((issue) => !removedIssueIds.has(issue.id)).map((issue) => [issue.id, issue] as const),
+    );
+    const signals = store.listSignals();
+    let signalsRemoved = 0;
+    for (const signal of signals) {
+      if (signal.issueId && remainingIssues.has(signal.issueId)) continue;
+      const cutoff = options.now - daysFor(signal.scenarioId) * 86_400_000;
+      const effectiveUpdated = Math.max(signal.updatedAt, signal.observedAt);
+      if (effectiveUpdated >= cutoff) continue;
+      if (store.deleteSignal(signal.id)) signalsRemoved += 1;
+    }
+    const keptFeedbackIds = new Set<string>();
+    for (const signal of signals) {
+      if (signal.feedbackId && signal.issueId && remainingIssues.has(signal.issueId)) {
+        keptFeedbackIds.add(signal.feedbackId);
+      }
+    }
+    return {
+      signalsRemoved,
+      issuesRemoved: removedIssueIds.size,
+      linksRemoved,
+      keptFeedbackIds: [...keptFeedbackIds].sort(),
+    };
+  }
+
   getDiscoveryErrors(): ReturnType<DiscoveryEngine["store"]["listErrors"]> {
     return this.discovery.store.listErrors();
   }
@@ -4467,13 +4529,16 @@ export class EvalCenter {
     const description =
       input.description?.trim() ||
       `来自改进循环 ${cycle.id}（诊断 ${diagnosis.id}）：${diagnosis.summary.slice(0, 300)}`;
+    const packed = this.applyApprovedEvaluationPack(scenario, diagnosis.taskDrafts);
     return this.bindCycleSuite(cycle, {
       id: suiteId,
       name,
       description,
       ...(input.passThreshold !== undefined ? { passThreshold: input.passThreshold } : {}),
       scenarioId: scenario.id,
-      tasks: diagnosis.taskDrafts,
+      ...(packed.evaluationPack ? { evaluationPack: packed.evaluationPack } : {}),
+      ...(packed.holdoutIndependent !== undefined ? { holdoutIndependent: packed.holdoutIndependent } : {}),
+      tasks: packed.tasks,
     });
   }
 
@@ -4485,7 +4550,91 @@ export class EvalCenter {
     if (input.scenarioId !== cycle.scenarioId) {
       throw new RuntimeError("INVALID_COMMAND", "任务集场景与改进循环不一致");
     }
-    return this.bindCycleSuite(cycle, { ...input, scenarioId: cycle.scenarioId });
+    const scenario = this.requireScenario(cycle.scenarioId);
+    const packed = this.applyApprovedEvaluationPack(scenario, input.tasks);
+    return this.bindCycleSuite(cycle, {
+      ...input,
+      scenarioId: cycle.scenarioId,
+      ...(packed.evaluationPack ? { evaluationPack: packed.evaluationPack } : {}),
+      ...(packed.holdoutIndependent !== undefined ? { holdoutIndependent: packed.holdoutIndependent } : {}),
+      tasks: packed.tasks,
+    });
+  }
+
+  /**
+   * Consume the scenario policy's approvedEvaluationPackRef when creating a cycle suite:
+   * resolve the referenced approved suite (same scenario, version + reviewer recorded), merge its
+   * regression and holdout tasks (with collision-safe ids), and stamp provenance on the new suite.
+   */
+  private applyApprovedEvaluationPack(
+    scenario: Scenario,
+    tasks: EvalSuiteInput["tasks"],
+  ): {
+    tasks: EvalSuiteInput["tasks"];
+    evaluationPack?: { version: string; reviewedBy: string; ref: string };
+    holdoutIndependent?: boolean;
+  } {
+    const ref = scenario.policy.approvedEvaluationPackRef?.trim();
+    if (!ref) return { tasks };
+    let pack: EvalSuite | null = null;
+    try {
+      pack = this.store.getSuite(ref);
+    } catch {
+      pack = null;
+    }
+    if (!pack) {
+      throw new RuntimeError("NOT_FOUND", `场景策略绑定的预置评测包不存在：${ref}`);
+    }
+    if (pack.scenarioId && pack.scenarioId !== scenario.id) {
+      throw new RuntimeError("INVALID_COMMAND", `预置评测包 ${ref} 不属于当前场景`);
+    }
+    const meta = pack.evaluationPack;
+    if (!meta || !meta.version.trim() || !meta.reviewedBy.trim()) {
+      throw new RuntimeError("INVALID_COMMAND", `预置评测包 ${ref} 缺少版本或审核人记录，不能作为回归/留出来源`);
+    }
+    const packRegression = pack.tasks.filter((task) => task.split === "regression");
+    const packHoldout = pack.tasks.filter((task) => task.split === "holdout");
+    if (packRegression.length === 0 || packHoldout.length === 0) {
+      throw new RuntimeError("INVALID_COMMAND", `预置评测包 ${ref} 必须同时包含 regression 与 holdout 用例`);
+    }
+    const sourceKeyOf = (task: EvalSuite["tasks"][number]): string => {
+      if (task.source) {
+        const range = task.source.turnRange ? `${task.source.turnRange.from}-${task.source.turnRange.to}` : "";
+        const time = task.source.timeRange ? `${task.source.timeRange.from}-${task.source.timeRange.to}` : "";
+        const entryIds = task.source.entryIds?.length ? task.source.entryIds.join(",") : "";
+        if (range || time || entryIds) return `${task.source.sessionId}|${range}|${time}|${entryIds}`;
+        return `${task.source.sessionId}|prompt:${task.prompt.slice(0, 120)}`;
+      }
+      return `prompt:${task.prompt.slice(0, 120)}`;
+    };
+    const existingKeys = new Set(tasks.map(sourceKeyOf));
+    for (const task of [...packRegression, ...packHoldout]) {
+      if (existingKeys.has(sourceKeyOf(task))) {
+        throw new RuntimeError("INVALID_COMMAND", `预置评测包 ${ref} 的任务 ${task.id} 与目标任务同源，不能作为独立留出`);
+      }
+    }
+    const usedIds = new Set(tasks.map((task) => task.id));
+    const merged = [...tasks];
+    for (const task of [...packRegression, ...packHoldout]) {
+      let id = task.id;
+      if (usedIds.has(id)) {
+        const suffix = "-pack";
+        const base = id.slice(0, Math.max(1, 60 - suffix.length));
+        id = `${base}${suffix}`;
+        let n = 2;
+        while (usedIds.has(id)) {
+          const tail = `-pack${n++}`;
+          id = `${base.slice(0, Math.max(1, 60 - tail.length))}${tail}`;
+        }
+      }
+      usedIds.add(id);
+      merged.push({ ...task, id });
+    }
+    return {
+      tasks: merged,
+      evaluationPack: { ref: pack.id, version: meta.version, reviewedBy: meta.reviewedBy },
+      holdoutIndependent: true,
+    };
   }
 
   private bindCycleSuite(cycle: EvalCycle, input: EvalSuiteInput): EvalSuite {

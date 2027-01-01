@@ -285,17 +285,28 @@ export class FeedbackStore {
    * the minimal audit fields and lose their note. Idempotency records tied to removed feedback are
    * cleaned up as well. Corrupt records are left untouched.
    */
-  pruneExpired(options: { now: number; retentionDays?: number; keepFeedbackIds?: Iterable<string> }): FeedbackPruneResult {
+  pruneExpired(options: {
+    now: number;
+    retentionDays?: number;
+    retentionDaysByScenario?: Record<string, number>;
+    keepFeedbackIds?: Iterable<string>;
+  }): FeedbackPruneResult {
     const retentionDays =
       typeof options.retentionDays === "number" && Number.isFinite(options.retentionDays) && options.retentionDays >= 1
         ? Math.floor(options.retentionDays)
         : DEFAULT_FEEDBACK_RETENTION_DAYS;
-    const cutoff = options.now - retentionDays * 86_400_000;
+    const daysFor = (scenarioId: string | null): number => {
+      const configured = scenarioId ? options.retentionDaysByScenario?.[scenarioId] : undefined;
+      return typeof configured === "number" && Number.isFinite(configured) && configured >= 1
+        ? Math.floor(configured)
+        : retentionDays;
+    };
     const keep = new Set(options.keepFeedbackIds ?? []);
     let removed = 0;
     let redacted = 0;
     const removedFeedbackIds = new Set<string>();
     for (const record of this.listRecords()) {
+      const cutoff = options.now - daysFor(record.scenarioId) * 86_400_000;
       if (record.updatedAt >= cutoff) continue;
       if (keep.has(record.feedbackId)) {
         if (record.note !== undefined) {

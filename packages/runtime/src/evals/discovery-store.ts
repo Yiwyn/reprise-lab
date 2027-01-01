@@ -13,7 +13,7 @@
 // Records hold references/identifiers only; no correction/answer/note text.
 // ---------------------------------------------------------------------------
 import crypto from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
   DiscoveryIntentSchema,
@@ -139,6 +139,14 @@ export class DiscoveryStore {
     return parsed.data;
   }
 
+  deleteSignal(id: string): boolean {
+    this.assertId(id, "signal");
+    const file = path.join(this.signalsDir, `${id}.json`);
+    if (!existsSync(file)) return false;
+    rmSync(file, { force: true });
+    return true;
+  }
+
   // ------------------------------- issues -------------------------------
 
   getIssue(id: string): DiscoveryIssue | null {
@@ -165,6 +173,23 @@ export class DiscoveryStore {
     this.assertId(parsed.data.id, "issue");
     atomicWriteJson(path.join(this.issuesDir, `${parsed.data.id}.json`), parsed.data);
     return parsed.data;
+  }
+
+  deleteIssue(id: string): boolean {
+    this.assertId(id, "issue");
+    const file = path.join(this.issuesDir, `${id}.json`);
+    if (!existsSync(file)) return false;
+    rmSync(file, { force: true });
+    const links = path.join(this.linksDir, id);
+    if (existsSync(links)) rmSync(links, { recursive: true, force: true });
+    return true;
+  }
+
+  countLinks(issueId: string): number {
+    this.assertId(issueId, "issue");
+    const dir = path.join(this.linksDir, issueId);
+    if (!existsSync(dir)) return 0;
+    return readdirSync(dir).filter((name) => name.endsWith(".json")).length;
   }
 
   // ------------------------------- links --------------------------------
