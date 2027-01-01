@@ -32,7 +32,12 @@ import type {
   EvalCycleEvent,
   EvalCycleEventActor,
   EvalDiscoveryEvidence,
+  EvalFeedbackRecord,
   EvalCycleReport,
+  DiscoveryIntent,
+  DiscoveryIssue,
+  DiscoveryLink,
+  DiscoverySignal,
   EvalCycleStatus,
   StartEvalCycleEvolutionInput,
   UpdateEvalCycleInput,
@@ -131,6 +136,14 @@ import { describeCheck, gradeTask, gradingIsCurrent } from "./grader.js";
 import { blockingMechanicalFailures, formatMechanicalFailures, runMechanicalChecks } from "./mechanical.js";
 import { EvalJobManager, type EvalJobContext, type EvalJobResultRef } from "./jobs.js";
 import { EvalStore, isSafeEvalId } from "./store.js";
+import { DiscoveryStore } from "./discovery-store.js";
+import {
+  DiscoveryEngine,
+  type DiscoveryAcceptResult,
+  type DiscoveryIngestResult,
+  type DiscoveryReviewInput,
+} from "./discovery-engine.js";
+import { workspaceIdFor } from "../skills/dirs.js";
 
 export interface EvalJobAutomationContext {
   ledger: AutomationBudgetLedger;
@@ -195,6 +208,9 @@ export interface EvalCenterOptions {
   resolveAnalysisModel?: (scenario: Scenario | null) => string | null;
   /** Clock hook (tests). */
   now?: () => number;
+  /** D02 discovery tuning (defaults: 7-day rolling window, 3 auto starts per UTC day until D03 policy). */
+  discoveryWindowMs?: number;
+  discoveryMaxAutoStartsPerUtcDay?: number;
 }
 
 function genId(prefix: string): string {
@@ -397,6 +413,7 @@ interface EvolutionEnvironmentSnapshot {
 }
 
 export class EvalCenter {
+  private readonly discovery: DiscoveryEngine;
   private readonly kernel: EvalCenterKernel;
   private readonly store: EvalStore;
   private readonly reloadLiveSessions: () => Promise<void>;
@@ -423,7 +440,27 @@ export class EvalCenter {
       refreshScenarioSessions: options.refreshScenarioSessions,
     });
     this.jobs = new EvalJobManager(options.store, { now: () => this.now() });
+    this.discovery = new DiscoveryEngine({
+      store: new DiscoveryStore({ rootDir: path.join(this.store.root, "discovery") }),
+      workspaceId: workspaceIdFor(this.kernel.workspace),
+      now: () => this.now(),
+      scenarioAllowsDiscovery: (scenarioId) => this.scenarios?.get(scenarioId)?.discoveryEnabled === true,
+      scenarioExists: (scenarioId) => Boolean(this.scenarios?.get(scenarioId)),
+      createCycle: (input, evidence, plannedCycleId) => this.createCycle(input, evidence, { id: plannedCycleId }),
+      getCycle: (cycleId) => this.store.getCycle(cycleId),
+      ...(options.discoveryWindowMs !== undefined ? { windowMs: options.discoveryWindowMs } : {}),
+      ...(options.discoveryMaxAutoStartsPerUtcDay !== undefined
+        ? { maxAutoStartsPerUtcDay: options.discoveryMaxAutoStartsPerUtcDay }
+        : {}),
+    });
     this.reconcileInterruptedState();
+    try {
+      this.discovery.recoverOnStartup();
+    } catch {
+      // Corrupt discovery records must not prevent the app from starting or swallow chat sessions;
+      // automatic discovery writes fail closed and only a sanitized counter is recorded.
+      this.discovery.recordError("discovery_recovery");
+    }
   }
 
   /**
@@ -3885,6 +3922,89 @@ export class EvalCenter {
     return this.cycleSummary(this.requireCycle(id));
   }
 
+  // -------------------------------------------------------------------------
+  // D02 discovery: signals -> issues -> link/intent-protected draft cycles
+  // -------------------------------------------------------------------------
+
+  recordDiscoveryEvidence(
+    scenarioId: string,
+    sessionId: string,
+    evidence: EvalDiscoveryEvidence,
+    options: { entryId?: string | null; sourceAvailable?: boolean } = {},
+  ): DiscoveryIngestResult {
+    return this.discovery.ingestRunEvidence(scenarioId, sessionId, evidence, options);
+  }
+
+  ingestFeedbackDiscovery(
+    record: EvalFeedbackRecord,
+    options: { sourceAvailable?: boolean } = {},
+  ): DiscoveryIngestResult {
+    return this.discovery.ingestFeedback(record, options);
+  }
+
+  listDiscoverySignals(): DiscoverySignal[] {
+    return this.discovery.listSignals();
+  }
+
+  listDiscoveryIssues(filter: { scenarioId?: string; status?: DiscoveryIssue["status"] } = {}): DiscoveryIssue[] {
+    return this.discovery.listIssues(filter);
+  }
+
+  getDiscoveryIssue(id: string): DiscoveryIssue | null {
+    return this.discovery.getIssue(id);
+  }
+
+  listDiscoveryLinks(issueId?: string): DiscoveryLink[] {
+    return this.discovery.listLinks(issueId);
+  }
+
+  listDiscoveryIntents(): DiscoveryIntent[] {
+    return this.discovery.listIntents();
+  }
+
+  getDiscoveryErrors(): ReturnType<DiscoveryEngine["store"]["listErrors"]> {
+    return this.discovery.store.listErrors();
+  }
+
+  recordDiscoveryError(kind: string): void {
+    this.discovery.recordError(kind);
+  }
+
+  acceptDiscoveryIssue(
+    issueId: string,
+    options: { actorId?: string; primarySignalId?: string } = {},
+  ): DiscoveryAcceptResult {
+    return this.discovery.acceptDiscoveryIssue(issueId, options);
+  }
+
+  dismissDiscoveryIssue(issueId: string, input: DiscoveryReviewInput = {}): DiscoveryIssue {
+    return this.discovery.dismissDiscoveryIssue(issueId, input);
+  }
+
+  reopenDiscoveryIssue(issueId: string, input: DiscoveryReviewInput = {}): DiscoveryIssue {
+    return this.discovery.reopenDiscoveryIssue(issueId, input);
+  }
+
+  mergeDiscoveryIssues(
+    primaryId: string,
+    otherId: string,
+    input: DiscoveryReviewInput = {},
+  ): { issue: DiscoveryIssue; absorbed: DiscoveryIssue } {
+    return this.discovery.mergeDiscoveryIssues(primaryId, otherId, input);
+  }
+
+  splitDiscoveryIssue(
+    issueId: string,
+    signalIds: string[],
+    input: DiscoveryReviewInput = {},
+  ): { issue: DiscoveryIssue; created: DiscoveryIssue } {
+    return this.discovery.splitDiscoveryIssue(issueId, signalIds, input);
+  }
+
+  setDiscoverySourceAvailability(sessionId: string, available: boolean): number {
+    return this.discovery.setSourceAvailability(sessionId, available);
+  }
+
   createDiscoveredCycle(scenarioId: string, sessionId: string, evidence: EvalDiscoveryEvidence): EvalCycle | undefined {
     if (!this.requireScenario(scenarioId).discoveryEnabled) return undefined;
     const prior = this.store.listCycles().filter(c => c.scenarioId === scenarioId && c.source.discovery);
@@ -3897,10 +4017,16 @@ export class EvalCenter {
       goal: `核查运行 ${evidence.runId} 中的线索：${issue}。请先确认问题能否复现。` }, evidence);
   }
 
-  createCycle(input: CreateEvalCycleInput, discovery?: EvalDiscoveryEvidence): EvalCycle {
+  createCycle(
+    input: CreateEvalCycleInput,
+    discovery?: EvalDiscoveryEvidence,
+    options: { id?: string } = {},
+  ): EvalCycle {
     const scenario = this.requireScenario(input.scenarioId);
     const now = this.now();
-    const id = genId("cyc");
+    const id = options.id ?? genId("cyc");
+    if (!isSafeEvalId(id)) throw new RuntimeError("INVALID_COMMAND", "循环 ID 无效");
+    if (options.id && this.store.getCycle(id)) throw new RuntimeError("INVALID_STATE", `循环已存在：${id}`);
     const goal = input.goal?.trim();
     const sessionTitle = input.sessionTitle?.trim();
     const baseTitle = goal || sessionTitle || "改进循环";

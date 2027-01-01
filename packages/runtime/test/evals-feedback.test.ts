@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { EvalFeedbackRecord, EvalFeedbackRequestRecord, EvalFeedbackView } from "@reprise-lab/protocol";
 import {
+  DiscoveryStore,
   FeedbackStore,
   RuntimeError,
   createRuntime,
@@ -430,6 +431,96 @@ describe("Runtime feedback API", () => {
     await expect(
       rt.putEvalFeedback("a1", { requestId: "r7", sessionId: "s1", expectedRevision: 5, rating: "useful" }),
     ).rejects.toThrow(/会话不存在/);
+  });
+
+  it("ingests explicit feedback into D02 discovery signals by revision and never breaks feedback on discovery storage failure", async () => {
+    const rt = runtime!;
+    await rt.createScenario({ id: "pilot", name: "试点场景", discoveryEnabled: true });
+    writeSessionFile(home, workspace, "s5", { scenarioId: "pilot", runId: "run_p" });
+    const root = path.join(home, "evals", "discovery");
+    const store = new DiscoveryStore({ rootDir: root });
+
+    const unsolved = await rt.putEvalFeedback("a1", {
+      requestId: "disc-1",
+      sessionId: "s5",
+      expectedRevision: 0,
+      rating: "unsolved",
+      reasonCode: "missing_evidence",
+      note: "SECRET-NOTE-D02",
+    });
+    expect(unsolved.scenarioId).toBe("pilot");
+    let signals = store.listSignals();
+    expect(signals).toHaveLength(1);
+    expect(signals[0]).toMatchObject({
+      kind: "feedback",
+      scenarioId: "pilot",
+      workspaceId: expect.stringMatching(/^w_/),
+      sessionId: "s5",
+      runId: "run_p",
+      entryId: "a1",
+      category: "feedback:missing_evidence",
+      objectKey: null,
+      active: true,
+      revision: 1,
+    });
+    const issues = store.listIssues();
+    expect(issues).toHaveLength(1);
+    expect(issues[0]).toMatchObject({ status: "open", uniqueRuns: 1, category: "feedback:missing_evidence" });
+
+    // Revoke/change votes update the same signal by revision; useful/clear are inactive and add no signal.
+    const cleared = await rt.putEvalFeedback("a1", {
+      requestId: "disc-2",
+      sessionId: "s5",
+      expectedRevision: 1,
+      rating: "clear",
+    });
+    expect(cleared.revision).toBe(2);
+    await rt.putEvalFeedback("a1", {
+      requestId: "disc-3",
+      sessionId: "s5",
+      expectedRevision: 2,
+      rating: "useful",
+    });
+    signals = store.listSignals();
+    expect(signals).toHaveLength(1);
+    expect(signals[0]).toMatchObject({ active: false, revision: 3 });
+
+    // Scenarios with discovery disabled record feedback but create no discovery signals.
+    await rt.putEvalFeedback("a1", {
+      requestId: "disc-disabled",
+      sessionId: "s1",
+      expectedRevision: 0,
+      rating: "unsolved",
+      reasonCode: "other",
+    });
+    expect(store.listSignals()).toHaveLength(1);
+
+    for (const dir of ["signals", "issues"]) {
+      const full = path.join(root, dir);
+      for (const file of readdirSync(full)) {
+        if (!file.endsWith(".json")) continue;
+        const raw = readFileSync(path.join(full, file), "utf8");
+        expect(raw).not.toContain("SECRET-NOTE-D02");
+        expect(raw).not.toContain("SECRET-ANSWER-TEXT");
+      }
+    }
+
+    // Corrupt discovery record: feedback still succeeds, discovery fails closed, only a sanitized counter is written.
+    const corrupt = path.join(root, "signals", "sig_corrupt.json");
+    writeFileSync(corrupt, "{broken", "utf8");
+    const again = await rt.putEvalFeedback("a1", {
+      requestId: "disc-4",
+      sessionId: "s5",
+      expectedRevision: 3,
+      rating: "unsolved",
+      reasonCode: "fact_wrong",
+    });
+    expect(again.revision).toBe(4);
+    expect(readFileSync(corrupt, "utf8")).toBe("{broken");
+    expect(store.listErrors()).toMatchObject({ schemaVersion: 1, counts: { ingest_feedback: 1 } });
+    const rawErrors = readFileSync(path.join(root, "errors.json"), "utf8");
+    expect(rawErrors).not.toContain("SECRET");
+    expect(rawErrors).not.toContain(corrupt);
   });
 
   it("rejects malformed input and does not call models while submitting or reading feedback", async () => {

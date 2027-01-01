@@ -16,9 +16,9 @@
 | `StepReceipt` | A01 已实现 / A02 接入 / A03 运行 | 自动推进每一步的幂等收据：`schemaVersion:1` + `attemptId, step, ordinal, operationKey, state, jobId?, attemptRevision?, resultRef?, reservedUsage, actualUsage?, startedAt?, settledAt?`；唯一键 `attemptId + step + ordinal`；`state` 为 `reserved/running/completed/failed/cancelled/unknown` | 不按当前时间重建键；恢复沿用原键；已结算收据不能重复结算 | 已实现协议与 store；A02 预算核销接入；A03 将 `jobId+operationKey+attemptRevision` 写入收据并在 coordinator 中驱动/对账 |
 | 控制事件 | A01 已实现 | `automation.started / step_scheduled / step_completed / paused / stopped / cancelled / awaiting_approval / taken_over`；`schemaVersion:1` + `id, attemptId, cycleId, scenarioId, kind, actor, ts, reasonCode?, reason?, refs?`；记录 actor、时间、原因、引用；strict schema 拒绝额外 prompt/日志字段 | 不作为业务时间线唯一来源（`EvalCycle.events` 仍保留业务事件）；`id` 去重 | 已实现（协议 + `automation-store.ts`） |
 | `EvalFeedback` | D01 已实现 | 一条 assistant 回复的当前有效反馈：`schemaVersion:1` + 会话/条目/run/场景/工作区引用、`rating(useful|unsolved|null)`、`reasonCode?`、`note?<=500`、`revision`；同 session+entry 唯一记录，撤销置 null | 不复制整段回答/图片/工具返回/请求头；无稳定 runId 不建记录；来源失效标 unavailable 且禁自动分析 | 已实现（`evals/feedback.ts` + HTTP/Web）；`resourceRevisionRefs` 留待 V03 |
-| `Signal` | 拟新增 · D02（复用 D01 反馈） | 一次可定位的纠错/反馈/工具故障原始线索；唯一键 = 工作区+场景+session+run/entry+kind+稳定证据 ID；重复投递不增加次数，改票按 `revision` 更新 | 不复制整段会话/图片/请求头；不扫描未授权历史 | D01 反馈记录与稳定 runId 映射已就绪；Signal/Issue/Link 仍待 D02。已有 `EvalCycle.source.discovery` 仅作**历史证据**保留，不回填为 Signal |
-| `Issue` | 拟新增 · D02 | 同一业务问题的证据集合：`open/linked/dismissed/resolved`、`firstSeen/lastSeen/uniqueRuns/sourceRefs/confidenceReason/cycleId?` | 不能凭“你错了”或同工具名跨场景合并；合并/拆分必须可审计 | 未实现。旧自动草稿循环不会被回填 Issue |
-| `Link` | 拟新增 · D02 | `issueId + generation` 唯一的处理周期；先持久化意图再建循环；恢复时先查引用 | 不凭“列表没有”重复建循环 | 未实现 |
+| `Signal` | D02 已实现（复用 D01 反馈） | 一次可定位的纠错/反馈/工具故障原始线索；唯一键 = 工作区+场景+session+run/entry+kind+稳定证据 ID；重复投递不增加次数，改票按 `revision` 更新 | 不复制整段会话/图片/请求头；不扫描未授权历史 | 已实现（`DiscoverySignalSchema` + `discovery-store.ts` + `discovery-engine.ts` + `DiscoveryRun`）。已有 `EvalCycle.source.discovery` 仅作**历史证据**保留，不回填为 Signal |
+| `Issue` | D02 已实现 | 同一业务问题的证据集合：`open/linked/dismissed/resolved`、`firstSeen/lastSeen/uniqueRuns/sourceRefs/confidenceReason/cycleId?` | 不能凭“你错了”或同工具名跨场景合并；合并/拆分必须可审计 | 已实现（确定性归并、主来源、审计、人工采纳/忽略/重开/合并/拆分）；旧自动草稿循环不会被回填 Issue |
+| `Link` | D02 已实现 | `issueId + generation` 唯一的处理周期；先持久化意图再建循环；恢复时先查引用 | 不凭“列表没有”重复建循环 | 已实现（`DiscoveryLinkSchema`/`DiscoveryIntentSchema`，意图→链接→建循环→提交；启动恢复核对实际循环存在性） |
 | `ResourceRevision` | 拟新增 · V01 | 生效资源的**不可变快照**引用：版本 ID、资源键 `{target, workspaceId?, scenarioId?, name}`、父版本、时间、操作人、来源、内容摘要、存在性（`missing`/空串/空列表/`null` 分别编码）、快照引用、依赖摘要 | 不把演化环境快照当作生产发布快照；不存通用密钥/认证/会话/环境值/MCP 请求头 | 未实现。旧提案的 `previousContent` 只作历史对照，**不是完整可回滚版本** |
 | `Release` | 拟新增 · V02 | 一次发布/回滚操作：`releases` 记录动作（promote/rollback）、前后 revision、提案/循环/基线/评测运行、状态（含 `refresh_pending` / `recovery_required`）、复测引用、回滚再关联 `revertsReleaseId` | 不是绕过审批的发布通道；回滚是**新 release**，不删除原晋升事实 | 未实现 |
 
@@ -441,3 +441,51 @@ baseSHA + schemaVersion
 - E2E `e2e/smoke.mjs` 新增 1 项 D01 流程：合成场景创建与 WS 运行、`run.completed` 带 `replyEntryId/runId` 与快照一致、空状态→有用→重放→同 requestId 异内容 409→修订冲突 409→没解决+原因+备注→统计/导出无正文与标识→撤销清空统计且关闭场景无自动循环。
 - 浏览器证据：`e2e/demo.mjs` 隔离 demo 经 Browser 面板进入合成会话 `/sessions/<id>`，验证“这条回答有帮助吗？”控件仅出现在带稳定 `runId` 的完成回复下；实际点按“有用”（服务端 revision 1）→“没解决”选“缺少证据”填写备注并保存（revision 2，统计 unsolved/pending 1）→刷新页面后仅一个有效记录且状态恢复（未自动产生新反馈）→点“撤销”后统计归零、撤销按钮消失；截图 `docs/screenshots/m7-d01-feedback.jpg`。
 - 未做/未验证：未引入 Playwright 自动点击；保存失败重试在服务端测试与控件逻辑中验证，浏览器未自动注入存储故障；D02 的 Signal/Issue/Link 与自动分析消费尚未接入（本卡只提供 `FeedbackStore`/视图与 `isFeedbackEvidenceAvailable` 守门）；V03 负责 `resourceRevisionRefs` 资源版本归因（当前为空/未设，历史 unknown 不回填）；保留期 30 天需负责人确认；未使用真实会话/真实模型（B04/R02）。
+
+
+## 13. D02 落地回补（信号 → 问题 → 循环）
+
+### 13.1 协议与存储（`packages/protocol/src/index.ts` / `evals/discovery-store.ts`）
+
+- 协议新增并导出：`DISCOVERY_SIGNAL_KINDS`（`correction/feedback/tool_failures`）、`DISCOVERY_ISSUE_STATUSES`（`open/linked/dismissed/resolved`）、`DiscoverySignalKindSchema`、`DiscoveryIssueStatusSchema`、`DiscoverySignalSchema`（**strict**，`schemaVersion:1` + `id/workspaceId/scenarioId/sessionId/runId/entryId/kind/evidenceId/category/objectKey/summary/可选 tool|callIds|errorClass|feedbackId/active/sourceAvailable/observedAt/createdAt/updatedAt/revision/issueId`）、`DiscoverySourceRefSchema`、`DiscoveryIssueAuditSchema`、`DiscoveryPrimarySourceSchema`、`DiscoveryIssueSchema`（+`generation/audit/updatedAt/revision`）、`DiscoveryLinkSchema`（`issueId/generation/intentId/trigger(auto|manual)/status(prepared|linked|failed)/cycleId/error?`）、`DiscoveryIntentSchema`（`intentId/issueId/generation/cycleId/trigger/status(prepared|committed|failed)/error?`）及对应 TS 类型。
+- `EvalDiscoveryEvidenceSchema` 改为导出，`kind` 扩展为 `correction|feedback|tool_failures`，新增可选 `errorClass/objectKey/entryId/issueId/generation/intentId/signalIds`（旧字段 `observedAt/runId/fingerprint/tool/callIds` 保持兼容）。Signal/Issue/Link 仅存引用与静态摘要，**不保存整段纠错原文、回答、反馈备注、工具参数或会话内容**；`observedAt/createdAt/updatedAt` 由注入时钟/事件给出。
+- 新 `DiscoveryStore`（`$AGENT_HOME/evals/discovery/`）：`signals/<signalId>.json`、`issues/<issueId>.json`、`links/<issueId>/<generation>.json`（`issueId+generation` 由路径唯一）、`intents/<intentId>.json`、`errors.json`（仅 `schemaVersion:1 + counts + updatedAt` 脱敏计数，key 过滤为 `[a-z0-9_]` 且不存错误文本/路径/正文）。写入同目录临时文件+rename；读取不创建目录、不重写原件；`schemaVersion !== 1`、损坏 JSON、字段无效、归属不一致抛 `RuntimeError("INVALID_STATE")` 并保留原件。`DiscoveryEngine.upsertSignal` 在任何自动写入前先读取 signals/issues/links/intents 四个集合，存储损坏时 fail-closed 不产生半写。
+
+### 13.2 识别与确定性归并（`evals/discovery.ts` / `evals/discovery-engine.ts`）
+
+- 复用单一 `DiscoveryRun`（不新增监听器）：`recordToolStarted(tool, callId, args)` 在 live run 捕获工具参数；`recordFailure(tool, callId, {errorClass, objectKey?})` 按 `工具+故障类别` 聚合，仅同一工具同一故障类别出现 **2 个不同 callId** 时产出证据；`evidences(texts)` 返回最多一条 `correction`（首条匹配 `CORRECTION_OPENING` 的文本，sha256 归一化指纹）与每个 `工具+故障类别` 的 `tool_failures` 证据；保留 `evidence(texts)` 返回首条以兼容旧调用。`extractBusinessObject` 仅抽取标识形态（`A-1`/`ORD_123`/`#123`/纯数字≥5 位）并转大写，不保存自由文本；`classifyToolFailure` 分为 `permission/invalid_arguments/timeout/service_unavailable/not_found/rate_limited/tool_error`。
+- Signal 唯一键：`sha256(workspaceId, scenarioId, sessionId, runId, entryId, kind, evidenceId)` → `sig_<12hex>`；纠错/工具 `evidenceId` 含指纹/工具+故障类别+callIds，反馈 `evidenceId=feedbackId`。重复投递（`incoming.revision <= existing.revision`）直接返回 `duplicate:true`，不增加信号/问题/循环；反馈改票按 `revision` 更新同一 Signal（`unsolved` 为 active，`clear/useful` 为 inactive），并保留既有 issue 关联与分类；旧反馈改票即使在场景关闭后也允许更新已有 Signal，新被动 Signal 必须 `scenario.discoveryEnabled=true`。
+- 归并顺序（先限定 workspace+scenario）：① 同一问题窗口 `now - issue.lastSeen <= windowMs`（默认 7 天）；开放问题或仍关联活动循环（`draft/analyzing/ready/evolving/awaiting_approval/promoted`）的问题可归并；② 同一 `sessionId+runId` 的明确纠错/负反馈归入同一 Issue（一次运行同时点踩+纠正只计一次独立运行）；工具故障不因同 run 合并；③ 跨运行/跨会话必须 `category` 相同且 `objectKey` 非空且相同才归并（工具故障 `category=tool_failure:<tool>:<errorClass>`，故同工具不同故障类别保持独立）；无可靠对象保持独立，可由人工合并/拆分。指纹仅用于去重键与证据引用，不参与归并判断。
+- Issue 重算：`firstSeen/lastSeen/uniqueRuns/sourceRefs/primarySource/confidenceReason/suggestedAction`；`uniqueRuns` 按不同 `sessionId+runId` 计数；`confidenceReason` 标注待确认/纯工具优先 EvalAdvice/单条弱信号仅观察/单条明确负向/≥2 独立运行；`suggestedAction` 纯工具为 `advice`，≥2 独立运行且有明确表述为 `create_draft`，否则 `await_evidence`。每个 Issue 从 `issue_created` 起保存审计（`link_prepared/auto_linked/accepted/dismissed/reopened/merged_from/merged_into/split_created/split_out/primary_source_selected/source_invalid/source_restored/cycle_failed/recovered_link/recovery_failed`）。
+- 自动发起（D02 旧授权基线，D03 将接策略）：仅 `open` 且无 `cycleId`、场景允许发现、`uniqueRuns>=2`、存在 correction/feedback 明确信号、主来源 Signal 为 active 且 `sourceAvailable` 且 `entryId` 非空、当日（UTC）`trigger=auto` 且非 `failed` 的 Link 数 < 默认 **3**；纯工具故障绝不自动建循环。删除循环后 Link 仍保留，所以不恢复当日自动发起额度；创建失败的 Link 标 `failed` 不占额度。`maxAutoStartsPerUtcDay=0` 表示禁止。
+- 采纳/链接保护：`createCycleForIssue` 生成 `generation=max(issue.generation, 既有 links.generation)+1`，依次持久化 Intent（含预分配 `cyc_` ID）→ Link（`prepared`）→ Issue（`link_prepared` 审计，必要时记 `primary_source_selected`），再调用既有 `EvalCenter.createCycle(input, discoveryEvidence, {id: plannedCycleId})`；成功后 Link `linked`/Intent `committed`/Issue `linked+cycleId` 并记 `auto_linked` 或 `accepted`；失败写 `failed` 与 `cycle_failed` 审计并抛 `INTERNAL`。循环输入只带主来源 `sessionId`，其余会话仅留在 `sourceRefs/signalIds`，不拼接多会话上下文；循环目标只使用静态摘要不复制原文。`acceptDiscoveryIssue` 需 active+available+有 `entryId` 的主来源，存储主来源失效或存在多个可用来源时必须显式 `primarySignalId`，否则 `INVALID_STATE`（提示重新选择主来源）；已关联且循环仍存在的重复采纳返回同一 `{cycle, created:false}`，并发调用（同步串行）只产生一个 Link/循环/`accepted` 审计；已关联活动循环的新证据只更新 `uniqueRuns/sourceRefs/confidenceReason`，不修改循环目标、不再建第二个循环；循环已删除/关闭后同对象复发建立新 Issue（需人工重开/采纳确认新一轮）。
+- 人工审阅：`dismissDiscoveryIssue`（已关联存活循环不允许；幂等；审计）、`reopenDiscoveryIssue`、`mergeDiscoveryIssues`（同 workspace+scenario 且均 open；活动 Signal 迁移；被合并方 `resolved` + `merged_into`；主方 `merged_from`）、`splitDiscoveryIssue`（仅 open；必须是所属活动 Signal 的真子集并至少留一条；新建 Issue + `split_out/split_created`）、`setSourceAvailability(sessionId, available)`（更新该会话全部 Signal 并重算受影响 Issue，记 `source_invalid/source_restored`）。
+- 启动恢复：`recoverOnStartup()` 只检查持久化 Link/Intent 引用，不反扫会话历史、不调用模型或创建循环：`prepared` Link 对应 Intent 的 `cycleId` 实际存在 → 幂等补齐 `linked/committed/issue linked` 并记 `recovered_link`；不存在 → Link/Intent 标 `failed`、Issue 记 `recovery_failed`；仅有 prepared Intent 无 Link 也按实际循环存在性补齐或标失败。中心构造捕获恢复阶段损坏错误并写脱敏计数 `discovery_recovery`，不阻止应用启动或吞掉聊天。
+
+### 13.3 运行时接入（`runtime.ts` / `evals/center.ts` / `index.ts`）
+
+- `runtime.ts`：`run.started` 仅在绑定场景 `discoveryEnabled=true` 时创建/重置单个 `DiscoveryRun`；`tool.started` 记录参数；`tool.completed(isError)` 用 `classifyToolFailure` 记录失败；`run.completed` 再次确认场景仍授权且 `stopReason !== "aborted"` 后调用 `observation.evidences(texts)` 并逐条 `recordDiscoveryEvidence(scenarioId, sessionId, evidence, {entryId: replyEntryId})`（异常捕获后仅 `recordDiscoveryError("ingest_run")`，不打断聊天/收尾）；旧 `createDiscoveredCycle` 保留为零写入兼容路径供旧测试/夹具使用。
+- `putEvalFeedback`：反馈与幂等请求保存成功后调用 `ingestFeedbackDiscovery(record, {sourceAvailable:true})`；发现存储失败仅记 `ingest_feedback` 脱敏计数，反馈接口仍返回成功。`restoreArchivedSession`/`deleteArchivedSession` 在文件操作后分别调用 `setDiscoverySourceAvailability(sessionId, true/false)`，失败仅记 `source_restore`/`source_invalidate` 计数。
+- `EvalCenter` 新增委托：`recordDiscoveryEvidence/ingestFeedbackDiscovery/listDiscoverySignals/listDiscoveryIssues/getDiscoveryIssue/listDiscoveryLinks/listDiscoveryIntents/getDiscoveryErrors/recordDiscoveryError/acceptDiscoveryIssue/dismissDiscoveryIssue/reopenDiscoveryIssue/mergeDiscoveryIssues/splitDiscoveryIssue/setDiscoverySourceAvailability`；`EvalCenterOptions` 可选 `discoveryWindowMs/discoveryMaxAutoStartsPerUtcDay` 供确定性测试。`packages/runtime/src/index.ts` 导出 `DiscoveryStore/DiscoveryEngine/DISCOVERY_WINDOW_MS/DISCOVERY_MAX_AUTO_STARTS_PER_UTC_DAY`、相关类型与 `DiscoveryRun/classifyToolFailure/extractBusinessObject`。
+
+### 13.4 合成验收数据集（`evals-discovery.test.ts`）
+
+至少 20 条合成事件（覆盖重投、同一 run 两条信号、改票、跨场景同句、同工具不同故障、跨会话同问题、弱信号、主来源失效、删除后再来、并发采纳、配额/跨日/7 天窗口、重启重放）。预期与实测对照：
+
+| 指标 | 预期 | 实测 |
+| --- | ---: | ---: |
+| Signal 总数（去重后） | 23 | 23 |
+| Issue 总数 | 14 | 14 |
+| 当前 EvalCycle 数（C1/C3 删除后） | 4 | 4 |
+| Link/Intent 处理周期总数 | 6（自动 4 + 人工 2） | 6（自动 4 + 人工 2） |
+| 重复投递新增调用/记录 | 0 | 0 |
+| 发现/采纳触发的模型/内核调用 | 0 | 0 |
+
+覆盖：① 纠错 A-1 单条观察；② 精确重投忽略；③ 同 run 负反馈归并唯一运行；④ 改票 revision 更新不新增；⑤ 异场景同句隔离；⑥ 第二独立运行自动建 C1（主来源只取 s1）；⑦-⑧ 同工具 timeout/permission 不同故障类别分别建 issue 且 `advice`；⑨ 同故障第二运行 uniqueRuns=2 仍不自动建；⑩-⑪ 无对象弱句跨运行保持独立 `待确认`；⑫-⑭ 主来源 s8 失效阻塞自动，人工显式选 s9 主来源后人工建 C2（`primary_source_selected` + `accepted` 审计）；⑮ 删除 C1 后重投仍忽略；⑯ 删除循环后同对象复发建新 Issue；⑰-⑱ 当日自动额度 3 用满（C3/C4）；⑲ 第四问题 E-5 暂停待审；⑳ 并发采纳只建一个 C5（一次 `created:true`、一次 `created:false`、Link 1、`accepted` 审计 1）；㉑ 删除 C3 不恢复当日额度，F-6 不自动；㉒ UTC 跨日恢复额度建 C6；㉓ 8 天后超出 7 天窗口同对象建新 Issue；㉔ 重启后哈希树不变、重投仍忽略。
+- 额外测试覆盖：合并/拆分/忽略/重开审计与跨场景拒绝；同 run 同工具不同故障类别不合并；活动循环新证据只更新证据不改目标；`abandonCycle` 后复发新建 Issue；损坏 Link 启动恢复只记 `discovery_recovery` 不阻止启动；持久化 prepared Link/Intent 对应循环存在时幂等恢复、缺失时标失败且再次采纳用 generation 2；损坏 Signal 文件 fail-closed 且保留原件；`DiscoveryRun` 多证据/对象/故障分类单测；运行时反馈写入/改票/撤销发现接线与存储故障不打断反馈；协议 schema 校验（strict/版本/枚举）。
+
+### 13.5 验证与未做项
+
+- 单测与全量：protocol **41**（新增 D02 schema 1 项）/ web **45** / runtime **346**（新增 `evals-discovery.test.ts` 8 项、`evals-feedback.test.ts` 增 1 项至 6 项）/ server **16** = **448**；`pnpm verify:offline` 通过（e2e **347/347**，benchmark **1131/1131**）。
+- E2E `e2e/smoke.mjs` 新增 1 项 D02 实时流程：`discoveryEnabled` 合成场景下两条独立真实 mock LLM 运行的纠错 → 2 个确定性 Signal（同一对象/不同条目）、1 个 Issue（`linked`、`uniqueRuns=2`、主来源为第一条会话）、1 个 committed Intent + linked Link + 1 个 draft EvalCycle（`source.discovery.issueId/generation=1`），发现目录不含原文句子。
+- 未做/未验证：D03 场景策略模式（off/observe/assist/improve）、策略授权来源、UTC 配额读取策略值与 `retentionDays` 清理（当前复用旧 `scenario.discoveryEnabled` 与默认 7 天/每日 3 次；Signal 最小去重凭据暂不自动过期，原文从未复制）；D04 线索箱页面与 HTTP `/api/evals/issues` 路由（D02 只提供运行/中心内部方法，不改 `/v1`）；真实中断用持久化 prepared Link/Intent + `m7-harness` 重启模拟，未做进程级 `kill -9` 注入；真实模型/真实业务数据属 B04/R02；未启动新浏览器流程（无前端改动）。

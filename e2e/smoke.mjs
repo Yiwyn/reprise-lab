@@ -5763,6 +5763,108 @@ try {
     }),
   );
 
+  // ---------- D02 discovery: live corrections -> signals -> one issue -> one draft cycle ----------
+  const d02Scenario = await http(baseUrl, "/api/scenarios", {
+    method: "POST",
+    body: {
+      id: "discovery-e2e",
+      name: "发现闭环场景",
+      model: "mockllm/mock-1",
+      mcpServers: [],
+      skills: [],
+      discoveryEnabled: true,
+      systemPrompt: "DISCOVERY_RULE",
+    },
+  });
+  const d02Run = async (text) => {
+    const created = await http(baseUrl, "/api/sessions", { method: "POST", body: { scenarioId: "discovery-e2e" } });
+    const sid = created.json?.id;
+    let completed = null;
+    if (sid) {
+      const wsD02 = await openWs(wsUrl);
+      await wsD02.request("session.subscribe", { sessionId: sid, afterSeq: 0 });
+      const start = wsD02.nextSeq();
+      await wsD02.request("session.command", { sessionId: sid, command: { type: "prompt", text } });
+      completed = await wsD02.waitEvent((e) => e.type === "run.completed", { from: start });
+      wsD02.close();
+    }
+    return { sid, completed };
+  };
+  const d02First = await d02Run("不对，订单 A-1 状态错了");
+  const d02Second = await d02Run("不对，订单 A-1 金额不对");
+  const d02CyclesRes = await http(baseUrl, "/api/evals/cycles");
+  const d02ScenarioCycles = (Array.isArray(d02CyclesRes.json) ? d02CyclesRes.json : []).filter(
+    (cycle) => cycle.scenarioId === "discovery-e2e",
+  );
+  const d02CycleDetail = d02ScenarioCycles[0]?.id
+    ? await http(baseUrl, `/api/evals/cycles/${d02ScenarioCycles[0].id}`)
+    : { status: 0, json: null };
+  const d02Root = path.join(agentHome, "evals", "discovery");
+  const d02Signals = [];
+  const d02Issues = [];
+  const d02Intents = [];
+  const d02Links = [];
+  const d02Raw = [];
+  for (const [sub, target] of [
+    ["signals", d02Signals],
+    ["issues", d02Issues],
+    ["intents", d02Intents],
+  ]) {
+    const dir = path.join(d02Root, sub);
+    for (const name of (await readdir(dir).catch(() => [])).filter((n) => n.endsWith(".json"))) {
+      const raw = await readFile(path.join(dir, name), "utf8");
+      d02Raw.push(raw);
+      target.push(JSON.parse(raw));
+    }
+  }
+  const d02LinksRoot = path.join(d02Root, "links");
+  for (const issueDir of await readdir(d02LinksRoot).catch(() => [])) {
+    const dir = path.join(d02LinksRoot, issueDir);
+    for (const name of (await readdir(dir).catch(() => [])).filter((n) => n.endsWith(".json"))) {
+      const raw = await readFile(path.join(dir, name), "utf8");
+      d02Raw.push(raw);
+      d02Links.push(JSON.parse(raw));
+    }
+  }
+  const d02RawAll = d02Raw.join("\n");
+  check(
+    "D02 discovery: two independent live corrections create two deterministic signals, one issue and one link-protected draft cycle without raw correction copies",
+    d02Scenario.status === 200 &&
+      d02First.completed?.payload?.stopReason === "completed" &&
+      d02Second.completed?.payload?.stopReason === "completed" &&
+      d02Signals.length === 2 &&
+      d02Signals.every((s) => s.kind === "correction" && s.scenarioId === "discovery-e2e" && s.objectKey === "A-1" && s.entryId) &&
+      d02Signals[0].id !== d02Signals[1].id &&
+      d02Issues.length === 1 &&
+      d02Issues[0].status === "linked" &&
+      d02Issues[0].uniqueRuns === 2 &&
+      d02Issues[0].sourceRefs?.length === 2 &&
+      d02Issues[0].primarySource?.sessionId === d02First.sid &&
+      d02Links.length === 1 &&
+      d02Links[0].status === "linked" &&
+      d02Intents.length === 1 &&
+      d02Intents[0].status === "committed" &&
+      d02ScenarioCycles.length === 1 &&
+      d02ScenarioCycles[0].id === d02Links[0].cycleId &&
+      d02CycleDetail.status === 200 &&
+      d02CycleDetail.json?.source?.sessionId === d02First.sid &&
+      d02CycleDetail.json?.source?.discovery?.issueId === d02Issues[0].id &&
+      d02CycleDetail.json?.source?.discovery?.generation === 1 &&
+      !d02RawAll.includes("状态错了") &&
+      !d02RawAll.includes("金额不对"),
+    JSON.stringify({
+      scenario: d02Scenario.status,
+      first: [d02First.sid, d02First.completed?.payload?.stopReason],
+      second: [d02Second.sid, d02Second.completed?.payload?.stopReason],
+      signals: d02Signals.length,
+      issues: d02Issues.length,
+      issue: d02Issues[0] ? { status: d02Issues[0].status, uniqueRuns: d02Issues[0].uniqueRuns } : null,
+      links: d02Links.length,
+      intents: d02Intents.length,
+      cycles: d02ScenarioCycles.length,
+    }),
+  );
+
   // ---------- AGENT_TOKEN auth ----------
   const staleRunPath = path.join(agentHome, "api", "runs", "run_stale000001.json");
   await mkdir(path.dirname(staleRunPath), { recursive: true });

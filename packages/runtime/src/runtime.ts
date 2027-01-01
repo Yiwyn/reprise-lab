@@ -113,7 +113,7 @@ import {
 } from "@reprise-lab/protocol";
 import { RuntimeError } from "./errors.js";
 import { AttachmentStore } from "./attachments/store.js";
-import { DiscoveryRun } from "./evals/discovery.js";
+import { DiscoveryRun, classifyToolFailure } from "./evals/discovery.js";
 import { EvalCenter, type EvalJobEnqueueOptions } from "./evals/center.js";
 import { AutomationBudgetLedger } from "./evals/budget.js";
 import { AutomationCoordinator, type AutomationCoordinatorActions } from "./evals/automation-coordinator.js";
@@ -840,6 +840,16 @@ export class Runtime implements AgentService {
         }
         throw new RuntimeError("INTERNAL", "保存反馈失败，请稍后重试");
       }
+      try {
+        // Deterministic D02 ingestion; feedback persistence already succeeded and chat is unaffected on failure.
+        this.evals.ingestFeedbackDiscovery(record, { sourceAvailable: true });
+      } catch {
+        try {
+          this.evals.recordDiscoveryError("ingest_feedback");
+        } catch {
+          // best-effort counter
+        }
+      }
       return response;
     });
   }
@@ -952,8 +962,12 @@ export class Runtime implements AgentService {
       if (active.scenarioId && this.scenarios.get(active.scenarioId)?.discoveryEnabled) {
         active.discoveryRun = new DiscoveryRun(draft.payload.runId);
       }
+    } else if (draft.type === "tool.started") {
+      active?.discoveryRun?.recordToolStarted(draft.payload.tool, draft.payload.callId, draft.payload.args);
     } else if (draft.type === "tool.completed" && draft.payload.isError) {
-      active?.discoveryRun?.recordFailure(draft.payload.tool, draft.payload.callId);
+      active?.discoveryRun?.recordFailure(draft.payload.tool, draft.payload.callId, {
+        errorClass: classifyToolFailure(draft.payload.content),
+      });
     }
     if (draft.type === "run.completed") {
       const live = this.live.get(sessionId);
@@ -971,13 +985,20 @@ export class Runtime implements AgentService {
           draft.payload.stopReason !== "aborted"
         ) {
           try {
-            const evidence = observation.evidence(texts);
-            if (evidence) {
-              // Pilot scope: record a draft cycle with its source; the user starts analysis from the cycle.
-              this.evals.createDiscoveredCycle(live.scenarioId, sessionId, evidence);
+            // Single D02 pipeline: signals -> issues -> (threshold/adopted) intent-protected draft cycle.
+            const evidences = observation.evidences(texts);
+            for (const evidence of evidences) {
+              this.evals.recordDiscoveryEvidence(live.scenarioId, sessionId, evidence, {
+                entryId: draft.payload.replyEntryId ?? evidence.entryId ?? null,
+              });
             }
           } catch {
-            // Discovery storage failures must never interrupt the user's session.
+            // Discovery storage failures only bump a sanitized counter and never interrupt the chat.
+            try {
+              this.evals.recordDiscoveryError("ingest_run");
+            } catch {
+              // best-effort counter
+            }
           }
         }
         // Steering inputs still in the queue were never delivered into the run; drop them and
@@ -1452,6 +1473,15 @@ export class Runtime implements AgentService {
     } catch {
       // sidecar is optional
     }
+    try {
+      this.evals.setDiscoverySourceAvailability(sessionId, true);
+    } catch {
+      try {
+        this.evals.recordDiscoveryError("source_restore");
+      } catch {
+        // best-effort counter
+      }
+    }
     const times = await this.fileTimes(restoredFile);
     const marker = await this.kernel.readSessionScenarioId(restoredFile);
     const title = archived?.title ?? titleFromEntries(await this.readEntries(restoredFile));
@@ -1474,6 +1504,15 @@ export class Runtime implements AgentService {
     await rm(archivedFile, { force: true });
     const sidecarArchiveFile = path.join(this.kernel.agentHome, SIDECAR_DIR, "archive", `${sessionId}.jsonl`);
     await rm(sidecarArchiveFile, { force: true });
+    try {
+      this.evals.setDiscoverySourceAvailability(sessionId, false);
+    } catch {
+      try {
+        this.evals.recordDiscoveryError("source_invalidate");
+      } catch {
+        // best-effort counter
+      }
+    }
   }
 
   async forkSession(sessionId: string, input: ForkSessionInput): Promise<SessionInfo> {

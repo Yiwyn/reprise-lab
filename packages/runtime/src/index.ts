@@ -88,6 +88,22 @@ export type {
   AutomationRecoverySummary,
   AutomationStartInput,
 } from "./evals/automation-coordinator.js";
+export { DiscoveryStore } from "./evals/discovery-store.js";
+export type { DiscoveryStoreOptions } from "./evals/discovery-store.js";
+export {
+  DiscoveryEngine,
+  DISCOVERY_MAX_AUTO_STARTS_PER_UTC_DAY,
+  DISCOVERY_WINDOW_MS,
+  discoverySignalIdForKey,
+} from "./evals/discovery-engine.js";
+export type {
+  DiscoveryAcceptResult,
+  DiscoveryEngineOptions,
+  DiscoveryIngestResult,
+  DiscoveryRecoveryResult,
+  DiscoveryReviewInput,
+} from "./evals/discovery-engine.js";
+export { DiscoveryRun, classifyToolFailure, extractBusinessObject } from "./evals/discovery.js";
 export {
   FeedbackStore,
   DEFAULT_FEEDBACK_RETENTION_DAYS,

@@ -48,6 +48,13 @@ import {
   EvalFeedbackViewSchema,
   EvalFeedbackRequestRecordSchema,
   EvalFeedbackExportSchema,
+  DiscoverySignalSchema,
+  DiscoveryIssueSchema,
+  DiscoveryLinkSchema,
+  DiscoveryIntentSchema,
+  DiscoverySignalKindSchema,
+  DiscoveryIssueStatusSchema,
+  EvalDiscoveryEvidenceSchema,
   SessionEntryViewSchema,
   SessionEventPayloadSchemas,
   ExportFormatSchema,
@@ -1616,5 +1623,112 @@ describe("feedback protocol schemas (D01)", () => {
     expect(
       SessionEventPayloadSchemas["run.completed"].parse({ runId: "run_1", stopReason: "completed", replyEntryId: "a1" }).replyEntryId,
     ).toBe("a1");
+  });
+});
+
+
+describe("discovery protocol schemas (D02)", () => {
+  it("validates signal/issue/link/intent records and discovery evidence with schemaVersion 1", () => {
+    const now = 1_700_000_000_000;
+    expect(DiscoverySignalKindSchema.options).toEqual(["correction", "feedback", "tool_failures"]);
+    expect(DiscoveryIssueStatusSchema.options).toEqual(["open", "linked", "dismissed", "resolved"]);
+    const disposition = EvalDiscoveryEvidenceSchema.parse({
+      observedAt: now,
+      runId: "run_1",
+      kind: "correction",
+      fingerprint: "a".repeat(64),
+      objectKey: "A-1",
+      entryId: "e1",
+      issueId: "iss_1",
+      generation: 1,
+      intentId: "dint_1",
+      signalIds: ["sig_1"],
+    });
+    expect(disposition.kind).toBe("correction");
+    expect(disposition.signalIds).toEqual(["sig_1"]);
+    expect(EvalDiscoveryEvidenceSchema.safeParse({ ...disposition, kind: "other" }).success).toBe(false);
+
+    const signal = DiscoverySignalSchema.parse({
+      schemaVersion: 1,
+      id: "sig_1",
+      workspaceId: "w_1",
+      scenarioId: "pilot",
+      sessionId: "s1",
+      runId: "run_1",
+      entryId: "e1",
+      kind: "feedback",
+      evidenceId: "fb_1",
+      category: "feedback:missing_evidence",
+      objectKey: null,
+      summary: "用户反馈没解决（缺少证据）",
+      feedbackId: "fb_1",
+      active: true,
+      sourceAvailable: true,
+      observedAt: now,
+      createdAt: now,
+      updatedAt: now,
+      revision: 1,
+      issueId: "iss_1",
+    });
+    expect(signal.kind).toBe("feedback");
+    expect(DiscoverySignalSchema.safeParse({ ...signal, schemaVersion: 2 }).success).toBe(false);
+    expect(DiscoverySignalSchema.safeParse({ ...signal, extra: true }).success).toBe(false);
+    expect(DiscoverySignalSchema.safeParse({ ...signal, revision: 0 }).success).toBe(false);
+
+    const issue = DiscoveryIssueSchema.parse({
+      schemaVersion: 1,
+      id: "iss_1",
+      workspaceId: "w_1",
+      scenarioId: "pilot",
+      category: "explicit_correction",
+      objectKey: "A-1",
+      status: "linked",
+      firstSeen: now,
+      lastSeen: now,
+      uniqueRuns: 2,
+      sourceRefs: [],
+      primarySource: { signalId: "sig_1", sessionId: "s1", runId: "run_1", entryId: "e1" },
+      confidenceReason: "同场景同对象至少 2 次独立运行证据，可进入人工审阅",
+      suggestedAction: "create_draft",
+      cycleId: "cyc_1",
+      generation: 1,
+      audit: [{ at: now, actor: "system", action: "issue_created" }],
+      createdAt: now,
+      updatedAt: now,
+      revision: 1,
+    });
+    expect(issue.status).toBe("linked");
+    expect(DiscoveryIssueSchema.safeParse({ ...issue, status: "closed" }).success).toBe(false);
+    expect(DiscoveryIssueSchema.safeParse({ ...issue, schemaVersion: 2 }).success).toBe(false);
+
+    const link = DiscoveryLinkSchema.parse({
+      schemaVersion: 1,
+      issueId: "iss_1",
+      generation: 1,
+      intentId: "dint_1",
+      trigger: "auto",
+      status: "prepared",
+      cycleId: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(link.status).toBe("prepared");
+    expect(DiscoveryLinkSchema.safeParse({ ...link, generation: 0 }).success).toBe(false);
+    expect(DiscoveryLinkSchema.safeParse({ ...link, status: "committed" }).success).toBe(false);
+
+    const intent = DiscoveryIntentSchema.parse({
+      schemaVersion: 1,
+      intentId: "dint_1",
+      issueId: "iss_1",
+      generation: 1,
+      cycleId: "cyc_1",
+      trigger: "auto",
+      status: "committed",
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(intent.cycleId).toBe("cyc_1");
+    expect(DiscoveryIntentSchema.safeParse({ ...intent, schemaVersion: 2 }).success).toBe(false);
+    expect(DiscoveryIntentSchema.safeParse({ ...intent, trigger: "system" }).success).toBe(false);
   });
 });

@@ -2052,13 +2052,24 @@ export const EvalCycleEventSchema = z.object({
 });
 export type EvalCycleEvent = z.infer<typeof EvalCycleEventSchema>;
 
-const EvalDiscoveryEvidenceSchema = z.object({
+export const EvalDiscoveryEvidenceSchema = z.object({
   observedAt: z.number(),
   runId: z.string(),
-  kind: z.enum(["correction", "tool_failures"]),
+  kind: z.enum(["correction", "feedback", "tool_failures"]),
   fingerprint: z.string(),
   tool: z.string().optional(),
   callIds: z.array(z.string()).max(2).optional(),
+  /** Deterministic tool failure class (D02; absent in legacy records). */
+  errorClass: z.string().max(80).optional(),
+  /** Normalized business object for deterministic grouping (hashable identifier only). */
+  objectKey: z.string().max(200).optional(),
+  /** Precise reply turn entry reference when available. */
+  entryId: z.string().optional(),
+  /** D02 link trace fields (optional, absent in legacy auto drafts). */
+  issueId: z.string().optional(),
+  generation: z.number().int().positive().optional(),
+  intentId: z.string().optional(),
+  signalIds: z.array(z.string()).max(100).optional(),
 });
 export type EvalDiscoveryEvidence = z.infer<typeof EvalDiscoveryEvidenceSchema>;
 
@@ -3524,6 +3535,129 @@ export const EvalFeedbackRequestRecordSchema = z.object({
   updatedAt: z.number(),
 });
 export type EvalFeedbackRequestRecord = z.infer<typeof EvalFeedbackRequestRecordSchema>;
+
+// ---------------------------------------------------------------------------
+// D02 discovery: Signal -> Issue -> Link/Intent (schemaVersion 1)
+// ---------------------------------------------------------------------------
+
+export const DISCOVERY_SIGNAL_KINDS = ["correction", "feedback", "tool_failures"] as const;
+export const DiscoverySignalKindSchema = z.enum(DISCOVERY_SIGNAL_KINDS);
+export type DiscoverySignalKind = z.infer<typeof DiscoverySignalKindSchema>;
+
+export const DISCOVERY_ISSUE_STATUSES = ["open", "linked", "dismissed", "resolved"] as const;
+export const DiscoveryIssueStatusSchema = z.enum(DISCOVERY_ISSUE_STATUSES);
+export type DiscoveryIssueStatus = z.infer<typeof DiscoveryIssueStatusSchema>;
+
+export const DiscoverySignalSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    id: z.string(),
+    workspaceId: z.string(),
+    scenarioId: z.string(),
+    sessionId: z.string(),
+    runId: z.string(),
+    entryId: z.string().nullable(),
+    kind: DiscoverySignalKindSchema,
+    /** Stable evidence identifier within the signal key (fingerprint/tool+failure/callIds/feedbackId). */
+    evidenceId: z.string().min(1).max(240),
+    category: z.string().min(1).max(160),
+    objectKey: z.string().max(200).nullable(),
+    /** Sanitized static summary; never a copy of the correction/answer/feedback note text. */
+    summary: z.string().min(1).max(200),
+    tool: z.string().max(120).optional(),
+    callIds: z.array(z.string().max(120)).max(2).optional(),
+    errorClass: z.string().max(80).optional(),
+    feedbackId: z.string().max(120).optional(),
+    active: z.boolean(),
+    sourceAvailable: z.boolean(),
+    observedAt: z.number(),
+    createdAt: z.number(),
+    updatedAt: z.number(),
+    revision: z.number().int().positive(),
+    issueId: z.string().nullable(),
+  })
+  .strict();
+export type DiscoverySignal = z.infer<typeof DiscoverySignalSchema>;
+
+export const DiscoverySourceRefSchema = z.object({
+  signalId: z.string(),
+  sessionId: z.string(),
+  runId: z.string(),
+  entryId: z.string().nullable(),
+  kind: DiscoverySignalKindSchema,
+  evidenceId: z.string(),
+  observedAt: z.number(),
+  sourceStatus: z.enum(["available", "unavailable"]),
+});
+export type DiscoverySourceRef = z.infer<typeof DiscoverySourceRefSchema>;
+
+export const DiscoveryIssueAuditSchema = z.object({
+  at: z.number(),
+  actor: z.enum(["system", "user"]),
+  action: z.string().min(1).max(80),
+  detail: z.string().max(300).optional(),
+});
+export type DiscoveryIssueAudit = z.infer<typeof DiscoveryIssueAuditSchema>;
+
+export const DiscoveryPrimarySourceSchema = z.object({
+  signalId: z.string(),
+  sessionId: z.string(),
+  runId: z.string(),
+  entryId: z.string().nullable(),
+});
+export type DiscoveryPrimarySource = z.infer<typeof DiscoveryPrimarySourceSchema>;
+
+export const DiscoveryIssueSchema = z.object({
+  schemaVersion: z.literal(1),
+  id: z.string(),
+  workspaceId: z.string(),
+  scenarioId: z.string(),
+  category: z.string().min(1).max(160),
+  objectKey: z.string().max(200).nullable(),
+  status: DiscoveryIssueStatusSchema,
+  firstSeen: z.number(),
+  lastSeen: z.number(),
+  uniqueRuns: z.number().int().nonnegative(),
+  sourceRefs: z.array(DiscoverySourceRefSchema),
+  primarySource: DiscoveryPrimarySourceSchema.nullable(),
+  confidenceReason: z.string().min(1).max(400),
+  suggestedAction: z.enum(["advice", "create_draft", "await_evidence"]),
+  cycleId: z.string().nullable(),
+  generation: z.number().int().nonnegative(),
+  audit: z.array(DiscoveryIssueAuditSchema),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+  revision: z.number().int().positive(),
+});
+export type DiscoveryIssue = z.infer<typeof DiscoveryIssueSchema>;
+
+export const DiscoveryLinkSchema = z.object({
+  schemaVersion: z.literal(1),
+  issueId: z.string(),
+  generation: z.number().int().positive(),
+  intentId: z.string(),
+  trigger: z.enum(["auto", "manual"]),
+  status: z.enum(["prepared", "linked", "failed"]),
+  cycleId: z.string().nullable(),
+  error: z.string().max(200).optional(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+export type DiscoveryLink = z.infer<typeof DiscoveryLinkSchema>;
+
+export const DiscoveryIntentSchema = z.object({
+  schemaVersion: z.literal(1),
+  intentId: z.string(),
+  issueId: z.string(),
+  generation: z.number().int().positive(),
+  cycleId: z.string(),
+  trigger: z.enum(["auto", "manual"]),
+  status: z.enum(["prepared", "committed", "failed"]),
+  error: z.string().max(200).optional(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+export type DiscoveryIntent = z.infer<typeof DiscoveryIntentSchema>;
 
 // ---------------------------------------------------------------------------
 // WebSocket frames
