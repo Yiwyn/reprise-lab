@@ -17,11 +17,13 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFile
 import path from "node:path";
 import {
   DiscoveryIntentSchema,
+  DiscoveryIssueRequestRecordSchema,
   DiscoveryIssueSchema,
   DiscoveryLinkSchema,
   DiscoverySignalSchema,
   type DiscoveryIntent,
   type DiscoveryIssue,
+  type DiscoveryIssueRequestRecord,
   type DiscoveryLink,
   type DiscoverySignal,
 } from "@reprise-lab/protocol";
@@ -46,6 +48,7 @@ export class DiscoveryStore {
   readonly issuesDir: string;
   readonly linksDir: string;
   readonly intentsDir: string;
+  readonly requestsDir: string;
   readonly errorsFile: string;
 
   constructor(options: DiscoveryStoreOptions) {
@@ -54,6 +57,7 @@ export class DiscoveryStore {
     this.issuesDir = path.join(this.rootDir, "issues");
     this.linksDir = path.join(this.rootDir, "links");
     this.intentsDir = path.join(this.rootDir, "intents");
+    this.requestsDir = path.join(this.rootDir, "requests");
     this.errorsFile = path.join(this.rootDir, "errors.json");
   }
 
@@ -242,6 +246,31 @@ export class DiscoveryStore {
     }
     this.assertId(parsed.data.intentId, "intent");
     atomicWriteJson(path.join(this.intentsDir, `${parsed.data.intentId}.json`), parsed.data);
+    return parsed.data;
+  }
+
+  // ------------------------- review action requests ----------------------
+
+  private requestFile(requestId: string): string {
+    if (!requestId || requestId.length > 120) throw new RuntimeError("INVALID_COMMAND", "requestId 无效");
+    const hash = crypto.createHash("sha256").update(requestId).digest("hex");
+    return path.join(this.requestsDir, `${hash}.json`);
+  }
+
+  getRequest(requestId: string): DiscoveryIssueRequestRecord | null {
+    const file = this.requestFile(requestId);
+    if (!existsSync(file)) return null;
+    const record = this.decode(this.readRaw(file, "发现审阅请求"), DiscoveryIssueRequestRecordSchema, "发现审阅请求");
+    if (record.requestId !== requestId) throw new RuntimeError("INVALID_STATE", "发现审阅请求记录归属不一致");
+    return record;
+  }
+
+  saveRequest(record: DiscoveryIssueRequestRecord): DiscoveryIssueRequestRecord {
+    const parsed = DiscoveryIssueRequestRecordSchema.safeParse(record);
+    if (!parsed.success) {
+      throw new RuntimeError("INVALID_COMMAND", `发现审阅请求字段无效：${parsed.error.issues[0]?.message ?? "invalid"}`);
+    }
+    atomicWriteJson(this.requestFile(parsed.data.requestId), parsed.data);
     return parsed.data;
   }
 

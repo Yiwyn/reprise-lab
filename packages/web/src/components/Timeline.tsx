@@ -327,7 +327,9 @@ export function EntriesView({
         .filter((b): b is Extract<ContentBlock, { type: "image" }> => b.type === "image")
         .map((b) => ({ attachmentId: b.attachmentId, mimeType: b.mimeType, ...(b.name ? { name: b.name } : {}) }));
       items.push(
-        <UserBubble key={entry.id} text={text} images={images} onFork={onFork ? () => onFork(entry.id) : undefined} />,
+        <div key={entry.id} id={`entry-${entry.id}`} data-entry-id={entry.id} className="scroll-mt-24">
+          <UserBubble text={text} images={images} onFork={onFork ? () => onFork(entry.id) : undefined} />
+        </div>,
       );
     } else if (entry.author === "summary") {
       const s = entry.blocks.find((b) => b.type === "summary");
@@ -351,22 +353,23 @@ export function EntriesView({
           break;
         }
         items.push(
-          <ProcessGroup
-            key={entry.id}
-            entries={group}
-            tools={tools}
-            toolResults={toolResults}
-            onFork={onFork}
-          />,
+          <div key={entry.id} id={`entry-${entry.id}`} data-entry-id={entry.id} className="scroll-mt-24">
+            <ProcessGroup
+              entries={group}
+              tools={tools}
+              toolResults={toolResults}
+              onFork={onFork}
+            />
+          </div>,
         );
         i = j - 1;
       } else {
         const eligibleFeedback =
           feedback && entry.runId && !isProcessEntry(entry) && hasFeedbackEligibleText(entry);
         items.push(
-          <AssistantBubble
-            key={entry.id}
-            entry={entry}
+          <div key={entry.id} id={`entry-${entry.id}`} data-entry-id={entry.id} className="scroll-mt-24">
+            <AssistantBubble
+              entry={entry}
             tools={tools}
             toolResults={toolResults}
             onFork={onFork ? () => onFork(entry.id) : undefined}
@@ -383,7 +386,8 @@ export function EntriesView({
                 />
               ) : undefined
             }
-          />,
+            />
+          </div>,
         );
       }
     }

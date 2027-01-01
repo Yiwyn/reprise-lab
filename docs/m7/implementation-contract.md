@@ -541,3 +541,48 @@ baseSHA + schemaVersion
 - 浏览器：`e2e/demo.mjs` 场景页卡片展示策略 `off · r1`、来源/配额/保留期与「停止所有自动推进」，编辑弹层显示「发现与自动推进策略」区块与策略摘要（含数据范围、每日/单次预算与停止方式）；已截图核对渲染，未做自动化浏览器点按保存/升级确认流程（由 HTTP E2E 与服务端/运行时测试覆盖）。
 - 未做/未验证：`retentionDays` 自动清理任务尚未接入（字段已持久化/展示，Signal/Issue 最小凭据过期清理留待后续）；`approvedEvaluationPackRef` 仅保存与展示，评估包预置审批消费仍由后续卡接入；旧 `docs/m7` 兼容样本保持只读可打开但不再驱动任何自动行为；真实数据/真实模型属 B04/R02。
 
+---
+
+## 15. D04 落地回补（线索箱、原始证据直达与观察期准备）
+
+- 协议（`packages/protocol/src/index.ts`）：新增 `DiscoveryIssueAcceptInputSchema`/`DiscoveryIssueLinkInputSchema`/`DiscoveryIssueReviewInputSchema`/`DiscoveryIssueMergeInputSchema`/`DiscoveryIssueSplitInputSchema`（strict，`requestId` + `expectedRevision`，拒绝伪造 actor）、`DiscoveryIssueRequestRecordSchema` 与类型 `DiscoveryIssueList/View/AcceptResult/LinkResult`。
+- 运行时（`runtime.ts` / `discovery-engine.ts` / `discovery-store.ts` / `center.ts`）：`DiscoveryEngine.linkDiscoveryIssueToCycle` 支持关联同场景、非归档已有循环（写 committed Intent + linked Link + `linked_existing` 审计，缺可追溯证据拒绝）；`DiscoveryStore.requests/<sha256(requestId)>` 持久化幂等结果；`Runtime` 新增 `listEvalIssues`（`scenarioId/status/cursor/limit` 稳定分页：`lastSeen desc, id asc`，不透明 base64url cursor）、`getEvalIssue`（信号/链接/循环引用、证据可用性按真实会话文件与条目判定，不返回正文/凭据）、`acceptEvalIssue`/`linkEvalIssue`/`dismissEvalIssue`/`reopenEvalIssue`/`mergeEvalIssue`/`splitEvalIssue`：先授权/占用归属再 requestId 幂等/冲突再 `expectedRevision`（409）最后执行；`off` 缺失证据禁 accept/link/merge/split，dismiss/reopen 仍可用；采纳默认只建 draft；关联循环已删除时问题可重开。`EvalCenter` 增加对应委托与 `getDiscoveryRequest/saveDiscoveryRequest`。
+- 内部 HTTP（`packages/server/src/app.ts`）：`GET /api/evals/issues?scenarioId=&status=&cursor=&limit=`、`GET /api/evals/issues/:id`、`POST /api/evals/issues/:id/{accept,link,dismiss,reopen,merge,split}`（管理员鉴权；400/404/409 沿用错误码）。
+- Web：新增 `components/EvalIssuesPanel.tsx`，`/evals/issues` 路由与 `/evals`「待审问题」入口（`evals-open-issues`/`issues-back-cycles`）；卡片展示场景、原因、首/最近时间、独立运行数、原轮次链接、建议动作、是否关联；详情仅展示引用/静态摘要，支持主来源选择、来源链接 `/sessions/<id>?entry=<entryId>`、关联已有循环、合并/拆分二次确认、标误报/重开；证据不可用时禁用自动处理并显示提示。`Timeline.tsx` 为消息添加 `entry-<id>` 锚点，`ChatPage.tsx` 读取 `?entry=` 滚动并高亮；采纳/关联成功跳转 `/evals/cycles/<id>/analyze`。
+- 合成观察报告与 R02 模板：`packages/runtime/src/evals/observation.ts`（`observationRatio/summarizeObservation`，零分母显示“无样本”，未复核不计正确）与 `docs/m7/d04-observation-report.md`（合成指标预期/实测、`observe → assist → improve → off` 关停演练、G3 离线核对、R02 空白模板与试点开关/回退/紧急停止说明）。
+- 验证：protocol 43 / web 45 / runtime 358（新增 `evals-observation.test.ts` 2 项）/ server 20（新增 `issues.test.ts` 2 项）= 466；`pnpm verify:offline` 通过，e2e 350/350（D02 观察流程 + D04 线索箱 HTTP 采纳/重放），benchmark 1131/1131。浏览器实测线索箱列表/证据链接直达高亮/不可用禁采纳/采纳跳转四阶段。未验证/未做：`retentionDays` 自动清理与 `approvedEvaluationPackRef` 消费未接；真实观察由 R02 授权执行。
+
+---
+
+## 16. V01–V04 落地回补（资源版本、发布、回滚、复测与版本面板）
+
+### 16.1 V01 版本与快照存储（`evals/versions.ts` / `evals/version-store.ts` / `packages/protocol`）
+
+- 协议新增 `ResourceKeySchema`/`ResourceSnapshotSchema`（缺 `exists:false`、空字符串、空目录、空列表与 `list:null` 分别编码；目录文件含 path/type/digest/size/mode）、`ResourceRevisionSchema`（schemaVersion 1、resourceKey、parentRevisionId、actor/source、contentDigest、dependencyDigest、snapshotRef）、`ReleaseSchema`（requestId/action/status/before/expectedAfter/beforeRevisionId/afterRevisionId/revertsReleaseId/proposal/cycle/baseline/eval 引用、changes、refreshStatus、postChecks）、`ReleasePostCheckSchema`、`ReleaseList/Detail/Diff/RollbackPreview/ResourceRevisionView/VersionUsageReport/VersionFeedbackStats` 及 `RollbackInputSchema`/`VersionAdoptInputSchema`/`ReleasePostCheckTriggerInputSchema`；`ScenarioPolicyInput/Schema` 增加可选 `autoPostCheck`（默认 false）。
+- `VersionStore`（`$AGENT_HOME/evals/versions/`）：`snapshots` 不可变快照（含私有 restore 内容，不公开）、`revisions`、`heads`、`releases`、`requests`、`live-runs`；原子写、未知版本/损坏 fail-closed；`usageReport` 仅报告占用与无引用快照，`pruneUnreferencedSnapshots` 保守不自动调用。
+- 快照范围：`scenario_system_prompt` 仅 systemPrompt（不覆盖 policy 或无关字段）；`scenario_prompt` 存在性/内容；`scenario_skill` 同名目录完整清单（SKILL.md/脚本/参考资料）、白名单增量、继承来源；`global_skill` 实际作用域（项目级带 workspaceId、用户级不带）与受影响场景；`global_prompt` 活动槽位。符号链接/不支持的目录项/超 5MB 上限在写入前拒绝；旧提案仅 `previousContent` 不伪造完整快照（无快照时 diff 标不可比）。
+
+### 16.2 V02 统一写入、回滚与恢复（`evals/version-service.ts` / `center.ts` / `runtime.ts` / `server/src/app.ts`）
+
+- `VersionService.performRelease`：按 resourceKey 串行锁 → requestId 幂等（同 payload 重放、异 payload 409）→ 持久化 `prepared` intent、before/expected-after 快照与 changes → 执行写入 → 回读比对（不一致标 `recovery_required` 并拒绝宣告成功）→ 保存 after 修订与新头 → 刷新会话（失败标 `refresh_pending`，`retryRefresh` 只重试刷新不重发）；首次纳管建 initial 修订；live 与 head 不一致时写入前保留 `external_adopt` 外部修订标记。`recoverOnStartup` 处理 prepared（匹配 before 标 `aborted`、匹配 after 幂等补齐并 `committed`、混合/未知标 `recovery_required`）、applied 补齐头/提交、统计 refresh_pending/recovery_required。
+- 写入接入：`EvalCenter.approveProposal` 经 `performRelease`（保留既有门禁/提案状态/previousContent/git 行为，写后刷新）；`Runtime` 手工创建/编辑/删除/覆盖上传/删除全局或场景技能与提示词、场景 systemPrompt 修改均经同一入口。回滚 epoch 在发生 rollback 后计入环境摘要（仅 epoch>0 时附加，旧夹具摘要不变），防止内容回到旧摘要时复活旧审批。
+- 人工回滚：`rollbackPreview` 仅当前头发布可直接回到其直接前态，校验实况与 head（外部编辑/陈旧 head/缺快照返回不可恢复原因），生成 5 分钟确认 token，不写文件/不评测；`rollbackRelease` 校验 token/head/实况/期望头修订，幂等重放返回同一结果，成功后新增 rollback release（`revertsReleaseId`）与新修订，保留原晋升/报告/历史，不改原提案状态；场景技能恢复按目标快照恢复目录并在白名单上仅施加本次技能增删增量；首个新增技能回滚撤销本次覆盖/附件与白名单增量。存在外部编辑时须显式 `adoptExternal`。
+- HTTP：`GET /api/evals/versions?scenarioId=&target=`、`GET /api/evals/versions/usage`、`GET /api/evals/versions/stats`、`POST /api/evals/versions/adopt-external`、`GET /api/evals/releases?scenarioId=&target=&cursor=&limit=`、`GET /api/evals/releases/:id`、`GET /api/evals/releases/:id/diff?against=`、`POST /api/evals/releases/:id/{rollback-preview,rollback,retry-refresh,post-check}`（管理员）。
+
+### 16.3 V03 发布后复测与版本归因（`runtime.ts` / `center.ts` / `version-store.ts`）
+
+- 晋升（`approveEvalProposal`）与回滚成功后按 `releaseId + checkKind` 幂等登记 `ReleasePostCheck`：默认/未启用 `autoPostCheck`/策略非 `assist|improve`/账本无预算策略/无比较套件时状态 `waiting_manual` 并带原因；仅明确启用且授权与预算有效时 `queued` 并在队列外异步执行。执行前/后核对资源头仍为 `release.afterRevisionId`，否则标 `superseded` 不归属；晋升比较 `promotion_baseline`（候选上线前基线），回滚比较 `rollback_target`（原发布保留的基线/证据，缺则 `incomparable`）；失败/超时只标 `failed`，不撤销发布、不自动回滚；只有晋升且循环仍指向该提案时回写 `cycle.postPromotionRunId`，回滚不覆盖。手动 `POST /api/evals/releases/:id/post-check` 新增 `manual-*` 记录，不覆盖历史。
+- 版本归因：`EvalRun` 新增可选 `resourceRevisionRefs`，运行开始时记录当前头修订集合；`Runtime` 在 live 会话加载/创建时记录活跃修订，`run.started` 写入 `versions/live-runs/<runId>.json`，`putEvalFeedback` 把该 run 的 `resourceRevisionRefs` 写入反馈记录（缺失保持未知，旧会话刷新前沿用原版本）。`GET /api/evals/versions/stats` 返回窗口内独立运行数、已反馈运行数、负反馈、纠错/工具错误、采集覆盖率（零分母“无样本”）、未知版本运行数、样本不足、同期配置变化与观察性声明；耗时/用量未采集时保持 0/未知。
+- 局限：自动复测的成功/失败队列路径已实现并有等待手动/不可比/幂等调度覆盖，但未补真实/mock 模型端到端自动复测完成用例；耗时与 token 归因当前未采集，按未知处理。
+
+### 16.4 V04 版本面板与演练（`web/src/components/VersionHistoryPanel.tsx` 等）
+
+- 面板接入 `ScenariosPage.tsx`（全部资源/场景过滤）、`EvalReport.tsx` 的 `PostCheckPanel` 与 `EvalCandidates.tsx` 的 `CandidateWorkbench`；展示当前生效头修订、外部编辑、刷新待完成、历史已晋升/编辑、已被回滚、复测等待/进行/失败/被取代/不可比；仅已记录/已发布版本，不混入未上线候选。
+- 支持同资源修订选择对比（`version-compare-*`）并展示正文/文件增删改、白名单、继承与影响范围；恢复前展示影响场景、将移除/恢复文件与白名单变化，不可恢复列出原因；确认后提交防重复，409/失败清空预览并重读要求重新预览。场景表单增加 `autoPostCheck` 勾选项与摘要说明。
+- 浏览器实测（`e2e/demo.mjs`）：创建/编辑场景提示词后在场景页版本面板查看当前头与两条历史、打开恢复预览、确认回滚后显示“已被回滚”与新头/等待手动复测；截图 `docs/screenshots/m7-v04-version-panel.jpg`。演练记录见 `docs/m7/v04-version-drill.md`；`docs/deployment.md` 补充停调度、等在途、备份、隔离恢复、确认引用与重新开放步骤。
+
+### 16.5 验证与未做项
+
+- `pnpm verify:offline` 通过：protocol **43** / web **45** / runtime **358**（新增 `evals-versions.test.ts` 4 项；V01/V02 快照/五资源/缺省编码/回滚/外部编辑/跨资源/中断恢复/刷新重试；V03 逻辑）/ server **20**（新增 `versions.test.ts` 2 项：版本 HTTP/回滚/外部采纳/手动复测等待/技能文件+白名单恢复；`issues.test.ts` 2 项）= **466**；e2e **350/350**；benchmark **1131/1131**。
+- 未做/未验证：自动复测排队执行的成功/失败 mock LLM 端到端用例、真实耗时/token 采集、V04 浏览器点击对比选择器与合并/拆分确认的自动化点按（语义由测试/HTTP 覆盖）；真实模型/真实数据属 B04/R02；旧 `docs/m7` 兼容样本保持只读可打开。
+

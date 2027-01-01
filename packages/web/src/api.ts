@@ -12,6 +12,27 @@ import type {
   CreateEvalSuiteFromDiagnosisInput,
   CreateEvalSuiteFromSessionInput,
   ConfirmEvalTaskExpectationsInput,
+  DiscoveryIssue,
+  DiscoveryIssueAcceptInput,
+  DiscoveryIssueAcceptResult,
+  DiscoveryIssueLinkInput,
+  DiscoveryIssueLinkResult,
+  DiscoveryIssueList,
+  DiscoveryIssueMergeInput,
+  DiscoveryIssueReviewInput,
+  DiscoveryIssueSplitInput,
+  DiscoveryIssueView,
+  Release,
+  ReleaseDetailView,
+  ReleaseDiff,
+  ReleaseList,
+  ReleasePostCheck,
+  ResourceRevision,
+  ResourceRevisionView,
+  RollbackInput,
+  RollbackPreview,
+  VersionFeedbackStats,
+  VersionUsageReport,
   CreateEvolutionRunInput,
   CreateMcpServerInput,
   CreateMemoryInput,
@@ -462,6 +483,90 @@ export const api = {
       body: JSON.stringify(input),
     }),
   exportEvalFeedback: () => apiFetch<EvalFeedbackExport>("/api/evals/feedback/export"),
+  listEvalIssues: (query: { scenarioId?: string; status?: string; cursor?: string; limit?: number } = {}) => {
+    const params = new URLSearchParams();
+    if (query.scenarioId) params.set("scenarioId", query.scenarioId);
+    if (query.status) params.set("status", query.status);
+    if (query.cursor) params.set("cursor", query.cursor);
+    if (query.limit !== undefined) params.set("limit", String(query.limit));
+    const suffix = params.toString() ? `?${params.toString()}` : "";
+    return apiFetch<DiscoveryIssueList>(`/api/evals/issues${suffix}`);
+  },
+  getEvalIssue: (id: string) => apiFetch<DiscoveryIssueView>(`/api/evals/issues/${encodeURIComponent(id)}`),
+  acceptEvalIssue: (id: string, input: DiscoveryIssueAcceptInput) =>
+    apiFetch<DiscoveryIssueAcceptResult>(`/api/evals/issues/${encodeURIComponent(id)}/accept`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  linkEvalIssue: (id: string, input: DiscoveryIssueLinkInput) =>
+    apiFetch<DiscoveryIssueLinkResult>(`/api/evals/issues/${encodeURIComponent(id)}/link`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  dismissEvalIssue: (id: string, input: DiscoveryIssueReviewInput) =>
+    apiFetch<DiscoveryIssue>(`/api/evals/issues/${encodeURIComponent(id)}/dismiss`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  reopenEvalIssue: (id: string, input: DiscoveryIssueReviewInput) =>
+    apiFetch<DiscoveryIssue>(`/api/evals/issues/${encodeURIComponent(id)}/reopen`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  mergeEvalIssue: (id: string, input: DiscoveryIssueMergeInput) =>
+    apiFetch<{ issue: DiscoveryIssue; absorbed: DiscoveryIssue }>(`/api/evals/issues/${encodeURIComponent(id)}/merge`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  splitEvalIssue: (id: string, input: DiscoveryIssueSplitInput) =>
+    apiFetch<{ issue: DiscoveryIssue; created: DiscoveryIssue }>(`/api/evals/issues/${encodeURIComponent(id)}/split`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  listEvalVersions: (query: { scenarioId?: string; target?: string } = {}) => {
+    const params = new URLSearchParams();
+    if (query.scenarioId) params.set("scenarioId", query.scenarioId);
+    if (query.target) params.set("target", query.target);
+    const suffix = params.toString() ? `?${params.toString()}` : "";
+    return apiFetch<ResourceRevisionView[]>(`/api/evals/versions${suffix}`);
+  },
+  listEvalReleases: (query: { scenarioId?: string; target?: string; cursor?: string; limit?: number } = {}) => {
+    const params = new URLSearchParams();
+    if (query.scenarioId) params.set("scenarioId", query.scenarioId);
+    if (query.target) params.set("target", query.target);
+    if (query.cursor) params.set("cursor", query.cursor);
+    if (query.limit !== undefined) params.set("limit", String(query.limit));
+    const suffix = params.toString() ? `?${params.toString()}` : "";
+    return apiFetch<ReleaseList>(`/api/evals/releases${suffix}`);
+  },
+  getEvalRelease: (id: string) => apiFetch<ReleaseDetailView>(`/api/evals/releases/${encodeURIComponent(id)}`),
+  diffEvalRelease: (id: string, against: string) =>
+    apiFetch<ReleaseDiff>(`/api/evals/releases/${encodeURIComponent(id)}/diff?against=${encodeURIComponent(against)}`),
+  previewEvalReleaseRollback: (id: string) =>
+    apiFetch<RollbackPreview>(`/api/evals/releases/${encodeURIComponent(id)}/rollback-preview`, { method: "POST" }),
+  rollbackEvalRelease: (id: string, input: RollbackInput) =>
+    apiFetch<{ release: Release; revision: ResourceRevision | null }>(`/api/evals/releases/${encodeURIComponent(id)}/rollback`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  retryEvalReleaseRefresh: (id: string) =>
+    apiFetch<Release>(`/api/evals/releases/${encodeURIComponent(id)}/retry-refresh`, { method: "POST" }),
+  requestEvalReleasePostCheck: (id: string) =>
+    apiFetch<ReleasePostCheck>(`/api/evals/releases/${encodeURIComponent(id)}/post-check`, { method: "POST", body: JSON.stringify({}) }),
+  adoptExternalEvalVersion: (input: { requestId: string; target: string; scenarioId?: string; name: string }) =>
+    apiFetch<{ release: Release; revision: ResourceRevision | null }>("/api/evals/versions/adopt-external", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  getEvalVersionUsage: () => apiFetch<VersionUsageReport>("/api/evals/versions/usage"),
+  getEvalVersionStats: (query: { scenarioId?: string; from?: number; to?: number } = {}) => {
+    const params = new URLSearchParams();
+    if (query.scenarioId) params.set("scenarioId", query.scenarioId);
+    if (query.from !== undefined) params.set("from", String(query.from));
+    if (query.to !== undefined) params.set("to", String(query.to));
+    const suffix = params.toString() ? `?${params.toString()}` : "";
+    return apiFetch<VersionFeedbackStats>(`/api/evals/versions/stats${suffix}`);
+  },
   getEvalDiagnosis: (id: string) => apiFetch<EvalDiagnosis>(`/api/evals/analyses/${encodeURIComponent(id)}`),
   deleteEvalDiagnosis: (id: string) =>
     apiFetch<{ ok: true }>(`/api/evals/analyses/${encodeURIComponent(id)}`, { method: "DELETE" }),

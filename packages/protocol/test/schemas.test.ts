@@ -52,6 +52,12 @@ import {
   DiscoveryIssueSchema,
   DiscoveryLinkSchema,
   DiscoveryIntentSchema,
+  DiscoveryIssueAcceptInputSchema,
+  DiscoveryIssueLinkInputSchema,
+  DiscoveryIssueMergeInputSchema,
+  DiscoveryIssueRequestRecordSchema,
+  DiscoveryIssueReviewInputSchema,
+  DiscoveryIssueSplitInputSchema,
   DiscoverySignalKindSchema,
   DiscoveryIssueStatusSchema,
   EvalDiscoveryEvidenceSchema,
@@ -1784,5 +1790,38 @@ describe("scenario policy protocol schemas (D03)", () => {
     expect(ScenarioPolicySchema.safeParse({ ...base, mode: "off", enabledAt: null }).success).toBe(true);
     expect(ScenarioPolicySchema.safeParse({ ...base, autoApprove: true }).success).toBe(false);
     expect(ScenarioPolicySchema.safeParse({ ...base, policyRevision: 0 }).success).toBe(false);
+  });
+});
+
+describe("D04 issue inbox action schemas", () => {
+  it("requires requestId/expectedRevision, validates action-specific fields and rejects extras", () => {
+    expect(DiscoveryIssueAcceptInputSchema.safeParse({ requestId: "r1", expectedRevision: 1 }).success).toBe(true);
+    expect(DiscoveryIssueAcceptInputSchema.safeParse({ requestId: "r1", expectedRevision: 1, primarySignalId: "sig_1" }).success).toBe(true);
+    expect(DiscoveryIssueAcceptInputSchema.safeParse({ requestId: "r1", expectedRevision: 0 }).success).toBe(false);
+    expect(DiscoveryIssueAcceptInputSchema.safeParse({ requestId: "r1", expectedRevision: 1, actorId: "forged" }).success).toBe(false);
+    expect(DiscoveryIssueLinkInputSchema.safeParse({ requestId: "r1", expectedRevision: 1, cycleId: "cyc_1" }).success).toBe(true);
+    expect(DiscoveryIssueLinkInputSchema.safeParse({ requestId: "r1", expectedRevision: 1 }).success).toBe(false);
+    expect(DiscoveryIssueReviewInputSchema.safeParse({ requestId: "r1", expectedRevision: 1, reason: "误报" }).success).toBe(true);
+    expect(DiscoveryIssueReviewInputSchema.safeParse({ requestId: "r1", expectedRevision: 1, reason: "x".repeat(301) }).success).toBe(false);
+    expect(DiscoveryIssueMergeInputSchema.safeParse({ requestId: "r1", expectedRevision: 1, otherIssueId: "iss_2" }).success).toBe(true);
+    expect(DiscoveryIssueMergeInputSchema.safeParse({ requestId: "r1", expectedRevision: 1, otherIssueId: "iss_2", reason: "重复" }).success).toBe(true);
+    expect(DiscoveryIssueSplitInputSchema.safeParse({ requestId: "r1", expectedRevision: 1, signalIds: ["sig_1"] }).success).toBe(true);
+    expect(DiscoveryIssueSplitInputSchema.safeParse({ requestId: "r1", expectedRevision: 1, signalIds: [] }).success).toBe(false);
+    expect(DiscoveryIssueSplitInputSchema.safeParse({ requestId: "r1", expectedRevision: 1, signalIds: ["sig_1"], extra: true }).success).toBe(false);
+    const now = 100;
+    const record = DiscoveryIssueRequestRecordSchema.parse({
+      schemaVersion: 1,
+      requestId: "r1",
+      scope: "discovery:accept:iss_1",
+      payloadDigest: "digest",
+      action: "accept",
+      issueId: "iss_1",
+      response: { ok: true },
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(record.response).toEqual({ ok: true });
+    expect(DiscoveryIssueRequestRecordSchema.safeParse({ ...record, schemaVersion: 2 }).success).toBe(false);
+    expect(DiscoveryIssueRequestRecordSchema.safeParse({ ...record, action: "delete" }).success).toBe(false);
   });
 });

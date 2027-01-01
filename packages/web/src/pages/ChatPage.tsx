@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { Alert, Button, Chip } from "@heroui/react";
 import { History, Minimize2, PanelLeft } from "lucide-react";
 import type {
@@ -33,6 +33,7 @@ function takePendingPrompt(sessionId: string): { text: string; images: ImageAtta
 
 export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; onToggleSidebar: () => void }) {
   const { id: sessionId } = useParams<{ id: string }>();
+  const location = useLocation();
   const isDraft = !sessionId;
   const navigate = useNavigate();
   const info = useSessionStore((s) => s.info);
@@ -220,6 +221,7 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
     };
   }, [sessionId]);
 
+  const entryCount = useSessionStore((s) => s.entries.length);
   const tick = useSessionStore(
     (s) =>
       s.entries.length +
@@ -246,6 +248,24 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
     nearBottomRef.current = true;
     pinToBottom();
   }, [sessionId, ready]);
+
+  // D04 evidence deep-link: scroll to the referenced original entry and mark it briefly.
+  useEffect(() => {
+    if (!ready) return;
+    const entryId = new URLSearchParams(location.search).get("entry");
+    if (!entryId) return;
+    const timer = window.setTimeout(() => {
+      const el = document.getElementById(`entry-${entryId}`);
+      if (!el) return;
+      nearBottomRef.current = false;
+      el.dataset.evidenceHighlight = "true";
+      el.scrollIntoView({ block: "center" });
+      el.style.outline = "2px solid var(--accent)";
+      el.style.outlineOffset = "4px";
+      el.style.borderRadius = "14px";
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [location.search, ready, entryCount]);
 
   // Content height can change without a tick (images, code highlighting, permission cards);
   // keep the view pinned to the bottom when the user was already there.

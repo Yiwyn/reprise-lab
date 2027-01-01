@@ -46,6 +46,7 @@ export function defaultScenarioPolicy(now = 0): ScenarioPolicy {
     dailyBudget: { ...DEFAULT_SCENARIO_POLICY_DAILY_BUDGET },
     perAttemptBudget: { ...DEFAULT_SCENARIO_POLICY_PER_ATTEMPT_BUDGET },
     retentionDays: 30,
+    autoPostCheck: false,
     updatedAt: now,
   };
 }
@@ -88,6 +89,7 @@ export function buildScenarioPolicy(
     perAttemptBudget: { ...(input.perAttemptBudget ?? DEFAULT_SCENARIO_POLICY_PER_ATTEMPT_BUDGET) },
     ...(pack ? { approvedEvaluationPackRef: pack } : {}),
     retentionDays: input.retentionDays ?? 30,
+    autoPostCheck: input.autoPostCheck ?? false,
     updatedAt: now,
   };
 }

@@ -60,6 +60,7 @@ import {
 } from "../components/EvalReport";
 import { AlertBox, CheckboxField, SelectField } from "../components/ui";
 import { EvalAutomationPanel } from "../components/EvalAutomationPanel";
+import { EvalIssuesPanel } from "../components/EvalIssuesPanel";
 import { baselineTargetSaturated, buildNextActionContext, cycleOutcome, getNextAction, type NextActionKind } from "../evals/nextAction";
 import { isReportBaselineOption } from "../evals/report";
 import {
@@ -359,7 +360,7 @@ function allowedCandidateTargets(kind: EvalCandidateKind, scenarioBound: boolean
         return [scenarioBound ? "scenario_skill" : "global_skill"];
     return scenarioBound ? ["scenario_prompt", "scenario_system_prompt"] : ["global_prompt"];
 }
-type EvalsView = "cycles" | "runs" | "diagnoses" | "workspace";
+type EvalsView = "cycles" | "issues" | "runs" | "diagnoses" | "workspace";
 const STAGE_LABEL: Record<CycleStage, string> = {
     analyze: zh.evalsStepAnalyze,
     tasks: zh.evalsStepTasks,
@@ -371,6 +372,8 @@ function isCycleStage(value: string | undefined): value is CycleStage {
 }
 function parseEvalsPath(pathname: string): { view: EvalsView; cycleId: string; stage: CycleStage | null } {
     const segs = pathname.split("/").filter(Boolean);
+    if (segs[1] === "issues")
+        return { view: "issues", cycleId: "", stage: null };
     if (segs[1] === "runs")
         return { view: "runs", cycleId: "", stage: null };
     if (segs[1] === "diagnoses")
@@ -3390,7 +3393,7 @@ export function EvalsPage({ onToggleSidebar }: {
             actions={layoutActions}
             {...(isWorkspace
                 ? { stepper: stepperNode, breadcrumb: [cycle?.title ?? cycleId, STAGE_LABEL[stage]] }
-                : { breadcrumb: view === "runs" ? zh.evalsNavRuns : view === "diagnoses" ? zh.evalsDiagnosesManageTitle : zh.evalsCyclesTitle })}
+                : { breadcrumb: view === "issues" ? zh.evalIssuesTitle : view === "runs" ? zh.evalsNavRuns : view === "diagnoses" ? zh.evalsDiagnosesManageTitle : zh.evalsCyclesTitle })}
         >
             {error && <AlertBox status="danger" testId="evals-error">{error}</AlertBox>}
 
@@ -4272,6 +4275,16 @@ export function EvalsPage({ onToggleSidebar }: {
                 </>
             )}
 
+            {view === "issues" && (
+                <EvalIssuesPanel
+                    scenarios={scenarios}
+                    cycles={cycles ?? []}
+                    scenarioFilter={scenarioFilter}
+                    onScenarioFilterChange={setScenarioFilter}
+                    onOpenCycle={(id) => navigate(`/evals/cycles/${encodeURIComponent(id)}/analyze`)}
+                />
+            )}
+
             {view === "cycles" && (
                 <section className="flex flex-col gap-2.5" data-testid="evals-cycles-section">
                     <div className="flex flex-wrap items-start justify-between gap-2">
@@ -4279,19 +4292,28 @@ export function EvalsPage({ onToggleSidebar }: {
                             <h2 className="text-sm font-semibold text-foreground">{zh.evalsCyclesTitle}</h2>
                             <p className="mt-1 text-xs leading-relaxed text-muted">{zh.evalsCyclesHint}</p>
                         </div>
-                        <Button
-                            type="button"
-                            size="sm"
-                            variant="primary"
-                            data-testid="cycle-new-open"
-                            isDisabled={scenarios.length === 0}
-                            onPress={() => {
-                                setNewCycleError(null);
-                                setNewCycleOpen(true);
-                            }}
-                        >
-                            {zh.cycleNewOpen}
-                        </Button>
+                        <div className="flex flex-wrap items-center gap-2">
+                            <Link
+                                to="/evals/issues"
+                                data-testid="evals-open-issues"
+                                className="rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-muted hover:bg-surface-secondary hover:text-foreground"
+                            >
+                                {zh.evalIssuesTitle}
+                            </Link>
+                            <Button
+                                type="button"
+                                size="sm"
+                                variant="primary"
+                                data-testid="cycle-new-open"
+                                isDisabled={scenarios.length === 0}
+                                onPress={() => {
+                                    setNewCycleError(null);
+                                    setNewCycleOpen(true);
+                                }}
+                            >
+                                {zh.cycleNewOpen}
+                            </Button>
+                        </div>
                     </div>
                     {scenarioFilterRow}
                     {scenarios.length === 0 && (

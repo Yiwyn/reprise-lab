@@ -3347,6 +3347,8 @@ export const ScenarioPolicyInputSchema = z
     perAttemptBudget: BudgetAttemptBudgetSchema.optional(),
     approvedEvaluationPackRef: z.string().trim().min(1).max(120).nullable().optional(),
     retentionDays: z.number().int().min(1).max(3650).optional(),
+    /** V03: explicitly enable automatic release post-check (still requires valid authorization and budget). */
+    autoPostCheck: z.boolean().optional(),
   })
   .superRefine((value, ctx) => {
     if (value.allowedSources && new Set(value.allowedSources).size !== value.allowedSources.length) {
@@ -3368,6 +3370,7 @@ export const ScenarioPolicySchema = z
     perAttemptBudget: BudgetAttemptBudgetSchema,
     approvedEvaluationPackRef: z.string().trim().min(1).max(120).optional(),
     retentionDays: z.number().int().min(1).max(3650),
+    autoPostCheck: z.boolean().optional(),
     updatedAt: z.number(),
   })
   .superRefine((value, ctx) => {
@@ -3770,6 +3773,390 @@ export const DiscoveryIntentSchema = z.object({
   updatedAt: z.number(),
 });
 export type DiscoveryIntent = z.infer<typeof DiscoveryIntentSchema>;
+
+// D04 issue inbox: audited review actions with requestId idempotency and expectedRevision.
+export const DISCOVERY_ISSUE_ACTIONS = ["accept", "link", "dismiss", "reopen", "merge", "split"] as const;
+export const DiscoveryIssueActionSchema = z.enum(DISCOVERY_ISSUE_ACTIONS);
+export type DiscoveryIssueAction = z.infer<typeof DiscoveryIssueActionSchema>;
+
+const DiscoveryIssueActionBaseSchema = z.object({
+  requestId: z.string().min(1).max(120),
+  expectedRevision: z.number().int().positive(),
+});
+export const DiscoveryIssueAcceptInputSchema = DiscoveryIssueActionBaseSchema.extend({
+  primarySignalId: z.string().min(1).max(120).optional(),
+}).strict();
+export type DiscoveryIssueAcceptInput = z.infer<typeof DiscoveryIssueAcceptInputSchema>;
+export const DiscoveryIssueLinkInputSchema = DiscoveryIssueActionBaseSchema.extend({
+  cycleId: z.string().min(1).max(120),
+}).strict();
+export type DiscoveryIssueLinkInput = z.infer<typeof DiscoveryIssueLinkInputSchema>;
+export const DiscoveryIssueReviewInputSchema = DiscoveryIssueActionBaseSchema.extend({
+  reason: z.string().max(300).optional(),
+}).strict();
+export type DiscoveryIssueReviewInput = z.infer<typeof DiscoveryIssueReviewInputSchema>;
+export const DiscoveryIssueMergeInputSchema = DiscoveryIssueActionBaseSchema.extend({
+  otherIssueId: z.string().min(1).max(120),
+  reason: z.string().max(300).optional(),
+}).strict();
+export type DiscoveryIssueMergeInput = z.infer<typeof DiscoveryIssueMergeInputSchema>;
+export const DiscoveryIssueSplitInputSchema = DiscoveryIssueActionBaseSchema.extend({
+  signalIds: z.array(z.string().min(1).max(120)).min(1).max(50),
+  reason: z.string().max(300).optional(),
+}).strict();
+export type DiscoveryIssueSplitInput = z.infer<typeof DiscoveryIssueSplitInputSchema>;
+
+export interface DiscoveryIssueList {
+  items: Array<DiscoveryIssue & { evidenceAvailable: boolean; linkedCycleExists: boolean }>;
+  nextCursor: string | null;
+}
+
+export interface DiscoveryIssueView {
+  issue: DiscoveryIssue;
+  signals: DiscoverySignal[];
+  links: DiscoveryLink[];
+  cycle: { id: string; status: EvalCycle["status"]; title: string } | null;
+  evidenceAvailable: boolean;
+  primarySignalId: string | null;
+}
+
+export interface DiscoveryIssueAcceptResult {
+  issue: DiscoveryIssue;
+  cycle: EvalCycle;
+  link: DiscoveryLink | null;
+  created: boolean;
+}
+
+export interface DiscoveryIssueLinkResult {
+  issue: DiscoveryIssue;
+  cycle: EvalCycle;
+  link: DiscoveryLink;
+}
+
+export const DiscoveryIssueRequestRecordSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    requestId: z.string().min(1).max(120),
+    scope: z.string().min(1).max(240),
+    payloadDigest: z.string().min(1).max(120),
+    action: DiscoveryIssueActionSchema,
+    issueId: z.string().min(1).max(120),
+    response: z.unknown(),
+    createdAt: z.number(),
+    updatedAt: z.number(),
+  })
+  .strict();
+export type DiscoveryIssueRequestRecord = z.infer<typeof DiscoveryIssueRequestRecordSchema>;
+
+// ---------------------------------------------------------------------------
+// M7.4 V01/V02 — resource revisions, immutable snapshots, releases & rollback
+// ---------------------------------------------------------------------------
+
+export const RESOURCE_TARGETS = [
+  "scenario_system_prompt",
+  "scenario_prompt",
+  "scenario_skill",
+  "global_skill",
+  "global_prompt",
+] as const;
+export const ResourceTargetSchema = z.enum(RESOURCE_TARGETS);
+export type ResourceTarget = z.infer<typeof ResourceTargetSchema>;
+
+export const ResourceKeySchema = z
+  .object({
+    target: EvalCandidateTargetSchema,
+    workspaceId: z.string().min(1).max(120).optional(),
+    scenarioId: z.string().min(1).max(120).optional(),
+    name: z.string().min(1).max(160),
+  })
+  .strict();
+export type ResourceKey = z.infer<typeof ResourceKeySchema>;
+
+export const ResourceSnapshotFileSchema = z
+  .object({
+    path: z.string().min(1).max(400),
+    type: z.enum(["file", "dir"]),
+    digest: z.string().max(120).optional(),
+    mode: z.number().int().optional(),
+    size: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+export type ResourceSnapshotFile = z.infer<typeof ResourceSnapshotFileSchema>;
+
+export const ResourceSnapshotMetadataSchema = z
+  .object({
+    scenarioId: z.string().nullable().optional(),
+    whitelist: z.array(z.string()).nullable().optional(),
+    inheritedFrom: z.string().nullable().optional(),
+    affectedScenarios: z.array(z.string()).optional(),
+    model: z.string().nullable().optional(),
+    permissions: z.unknown().optional(),
+    mcpServers: z.array(z.string()).optional(),
+    policyRevision: z.number().int().optional(),
+  })
+  .strict();
+export type ResourceSnapshotMetadata = z.infer<typeof ResourceSnapshotMetadataSchema>;
+
+export const ResourceSnapshotSchema = z
+  .object({
+    kind: z.enum(["text", "directory", "list", "null"]),
+    exists: z.boolean(),
+    content: z.string().nullable().optional(),
+    list: z.array(z.string()).nullable().optional(),
+    files: z.array(ResourceSnapshotFileSchema).optional(),
+    metadata: ResourceSnapshotMetadataSchema.optional(),
+  })
+  .strict();
+export type ResourceSnapshot = z.infer<typeof ResourceSnapshotSchema>;
+
+export const ResourceRevisionActorSchema = z
+  .object({ role: z.enum(["user", "system"]), id: z.string().min(1).max(120) })
+  .strict();
+export type ResourceRevisionActor = z.infer<typeof ResourceRevisionActorSchema>;
+
+export const REVISION_SOURCE_KINDS = [
+  "initial",
+  "promotion",
+  "rollback",
+  "manual_edit",
+  "create",
+  "delete",
+  "upload",
+  "external_adopt",
+] as const;
+export const RevisionSourceKindSchema = z.enum(REVISION_SOURCE_KINDS);
+export type RevisionSourceKind = z.infer<typeof RevisionSourceKindSchema>;
+
+export const ResourceRevisionSourceSchema = z
+  .object({
+    kind: RevisionSourceKindSchema,
+    proposalId: z.string().optional(),
+    cycleId: z.string().optional(),
+    baselineRunId: z.string().optional(),
+    evalRunId: z.string().optional(),
+    releaseId: z.string().optional(),
+    operationId: z.string().optional(),
+  })
+  .strict();
+export type ResourceRevisionSource = z.infer<typeof ResourceRevisionSourceSchema>;
+
+export const ResourceRevisionSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    id: z.string().min(1).max(120),
+    resourceKey: ResourceKeySchema,
+    parentRevisionId: z.string().nullable(),
+    createdAt: z.number(),
+    actor: ResourceRevisionActorSchema,
+    source: ResourceRevisionSourceSchema,
+    contentDigest: z.string().min(1).max(120),
+    exists: z.boolean(),
+    snapshotRef: z.string().min(1).max(200),
+    dependencyDigest: z.string().min(1).max(120),
+    externalChange: z.boolean().optional(),
+  })
+  .strict();
+export type ResourceRevision = z.infer<typeof ResourceRevisionSchema>;
+
+export const RELEASE_ACTIONS = [
+  "promote",
+  "rollback",
+  "manual_edit",
+  "create",
+  "delete",
+  "upload",
+  "external_adopt",
+] as const;
+export const ReleaseActionSchema = z.enum(RELEASE_ACTIONS);
+export type ReleaseAction = z.infer<typeof ReleaseActionSchema>;
+
+export const RELEASE_STATUSES = [
+  "prepared",
+  "applied",
+  "committed",
+  "refresh_pending",
+  "recovery_required",
+  "failed",
+  "aborted",
+] as const;
+export const ReleaseStatusSchema = z.enum(RELEASE_STATUSES);
+export type ReleaseStatus = z.infer<typeof ReleaseStatusSchema>;
+
+export const ReleaseChangeSchema = z
+  .object({
+    path: z.string().min(1).max(300),
+    before: z.unknown(),
+    after: z.unknown(),
+  })
+  .strict();
+export type ReleaseChange = z.infer<typeof ReleaseChangeSchema>;
+
+export const ReleasePostCheckSchema = z
+  .object({
+    id: z.string().min(1).max(120),
+    releaseId: z.string().min(1).max(120),
+    checkKind: z.string().min(1).max(80),
+    status: z.enum(["queued", "running", "completed", "failed", "superseded", "waiting_manual"]),
+    comparison: z.enum(["promotion_baseline", "rollback_target", "incomparable"]).optional(),
+    jobId: z.string().optional(),
+    runId: z.string().optional(),
+    baselineRunId: z.string().optional(),
+    reason: z.string().max(300).optional(),
+    createdAt: z.number(),
+    updatedAt: z.number(),
+  })
+  .strict();
+export type ReleasePostCheck = z.infer<typeof ReleasePostCheckSchema>;
+
+export const ReleaseSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    id: z.string().min(1).max(120),
+    requestId: z.string().min(1).max(120),
+    action: ReleaseActionSchema,
+    status: ReleaseStatusSchema,
+    resourceKey: ResourceKeySchema,
+    beforeSnapshotRef: z.string().nullable(),
+    expectedAfterSnapshotRef: z.string().nullable(),
+    beforeRevisionId: z.string().nullable(),
+    afterRevisionId: z.string().nullable(),
+    revertsReleaseId: z.string().nullable(),
+    proposalId: z.string().optional(),
+    cycleId: z.string().optional(),
+    baselineRunId: z.string().optional(),
+    evalRunId: z.string().optional(),
+    changes: z.array(ReleaseChangeSchema),
+    refreshStatus: z.enum(["ok", "pending", "failed"]),
+    refreshError: z.string().max(300).optional(),
+    actor: ResourceRevisionActorSchema,
+    postChecks: z.array(ReleasePostCheckSchema).optional(),
+    error: z.string().max(300).optional(),
+    createdAt: z.number(),
+    updatedAt: z.number(),
+    committedAt: z.number().optional(),
+  })
+  .strict();
+export type Release = z.infer<typeof ReleaseSchema>;
+
+export const ReleaseListQuerySchema = z
+  .object({ scenarioId: z.string().optional(), target: ResourceTargetSchema.optional(), cursor: z.string().optional(), limit: z.coerce.number().int().min(1).max(50).optional() })
+  .strict();
+export type ReleaseListQuery = z.infer<typeof ReleaseListQuerySchema>;
+
+export interface ReleaseList {
+  items: Release[];
+  nextCursor: string | null;
+}
+
+export interface ResourceRevisionView extends ResourceRevision {
+  isHead: boolean;
+  liveDigest: string | null;
+  externalChange: boolean;
+  rolledBackByReleaseId: string | null;
+}
+
+export interface ReleaseDetailView {
+  release: Release;
+  before: { revision: ResourceRevision | null; snapshot: ResourceSnapshot | null };
+  after: { revision: ResourceRevision | null; snapshot: ResourceSnapshot | null };
+  headRevisionId: string | null;
+  liveDigest: string | null;
+  externalChange: boolean;
+}
+
+export interface ReleaseDiff {
+  resourceKey: ResourceKey;
+  from: { revisionId: string; releaseId: string | null; digest: string; exists: boolean; createdAt: number };
+  to: { revisionId: string; releaseId: string | null; digest: string; exists: boolean; createdAt: number };
+  comparable: boolean;
+  reason?: string;
+  changes: ReleaseChange[];
+  impact: {
+    affectedScenarios: string[];
+    filesRemoved: string[];
+    filesAdded: string[];
+    filesChanged: string[];
+    whitelistDelta: { before: string[] | null; after: string[] | null } | null;
+  };
+}
+
+export interface RollbackPreview {
+  releaseId: string;
+  targetRevisionId: string;
+  currentRevisionId: string;
+  resourceKey: ResourceKey;
+  currentDigest: string;
+  targetDigest: string;
+  impact: {
+    affectedScenarios: string[];
+    filesToRemove: string[];
+    filesToRestore: string[];
+    whitelistDelta: { before: string[] | null; after: string[] | null } | null;
+  };
+  recoverable: boolean;
+  unrecoverableReasons: string[];
+  confirmationToken: string;
+  expiresAt: number;
+  createdAt: number;
+}
+
+export const RollbackInputSchema = z
+  .object({
+    requestId: z.string().min(1).max(120),
+    expectedHeadRevisionId: z.string().min(1).max(120),
+    confirmationToken: z.string().min(1).max(200),
+  })
+  .strict();
+export type RollbackInput = z.infer<typeof RollbackInputSchema>;
+
+export interface VersionUsageReport {
+  snapshots: number;
+  revisions: number;
+  releases: number;
+  bytes: number;
+  referencedSnapshots: number;
+  unreferencedSnapshots: string[];
+  conservative: true;
+  note: string;
+}
+
+export const VersionAdoptInputSchema = z
+  .object({
+    requestId: z.string().min(1).max(120),
+    target: ResourceTargetSchema,
+    scenarioId: z.string().min(1).max(120).optional(),
+    name: z.string().min(1).max(160),
+  })
+  .strict();
+export type VersionAdoptInput = z.infer<typeof VersionAdoptInputSchema>;
+
+export const ReleasePostCheckTriggerInputSchema = z.object({ requestId: z.string().min(1).max(120).optional() }).strict();
+export type ReleasePostCheckTriggerInput = z.infer<typeof ReleasePostCheckTriggerInputSchema>;
+
+export interface ReleasePostCheckView {
+  release: Release;
+  postCheck: ReleasePostCheck;
+}
+
+export interface VersionFeedbackStats {
+  scenarioId: string | null;
+  from: number | null;
+  to: number | null;
+  independentRuns: number;
+  feedbackRuns: number;
+  negativeFeedback: number;
+  corrections: number;
+  toolErrors: number;
+  collectionCoverage: { numerator: number; denominator: number; display: string };
+  knownDurationRuns: number;
+  totalDurationMs: number;
+  knownTokenRuns: number;
+  totalTokens: number;
+  unknownVersionRuns: number;
+  insufficientSample: boolean;
+  configurationChanged: boolean;
+  note: string;
+}
 
 // ---------------------------------------------------------------------------
 // WebSocket frames

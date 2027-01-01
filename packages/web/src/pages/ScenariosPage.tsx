@@ -21,6 +21,7 @@ import {
 import { api } from "../api";
 import { SettingsLayout } from "../components/SettingsLayout";
 import { AlertBox, CheckboxField, LoadingState, SelectField } from "../components/ui";
+import { VersionHistoryPanel } from "../components/VersionHistoryPanel";
 import { zh } from "../i18n/zh";
 
 interface FormState {
@@ -33,6 +34,7 @@ interface FormState {
   policyAttemptReflections: string;
   policyRetentionDays: string;
   policyApprovedPackRef: string;
+  policyAutoPostCheck: boolean;
   policyDailyBudget: AutomationDailyBudget;
   policyAttemptBudget: BudgetAttemptBudget;
   id: string;
@@ -58,6 +60,7 @@ const EMPTY_FORM: FormState = {
   policyAttemptReflections: String(DEFAULT_SCENARIO_POLICY_PER_ATTEMPT_BUDGET.maxReflections),
   policyRetentionDays: "30",
   policyApprovedPackRef: "",
+  policyAutoPostCheck: false,
   policyDailyBudget: { ...DEFAULT_SCENARIO_POLICY_DAILY_BUDGET },
   policyAttemptBudget: { ...DEFAULT_SCENARIO_POLICY_PER_ATTEMPT_BUDGET },
   id: "",
@@ -93,6 +96,7 @@ function toForm(s: Scenario): FormState {
     policyAttemptReflections: String(policy.perAttemptBudget.maxReflections),
     policyRetentionDays: String(policy.retentionDays),
     policyApprovedPackRef: policy.approvedEvaluationPackRef ?? "",
+    policyAutoPostCheck: policy.autoPostCheck === true,
     policyDailyBudget: { ...policy.dailyBudget },
     policyAttemptBudget: { ...policy.perAttemptBudget },
     id: s.id,
@@ -127,6 +131,7 @@ function policyInputFromForm(form: FormState): ScenarioPolicyInput {
     },
     approvedEvaluationPackRef: pack ? pack : null,
     retentionDays: toInt(form.policyRetentionDays, 30, 1),
+    autoPostCheck: form.policyAutoPostCheck,
   };
 }
 
@@ -139,6 +144,7 @@ function policyInputFromPolicy(policy: ScenarioPolicy): ScenarioPolicyInput {
     perAttemptBudget: { ...policy.perAttemptBudget },
     approvedEvaluationPackRef: policy.approvedEvaluationPackRef ?? null,
     retentionDays: policy.retentionDays,
+    autoPostCheck: policy.autoPostCheck === true,
   };
 }
 
@@ -167,7 +173,7 @@ function policySummaryText(form: FormState): string {
         : mode === "assist"
           ? "诊断、准备任务、校准、基线"
           : "assist + 单候选快验及完整评测";
-  return `数据范围：${sources} 来源的后续授权场景会话；每日自动发起≤${toInt(form.policyMaxStarts, 3)}；每日预算 ${toInt(form.policyDailyMaxTokens, DEFAULT_SCENARIO_POLICY_DAILY_BUDGET.maxTokens)} tokens / ${toInt(form.policyDailyMaxAttempts, DEFAULT_SCENARIO_POLICY_DAILY_BUDGET.maxAttempts)} 次；单次预算 ${toInt(form.policyAttemptMaxTokens, DEFAULT_SCENARIO_POLICY_PER_ATTEMPT_BUDGET.maxTokens)} tokens / ${toInt(form.policyAttemptReflections, DEFAULT_SCENARIO_POLICY_PER_ATTEMPT_BUDGET.maxReflections)} 反思；动作：${actions}；停止方式：停止点「${policyStopPoint(mode)}」/ 策略降级可立即撤销，紧急动作可停止所有自动推进。`;
+  return `数据范围：${sources} 来源的后续授权场景会话；每日自动发起≤${toInt(form.policyMaxStarts, 3)}；每日预算 ${toInt(form.policyDailyMaxTokens, DEFAULT_SCENARIO_POLICY_DAILY_BUDGET.maxTokens)} tokens / ${toInt(form.policyDailyMaxAttempts, DEFAULT_SCENARIO_POLICY_DAILY_BUDGET.maxAttempts)} 次；单次预算 ${toInt(form.policyAttemptMaxTokens, DEFAULT_SCENARIO_POLICY_PER_ATTEMPT_BUDGET.maxTokens)} tokens / ${toInt(form.policyAttemptReflections, DEFAULT_SCENARIO_POLICY_PER_ATTEMPT_BUDGET.maxReflections)} 反思；动作：${actions}；停止方式：停止点「${policyStopPoint(mode)}」/ 策略降级可立即撤销，紧急动作可停止所有自动推进。${form.policyAutoPostCheck ? " 晋升/回滚后自动复测：已启用（仍需授权与预算有效）。" : " 晋升/回滚后自动复测：未启用（等待手动复测）。"}`;
 }
 
 function splitLines(text: string): string[] {
@@ -492,6 +498,13 @@ function ScenarioFormModal({
             onChange={(e) => onChange({ policyApprovedPackRef: e.target.value })}
           />
         </div>
+        <CheckboxField
+          testId="scenario-policy-auto-post-check"
+          isSelected={form.policyAutoPostCheck}
+          onChange={(selected) => onChange({ policyAutoPostCheck: selected })}
+        >
+          <span className="text-xs text-foreground">{zh.scenarioPolicyAutoPostCheckLabel}</span>
+        </CheckboxField>
         <div data-testid="scenario-policy-summary" className="rounded-lg bg-surface px-3 py-2 text-[11px] leading-relaxed text-muted">
           <div className="mb-1 font-semibold text-foreground">{zh.scenarioPolicySummaryTitle}</div>
           <div>{`当前模式：${policyModeLabel(form.policyMode)}`}</div>
@@ -1695,6 +1708,8 @@ export function ScenariosPage({ onToggleSidebar }: { onToggleSidebar: () => void
           )}
         </Card>
       ))}
+
+      <VersionHistoryPanel />
 
       {form && (
         <ScenarioFormModal

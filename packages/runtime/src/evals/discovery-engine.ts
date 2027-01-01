@@ -861,6 +861,85 @@ export class DiscoveryEngine {
     });
   }
 
+  /** D04: manually associate an open issue with an existing cycle in the same scenario. */
+  linkDiscoveryIssueToCycle(
+    issueId: string,
+    cycleId: string,
+    options: { actorId?: string } = {},
+  ): { issue: DiscoveryIssue; cycle: EvalCycle; link: DiscoveryLink } {
+    const issue = this.store.getIssue(issueId);
+    if (!issue) throw new RuntimeError("NOT_FOUND", `发现的问题不存在：${issueId}`);
+    if (!this.scenarioExists(issue.scenarioId)) throw new RuntimeError("NOT_FOUND", `场景不存在：${issue.scenarioId}`);
+    const cycle = this.getCycle(cycleId);
+    if (!cycle) throw new RuntimeError("NOT_FOUND", `循环不存在：${cycleId}`);
+    if (issue.status === "linked") {
+      const existingCycle = issue.cycleId ? this.getCycle(issue.cycleId) : null;
+      if (existingCycle && issue.cycleId === cycleId) {
+        const link = this.store.listLinks(issue.id).find((item) => item.status === "linked" && item.cycleId === cycleId);
+        if (link) return { issue, cycle: existingCycle, link };
+      }
+      throw new RuntimeError("INVALID_STATE", "问题已关联其他循环");
+    }
+    if (issue.status === "dismissed" || issue.status === "resolved") {
+      throw new RuntimeError("INVALID_STATE", `问题当前状态为 ${issue.status}，请先重开后再关联`);
+    }
+    if (cycle.scenarioId !== issue.scenarioId) {
+      throw new RuntimeError("INVALID_COMMAND", "不能关联到其他场景的循环");
+    }
+    if (cycle.status === "archived" || cycle.status === "abandoned") {
+      throw new RuntimeError("INVALID_STATE", "不能关联到已归档或已放弃的循环");
+    }
+    const active = this.activeSignalsForIssue(issue.id);
+    const usable = active.some((signal) => signal.active && signal.sourceAvailable && signal.entryId);
+    if (!usable) throw new RuntimeError("INVALID_STATE", "缺少可追溯的精确轮次，无法关联循环");
+    const now = this.now();
+    const existingLinks = this.store.listLinks(issue.id);
+    const generation = Math.max(issue.generation, ...existingLinks.map((link) => link.generation), 0) + 1;
+    const intentId = genId("dint");
+    this.store.saveIntent({
+      schemaVersion: 1,
+      intentId,
+      issueId: issue.id,
+      generation,
+      cycleId,
+      trigger: "manual",
+      status: "committed",
+      createdAt: now,
+      updatedAt: now,
+    });
+    const link: DiscoveryLink = {
+      schemaVersion: 1,
+      issueId: issue.id,
+      generation,
+      intentId,
+      trigger: "manual",
+      status: "linked",
+      cycleId,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.store.saveLink(link);
+    const linkedIssue: DiscoveryIssue = {
+      ...issue,
+      status: "linked",
+      cycleId,
+      generation,
+      updatedAt: now,
+      revision: issue.revision + 1,
+      audit: [
+        ...issue.audit,
+        {
+          at: now,
+          actor: "user",
+          action: "linked_existing",
+          detail: `cycle=${cycleId}; generation=${generation}${options.actorId ? `; actor=${options.actorId}` : ""}`,
+        },
+      ],
+    };
+    this.store.saveIssue(linkedIssue);
+    return { issue: linkedIssue, cycle, link };
+  }
+
   dismissDiscoveryIssue(issueId: string, input: DiscoveryReviewInput = {}): DiscoveryIssue {
     const issue = this.store.getIssue(issueId);
     if (!issue) throw new RuntimeError("NOT_FOUND", `发现的问题不存在：${issueId}`);
@@ -887,7 +966,8 @@ export class DiscoveryEngine {
   reopenDiscoveryIssue(issueId: string, input: DiscoveryReviewInput = {}): DiscoveryIssue {
     const issue = this.store.getIssue(issueId);
     if (!issue) throw new RuntimeError("NOT_FOUND", `发现的问题不存在：${issueId}`);
-    if (issue.status === "open" || issue.status === "linked") return issue;
+    if (issue.status === "open") return issue;
+    if (issue.status === "linked" && issue.cycleId && this.getCycle(issue.cycleId)) return issue;
     const now = this.now();
     const next: DiscoveryIssue = {
       ...issue,

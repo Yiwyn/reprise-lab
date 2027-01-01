@@ -16,6 +16,7 @@ import type {
   MechanicalCheckResult,
 } from "@reprise-lab/protocol";
 import { EVAL_GRADING_VERSION } from "@reprise-lab/protocol";
+import { VersionHistoryPanel } from "./VersionHistoryPanel";
 import { zh } from "../i18n/zh";
 import { editableDelta, reportBaselineComparableToSuite } from "../evals/report";
 
@@ -1324,6 +1325,7 @@ export function PostCheckPanel({
           </div>
         </>
       )}
+      <VersionHistoryPanel scenarioId={report.cycle.scenarioId} compact />
     </Card>
   );
 }

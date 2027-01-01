@@ -5859,6 +5859,55 @@ try {
     }),
   );
 
+  // ---------- D04 issue inbox HTTP: list -> detail -> accept draft (idempotent replay) ----------
+  const d04Issue = d02Issues[0];
+  const d04List = await http(baseUrl, "/api/evals/issues?scenarioId=discovery-e2e&status=open");
+  const d04Item = (d04List.json?.items ?? []).find((item) => item.id === d04Issue.id);
+  const d04Detail = await http(baseUrl, `/api/evals/issues/${encodeURIComponent(d04Issue.id)}`);
+  const d04AcceptBody = {
+    requestId: "e2e-d04-accept",
+    expectedRevision: d04Item?.revision ?? d04Issue.revision,
+  };
+  const d04Accept = await http(baseUrl, `/api/evals/issues/${encodeURIComponent(d04Issue.id)}/accept`, {
+    method: "POST",
+    body: d04AcceptBody,
+  });
+  const d04Replay = await http(baseUrl, `/api/evals/issues/${encodeURIComponent(d04Issue.id)}/accept`, {
+    method: "POST",
+    body: d04AcceptBody,
+  });
+  const d04After = await http(baseUrl, `/api/evals/issues/${encodeURIComponent(d04Issue.id)}`);
+  check(
+    "D04 issue inbox: list/detail expose sanitized evidence links, manual accept creates a draft cycle once and replays idempotently",
+    d04List.status === 200 &&
+      Boolean(d04Item) &&
+      d04Item.evidenceAvailable === true &&
+      d04Detail.status === 200 &&
+      d04Detail.json?.evidenceAvailable === true &&
+      d04Detail.json?.signals?.length === 2 &&
+      d04Detail.json?.issue?.status === "open" &&
+      JSON.stringify(d04Detail.json).indexOf("状态错了") === -1 &&
+      JSON.stringify(d04Detail.json).indexOf("金额不对") === -1 &&
+      d04Accept.status === 200 &&
+      d04Accept.json?.created === true &&
+      d04Accept.json?.cycle?.status === "draft" &&
+      d04Accept.json?.link?.trigger === "manual" &&
+      d04Accept.json?.issue?.status === "linked" &&
+      d04Replay.status === 200 &&
+      JSON.stringify(d04Replay.json) === JSON.stringify(d04Accept.json) &&
+      d04After.status === 200 &&
+      d04After.json?.issue?.status === "linked" &&
+      d04After.json?.cycle?.id === d04Accept.json?.cycle?.id &&
+      d04After.json?.links?.length === 1,
+    JSON.stringify({
+      list: [d04List.status, d04List.json?.items?.length],
+      detail: [d04Detail.status, d04Detail.json?.evidenceAvailable, d04Detail.json?.signals?.length],
+      accept: [d04Accept.status, d04Accept.json?.created, d04Accept.json?.cycle?.status, d04Accept.json?.link?.trigger],
+      replay: [d04Replay.status, d04Replay.json?.cycle?.id === d04Accept.json?.cycle?.id],
+      after: [d04After.json?.issue?.status, d04After.json?.links?.length],
+    }),
+  );
+
   // ---------- D03 scenario policy HTTP CRUD + emergency stop ----------
   const d03Create = await http(baseUrl, "/api/scenarios", {
     method: "POST",
@@ -5927,6 +5976,87 @@ try {
       rename: [d03Rename.status, d03Rename.json?.policy?.policyRevision],
       upgrade: [d03Upgrade.status, d03Upgrade.json?.policy?.mode, d03Upgrade.json?.policy?.policyRevision, d03Upgrade.json?.policy?.maxStartsPerUtcDay],
       stop: [d03Stop.status, d03Stop.json?.total, d03StopMissing.status],
+    }),
+  );
+
+  // ---------- V01/V02/V03 release history, diff, rollback preview/confirm, idempotent replay ----------
+  const v04Create = await http(baseUrl, "/api/scenarios/policy-e2e/prompts", {
+    method: "POST",
+    body: { name: "e2e-prompt", content: "V1" },
+  });
+  const v04Edit = await http(baseUrl, "/api/scenarios/policy-e2e/prompts/e2e-prompt", {
+    method: "PUT",
+    body: { content: "V2" },
+  });
+  const v04Releases = await http(baseUrl, "/api/evals/releases?scenarioId=policy-e2e&target=scenario_prompt");
+  const v04EditRelease = (v04Releases.json?.items ?? []).find((item) => item.action === "manual_edit");
+  const v04CreateRelease = (v04Releases.json?.items ?? []).find((item) => item.action === "create");
+  const v04Diff = v04EditRelease && v04CreateRelease
+    ? await http(baseUrl, `/api/evals/releases/${encodeURIComponent(v04EditRelease.id)}/diff?against=${encodeURIComponent(v04CreateRelease.id)}`)
+    : { status: 0, json: null };
+  const v04Preview = v04EditRelease
+    ? await http(baseUrl, `/api/evals/releases/${encodeURIComponent(v04EditRelease.id)}/rollback-preview`, { method: "POST" })
+    : { status: 0, json: null };
+  const v04RollbackBody = {
+    requestId: "e2e-v04-rollback",
+    expectedHeadRevisionId: v04Preview.json?.currentRevisionId ?? "rev_missing",
+    confirmationToken: v04Preview.json?.confirmationToken ?? "missing",
+  };
+  const v04Rollback = v04EditRelease
+    ? await http(baseUrl, `/api/evals/releases/${encodeURIComponent(v04EditRelease.id)}/rollback`, {
+        method: "POST",
+        body: v04RollbackBody,
+      })
+    : { status: 0, json: null };
+  const v04Replay = v04EditRelease
+    ? await http(baseUrl, `/api/evals/releases/${encodeURIComponent(v04EditRelease.id)}/rollback`, {
+        method: "POST",
+        body: v04RollbackBody,
+      })
+    : { status: 0, json: null };
+  const v04PostCheck = v04EditRelease
+    ? await http(baseUrl, `/api/evals/releases/${encodeURIComponent(v04EditRelease.id)}/post-check`, {
+        method: "POST",
+        body: {},
+      })
+    : { status: 0, json: null };
+  const v04Versions = await http(baseUrl, "/api/evals/versions?scenarioId=policy-e2e&target=scenario_prompt");
+  const v04Stats = await http(baseUrl, "/api/evals/versions/stats?scenarioId=policy-e2e");
+  check(
+    "V01-V03 versions: manual edits create releases, diff/rollback preview restores direct previous state, replay is idempotent, post-check defaults to waiting_manual",
+    v04Create.status === 201 &&
+      v04Edit.status === 200 &&
+      Boolean(v04EditRelease) &&
+      Boolean(v04CreateRelease) &&
+      v04Diff.status === 200 &&
+      v04Diff.json?.comparable === true &&
+      v04Diff.json?.changes?.some((change) => change.path === "content" && change.before === "V1" && change.after === "V2") &&
+      v04Preview.status === 200 &&
+      v04Preview.json?.recoverable === true &&
+      v04Rollback.status === 200 &&
+      v04Rollback.json?.release?.action === "rollback" &&
+      v04Rollback.json?.release?.revertsReleaseId === v04EditRelease?.id &&
+      v04Rollback.json?.release?.postChecks?.[0]?.status === "waiting_manual" &&
+      v04Replay.status === 200 &&
+      v04Replay.json?.release?.id === v04Rollback.json?.release?.id &&
+      v04PostCheck.status === 202 &&
+      v04PostCheck.json?.status === "waiting_manual" &&
+      v04PostCheck.json?.comparison === "incomparable" &&
+      v04Versions.status === 200 &&
+      v04Versions.json?.some((rev) => rev.isHead && rev.source.kind === "rollback") &&
+      v04Stats.status === 200 &&
+      v04Stats.json?.collectionCoverage?.display === "无样本",
+    JSON.stringify({
+      create: v04Create.status,
+      edit: v04Edit.status,
+      releases: v04Releases.json?.items?.length,
+      diff: [v04Diff.status, v04Diff.json?.comparable, v04Diff.json?.changes?.length],
+      preview: [v04Preview.status, v04Preview.json?.recoverable],
+      rollback: [v04Rollback.status, v04Rollback.json?.release?.action, v04Rollback.json?.release?.postChecks?.[0]?.status],
+      replay: [v04Replay.status, v04Replay.json?.release?.id === v04Rollback.json?.release?.id],
+      postCheck: [v04PostCheck.status, v04PostCheck.json?.status],
+      versions: v04Versions.json?.length,
+      stats: v04Stats.json?.collectionCoverage?.display,
     }),
   );
 

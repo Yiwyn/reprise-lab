@@ -29,6 +29,33 @@ import type {
   EvalFeedbackRecord,
   EvalFeedbackSessionView,
   EvalFeedbackView,
+  Release,
+  ReleaseDetailView,
+  ReleaseDiff,
+  ReleaseList,
+  ReleaseListQuery,
+  ReleasePostCheck,
+  ReleasePostCheckTriggerInput,
+  ResourceRevision,
+  ResourceRevisionView,
+  RollbackInput,
+  RollbackPreview,
+  VersionAdoptInput,
+  VersionFeedbackStats,
+  VersionUsageReport,
+  DiscoveryIssue,
+  DiscoveryIssueAction,
+  DiscoveryIssueAcceptInput,
+  DiscoveryIssueAcceptResult,
+  DiscoveryIssueLinkInput,
+  DiscoveryIssueLinkResult,
+  DiscoveryIssueList,
+  DiscoveryIssueMergeInput,
+  DiscoveryIssueReviewInput,
+  DiscoveryIssueSplitInput,
+  DiscoveryIssueStatus,
+  DiscoveryIssueView,
+  DiscoverySignal,
   EvalDiagnosis,
   EvalJob,
   EvalPrecheckResult,
@@ -107,6 +134,15 @@ import type {
   EvalCycleAutomationView,
 } from "@reprise-lab/protocol";
 import {
+  DISCOVERY_ISSUE_STATUSES,
+  DiscoveryIssueAcceptInputSchema,
+  DiscoveryIssueLinkInputSchema,
+  DiscoveryIssueMergeInputSchema,
+  DiscoveryIssueReviewInputSchema,
+  DiscoveryIssueSplitInputSchema,
+  ReleaseListQuerySchema,
+  RollbackInputSchema,
+  VersionAdoptInputSchema,
   EvalFeedbackInputSchema,
   ScenarioPromptInputSchema,
   ScenarioPromptUpdateInputSchema,
@@ -114,6 +150,7 @@ import {
   ScenarioSkillUpdateInputSchema,
 } from "@reprise-lab/protocol";
 import { RuntimeError } from "./errors.js";
+import { observationRatio } from "./evals/observation.js";
 import { AttachmentStore } from "./attachments/store.js";
 import { DiscoveryRun, classifyToolFailure } from "./evals/discovery.js";
 import { EvalCenter, type EvalJobEnqueueOptions } from "./evals/center.js";
@@ -151,7 +188,7 @@ import { DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, probeModels, resolveConfigV
 import { ModelConfigStore, type JsonObject } from "./models/store.js";
 import { ScenarioStore } from "./scenarios/store.js";
 import { scenarioPolicyToBudgetPolicy } from "./scenarios/policy.js";
-import { buildSkillMarkdown, parseSkillMarkdown } from "./skills/manage.js";
+import { buildSkillMarkdown, decodeSkillUpload, isValidSkillName, MAX_SKILL_DESCRIPTION_LENGTH, parseSkillMarkdown, planSkillUploads } from "./skills/manage.js";
 import { DEFAULT_PERMISSION_POLICY, evaluatePolicy, PermissionBroker, type PermissionPolicyConfig } from "./permissions/broker.js";
 import { SidecarWriter } from "./sidecar/writer.js";
 import { renderSessionMarkdown } from "./sessions/export.js";
@@ -186,6 +223,8 @@ interface LiveSession {
   scenarioId: string | null;
   /** Set when the bound scenario changed while the session was busy; the session is rebuilt once idle. */
   scenarioStale?: boolean;
+  /** Resource revisions active when this live session was loaded/created (V03 attribution). */
+  resourceRevisionRefs?: string[];
   /** Pending user inputs accepted while the session is running (steer + followUp). */
   queue: QueuedInput[];
   /** Monotonic counter assigning steer delivery order. */
@@ -241,6 +280,7 @@ export class Runtime implements AgentService {
   private modelOpQueue: Promise<unknown> = Promise.resolve();
   private readonly automationLocks = new Map<string, Promise<void>>();
   private readonly feedbackLocks = new Map<string, Promise<void>>();
+  private readonly releasePostCheckRuns = new Map<string, Promise<void>>();
 
   private constructor(
     private readonly kernel: Kernel,
@@ -846,6 +886,7 @@ export class Runtime implements AgentService {
       const rating = input.rating === "clear" ? null : input.rating;
       const reasonCode = input.rating === "unsolved" ? input.reasonCode : undefined;
       const note = input.rating === "clear" ? undefined : input.note?.trim() ? input.note.trim() : undefined;
+      const runRefs = this.evals.versions.getLiveRunRefs(runId);
       const record: EvalFeedbackRecord = {
         schemaVersion: 1,
         feedbackId: existing?.feedbackId ?? feedbackIdFor(input.sessionId, entry),
@@ -857,6 +898,7 @@ export class Runtime implements AgentService {
         rating,
         ...(reasonCode !== undefined ? { reasonCode } : {}),
         ...(note !== undefined ? { note } : {}),
+        ...(runRefs && runRefs.length > 0 ? { resourceRevisionRefs: runRefs } : {}),
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
         revision: currentRevision + 1,
@@ -916,6 +958,623 @@ export class Runtime implements AgentService {
       return feedbackView(record, available ? "available" : "unavailable");
     });
     return buildFeedbackExport(views, Date.now());
+  }
+
+  // -------------------------------------------------------------------------
+  // D04 issue inbox / review actions
+  // -------------------------------------------------------------------------
+
+  private async discoveryUsableSignalIds(
+    issueId: string,
+    signals: DiscoverySignal[],
+    cache: Map<string, { exists: boolean; entries: Map<string, SessionEntryView> }>,
+  ): Promise<string[]> {
+    const usable: string[] = [];
+    for (const signal of signals) {
+      if (signal.issueId !== issueId) continue;
+      if (!signal.active || !signal.sourceAvailable || !signal.entryId) continue;
+      let source = cache.get(signal.sessionId);
+      if (!source) {
+        source = await this.readFeedbackSource(signal.sessionId);
+        cache.set(signal.sessionId, source);
+      }
+      if (source.exists && source.entries.has(signal.entryId)) usable.push(signal.id);
+    }
+    return usable;
+  }
+
+  private async buildDiscoveryIssueView(
+    issue: DiscoveryIssue,
+    allSignals?: DiscoverySignal[],
+    cache?: Map<string, { exists: boolean; entries: Map<string, SessionEntryView> }>,
+  ): Promise<DiscoveryIssueView> {
+    const signals =
+      allSignals === undefined
+        ? this.evals.listDiscoverySignals().filter((signal) => signal.issueId === issue.id)
+        : allSignals.filter((signal) => signal.issueId === issue.id);
+    signals.sort((a, b) => a.observedAt - b.observedAt || a.id.localeCompare(b.id));
+    const sources = cache ?? new Map<string, { exists: boolean; entries: Map<string, SessionEntryView> }>();
+    const usable = await this.discoveryUsableSignalIds(issue.id, signals, sources);
+    let cycle: DiscoveryIssueView["cycle"] = null;
+    if (issue.cycleId) {
+      try {
+        const raw = this.evals.getCycle(issue.cycleId);
+        cycle = { id: raw.id, status: raw.status, title: raw.title };
+      } catch {
+        cycle = null;
+      }
+    }
+    const primarySignalId =
+      issue.primarySource && usable.includes(issue.primarySource.signalId)
+        ? issue.primarySource.signalId
+        : usable.length === 1
+          ? usable[0]!
+          : null;
+    return {
+      issue,
+      signals,
+      links: this.evals.listDiscoveryLinks(issue.id),
+      cycle,
+      evidenceAvailable: usable.length > 0,
+      primarySignalId,
+    };
+  }
+
+  async listEvalIssues(query: {
+    scenarioId?: string;
+    status?: DiscoveryIssueStatus;
+    cursor?: string;
+    limit?: number;
+  } = {}): Promise<DiscoveryIssueList> {
+    if (query.status !== undefined && !DISCOVERY_ISSUE_STATUSES.includes(query.status)) {
+      throw new RuntimeError("INVALID_COMMAND", "问题状态筛选无效");
+    }
+    const limit = query.limit === undefined ? 20 : Math.floor(query.limit);
+    if (!Number.isFinite(limit) || limit < 1 || limit > 50) {
+      throw new RuntimeError("INVALID_COMMAND", "分页大小需在 1-50 之间");
+    }
+    let cursorKey: { lastSeen: number; id: string } | null = null;
+    if (query.cursor !== undefined && query.cursor !== "") {
+      if (query.cursor.length > 500) throw new RuntimeError("INVALID_COMMAND", "cursor 无效");
+      try {
+        const decoded = JSON.parse(Buffer.from(query.cursor, "base64url").toString("utf8")) as unknown;
+        if (
+          !Array.isArray(decoded) ||
+          decoded.length !== 2 ||
+          typeof decoded[0] !== "number" ||
+          !Number.isFinite(decoded[0]) ||
+          typeof decoded[1] !== "string" ||
+          !decoded[1]
+        ) {
+          throw new Error("bad cursor");
+        }
+        cursorKey = { lastSeen: decoded[0], id: decoded[1] };
+      } catch {
+        throw new RuntimeError("INVALID_COMMAND", "cursor 无效");
+      }
+    }
+    const scenarioId = query.scenarioId?.trim() ? query.scenarioId.trim() : undefined;
+    if (scenarioId !== undefined && (scenarioId.length > 120 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(scenarioId))) {
+      throw new RuntimeError("INVALID_COMMAND", "场景 ID 无效");
+    }
+    const allSignals = this.evals.listDiscoverySignals();
+    const issues = this.evals
+      .listDiscoveryIssues({
+        ...(scenarioId !== undefined ? { scenarioId } : {}),
+        ...(query.status !== undefined ? { status: query.status } : {}),
+      })
+      .sort((a, b) => b.lastSeen - a.lastSeen || a.id.localeCompare(b.id));
+    const filtered = cursorKey
+      ? issues.filter(
+          (issue) =>
+            issue.lastSeen < cursorKey!.lastSeen ||
+            (issue.lastSeen === cursorKey!.lastSeen && issue.id > cursorKey!.id),
+        )
+      : issues;
+    const page = filtered.slice(0, limit);
+    const hasMore = filtered.length > limit;
+    const cycles = new Set(this.evals.listCycles().map((cycle) => cycle.id));
+    const cache = new Map<string, { exists: boolean; entries: Map<string, SessionEntryView> }>();
+    const items: DiscoveryIssueList["items"] = [];
+    for (const issue of page) {
+      const usable = await this.discoveryUsableSignalIds(issue.id, allSignals, cache);
+      items.push({
+        ...issue,
+        evidenceAvailable: usable.length > 0,
+        linkedCycleExists: issue.cycleId ? cycles.has(issue.cycleId) : false,
+      });
+    }
+    const last = page[page.length - 1];
+    const nextCursor =
+      hasMore && last
+        ? Buffer.from(JSON.stringify([last.lastSeen, last.id]), "utf8").toString("base64url")
+        : null;
+    return { items, nextCursor };
+  }
+
+  async getEvalIssue(id: string): Promise<DiscoveryIssueView> {
+    const issue = this.evals.getDiscoveryIssue(id);
+    if (!issue) throw new RuntimeError("NOT_FOUND", `发现的问题不存在：${id}`);
+    return await this.buildDiscoveryIssueView(issue);
+  }
+
+  private async runDiscoveryAction<T>(
+    action: DiscoveryIssueAction,
+    issueId: string,
+    input: { requestId: string; expectedRevision: number },
+    payload: Record<string, unknown>,
+    execute: (issue: DiscoveryIssue) => Promise<T> | T,
+  ): Promise<T> {
+    return await this.withAutomationLock(`discovery:${issueId}`, async () => {
+      const issue = this.evals.getDiscoveryIssue(issueId);
+      if (!issue) throw new RuntimeError("NOT_FOUND", `发现的问题不存在：${issueId}`);
+      const scope = `discovery:${action}:${issueId}`;
+      const payloadDigest = automationPayloadDigest({ action, issueId, ...payload });
+      const existing = this.evals.getDiscoveryRequest(input.requestId);
+      if (existing) {
+        if (existing.scope !== scope || existing.payloadDigest !== payloadDigest) {
+          throw new RuntimeError("INVALID_STATE", "请求冲突：requestId 重放内容不一致");
+        }
+        return existing.response as T;
+      }
+      if (input.expectedRevision !== issue.revision) {
+        throw new RuntimeError("INVALID_STATE", `版本冲突：问题已更新（当前 r${issue.revision}）`);
+      }
+      const response = await execute(issue);
+      const now = Date.now();
+      this.evals.saveDiscoveryRequest({
+        schemaVersion: 1,
+        requestId: input.requestId,
+        scope,
+        payloadDigest,
+        action,
+        issueId,
+        response,
+        createdAt: now,
+        updatedAt: now,
+      });
+      return response;
+    });
+  }
+
+  async acceptEvalIssue(id: string, rawInput: DiscoveryIssueAcceptInput): Promise<DiscoveryIssueAcceptResult> {
+    const parsed = DiscoveryIssueAcceptInputSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new RuntimeError("INVALID_COMMAND", `采纳请求无效：${parsed.error.issues[0]?.message ?? "invalid"}`);
+    }
+    const input = parsed.data;
+    return await this.runDiscoveryAction(
+      "accept",
+      id,
+      input,
+      { primarySignalId: input.primarySignalId ?? null },
+      async (issue) => {
+        const view = await this.buildDiscoveryIssueView(issue);
+        if (issue.status === "linked" && issue.cycleId && view.cycle) {
+          return await this.evals.acceptDiscoveryIssue(id, { actorId: "platform" });
+        }
+        if (!view.evidenceAvailable) {
+          throw new RuntimeError("INVALID_STATE", "证据不可用，禁止自动处理");
+        }
+        if (input.primarySignalId) {
+          const usable = await this.discoveryUsableSignalIds(issue.id, view.signals, new Map());
+          if (!usable.includes(input.primarySignalId)) {
+            throw new RuntimeError("INVALID_STATE", "主来源证据不可用，请重新选择主来源");
+          }
+        }
+        return await this.evals.acceptDiscoveryIssue(id, {
+          actorId: "platform",
+          ...(input.primarySignalId ? { primarySignalId: input.primarySignalId } : {}),
+        });
+      },
+    );
+  }
+
+  async linkEvalIssue(id: string, rawInput: DiscoveryIssueLinkInput): Promise<DiscoveryIssueLinkResult> {
+    const parsed = DiscoveryIssueLinkInputSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new RuntimeError("INVALID_COMMAND", `关联请求无效：${parsed.error.issues[0]?.message ?? "invalid"}`);
+    }
+    const input = parsed.data;
+    return await this.runDiscoveryAction("link", id, input, { cycleId: input.cycleId }, async (issue) => {
+      const existingLinked = issue.status === "linked" && issue.cycleId === input.cycleId;
+      if (!existingLinked) {
+        const view = await this.buildDiscoveryIssueView(issue);
+        if (!view.evidenceAvailable) throw new RuntimeError("INVALID_STATE", "证据不可用，禁止自动处理");
+      }
+      return this.evals.linkDiscoveryIssueToCycle(id, input.cycleId, { actorId: "platform" });
+    });
+  }
+
+  async dismissEvalIssue(id: string, rawInput: DiscoveryIssueReviewInput): Promise<DiscoveryIssue> {
+    const parsed = DiscoveryIssueReviewInputSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new RuntimeError("INVALID_COMMAND", `忽略请求无效：${parsed.error.issues[0]?.message ?? "invalid"}`);
+    }
+    const input = parsed.data;
+    return await this.runDiscoveryAction("dismiss", id, input, { reason: input.reason ?? null }, (issue) =>
+      this.evals.dismissDiscoveryIssue(id, {
+        actorId: "platform",
+        ...(input.reason ? { reason: input.reason } : {}),
+      }),
+    );
+  }
+
+  async reopenEvalIssue(id: string, rawInput: DiscoveryIssueReviewInput): Promise<DiscoveryIssue> {
+    const parsed = DiscoveryIssueReviewInputSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new RuntimeError("INVALID_COMMAND", `重开请求无效：${parsed.error.issues[0]?.message ?? "invalid"}`);
+    }
+    const input = parsed.data;
+    return await this.runDiscoveryAction("reopen", id, input, { reason: input.reason ?? null }, () =>
+      this.evals.reopenDiscoveryIssue(id, {
+        actorId: "platform",
+        ...(input.reason ? { reason: input.reason } : {}),
+      }),
+    );
+  }
+
+  async mergeEvalIssue(id: string, rawInput: DiscoveryIssueMergeInput): Promise<{ issue: DiscoveryIssue; absorbed: DiscoveryIssue }> {
+    const parsed = DiscoveryIssueMergeInputSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new RuntimeError("INVALID_COMMAND", `合并请求无效：${parsed.error.issues[0]?.message ?? "invalid"}`);
+    }
+    const input = parsed.data;
+    return await this.runDiscoveryAction(
+      "merge",
+      id,
+      input,
+      { otherIssueId: input.otherIssueId, reason: input.reason ?? null },
+      async (issue) => {
+        const view = await this.buildDiscoveryIssueView(issue);
+        if (!view.evidenceAvailable) throw new RuntimeError("INVALID_STATE", "证据不可用，禁止自动处理");
+        return this.evals.mergeDiscoveryIssues(id, input.otherIssueId, {
+          actorId: "platform",
+          ...(input.reason ? { reason: input.reason } : {}),
+        });
+      },
+    );
+  }
+
+  async splitEvalIssue(id: string, rawInput: DiscoveryIssueSplitInput): Promise<{ issue: DiscoveryIssue; created: DiscoveryIssue }> {
+    const parsed = DiscoveryIssueSplitInputSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new RuntimeError("INVALID_COMMAND", `拆分请求无效：${parsed.error.issues[0]?.message ?? "invalid"}`);
+    }
+    const input = parsed.data;
+    return await this.runDiscoveryAction(
+      "split",
+      id,
+      input,
+      { signalIds: input.signalIds, reason: input.reason ?? null },
+      async (issue) => {
+        const view = await this.buildDiscoveryIssueView(issue);
+        if (!view.evidenceAvailable) throw new RuntimeError("INVALID_STATE", "证据不可用，禁止自动处理");
+        return this.evals.splitDiscoveryIssue(id, input.signalIds, {
+          actorId: "platform",
+          ...(input.reason ? { reason: input.reason } : {}),
+        });
+      },
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // M7.4 V01/V02 resource versions and releases
+  // -------------------------------------------------------------------------
+
+  async listEvalVersions(query: { scenarioId?: string; target?: Release["resourceKey"]["target"] } = {}): Promise<ResourceRevisionView[]> {
+    return this.evals.versions.listRevisions(query);
+  }
+
+  async listEvalReleases(rawQuery: ReleaseListQuery = {}): Promise<ReleaseList> {
+    const parsed = ReleaseListQuerySchema.safeParse(rawQuery);
+    if (!parsed.success) throw new RuntimeError("INVALID_COMMAND", "发布查询参数无效");
+    return this.evals.versions.listReleases(parsed.data);
+  }
+
+  async getEvalRelease(id: string): Promise<ReleaseDetailView> {
+    return this.evals.versions.releaseDetail(id);
+  }
+
+  async diffEvalRelease(id: string, against: string): Promise<ReleaseDiff> {
+    const target = (against ?? "").trim();
+    if (!target || target.length > 120) throw new RuntimeError("INVALID_COMMAND", "对照版本无效");
+    return this.evals.versions.diffRelease(id, target);
+  }
+
+  async previewEvalReleaseRollback(id: string): Promise<RollbackPreview> {
+    return this.evals.versions.rollbackPreview(id);
+  }
+
+  async rollbackEvalRelease(id: string, rawInput: RollbackInput): Promise<{ release: Release; revision: ResourceRevision | null }> {
+    const parsed = RollbackInputSchema.safeParse(rawInput);
+    if (!parsed.success) throw new RuntimeError("INVALID_COMMAND", `回滚请求无效：${parsed.error.issues[0]?.message ?? "invalid"}`);
+    const result = await this.evals.versions.rollbackRelease(id, parsed.data);
+    if (result.release.action === "rollback") {
+      await this.scheduleReleasePostCheck(result.release.id, "rollback", false);
+      const latest = this.evals.versions.store.getRelease(result.release.id);
+      if (latest) return { release: latest, revision: result.revision };
+    }
+    return { release: result.release, revision: result.revision };
+  }
+
+  async retryEvalReleaseRefresh(id: string): Promise<Release> {
+    return this.evals.versions.retryRefresh(id);
+  }
+
+  async adoptExternalEvalVersion(rawInput: VersionAdoptInput): Promise<{ release: Release; revision: ResourceRevision | null }> {
+    const parsed = VersionAdoptInputSchema.safeParse(rawInput);
+    if (!parsed.success) throw new RuntimeError("INVALID_COMMAND", `采纳外部变更请求无效：${parsed.error.issues[0]?.message ?? "invalid"}`);
+    const key = this.evals.versions.resourceKey(parsed.data.target, parsed.data.name, parsed.data.scenarioId);
+    const result = await this.evals.versions.adoptExternal(key, parsed.data.requestId);
+    return { release: result.release, revision: result.revision };
+  }
+
+  async getEvalVersionUsage(): Promise<VersionUsageReport> {
+    return this.evals.versions.usageReport();
+  }
+
+  private async releasePostCheckContext(release: Release): Promise<{
+    cycle: EvalCycle | null;
+    proposal: EvalProposal | null;
+    suite: EvalSuite | null;
+    baselineRunId: string | null;
+    comparison: "promotion_baseline" | "rollback_target" | "incomparable";
+    reason?: string;
+  }> {
+    let cycle: EvalCycle | null = null;
+    if (release.cycleId) {
+      try {
+        cycle = this.evals.getCycle(release.cycleId);
+      } catch {
+        cycle = null;
+      }
+    }
+    if (!cycle && release.proposalId) {
+      cycle = this.evals.listCycles().find((item) => item.promotedProposalId === release.proposalId) ?? null;
+    }
+    let proposal: EvalProposal | null = null;
+    if (release.proposalId) {
+      try {
+        proposal = this.evals.getProposal(release.proposalId);
+      } catch {
+        proposal = null;
+      }
+    }
+    const suiteId = cycle?.suiteId ?? proposal?.suiteId ?? null;
+    let suite: EvalSuite | null = null;
+    if (suiteId) {
+      try {
+        suite = this.evals.getSuite(suiteId);
+      } catch {
+        suite = null;
+      }
+    }
+    let baselineRunId: string | null = null;
+    let comparison: "promotion_baseline" | "rollback_target" | "incomparable" = "incomparable";
+    let reason: string | undefined;
+    if (release.action === "rollback" && release.revertsReleaseId) {
+      const original = this.evals.versions.store.getRelease(release.revertsReleaseId);
+      baselineRunId = original?.baselineRunId ?? original?.evalRunId ?? null;
+      comparison = baselineRunId ? "rollback_target" : "incomparable";
+      if (!baselineRunId) reason = "缺少恢复目标的同口径证据，不可比较";
+    } else {
+      baselineRunId = release.baselineRunId ?? proposal?.baselineRunId ?? null;
+      comparison = baselineRunId ? "promotion_baseline" : "incomparable";
+      if (!baselineRunId) reason = "缺少上线前基线运行，不可比较";
+    }
+    if (!suite) {
+      comparison = "incomparable";
+      reason = "没有可比套件，仅保留版本历史";
+    }
+    return { cycle, proposal, suite, baselineRunId, comparison, ...(reason ? { reason } : {}) };
+  }
+
+  private async scheduleReleasePostCheck(
+    releaseId: string,
+    kind: "promotion" | "rollback",
+    manual: boolean,
+  ): Promise<ReleasePostCheck> {
+    const release = this.evals.versions.store.getRelease(releaseId);
+    if (!release) throw new RuntimeError("NOT_FOUND", `发布记录不存在：${releaseId}`);
+    if (!manual) {
+      const existing = (release.postChecks ?? []).find((item) => item.checkKind === kind);
+      if (existing) return existing;
+    }
+    const ctx = await this.releasePostCheckContext(release);
+    const manualIndex = (release.postChecks ?? []).filter((item) => item.checkKind.startsWith("manual")).length + 1;
+    const checkKind = manual ? `manual-${manualIndex}` : kind;
+    let status: ReleasePostCheck["status"] = "queued";
+    let reason = ctx.reason;
+    let comparison = ctx.comparison;
+    if (!ctx.suite) {
+      status = "waiting_manual";
+      comparison = "incomparable";
+      reason = ctx.reason ?? "没有可比套件，仅保留版本历史";
+    } else if (!manual) {
+      const scenarioId = release.resourceKey.scenarioId ?? ctx.cycle?.scenarioId ?? null;
+      const scenario = scenarioId ? this.scenarios.get(scenarioId) : null;
+      let blocked: string | undefined;
+      if (!scenario) blocked = "场景不存在，等待手动复测";
+      else if (scenario.policy.autoPostCheck !== true) blocked = "未明确启用自动复测，等待手动复测";
+      else if (scenario.policy.mode !== "assist" && scenario.policy.mode !== "improve") blocked = "场景策略未授权自动复测，等待手动复测";
+      else {
+        try {
+          if (!this.automationLedger.getPolicy(scenario.id)) blocked = "预算策略不可用，等待手动复测";
+        } catch {
+          blocked = "预算策略不可用，等待手动复测";
+        }
+      }
+      if (blocked) {
+        status = "waiting_manual";
+        reason = blocked;
+      }
+    }
+    const now = Date.now();
+    const record: ReleasePostCheck = {
+      id: `rpc_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+      releaseId,
+      checkKind,
+      status,
+      comparison,
+      ...(ctx.baselineRunId ? { baselineRunId: ctx.baselineRunId } : {}),
+      ...(reason ? { reason: reason.slice(0, 300) } : {}),
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.evals.versions.saveReleasePostCheck(releaseId, record);
+    if (status === "queued") {
+      const promise = this.runReleasePostCheck(releaseId, record.id).catch(() => undefined);
+      this.releasePostCheckRuns.set(record.id, promise);
+    }
+    return record;
+  }
+
+  private async runReleasePostCheck(releaseId: string, postCheckId: string): Promise<void> {
+    const readRecord = (): ReleasePostCheck | null =>
+      this.evals.versions.store.getRelease(releaseId)?.postChecks?.find((item) => item.id === postCheckId) ?? null;
+    const update = (patch: Partial<ReleasePostCheck>): ReleasePostCheck | null => {
+      const latest = readRecord();
+      if (!latest) return null;
+      const next: ReleasePostCheck = { ...latest, ...patch, updatedAt: Date.now() };
+      this.evals.versions.saveReleasePostCheck(releaseId, next);
+      return next;
+    };
+    if (!readRecord()) return;
+    update({ status: "running" });
+    try {
+      const release = this.evals.versions.store.getRelease(releaseId);
+      if (!release) {
+        update({ status: "failed", reason: "发布记录不存在" });
+        return;
+      }
+      const ctx = await this.releasePostCheckContext(release);
+      if (!ctx.suite) {
+        update({ status: "waiting_manual", comparison: "incomparable", reason: "没有可比套件，仅保留版本历史" });
+        return;
+      }
+      const head = this.evals.versions.store.getHead(release.resourceKey);
+      if (!release.afterRevisionId || head?.id !== release.afterRevisionId) {
+        update({
+          status: "superseded",
+          comparison: ctx.comparison,
+          reason: `执行前发布已被后续版本取代${head ? `（当前 ${head.id}）` : ""}`,
+        });
+        return;
+      }
+      update({
+        comparison: ctx.comparison,
+        ...(ctx.baselineRunId ? { baselineRunId: ctx.baselineRunId } : {}),
+      });
+      const run = await this.evals.runEval({ suiteId: ctx.suite.id }, { baseline: "skip" });
+      const afterHead = this.evals.versions.store.getHead(release.resourceKey);
+      if (afterHead?.id !== release.afterRevisionId) {
+        update({
+          status: "superseded",
+          runId: run.id,
+          comparison: ctx.comparison,
+          reason: "运行期间版本已变化，结果不计入该发布",
+        });
+        return;
+      }
+      if (run.status !== "completed") {
+        update({
+          status: "failed",
+          runId: run.id,
+          comparison: ctx.comparison,
+          reason: (run.error ?? `复测运行失败：${run.status}`).slice(0, 300),
+        });
+        return;
+      }
+      if (release.action === "promote" && ctx.cycle && release.proposalId && ctx.cycle.promotedProposalId === release.proposalId) {
+        this.evals.attachReleasePostCheckRun(ctx.cycle.id, release.proposalId, run);
+      }
+      update({
+        status: "completed",
+        runId: run.id,
+        comparison: ctx.comparison,
+        ...(ctx.baselineRunId ? { baselineRunId: ctx.baselineRunId } : {}),
+        ...(ctx.comparison === "incomparable" && ctx.reason ? { reason: ctx.reason } : {}),
+      });
+    } catch (err) {
+      update({ status: "failed", reason: (err instanceof Error ? err.message : String(err)).slice(0, 300) });
+    }
+  }
+
+  async requestEvalReleasePostCheck(releaseId: string, _input: ReleasePostCheckTriggerInput = {}): Promise<ReleasePostCheck> {
+    const release = this.evals.versions.store.getRelease(releaseId);
+    if (!release) throw new RuntimeError("NOT_FOUND", `发布记录不存在：${releaseId}`);
+    return await this.scheduleReleasePostCheck(releaseId, release.action === "rollback" ? "rollback" : "promotion", true);
+  }
+
+  async waitEvalReleasePostCheck(releaseId: string, postCheckId?: string): Promise<ReleasePostCheck> {
+    const release = this.evals.versions.store.getRelease(releaseId);
+    if (!release) throw new RuntimeError("NOT_FOUND", `发布记录不存在：${releaseId}`);
+    const records = release.postChecks ?? [];
+    const target = postCheckId ? records.find((item) => item.id === postCheckId) : records[records.length - 1];
+    if (!target) throw new RuntimeError("NOT_FOUND", "发布复测记录不存在");
+    const promise = this.releasePostCheckRuns.get(target.id);
+    if (promise) await promise;
+    return (
+      this.evals.versions.store.getRelease(releaseId)?.postChecks?.find((item) => item.id === target.id) ?? target
+    );
+  }
+
+  async getEvalVersionStats(query: { scenarioId?: string; from?: number; to?: number } = {}): Promise<VersionFeedbackStats> {
+    const scenarioId = query.scenarioId?.trim() || null;
+    const inWindow = (at: number): boolean =>
+      (query.from === undefined || at >= query.from) && (query.to === undefined || at <= query.to);
+    const records = this.feedbackStore
+      .listRecords()
+      .filter((record) => (!scenarioId || record.scenarioId === scenarioId) && inWindow(record.updatedAt));
+    const activeRecords = records.filter((record) => record.rating !== null);
+    const liveRuns = this.evals.versions.store
+      .listLiveRuns()
+      .filter((run) => (!scenarioId || run.scenarioId === scenarioId) && inWindow(run.updatedAt));
+    const independentKeys = new Set<string>([
+      ...liveRuns.map((run) => run.runId),
+      ...activeRecords.map((record) => record.runId),
+    ]);
+    const feedbackRunKeys = new Set(activeRecords.map((record) => record.runId));
+    const knownVersionKeys = new Set<string>();
+    for (const run of liveRuns) if (run.resourceRevisionRefs.length > 0) knownVersionKeys.add(run.runId);
+    for (const record of records) {
+      if (record.resourceRevisionRefs && record.resourceRevisionRefs.length > 0) knownVersionKeys.add(record.runId);
+    }
+    const signals = this.evals
+      .listDiscoverySignals()
+      .filter((signal) => (!scenarioId || signal.scenarioId === scenarioId) && inWindow(signal.observedAt));
+    const coverage = observationRatio(feedbackRunKeys.size, independentKeys.size);
+    const releases = this.evals.versions.listReleases({ ...(scenarioId ? { scenarioId } : {}), limit: 50 }).items;
+    const configurationChanged = releases.some(
+      (release) =>
+        (release.action === "promote" || release.action === "rollback") &&
+        (query.from === undefined || release.createdAt >= query.from) &&
+        (query.to === undefined || release.createdAt <= query.to),
+    );
+    return {
+      scenarioId,
+      from: query.from ?? null,
+      to: query.to ?? null,
+      independentRuns: independentKeys.size,
+      feedbackRuns: feedbackRunKeys.size,
+      negativeFeedback: activeRecords.filter((record) => record.rating === "unsolved").length,
+      corrections: signals.filter((signal) => signal.kind === "correction").length,
+      toolErrors: signals.filter((signal) => signal.kind === "tool_failures").length,
+      collectionCoverage: {
+        numerator: coverage.numerator,
+        denominator: coverage.denominator,
+        display: coverage.display,
+      },
+      knownDurationRuns: 0,
+      totalDurationMs: 0,
+      knownTokenRuns: 0,
+      totalTokens: 0,
+      unknownVersionRuns: [...independentKeys].filter((key) => !knownVersionKeys.has(key)).length,
+      insufficientSample: independentKeys.size < 20,
+      configurationChanged,
+      note: "实时会话观察性统计：无反馈不等于好评，缺失耗时/用量按未知处理，不作为因果结论。",
+    };
   }
 
   private assertNoActiveAutomationForCycle(cycleId: string | null | undefined, action: string): void {
@@ -1007,6 +1666,11 @@ export class Runtime implements AgentService {
     const active = this.live.get(sessionId);
     if (active && draft.type === "run.started") {
       delete active.discoveryRun;
+      this.evals.versions.recordLiveRun(
+        draft.payload.runId,
+        active.resourceRevisionRefs ?? this.evals.versions.currentRevisionRefs(active.scenarioId),
+        active.scenarioId,
+      );
       const scenario = active.scenarioId ? this.scenarios.get(active.scenarioId) : null;
       if (scenario && scenario.policy.mode !== "off") {
         active.discoveryRun = new DiscoveryRun(draft.payload.runId);
@@ -1310,6 +1974,7 @@ export class Runtime implements AgentService {
         compacting: false,
         userTexts: [],
         scenarioId: scenario?.id ?? null,
+        resourceRevisionRefs: this.evals.versions.currentRevisionRefs(scenario?.id ?? null),
         queue: [],
         steerSeq: 0,
       };
@@ -1356,6 +2021,7 @@ export class Runtime implements AgentService {
       compacting: false,
       userTexts: [],
       scenarioId: scenario?.id ?? null,
+      resourceRevisionRefs: this.evals.versions.currentRevisionRefs(scenario?.id ?? null),
       queue: [],
       steerSeq: 0,
     });
@@ -2054,47 +2720,178 @@ export class Runtime implements AgentService {
   // ---- Page-side skill management (ADR-018) --------------------------------
 
   async createSkill(input: CreateSkillInput): Promise<SkillDetail> {
+    const name = input.name.trim();
+    const description = input.description.trim();
+    const existing = this.kernel.listSkills().find((s) => s.name === name);
+    if (!isValidSkillName(name) || !description || description.length > MAX_SKILL_DESCRIPTION_LENGTH || existing) {
+      try {
+        return this.kernel.createSkill(input);
+      } catch (err) {
+        this.rethrowKernelError(err);
+      }
+    }
+    const content = buildSkillMarkdown(name, description, input.content);
+    const key = this.evals.versions.globalSkillKey(name, input.scope === "project" ? "project" : "global");
+    const expectedAfter = this.evals.versions.expectedAfterContent(key, content, { ensureWhitelist: false });
     try {
-      const detail = this.kernel.createSkill(input);
-      await this.reloadLiveSessions();
-      return detail;
+      const result = await this.evals.versions.performRelease({
+        requestId: `manual-skill-create-${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+        action: "create",
+        resourceKey: key,
+        expectedAfter,
+        source: { kind: "create" },
+        actor: { role: "user", id: "platform" },
+        apply: async () => this.kernel.createSkill(input),
+        refresh: async () => {
+          await this.reloadLiveSessions();
+        },
+      });
+      return result.meta as SkillDetail;
     } catch (err) {
-      this.rethrowKernelError(err);
+      if (err instanceof KernelInputError) this.rethrowKernelError(err);
+      throw err;
     }
   }
 
   async updateSkillContent(name: string, content: string): Promise<SkillDetail> {
+    const info = this.kernel.listSkills().find((s) => s.name === name);
+    if (!info || (info.source !== "project" && info.source !== "global")) {
+      try {
+        return this.kernel.updateSkillContent(name, content);
+      } catch (err) {
+        this.rethrowKernelError(err);
+      }
+    }
+    const normalized = content.replace(/\r\n/g, "\n");
+    let parsedSkill: ReturnType<typeof parseSkillMarkdown>;
     try {
-      const detail = this.kernel.updateSkillContent(name, content);
-      await this.reloadLiveSessions();
-      return detail;
+      parsedSkill = parseSkillMarkdown(normalized);
     } catch (err) {
-      this.rethrowKernelError(err);
+      try {
+        return this.kernel.updateSkillContent(name, content);
+      } catch (kernelErr) {
+        this.rethrowKernelError(kernelErr);
+      }
+    }
+    if (!parsedSkill.name || parsedSkill.name !== name) {
+      try {
+        return this.kernel.updateSkillContent(name, content);
+      } catch (err) {
+        this.rethrowKernelError(err);
+      }
+    }
+    const finalContent = normalized.endsWith("\n") ? normalized : `${normalized}\n`;
+    const key = this.evals.versions.globalSkillKey(name, info.source === "project" ? "project" : "global");
+    const expectedAfter = this.evals.versions.expectedAfterContent(key, finalContent, { ensureWhitelist: false });
+    try {
+      const result = await this.evals.versions.performRelease({
+        requestId: `manual-skill-update-${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+        action: "manual_edit",
+        resourceKey: key,
+        expectedAfter,
+        source: { kind: "manual_edit" },
+        actor: { role: "user", id: "platform" },
+        apply: async () => this.kernel.updateSkillContent(name, content),
+        refresh: async () => {
+          await this.reloadLiveSessions();
+        },
+      });
+      return result.meta as SkillDetail;
+    } catch (err) {
+      if (err instanceof KernelInputError) this.rethrowKernelError(err);
+      throw err;
     }
   }
 
   async deleteSkill(name: string): Promise<void> {
-    try {
-      this.kernel.deleteSkill(name);
-    } catch (err) {
-      this.rethrowKernelError(err);
+    const info = this.kernel.listSkills().find((s) => s.name === name);
+    if (!info || (info.source !== "project" && info.source !== "global")) {
+      try {
+        this.kernel.deleteSkill(name);
+      } catch (err) {
+        this.rethrowKernelError(err);
+      }
+      return;
     }
-    const prev = this.settings.disabledSkills;
-    if (prev.includes(name)) {
-      this.settings = { ...this.settings, disabledSkills: prev.filter((n) => n !== name) };
-      await this.persistConfig().catch(() => undefined);
-    }
-    await this.reloadLiveSessions();
+    const key = this.evals.versions.globalSkillKey(name, info.source === "project" ? "project" : "global");
+    const expectedAfter = this.evals.versions.expectedAfterDelete(key);
+    await this.evals.versions.performRelease({
+      requestId: `manual-skill-delete-${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+      action: "delete",
+      resourceKey: key,
+      expectedAfter,
+      source: { kind: "delete" },
+      actor: { role: "user", id: "platform" },
+      apply: async () => {
+        this.kernel.deleteSkill(name);
+        const prev = this.settings.disabledSkills;
+        if (prev.includes(name)) {
+          this.settings = { ...this.settings, disabledSkills: prev.filter((n) => n !== name) };
+          await this.persistConfig().catch(() => undefined);
+        }
+      },
+      refresh: async () => {
+        await this.reloadLiveSessions();
+      },
+    });
   }
 
   async uploadSkills(input: UploadSkillsInput): Promise<UploadSkillsResult> {
+    let groups: ReturnType<typeof planSkillUploads>;
     try {
-      const result = this.kernel.uploadSkills(input);
-      await this.reloadLiveSessions();
-      return result;
-    } catch (err) {
-      this.rethrowKernelError(err);
+      groups = planSkillUploads(decodeSkillUpload(input));
+    } catch {
+      try {
+        return this.kernel.uploadSkills(input);
+      } catch (err) {
+        this.rethrowKernelError(err);
+      }
     }
+    const existing = this.kernel.listSkills();
+    for (const group of groups) {
+      const match = existing.find((s) => s.name === group.name);
+      if (!match) continue;
+      if (match.source !== input.scope) {
+        try {
+          return this.kernel.uploadSkills(input);
+        } catch (err) {
+          this.rethrowKernelError(err);
+        }
+      }
+      if (!input.overwrite) {
+        try {
+          return this.kernel.uploadSkills(input);
+        } catch (err) {
+          this.rethrowKernelError(err);
+        }
+      }
+    }
+    const overwritten: string[] = [];
+    for (const group of groups) {
+      const key = this.evals.versions.globalSkillKey(group.name, input.scope === "project" ? "project" : "global");
+      const expectedAfter = this.evals.versions.expectedAfterUploadedSkill(key, group.files);
+      const prior = existing.find((s) => s.name === group.name && s.source === input.scope);
+      await this.evals.versions.performRelease({
+        requestId: `manual-skill-upload-${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+        action: "upload",
+        resourceKey: key,
+        expectedAfter,
+        source: { kind: "upload" },
+        actor: { role: "user", id: "platform" },
+        apply: async () => {
+          this.evals.versions.writeSkillFiles(key, group.files);
+        },
+        refresh: async () => {
+          await this.reloadLiveSessions();
+        },
+      });
+      if (prior) overwritten.push(group.name);
+    }
+    const after = this.kernel.listSkills();
+    return {
+      skills: groups.map((group) => after.find((skill) => skill.name === group.name)).filter((skill): skill is NonNullable<typeof skill> => Boolean(skill)),
+      overwritten,
+    };
   }
 
   async getMcpStatus(): Promise<McpStatus> {
@@ -2654,22 +3451,38 @@ export class Runtime implements AgentService {
     if (this.kernel.listSkillsInDir(this.scenarios.skillDir(scenario.id)).some((s) => s.name === name)) {
       throw new RuntimeError("INVALID_COMMAND", `场景技能已存在：${name}`);
     }
+    const markdown = buildSkillMarkdown(name, description, content);
+    const key = this.evals.versions.resourceKey("scenario_skill", name, scenario.id);
+    const expectedAfter = this.evals.versions.expectedAfterContent(key, markdown);
     try {
-      this.scenarios.writeSkill(scenario.id, name, buildSkillMarkdown(name, description, content));
+      const result = await this.evals.versions.performRelease({
+        requestId: `manual-scenario-skill-create-${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+        action: "create",
+        resourceKey: key,
+        expectedAfter,
+        source: { kind: "create" },
+        actor: { role: "user", id: "platform" },
+        apply: async () => {
+          this.scenarios.writeSkill(scenario.id, name, markdown);
+          let updated = scenario;
+          if (scenario.skills !== null && !scenario.skills.includes(name)) {
+            // A manually added scenario skill must be visible when the scenario uses a finite whitelist.
+            updated = this.scenarios.update(scenario.id, {
+              ...this.scenarioInputOf(scenario),
+              skills: [...scenario.skills, name],
+            });
+          }
+          return updated;
+        },
+        refresh: async () => {
+          await this.refreshScenarioSessions(scenario.id);
+        },
+      });
+      return this.scenarioResources((result.meta as Scenario | undefined) ?? scenario);
     } catch (err) {
       if (err instanceof RuntimeError) throw err;
       throw new RuntimeError("INTERNAL", `写入场景技能失败：${err instanceof Error ? err.message : String(err)}`);
     }
-    let updated = scenario;
-    if (scenario.skills !== null && !scenario.skills.includes(name)) {
-      // A manually added scenario skill must be visible when the scenario uses a finite whitelist.
-      updated = this.scenarios.update(scenario.id, {
-        ...this.scenarioInputOf(scenario),
-        skills: [...scenario.skills, name],
-      });
-    }
-    await this.refreshScenarioSessions(scenario.id);
-    return this.scenarioResources(updated);
   }
 
   async updateScenarioSkill(id: string, name: string, input: ScenarioSkillUpdateInput): Promise<ScenarioResources> {
@@ -2690,29 +3503,63 @@ export class Runtime implements AgentService {
     if (!parsedSkill.name || parsedSkill.name !== name) {
       throw new RuntimeError("INVALID_COMMAND", `SKILL.md frontmatter 的 name 必须是 "${name}"`);
     }
+    const finalContent = normalized.endsWith("\n") ? normalized : `${normalized}\n`;
+    const key = this.evals.versions.resourceKey("scenario_skill", name, scenario.id);
+    const expectedAfter = this.evals.versions.expectedAfterContent(key, finalContent, { ensureWhitelist: false });
     try {
-      await writeFile(info.filePath, normalized.endsWith("\n") ? normalized : `${normalized}\n`, "utf8");
+      await this.evals.versions.performRelease({
+        requestId: `manual-scenario-skill-update-${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+        action: "manual_edit",
+        resourceKey: key,
+        expectedAfter,
+        source: { kind: "manual_edit" },
+        actor: { role: "user", id: "platform" },
+        apply: async () => {
+          await writeFile(info.filePath, finalContent, "utf8");
+        },
+        refresh: async () => {
+          await this.refreshScenarioSessions(scenario.id);
+        },
+      });
+      return this.scenarioResources(scenario);
     } catch (err) {
+      if (err instanceof RuntimeError) throw err;
       throw new RuntimeError("INTERNAL", `保存场景技能失败：${err instanceof Error ? err.message : String(err)}`);
     }
-    await this.refreshScenarioSessions(scenario.id);
-    return this.scenarioResources(scenario);
   }
 
   async deleteScenarioSkill(id: string, name: string): Promise<ScenarioResources> {
     const scenario = await this.getScenario(id);
-    if (!this.scenarios.deleteSkill(scenario.id, name)) {
+    if (!this.scenarios.readSkill(scenario.id, name) && !this.kernel.listSkillsInDir(this.scenarios.skillDir(scenario.id)).some((s) => s.name === name)) {
       throw new RuntimeError("NOT_FOUND", `场景技能不存在：${name}`);
     }
-    let updated = scenario;
-    if (scenario.skills !== null && scenario.skills.includes(name)) {
-      updated = this.scenarios.update(scenario.id, {
-        ...this.scenarioInputOf(scenario),
-        skills: scenario.skills.filter((n) => n !== name),
-      });
-    }
-    await this.refreshScenarioSessions(scenario.id);
-    return this.scenarioResources(updated);
+    const key = this.evals.versions.resourceKey("scenario_skill", name, scenario.id);
+    const expectedAfter = this.evals.versions.expectedAfterDelete(key, { removeFromWhitelist: true });
+    const result = await this.evals.versions.performRelease({
+      requestId: `manual-scenario-skill-delete-${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+      action: "delete",
+      resourceKey: key,
+      expectedAfter,
+      source: { kind: "delete" },
+      actor: { role: "user", id: "platform" },
+      apply: async () => {
+        if (!this.scenarios.deleteSkill(scenario.id, name)) {
+          throw new RuntimeError("NOT_FOUND", `场景技能不存在：${name}`);
+        }
+        let updated = scenario;
+        if (scenario.skills !== null && scenario.skills.includes(name)) {
+          updated = this.scenarios.update(scenario.id, {
+            ...this.scenarioInputOf(scenario),
+            skills: scenario.skills.filter((n) => n !== name),
+          });
+        }
+        return updated;
+      },
+      refresh: async () => {
+        await this.refreshScenarioSessions(scenario.id);
+      },
+    });
+    return this.scenarioResources((result.meta as Scenario | undefined) ?? scenario);
   }
 
   async createScenarioPrompt(id: string, input: ScenarioPromptInput): Promise<ScenarioResources> {
@@ -2725,7 +3572,19 @@ export class Runtime implements AgentService {
     if (this.scenarios.readPrompt(scenario.id, name) !== null) {
       throw new RuntimeError("INVALID_COMMAND", `提示词片段已存在：${name}`);
     }
-    this.scenarios.writePrompt(scenario.id, name, content);
+    const key = this.evals.versions.resourceKey("scenario_prompt", name, scenario.id);
+    const expectedAfter = this.evals.versions.expectedAfterContent(key, content);
+    await this.evals.versions.performRelease({
+      requestId: `manual-scenario-prompt-create-${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+      action: "create",
+      resourceKey: key,
+      expectedAfter,
+      source: { kind: "create" },
+      actor: { role: "user", id: "platform" },
+      apply: () => {
+        this.scenarios.writePrompt(scenario.id, name, content);
+      },
+    });
     return this.scenarioResources(scenario);
   }
 
@@ -2738,15 +3597,40 @@ export class Runtime implements AgentService {
     if (this.scenarios.readPrompt(scenario.id, name) === null) {
       throw new RuntimeError("NOT_FOUND", `提示词片段不存在：${name}`);
     }
-    this.scenarios.writePrompt(scenario.id, name, parsed.data.content);
+    const key = this.evals.versions.resourceKey("scenario_prompt", name, scenario.id);
+    const expectedAfter = this.evals.versions.expectedAfterContent(key, parsed.data.content);
+    await this.evals.versions.performRelease({
+      requestId: `manual-scenario-prompt-update-${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+      action: "manual_edit",
+      resourceKey: key,
+      expectedAfter,
+      source: { kind: "manual_edit" },
+      actor: { role: "user", id: "platform" },
+      apply: () => {
+        this.scenarios.writePrompt(scenario.id, name, parsed.data.content);
+      },
+    });
     return this.scenarioResources(scenario);
   }
 
   async deleteScenarioPrompt(id: string, name: string): Promise<ScenarioResources> {
     const scenario = await this.getScenario(id);
-    if (!this.scenarios.deletePrompt(scenario.id, name)) {
+    if (this.scenarios.readPrompt(scenario.id, name) === null) {
       throw new RuntimeError("NOT_FOUND", `提示词片段不存在：${name}`);
     }
+    const key = this.evals.versions.resourceKey("scenario_prompt", name, scenario.id);
+    const expectedAfter = this.evals.versions.expectedAfterDelete(key);
+    await this.evals.versions.performRelease({
+      requestId: `manual-scenario-prompt-delete-${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+      action: "delete",
+      resourceKey: key,
+      expectedAfter,
+      source: { kind: "delete" },
+      actor: { role: "user", id: "platform" },
+      apply: () => {
+        this.scenarios.deletePrompt(scenario.id, name);
+      },
+    });
     return this.scenarioResources(scenario);
   }
 
@@ -2766,6 +3650,47 @@ export class Runtime implements AgentService {
   async updateScenario(id: string, input: ScenarioInput): Promise<Scenario> {
     if (input.id !== id) throw new RuntimeError("INVALID_COMMAND", "请求体 id 与路径不一致");
     this.validateScenarioModel(input);
+    const existing = this.scenarios.get(id);
+    if (existing && input.policy === undefined && input.systemPrompt !== undefined && input.systemPrompt !== existing.systemPrompt) {
+      const key = this.evals.versions.resourceKey("scenario_system_prompt", "system-prompt", id);
+      const expectedAfter = this.evals.versions.expectedAfterContent(key, input.systemPrompt);
+      const nextPermissions = input.permissions
+        ? {
+            ...(input.permissions.allow !== undefined ? { allow: [...new Set(input.permissions.allow)] } : {}),
+            ...(input.permissions.deny !== undefined ? { deny: [...new Set(input.permissions.deny)] } : {}),
+          }
+        : null;
+      const nextSkills = input.skills === undefined || input.skills === null ? null : [...new Set(input.skills)];
+      const nextMcp = input.mcpServers === undefined || input.mcpServers === null ? null : [...new Set(input.mcpServers)];
+      expectedAfter.metadata = {
+        scenarioId: id,
+        model: input.model ?? null,
+        ...(nextPermissions && Object.keys(nextPermissions).length > 0 ? { permissions: nextPermissions } : {}),
+        whitelist: nextSkills,
+        ...(nextMcp ? { mcpServers: nextMcp } : {}),
+        policyRevision: existing.policy.policyRevision,
+      };
+      const result = await this.evals.versions.performRelease({
+        requestId: `manual-scenario-update-${id}-${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+        action: "manual_edit",
+        resourceKey: key,
+        expectedAfter,
+        source: { kind: "manual_edit" },
+        actor: { role: "user", id: "platform" },
+        apply: async () => {
+          const scenario = this.scenarios.update(id, input);
+          if (input.policy !== undefined) {
+            this.syncScenarioPolicyLedger(scenario);
+            await this.revokePolicyAutomation(id, scenario.policy.policyRevision);
+          }
+          return scenario;
+        },
+        refresh: async () => {
+          await this.refreshScenarioSessions(id);
+        },
+      });
+      return (result.meta as Scenario | undefined) ?? this.scenarios.get(id)!;
+    }
     const scenario = this.scenarios.update(id, input);
     if (input.policy !== undefined) {
       this.syncScenarioPolicyLedger(scenario);
@@ -3003,7 +3928,12 @@ export class Runtime implements AgentService {
 
   async approveEvalProposal(id: string): Promise<EvalProposal> {
     this.assertNoActiveAutomationForProposal(id, "审批候选");
-    return this.evals.approveProposal(id);
+    const proposal = await this.evals.approveProposal(id);
+    const release = this.evals.versions.store
+      .listReleases()
+      .find((item) => item.proposalId === id && item.action === "promote");
+    if (release) await this.scheduleReleasePostCheck(release.id, "promotion", false);
+    return proposal;
   }
 
   async rejectEvalProposal(id: string, input: RejectProposalInput = {}): Promise<EvalProposal> {

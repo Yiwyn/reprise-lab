@@ -112,6 +112,18 @@ export type {
   DiscoveryReviewInput,
 } from "./evals/discovery-engine.js";
 export { DiscoveryRun, classifyToolFailure, extractBusinessObject } from "./evals/discovery.js";
+export { observationRatio, summarizeObservation } from "./evals/observation.js";
+export { VersionService } from "./evals/version-service.js";
+export { VersionStore, canonicalJson, resourceKeyHash, sha256Hex } from "./evals/version-store.js";
+export {
+  diffResourceSnapshots,
+  normalizeResourceKey,
+  snapshotContentDigest,
+  snapshotDependencyDigest,
+  snapshotImpact,
+  snapshotsEqual,
+} from "./evals/versions.js";
+export type { ObservationIssueReview, ObservationRatio, ObservationSummary } from "./evals/observation.js";
 export {
   FeedbackStore,
   DEFAULT_FEEDBACK_RETENTION_DAYS,

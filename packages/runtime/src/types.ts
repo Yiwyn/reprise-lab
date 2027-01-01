@@ -29,6 +29,30 @@ import type {
   EvalAutomationControlInput,
   EvalAutomationControlResult,
   EvalAutomationStartInput,
+  Release,
+  ReleaseDetailView,
+  ReleaseDiff,
+  ReleaseList,
+  ReleaseListQuery,
+  ReleasePostCheck,
+  ReleasePostCheckTriggerInput,
+  ResourceRevision,
+  ResourceRevisionView,
+  RollbackInput,
+  RollbackPreview,
+  VersionAdoptInput,
+  VersionFeedbackStats,
+  VersionUsageReport,
+  DiscoveryIssue,
+  DiscoveryIssueAcceptInput,
+  DiscoveryIssueAcceptResult,
+  DiscoveryIssueLinkInput,
+  DiscoveryIssueLinkResult,
+  DiscoveryIssueList,
+  DiscoveryIssueMergeInput,
+  DiscoveryIssueReviewInput,
+  DiscoveryIssueSplitInput,
+  DiscoveryIssueView,
   ImportEvalCycleSessionInput,
   StartEvalCycleEvolutionInput,
   UpdateEvalCycleInput,
@@ -236,6 +260,33 @@ export interface AgentService {
   getEvalFeedback(sessionId: string): Promise<EvalFeedbackSessionView>;
   putEvalFeedback(entryId: string, input: EvalFeedbackInput): Promise<EvalFeedbackView>;
   exportEvalFeedback(): Promise<EvalFeedbackExport>;
+  // D04 issue inbox / review actions (internal platform API)
+  listEvalIssues(query?: {
+    scenarioId?: string;
+    status?: DiscoveryIssue["status"];
+    cursor?: string;
+    limit?: number;
+  }): Promise<DiscoveryIssueList>;
+  getEvalIssue(id: string): Promise<DiscoveryIssueView>;
+  acceptEvalIssue(id: string, input: DiscoveryIssueAcceptInput): Promise<DiscoveryIssueAcceptResult>;
+  linkEvalIssue(id: string, input: DiscoveryIssueLinkInput): Promise<DiscoveryIssueLinkResult>;
+  dismissEvalIssue(id: string, input: DiscoveryIssueReviewInput): Promise<DiscoveryIssue>;
+  reopenEvalIssue(id: string, input: DiscoveryIssueReviewInput): Promise<DiscoveryIssue>;
+  mergeEvalIssue(id: string, input: DiscoveryIssueMergeInput): Promise<{ issue: DiscoveryIssue; absorbed: DiscoveryIssue }>;
+  splitEvalIssue(id: string, input: DiscoveryIssueSplitInput): Promise<{ issue: DiscoveryIssue; created: DiscoveryIssue }>;
+  // M7.4 V01/V02 resource versions and releases
+  listEvalVersions(query?: { scenarioId?: string; target?: Release["resourceKey"]["target"] }): Promise<ResourceRevisionView[]>;
+  listEvalReleases(query?: ReleaseListQuery): Promise<ReleaseList>;
+  getEvalRelease(id: string): Promise<ReleaseDetailView>;
+  diffEvalRelease(id: string, against: string): Promise<ReleaseDiff>;
+  previewEvalReleaseRollback(id: string): Promise<RollbackPreview>;
+  rollbackEvalRelease(id: string, input: RollbackInput): Promise<{ release: Release; revision: ResourceRevision | null }>;
+  retryEvalReleaseRefresh(id: string): Promise<Release>;
+  adoptExternalEvalVersion(input: VersionAdoptInput): Promise<{ release: Release; revision: ResourceRevision | null }>;
+  getEvalVersionUsage(): Promise<VersionUsageReport>;
+  requestEvalReleasePostCheck(releaseId: string, input?: ReleasePostCheckTriggerInput): Promise<ReleasePostCheck>;
+  waitEvalReleasePostCheck(releaseId: string, postCheckId?: string): Promise<ReleasePostCheck>;
+  getEvalVersionStats(query?: { scenarioId?: string; from?: number; to?: number }): Promise<VersionFeedbackStats>;
   startEvalEvolution(input: CreateEvolutionRunInput): Promise<{ job: EvalJob; evolution: EvolutionRun }>;
   listEvalEvolutions(): Promise<EvolutionRun[]>;
   getEvalEvolution(id: string): Promise<EvolutionRun>;

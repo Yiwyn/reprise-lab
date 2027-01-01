@@ -431,3 +431,16 @@ systemctl status reprise-lab
 - **`AGENT_HOME` / `AGENT_WORKSPACE` 不能写在 `.env`**，必须在进程环境（systemd `Environment=`、shell 前缀）里给。
 - **`workspaceId` 绑定 `AGENT_WORKSPACE` 绝对路径**，别随意改路径。
 - 仓库不提供官方 Docker 支持（设计文档 v1 明确不做 Docker），§4.4 只是参考模板。
+
+## 版本恢复演练与回滚操作（M7.4 V04）
+
+> 只在隔离/临时 `AGENT_HOME` 做演练；不要把生产目录直接用于演练，也不要用代码回退代替数据恢复。
+
+1. **停止调度**：在场景页把发现/自动策略降为 `off`（或 `observe`），需要时调用 `POST /api/evals/automation/stop-all`；确认无活动 attempt/自动作业。
+2. **等待在途**：等待所有在途评测/自动化收尾（发布记录 `refresh_pending` 先用版本面板/`POST /api/evals/releases/:id/retry-refresh` 重试刷新）；不要删除版本快照或 `evals/versions/` 文件。
+3. **备份**：备份整个 `$AGENT_HOME`（至少 `agent/`、`workspaces/`、`scenarios/`、`evals/`）。版本记录和 `evals/versions/versions` 快照是恢复依据，不是回滚目标。
+4. **恢复到隔离目录**：先把备份解压到隔离目录，用独立端口/离线模式启动，核对版本面板/HTTP：当前头、历史已晋升、已被回滚、外部编辑、不可比较与复测等待/失败状态。缺失完整快照的旧提案只作历史对照，不可一键回滚。
+5. **确认引用**：核对 `GET /api/evals/releases/:id/diff?against=`、`rollback-preview` 返回的影响场景、将移除/恢复文件、白名单与继承差异；预览后如有外部编辑或 409，必须重新读取并重新预览（不得复用旧确认）。
+6. **重新开放**：确认后由人工在版本面板点击确认恢复（或 `POST /api/evals/releases/:id/rollback` 带 `requestId`/`expectedRequestHeadRevisionId`/`confirmationToken`），观察刷新状态；回滚生成新 release 并保留原晋升/报告/审批历史。恢复后按需重新开启策略，旧审批凭证不会因内容回到旧摘要而自动复活。
+7. **不一致处置**：若发布记录标 `recovery_required` 或实况与头不一致，按界面列出的冲突保留未知改动，冻结受影响资源的晋升/回滚，重新建立基准/走新提案与完整评测，再在隔离目录复跑测试；绝不无条件覆盖第三方改动。
+

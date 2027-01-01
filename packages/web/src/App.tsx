@@ -170,6 +170,7 @@ export function App() {
             <Route path="/settings/archive" element={adminOnly(<ArchivePage onToggleSidebar={() => setSidebarOpen((v) => !v)} />)} />
             <Route path="/memory" element={adminOnly(<MemoryPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />)} />
             <Route path="/evals" element={adminOnly(<EvalsPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />)} />
+            <Route path="/evals/issues" element={adminOnly(<EvalsPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />)} />
             <Route path="/evals/runs" element={adminOnly(<EvalsPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />)} />
             <Route path="/evals/diagnoses" element={adminOnly(<EvalsPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />)} />
             <Route path="/evals/cycles/:cycleId/:stage?" element={adminOnly(<EvalsPage onToggleSidebar={() => setSidebarOpen((v) => !v)} />)} />

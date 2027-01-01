@@ -16,6 +16,17 @@ import {
   CreateEvalCycleInputSchema,
   CreateEvalCycleProposalInputSchema,
   CreateEvalCycleSuiteInputSchema,
+  DISCOVERY_ISSUE_STATUSES,
+  DiscoveryIssueAcceptInputSchema,
+  DiscoveryIssueLinkInputSchema,
+  DiscoveryIssueMergeInputSchema,
+  DiscoveryIssueReviewInputSchema,
+  DiscoveryIssueSplitInputSchema,
+  ReleaseListQuerySchema,
+  ReleasePostCheckTriggerInputSchema,
+  ResourceTargetSchema,
+  RollbackInputSchema,
+  VersionAdoptInputSchema,
   CreateEvalDiagnosisInputSchema,
   CreateEvalProposalInputSchema,
   CreateEvalRunInputSchema,
@@ -1438,6 +1449,266 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
         ...(scenarioId !== undefined ? { scenarioId } : {}),
         ...(requestId !== undefined ? { requestId } : {}),
       });
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  // M7.4 V01/V02 resource versions, releases and rollback (internal platform API)
+  app.get("/api/evals/versions", async (request, reply) => {
+    const query = request.query as Record<string, unknown>;
+    const scenarioId = typeof query.scenarioId === "string" && query.scenarioId.trim() ? query.scenarioId.trim() : undefined;
+    const targetRaw = typeof query.target === "string" && query.target.trim() ? query.target.trim() : undefined;
+    if (targetRaw !== undefined) {
+      const parsedTarget = ResourceTargetSchema.safeParse(targetRaw);
+      if (!parsedTarget.success) return sendError(reply, new RuntimeError("INVALID_COMMAND", "资源类型无效"));
+      try {
+        return await runtime.listEvalVersions({ ...(scenarioId ? { scenarioId } : {}), target: parsedTarget.data });
+      } catch (err) {
+        return sendError(reply, err);
+      }
+    }
+    try {
+      return await runtime.listEvalVersions({ ...(scenarioId ? { scenarioId } : {}) });
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.get("/api/evals/versions/stats", async (request, reply) => {
+    const query = request.query as Record<string, unknown>;
+    const scenarioId = typeof query.scenarioId === "string" && query.scenarioId.trim() ? query.scenarioId.trim() : undefined;
+    const parseTime = (value: unknown, label: string): number | undefined | null => {
+      if (value === undefined || value === "") return undefined;
+      if (typeof value !== "string") return null;
+      const num = Number(value);
+      return Number.isFinite(num) ? num : null;
+    };
+    const from = parseTime(query.from, "from");
+    const to = parseTime(query.to, "to");
+    if (from === null || to === null) return sendError(reply, new RuntimeError("INVALID_COMMAND", "统计时间窗口无效"));
+    try {
+      return await runtime.getEvalVersionStats({
+        ...(scenarioId ? { scenarioId } : {}),
+        ...(from !== undefined ? { from } : {}),
+        ...(to !== undefined ? { to } : {}),
+      });
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.get("/api/evals/versions/usage", async (_request, reply) => {
+    try {
+      return await runtime.getEvalVersionUsage();
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/versions/adopt-external", async (request, reply) => {
+    const parsed = parseJsonSafe(VersionAdoptInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return await runtime.adoptExternalEvalVersion(parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.get("/api/evals/releases", async (request, reply) => {
+    const query = request.query as Record<string, unknown>;
+    const scenarioId = typeof query.scenarioId === "string" && query.scenarioId.trim() ? query.scenarioId.trim() : undefined;
+    const target = typeof query.target === "string" && query.target.trim() ? query.target.trim() : undefined;
+    const cursor = typeof query.cursor === "string" && query.cursor ? query.cursor : undefined;
+    const limit = typeof query.limit === "string" && query.limit ? query.limit : undefined;
+    const parsed = ReleaseListQuerySchema.safeParse({
+      ...(scenarioId ? { scenarioId } : {}),
+      ...(target ? { target } : {}),
+      ...(cursor ? { cursor } : {}),
+      ...(limit ? { limit } : {}),
+    });
+    if (!parsed.success) return sendError(reply, new RuntimeError("INVALID_COMMAND", "发布查询参数无效"));
+    try {
+      return await runtime.listEvalReleases(parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.get("/api/evals/releases/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      return await runtime.getEvalRelease(id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.get("/api/evals/releases/:id/diff", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const query = request.query as Record<string, unknown>;
+    const against = typeof query.against === "string" ? query.against.trim() : "";
+    if (!against) return sendError(reply, new RuntimeError("INVALID_COMMAND", "缺少 against 对照版本"));
+    try {
+      await runtime.getEvalRelease(id);
+      return await runtime.diffEvalRelease(id, against);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/releases/:id/rollback-preview", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      await runtime.getEvalRelease(id);
+      return await runtime.previewEvalReleaseRollback(id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/releases/:id/rollback", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      await runtime.getEvalRelease(id);
+      const parsed = parseJsonSafe(RollbackInputSchema, request.body ?? {});
+      if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+      return await runtime.rollbackEvalRelease(id, parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/releases/:id/post-check", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      await runtime.getEvalRelease(id);
+      const parsed = parseJsonSafe(ReleasePostCheckTriggerInputSchema, request.body ?? {});
+      if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+      const record = await runtime.requestEvalReleasePostCheck(id, parsed.data);
+      return reply.code(202).send(record);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/releases/:id/retry-refresh", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      await runtime.getEvalRelease(id);
+      return await runtime.retryEvalReleaseRefresh(id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  // D04 issue inbox: paginated reads and audited review actions (requestId idempotent, expectedRevision guarded).
+  app.get("/api/evals/issues", async (request, reply) => {
+    const query = request.query as Record<string, unknown>;
+    const scenarioId = typeof query.scenarioId === "string" && query.scenarioId.trim() ? query.scenarioId.trim() : undefined;
+    const statusRaw = typeof query.status === "string" && query.status.trim() ? query.status.trim() : undefined;
+    if (statusRaw !== undefined && !(DISCOVERY_ISSUE_STATUSES as readonly string[]).includes(statusRaw)) {
+      return sendError(reply, new RuntimeError("INVALID_COMMAND", "问题状态筛选无效"));
+    }
+    const cursor = typeof query.cursor === "string" && query.cursor !== "" ? query.cursor : undefined;
+    if (query.cursor !== undefined && typeof query.cursor !== "string") {
+      return sendError(reply, new RuntimeError("INVALID_COMMAND", "cursor 无效"));
+    }
+    let limit: number | undefined;
+    if (query.limit !== undefined && query.limit !== "") {
+      const value = typeof query.limit === "string" ? Number(query.limit) : NaN;
+      if (!Number.isInteger(value)) return sendError(reply, new RuntimeError("INVALID_COMMAND", "分页大小无效"));
+      limit = value;
+    }
+    try {
+      return await runtime.listEvalIssues({
+        ...(scenarioId !== undefined ? { scenarioId } : {}),
+        ...(statusRaw !== undefined ? { status: statusRaw as (typeof DISCOVERY_ISSUE_STATUSES)[number] } : {}),
+        ...(cursor !== undefined ? { cursor } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+      });
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.get("/api/evals/issues/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      return await runtime.getEvalIssue(id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/issues/:id/accept", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      await runtime.getEvalIssue(id);
+      const parsed = parseJsonSafe(DiscoveryIssueAcceptInputSchema, request.body ?? {});
+      if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+      return await runtime.acceptEvalIssue(id, parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/issues/:id/link", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      await runtime.getEvalIssue(id);
+      const parsed = parseJsonSafe(DiscoveryIssueLinkInputSchema, request.body ?? {});
+      if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+      return await runtime.linkEvalIssue(id, parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/issues/:id/dismiss", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      await runtime.getEvalIssue(id);
+      const parsed = parseJsonSafe(DiscoveryIssueReviewInputSchema, request.body ?? {});
+      if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+      return await runtime.dismissEvalIssue(id, parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/issues/:id/reopen", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      await runtime.getEvalIssue(id);
+      const parsed = parseJsonSafe(DiscoveryIssueReviewInputSchema, request.body ?? {});
+      if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+      return await runtime.reopenEvalIssue(id, parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/issues/:id/merge", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      await runtime.getEvalIssue(id);
+      const parsed = parseJsonSafe(DiscoveryIssueMergeInputSchema, request.body ?? {});
+      if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+      return await runtime.mergeEvalIssue(id, parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/issues/:id/split", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      await runtime.getEvalIssue(id);
+      const parsed = parseJsonSafe(DiscoveryIssueSplitInputSchema, request.body ?? {});
+      if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+      return await runtime.splitEvalIssue(id, parsed.data);
     } catch (err) {
       return sendError(reply, err);
     }

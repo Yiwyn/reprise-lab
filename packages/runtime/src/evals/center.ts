@@ -36,9 +36,11 @@ import type {
   EvalCycleReport,
   DiscoveryIntent,
   DiscoveryIssue,
+  DiscoveryIssueRequestRecord,
   DiscoveryLink,
   DiscoverySignal,
   EvalCycleStatus,
+  ResourceSnapshot,
   StartEvalCycleEvolutionInput,
   UpdateEvalCycleInput,
   EvalDiagnosis,
@@ -87,7 +89,7 @@ import type {
 import { EVAL_GRADING_VERSION, EVAL_MCP_REPLAY_TOOL_PATTERN, EVAL_NAME_PATTERN, evalCalibrationIssue, evalCriteriaIssue, dropPlaceholderEvalChecks, isPlaceholderEvalCheck, precheckEvalSuite } from "@reprise-lab/protocol";
 import { RuntimeError } from "../errors.js";
 import type { KernelIsolatedRunInput, KernelIsolatedRunResult } from "../kernel/sdk.js";
-import type { ScenarioStore } from "../scenarios/store.js";
+import { ScenarioStore } from "../scenarios/store.js";
 import { EvalAdviceManager } from "./advice.js";
 import {
   assertBudgetTaskContinuation,
@@ -145,6 +147,7 @@ import {
   type DiscoveryReviewInput,
 } from "./discovery-engine.js";
 import { authorizeScenarioDiscovery } from "../scenarios/policy.js";
+import { VersionService } from "./version-service.js";
 import { workspaceIdFor } from "../skills/dirs.js";
 
 export interface EvalJobAutomationContext {
@@ -427,6 +430,7 @@ export class EvalCenter {
   private readonly nowFn: () => number;
   private readonly advice: EvalAdviceManager;
   private readonly jobs: EvalJobManager;
+  readonly versions: VersionService;
 
   constructor(options: EvalCenterOptions) {
     this.kernel = options.kernel;
@@ -437,6 +441,16 @@ export class EvalCenter {
     this.resolveModel = options.resolveModel ?? ((scenario) => scenario?.model ?? null);
     this.resolveAnalysisModel = options.resolveAnalysisModel ?? this.resolveModel;
     this.nowFn = options.now ?? (() => Date.now());
+    this.versions = new VersionService({
+      agentHome: options.kernel.agentHome,
+      workspace: options.kernel.workspace,
+      workspaceId: workspaceIdFor(options.kernel.workspace),
+      scenarios: options.scenarios ?? new ScenarioStore({ agentHome: options.kernel.agentHome, now: () => this.now() }),
+      evalStore: options.store,
+      now: () => this.now(),
+      reloadLiveSessions: options.reloadLiveSessions,
+      ...(options.refreshScenarioSessions ? { refreshScenarioSessions: options.refreshScenarioSessions } : {}),
+    });
     this.advice = new EvalAdviceManager({
       store: options.store,
       scenarios: options.scenarios,
@@ -466,6 +480,11 @@ export class EvalCenter {
       // Corrupt discovery records must not prevent the app from starting or swallow chat sessions;
       // automatic discovery writes fail closed and only a sanitized counter is recorded.
       this.discovery.recordError("discovery_recovery");
+    }
+    try {
+      this.versions.recoverOnStartup();
+    } catch {
+      // Corrupt version records fail closed at versioned writes; startup itself stays available for manual recovery.
     }
   }
 
@@ -808,6 +827,7 @@ export class EvalCenter {
     skillResources: Array<{ name: string; scope: string; digest: string }>,
     disabledSkills: string[],
   ): string {
+    const rollbackEpoch = this.versions ? this.versions.rollbackEpochForScenario(scenario?.id ?? null) : 0;
     const environment = {
       digestVersion: 2,
       model,
@@ -818,6 +838,7 @@ export class EvalCenter {
       whitelist: scenario?.skills,
       servers: scenario?.mcpServers,
       permissions: scenario?.permissions,
+      ...(rollbackEpoch > 0 ? { rollbackEpoch } : {}),
     };
     return crypto.createHash("sha256").update(JSON.stringify(environment)).digest("hex");
   }
@@ -1417,6 +1438,7 @@ export class EvalCenter {
     let budgetTokensKnown = true;
     let budgetAborted = false;
     const effectiveScenario = snapshot ? snapshot.scenario : scenario;
+    const activeRevisionRefs = this.versions.currentRevisionRefs(scenario?.id ?? null);
     const run: EvalRun = {
       id: genId("run"),
       suiteId: suite.id,
@@ -1429,6 +1451,7 @@ export class EvalCenter {
       suiteUpdatedAt: suite.updatedAt,
       gradingVersion: EVAL_GRADING_VERSION,
       environmentDigest: this.environmentDigest(scenario, snapshot),
+      ...(activeRevisionRefs.length > 0 ? { resourceRevisionRefs: activeRevisionRefs } : {}),
       results: [],
       ...(opts.mcpMock ? { mcpMock: true } : {}),
       ...(opts.evolutionRunId ? { evolutionRunId: opts.evolutionRunId } : {}),
@@ -2207,70 +2230,115 @@ export class EvalCenter {
         `机械检查未通过，不能晋升：${formatMechanicalFailures(mechanicalFailures)}`,
       );
     }
-    let promotedPath: string;
+    let promotedPath = "";
     let previousContent: string | null = null;
     let gitCommit: string | undefined;
     let gitError: string | undefined;
-
-    if (resolved.target === "scenario_system_prompt") {
-      if (!scenario || !this.scenarios) throw new RuntimeError("NOT_FOUND", "场景不存在，无法晋升 systemPrompt");
-      previousContent = scenario.systemPrompt;
-      this.scenarios.update(scenario.id, {
-        id: scenario.id,
-        name: scenario.name,
-        description: scenario.description,
-        model: scenario.model,
-        mcpServers: scenario.mcpServers,
-        skills: scenario.skills,
-        permissions: scenario.permissions,
-        systemPrompt: resolved.content,
-      });
-      promotedPath = `${path.join(this.kernel.agentHome, "scenarios", scenario.id, "scenario.json")}#systemPrompt`;
-      if (this.refreshScenarioSessions) await this.refreshScenarioSessions(scenario.id);
-    } else if (resolved.target === "scenario_skill") {
-      if (!scenario || !this.scenarios) throw new RuntimeError("NOT_FOUND", "场景不存在，无法晋升技能");
-      previousContent = this.scenarios.readSkill(scenario.id, resolved.name);
-      // When a scenario overrides a project/user-level skill, carry its scripts/references along.
-      this.seedSkillDirectory(path.join(this.scenarios.skillDir(scenario.id), resolved.name), [
-        path.join(this.store.skillsDir, resolved.name),
-        path.join(this.kernel.agentHome, "agent", "skills", resolved.name),
-      ]);
-      promotedPath = this.scenarios.writeSkill(scenario.id, resolved.name, resolved.content);
-      let whitelistChanged = false;
-      if (scenario.skills !== null && !scenario.skills.includes(resolved.name)) {
-        // A promoted skill must be visible in a whitelist-restricted scenario.
-        this.scenarios.update(scenario.id, {
-          id: scenario.id,
-          name: scenario.name,
-          description: scenario.description,
-          model: scenario.model,
-          mcpServers: scenario.mcpServers,
-          skills: [...scenario.skills, resolved.name],
-          permissions: scenario.permissions,
-          systemPrompt: scenario.systemPrompt,
-        });
-        whitelistChanged = true;
-      }
-      if (whitelistChanged && this.refreshScenarioSessions) await this.refreshScenarioSessions(scenario.id);
-      else await this.reloadLiveSessions();
-    } else if (resolved.target === "scenario_prompt") {
-      if (!scenario || !this.scenarios) throw new RuntimeError("NOT_FOUND", "场景不存在，无法晋升提示词");
-      previousContent = this.scenarios.readPrompt(scenario.id, resolved.name);
-      promotedPath = this.scenarios.writePrompt(scenario.id, resolved.name, resolved.content);
-    } else if (resolved.target === "global_skill") {
-      previousContent = this.store.readSkill(resolved.name);
-      this.seedSkillDirectory(path.join(this.store.skillsDir, resolved.name), [
-        path.join(this.kernel.agentHome, "agent", "skills", resolved.name),
-      ]);
-      promotedPath = this.store.writeSkill(resolved.name, resolved.content);
-      const git = this.tryGitPromote(promotedPath, `promote(skill): ${resolved.name} (${proposal.id})`);
-      if (git.commit) gitCommit = git.commit;
-      if (git.error) gitError = git.error;
-      await this.reloadLiveSessions();
-    } else {
-      previousContent = this.store.readActivePrompt(resolved.name);
-      promotedPath = this.store.writeActivePrompt(resolved.name, resolved.content);
-    }
+    let scenarioWhitelistChanged = false;
+    const cycleForProposal = this.cycleForSuite(suite.id);
+    const cycleId = cycleForProposal?.id ?? suite.cycleId;
+    const resourceKey = this.versions.resourceKey(resolved.target, resolved.name, scenario?.id);
+    const expectedAfter: ResourceSnapshot = this.versions.expectedAfterContent(resourceKey, resolved.content);
+    const writeResult = await this.versions.performRelease({
+      requestId: `promote-${proposal.id}`,
+      action: "promote",
+      resourceKey,
+      expectedAfter,
+      source: {
+        kind: "promotion",
+        proposalId: proposal.id,
+        ...(cycleId ? { cycleId } : {}),
+        ...(proposal.baselineRunId ? { baselineRunId: proposal.baselineRunId } : {}),
+        ...(proposal.evalRunId ? { evalRunId: proposal.evalRunId } : {}),
+      },
+      actor: { role: "user", id: "platform" },
+      proposalId: proposal.id,
+      ...(cycleId ? { cycleId } : {}),
+      ...(proposal.baselineRunId ? { baselineRunId: proposal.baselineRunId } : {}),
+      ...(proposal.evalRunId ? { evalRunId: proposal.evalRunId } : {}),
+      apply: async () => {
+        if (resolved.target === "scenario_system_prompt") {
+          if (!scenario || !this.scenarios) throw new RuntimeError("NOT_FOUND", "场景不存在，无法晋升 systemPrompt");
+          previousContent = scenario.systemPrompt;
+          this.scenarios.update(scenario.id, {
+            id: scenario.id,
+            name: scenario.name,
+            description: scenario.description,
+            model: scenario.model,
+            mcpServers: scenario.mcpServers,
+            skills: scenario.skills,
+            permissions: scenario.permissions,
+            systemPrompt: resolved.content,
+          });
+          promotedPath = `${path.join(this.kernel.agentHome, "scenarios", scenario.id, "scenario.json")}#systemPrompt`;
+        } else if (resolved.target === "scenario_skill") {
+          if (!scenario || !this.scenarios) throw new RuntimeError("NOT_FOUND", "场景不存在，无法晋升技能");
+          previousContent = this.scenarios.readSkill(scenario.id, resolved.name);
+          // When a scenario overrides a project/user-level skill, carry its scripts/references along.
+          this.seedSkillDirectory(path.join(this.scenarios.skillDir(scenario.id), resolved.name), [
+            path.join(this.store.skillsDir, resolved.name),
+            path.join(this.kernel.agentHome, "agent", "skills", resolved.name),
+          ]);
+          promotedPath = this.scenarios.writeSkill(scenario.id, resolved.name, resolved.content);
+          if (scenario.skills !== null && !scenario.skills.includes(resolved.name)) {
+            // A promoted skill must be visible in a whitelist-restricted scenario.
+            this.scenarios.update(scenario.id, {
+              id: scenario.id,
+              name: scenario.name,
+              description: scenario.description,
+              model: scenario.model,
+              mcpServers: scenario.mcpServers,
+              skills: [...scenario.skills, resolved.name],
+              permissions: scenario.permissions,
+              systemPrompt: scenario.systemPrompt,
+            });
+            scenarioWhitelistChanged = true;
+          }
+        } else if (resolved.target === "scenario_prompt") {
+          if (!scenario || !this.scenarios) throw new RuntimeError("NOT_FOUND", "场景不存在，无法晋升提示词");
+          previousContent = this.scenarios.readPrompt(scenario.id, resolved.name);
+          promotedPath = this.scenarios.writePrompt(scenario.id, resolved.name, resolved.content);
+        } else if (resolved.target === "global_skill") {
+          previousContent = this.store.readSkill(resolved.name);
+          this.seedSkillDirectory(path.join(this.store.skillsDir, resolved.name), [
+            path.join(this.kernel.agentHome, "agent", "skills", resolved.name),
+          ]);
+          promotedPath = this.store.writeSkill(resolved.name, resolved.content);
+          const git = this.tryGitPromote(promotedPath, `promote(skill): ${resolved.name} (${proposal.id})`);
+          if (git.commit) gitCommit = git.commit;
+          if (git.error) gitError = git.error;
+        } else {
+          previousContent = this.store.readActivePrompt(resolved.name);
+          promotedPath = this.store.writeActivePrompt(resolved.name, resolved.content);
+        }
+        return { promotedPath, previousContent, ...(gitCommit ? { gitCommit } : {}), ...(gitError ? { gitError } : {}) };
+      },
+      refresh: async () => {
+        if (resolved.target === "scenario_prompt") return; // scenario snippets are read per agent loop (hot)
+        if (resolved.target === "scenario_system_prompt" || resolved.target === "scenario_skill") {
+          if (!scenario || !this.scenarios) return;
+          if (resolved.target === "scenario_skill" && !scenarioWhitelistChanged) {
+            await this.reloadLiveSessions();
+          } else if (this.refreshScenarioSessions) {
+            await this.refreshScenarioSessions(scenario.id);
+          } else {
+            await this.reloadLiveSessions();
+          }
+          return;
+        }
+        await this.reloadLiveSessions();
+      },
+    });
+    const writeMeta = (writeResult.meta ?? {}) as {
+      promotedPath?: string;
+      previousContent?: string | null;
+      gitCommit?: string;
+      gitError?: string;
+    };
+    promotedPath = writeMeta.promotedPath ?? promotedPath;
+    previousContent = writeMeta.previousContent !== undefined ? writeMeta.previousContent : previousContent;
+    if (writeMeta.gitCommit) gitCommit = writeMeta.gitCommit;
+    if (writeMeta.gitError) gitError = writeMeta.gitError;
     const updated: EvalProposal = {
       ...proposal,
       target: resolved.target,
@@ -4007,6 +4075,22 @@ export class EvalCenter {
     return this.discovery.splitDiscoveryIssue(issueId, signalIds, input);
   }
 
+  linkDiscoveryIssueToCycle(
+    issueId: string,
+    cycleId: string,
+    options: { actorId?: string } = {},
+  ): { issue: DiscoveryIssue; cycle: EvalCycle; link: DiscoveryLink } {
+    return this.discovery.linkDiscoveryIssueToCycle(issueId, cycleId, options);
+  }
+
+  getDiscoveryRequest(requestId: string): DiscoveryIssueRequestRecord | null {
+    return this.discovery.store.getRequest(requestId);
+  }
+
+  saveDiscoveryRequest(record: DiscoveryIssueRequestRecord): DiscoveryIssueRequestRecord {
+    return this.discovery.store.saveRequest(record);
+  }
+
   setDiscoverySourceAvailability(sessionId: string, available: boolean): number {
     return this.discovery.setSourceAvailability(sessionId, available);
   }
@@ -4463,6 +4547,23 @@ export class EvalCenter {
       ...(input.objective ? { objective: input.objective } : {}),
       ...(input.budget ? { budget: input.budget } : {}),
     });
+  }
+
+  /** V03: attach a release-bound post-check run to the latest promotion (never for rollback). */
+  attachReleasePostCheckRun(cycleId: string, proposalId: string | undefined, run: EvalRun): boolean {
+    const latest = this.store.getCycle(cycleId);
+    if (!latest) return false;
+    if (proposalId && latest.promotedProposalId !== proposalId) return false;
+    if (!latest.promotedProposalId) return false;
+    const withRun: EvalCycle = { ...latest, postPromotionRunId: run.id, updatedAt: this.now() };
+    this.appendCycleEvent(
+      withRun,
+      "post_check.run",
+      "system",
+      `上线后复测：分数 ${run.score !== undefined ? run.score.toFixed(2) : "-"}（${run.passed ? "通过" : "未通过"}）`,
+      { type: "eval_run", id: run.id },
+    );
+    return true;
   }
 
   /** Re-run the suite baseline after promotion to measure the online effect of the promoted candidate. */
