@@ -197,6 +197,55 @@ export class EvalStore {
       add(evolution.baselineRunId);
       for (const candidate of evolution.candidates ?? []) add(candidate.runId);
     }
+    // Automation attempts/receipts/events (including unfinished attempts) reference runs,
+    // approvals and fixtures that must stay traceable for resume/recovery/reporting.
+    const automationDir = path.join(this.root, "automation");
+    if (existsSync(automationDir)) {
+      const readAutomationDocs = (dir: string, label: string): Array<Record<string, unknown>> => {
+        if (!existsSync(dir)) return [];
+        const docs: Array<Record<string, unknown>> = [];
+        for (const name of readdirSync(dir).sort()) {
+          if (!name.endsWith(".json")) continue;
+          const file = path.join(dir, name);
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(readFileSync(file, "utf8"));
+          } catch (err) {
+            throw new Error(`无法解析自动化记录 ${label}/${name}：${err instanceof Error ? err.message : String(err)}`);
+          }
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new Error(`自动化记录格式无效：${label}/${name}`);
+          }
+          if ((parsed as { schemaVersion?: unknown }).schemaVersion !== 1) {
+            throw new Error(`自动化记录版本未知：${label}/${name}`);
+          }
+          docs.push(parsed as Record<string, unknown>);
+        }
+        return docs;
+      };
+      for (const attempt of readAutomationDocs(path.join(automationDir, "attempts"), "attempts")) {
+        add(attempt.baselineRunId);
+        add(attempt.fullRunId);
+      }
+      for (const doc of readAutomationDocs(path.join(automationDir, "receipts"), "receipts")) {
+        if (!Array.isArray(doc.receipts)) throw new Error("自动化收据记录字段无效");
+        for (const receipt of doc.receipts) {
+          const ref = (receipt as { resultRef?: { kind?: unknown; id?: unknown } } | null)?.resultRef;
+          if (ref && typeof ref.id === "string") add(ref.id);
+        }
+      }
+      for (const doc of readAutomationDocs(path.join(automationDir, "events"), "events")) {
+        if (!Array.isArray(doc.events)) throw new Error("自动化控制事件记录字段无效");
+        for (const event of doc.events) {
+          const refs = (event as { refs?: unknown } | null)?.refs;
+          if (!Array.isArray(refs)) continue;
+          for (const ref of refs) {
+            const id = (ref as { id?: unknown } | null)?.id;
+            if (typeof id === "string") add(id);
+          }
+        }
+      }
+    }
     return ids;
   }
 

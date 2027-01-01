@@ -66,7 +66,28 @@ export {
   resolveCandidateTarget,
   validateSuiteInput,
 } from "./evals/center.js";
-export type { EvalCenterKernel, EvalCenterOptions, ResolvedEvalCandidate } from "./evals/center.js";
+export type {
+  EvalCenterKernel,
+  EvalCenterOptions,
+  EvalJobAutomationApproval,
+  EvalJobAutomationContext,
+  EvalJobAutomationEnvironment,
+  EvalJobEnqueueOptions,
+  EvalRunAsyncOptions,
+  ResolvedEvalCandidate,
+} from "./evals/center.js";
+export { AutomationCoordinator } from "./evals/automation-coordinator.js";
+export type {
+  AutomationControlInput,
+  AutomationCoordinatorActions,
+  AutomationCoordinatorOptions,
+  AutomationCrashPoint,
+  AutomationEnqueueRequest,
+  AutomationHookInfo,
+  AutomationRecoveryItem,
+  AutomationRecoverySummary,
+  AutomationStartInput,
+} from "./evals/automation-coordinator.js";
 export { EvalStore, isSafeEvalId } from "./evals/store.js";
 export type { EvalStoreOptions } from "./evals/store.js";
 export { AUTOMATION_DECISION_COMMANDS, automationOperationKey, decide, isAutomationReasonCode } from "./evals/automation.js";
@@ -125,6 +146,7 @@ export type {
   AutomationBudgetContextOptions,
   AutomationBudgetLedgerOptions,
   BudgetCandidateReservation,
+  BudgetCapacityResult,
   BudgetCounterField,
   BudgetDenyReason,
   BudgetDenyResult,

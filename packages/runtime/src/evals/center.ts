@@ -23,6 +23,8 @@ import type {
   EvalAdviceLayer,
   EvalBaselineMetrics,
   ConfirmEvalTaskExpectationsInput,
+  AutomationReasonCode,
+  AutomationStep,
   CreateEvalCycleInput,
   CreateEvalCycleProposalInput,
   CreateEvalCycleSuiteInput,
@@ -44,6 +46,7 @@ import type {
   EvalJob,
   EvalJobKind,
   EvalMcpReplay,
+  EvalMcpReplayMode,
   EvalProposal,
   EvalPrecheckResult,
   EvalReasonCode,
@@ -93,6 +96,8 @@ import {
   settleBudgetCandidate,
   settleBudgetModelCall,
   settleBudgetSuiteRun,
+  withAutomationBudgetContext,
+  type AutomationBudgetLedger,
 } from "./budget.js";
 import {
   type AnalysisLlmAdvice,
@@ -126,6 +131,46 @@ import { describeCheck, gradeTask, gradingIsCurrent } from "./grader.js";
 import { blockingMechanicalFailures, formatMechanicalFailures, runMechanicalChecks } from "./mechanical.js";
 import { EvalJobManager, type EvalJobContext, type EvalJobResultRef } from "./jobs.js";
 import { EvalStore, isSafeEvalId } from "./store.js";
+
+export interface EvalJobAutomationContext {
+  ledger: AutomationBudgetLedger;
+  attemptId: string;
+  scenarioId: string;
+  step: AutomationStep;
+  ordinal: number;
+  operationKey: string;
+  /** Attempt revision captured at registration; persisted on the job for completion validation. */
+  attemptRevision?: number;
+  quick?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface EvalJobEnqueueOptions {
+  /** Pre-allocated job id persisted with the attempt/receipt at registration. */
+  jobId?: string;
+  /** Wrap the job runner in an automation budget context (A02/A03). */
+  automation?: EvalJobAutomationContext;
+}
+
+export interface EvalRunAsyncOptions extends EvalJobEnqueueOptions {
+  baseline?: "update" | "if-missing" | "skip";
+}
+
+export interface EvalJobAutomationApproval {
+  proposal: EvalProposal | null;
+  eligible: boolean;
+  issue?: string;
+  reasonCode?: AutomationReasonCode;
+}
+
+export interface EvalJobAutomationEnvironment {
+  scenarioExists: boolean;
+  model: string | null;
+  environmentDigest: string | null;
+  gradingVersion: number;
+  taskRevision: number | null;
+  workspace: string;
+}
 
 export interface EvalCenterKernel {
   workspace: string;
@@ -642,6 +687,73 @@ export class EvalCenter {
   /** Automation preflight (eligible / needs_review / invalid) for a stored suite. */
   precheckSuite(suiteId: string): EvalPrecheckResult {
     return precheckEvalSuite(this.requireSuite(suiteId));
+  }
+
+  /** Read-only environment facts for the automation decision snapshot (A03). */
+  automationEnvironment(scenarioId: string, suiteId?: string | null): EvalJobAutomationEnvironment {
+    const scenario = this.scenarios?.get(scenarioId) ?? null;
+    const suite = suiteId ? this.store.getSuite(suiteId) : null;
+    let environmentDigest: string | null = null;
+    let model: string | null = null;
+    if (scenario) {
+      try {
+        environmentDigest = this.environmentDigest(scenario);
+      } catch {
+        environmentDigest = null;
+      }
+      model = this.resolveModel(scenario) ?? this.kernel.defaultModel ?? null;
+    }
+    return {
+      scenarioExists: Boolean(scenario),
+      model,
+      environmentDigest,
+      gradingVersion: EVAL_GRADING_VERSION,
+      taskRevision: suite?.updatedAt ?? null,
+      workspace: this.store.workspace,
+    };
+  }
+
+  /** Read-only approval eligibility facts for automation decide(); never approves or writes. */
+  automationApproval(proposalId: string): EvalJobAutomationApproval {
+    const proposal = this.store.getProposal(proposalId);
+    if (!proposal) return { proposal: null, eligible: false, issue: `提案不存在：${proposalId}`, reasonCode: "evidence_missing" };
+    if (proposal.status === "promoted") {
+      return { proposal, eligible: false, issue: "提案已晋升过", reasonCode: "already_promoted" };
+    }
+    if (proposal.status === "rejected") {
+      return { proposal, eligible: false, issue: "提案已驳回", reasonCode: "evidence_missing" };
+    }
+    if (proposal.status === "checks_failed") {
+      return { proposal, eligible: false, issue: "提案未通过机械检查", reasonCode: "mechanical_failed" };
+    }
+    if (proposal.status !== "passed" || proposal.gatePassed !== true || !proposal.evalRunId) {
+      return {
+        proposal,
+        eligible: false,
+        issue: "提案未通过评测门禁或缺少完整评测记录",
+        reasonCode: proposal.status === "draft" ? "evidence_missing" : "quality_failure",
+      };
+    }
+    try {
+      const suite = this.requireSuite(proposal.suiteId);
+      const issue = this.proposalApprovalIssue(proposal, suite);
+      if (issue) {
+        const code = classifyApprovalIssueReasonCodes(issue)[0] ?? "evidence_missing";
+        return { proposal, eligible: false, issue, reasonCode: code };
+      }
+      const cycle = this.cycleForSuite(suite.id);
+      if (cycle && (cycle.status === "archived" || cycle.status === "abandoned")) {
+        return { proposal, eligible: false, issue: "改进循环已归档或放弃，无法晋升", reasonCode: "cycle_inactive" };
+      }
+      return { proposal, eligible: true };
+    } catch (err) {
+      return { proposal, eligible: false, issue: errorText(err), reasonCode: "evidence_missing" };
+    }
+  }
+
+  /** Owning cycle of a task suite, exposed read-only for runtime automation guards. */
+  ownerCycleForSuite(suiteId: string): EvalCycle | null {
+    return this.cycleForSuite(suiteId);
   }
 
   private computeEnvironmentDigest(
@@ -4836,40 +4948,98 @@ export class EvalCenter {
     return this.jobs.wait(id);
   }
 
+  /** Wait until a job's queued/running promise truly exits (even after cancel marks it terminal). */
+  waitForJobExit(id: string): Promise<EvalJob> {
+    return this.jobs.waitForExit(id);
+  }
+
+  isJobInFlight(id: string): boolean {
+    return this.jobs.isInFlight(id);
+  }
+
+  findJob(id: string): EvalJob | null {
+    return this.store.getJob(id);
+  }
+
+  private wrapAutomationRunner(
+    runner: (ctx: EvalJobContext) => Promise<EvalJobResultRef>,
+    automation?: EvalJobAutomationContext,
+  ): (ctx: EvalJobContext) => Promise<EvalJobResultRef> {
+    if (!automation) return runner;
+    return (ctx) =>
+      withAutomationBudgetContext(
+        {
+          ledger: automation.ledger,
+          attemptId: automation.attemptId,
+          scenarioId: automation.scenarioId,
+          step: automation.step,
+          ordinal: automation.ordinal,
+          ...(automation.quick !== undefined ? { quick: automation.quick } : {}),
+          signal: ctx.signal,
+        },
+        () => runner(ctx),
+      );
+  }
+
+  private jobRegistrationMeta(
+    options: EvalJobEnqueueOptions | undefined,
+  ): { jobId?: string; operationKey?: string; attemptRevision?: number } {
+    return {
+      ...(options?.jobId ? { jobId: options.jobId } : {}),
+      ...(options?.automation?.operationKey ? { operationKey: options.automation.operationKey } : {}),
+      ...(options?.automation?.attemptRevision !== undefined
+        ? { attemptRevision: options.automation.attemptRevision }
+        : {}),
+    };
+  }
+
   /** Enqueue a custom job (used by runtime-level analysis jobs) with cycle attribution. */
   enqueueJob(
     kind: EvalJobKind,
     runner: (ctx: EvalJobContext) => Promise<EvalJobResultRef>,
     meta: { cycleId?: string; targetId: string },
+    options: EvalJobEnqueueOptions = {},
   ): EvalJob {
-    return this.jobs.enqueue(kind, runner, meta);
+    return this.jobs.enqueue(kind, this.wrapAutomationRunner(runner, options.automation), {
+      ...meta,
+      ...this.jobRegistrationMeta(options),
+    });
   }
 
-  runEvalAsync(input: CreateEvalRunInput): EvalJob {
+  runEvalAsync(input: CreateEvalRunInput, options: EvalRunAsyncOptions = {}): EvalJob {
     const suite = this.requireSuite(input.suiteId);
     if (suite.scenarioId) this.requireScenario(suite.scenarioId);
     if (input.candidate) resolveCandidateTarget(suite, input.candidate);
     const cycleId = this.cycleForSuite(input.suiteId)?.id;
     const taskCount = Math.max(1, suite.tasks.length);
-    return this.jobs.enqueue("eval_run", async (ctx) => {
+    const runner: (ctx: EvalJobContext) => Promise<EvalJobResultRef> = async (ctx) => {
       ctx.progress(0, taskCount, "准备评测");
       const run = await this.runEval(input, {
+        baseline: options.baseline ?? "update",
         signal: ctx.signal,
         onProgress: (done, total, message) => ctx.progress(done, Math.max(total, 1), message ?? "评测运行中"),
       });
       if (ctx.signal.aborted || run.error === "已取消") throw new Error("已取消");
+      if (options.automation) {
+        // Baseline execution faults are persisted runs for the decision machine to classify,
+        // not job crashes; return the run reference so receipts/attempts can link it.
+        ctx.progress(taskCount, taskCount, run.status === "completed" ? "评测完成" : "评测结束");
+        return { kind: "eval_run", id: run.id };
+      }
       if (run.status !== "completed") {
         throw new RuntimeError("KERNEL_ERROR", run.error ?? `评测运行未完成：${run.status}`);
       }
       ctx.progress(taskCount, taskCount, "评测完成");
       return { kind: "eval_run", id: run.id };
-    }, {
+    };
+    return this.jobs.enqueue("eval_run", this.wrapAutomationRunner(runner, options.automation), {
       ...(cycleId ? { cycleId } : {}),
       targetId: input.suiteId,
+      ...this.jobRegistrationMeta(options),
     });
   }
 
-  evaluateProposalAsync(id: string, input: EvaluateProposalInput = {}): EvalJob {
+  evaluateProposalAsync(id: string, input: EvaluateProposalInput = {}, options: EvalJobEnqueueOptions = {}): EvalJob {
     const proposal = this.requireProposal(id);
     if (proposal.status === "promoted") throw new RuntimeError("INVALID_STATE", "已晋升的提案不能重复评测");
     if (proposal.status === "rejected") throw new RuntimeError("INVALID_STATE", "已驳回的提案不能评测");
@@ -4886,7 +5056,7 @@ export class EvalCenter {
       content: proposal.content,
     });
     const cycleId = proposal.cycleId ?? this.cycleForSuite(suiteId)?.id;
-    return this.jobs.enqueue("proposal_evaluate", async (ctx) => {
+    const runner: (ctx: EvalJobContext) => Promise<EvalJobResultRef> = async (ctx) => {
       ctx.progress(0, 1, "候选评测中");
       const result = await this.evaluateProposal(id, input, {
         signal: ctx.signal,
@@ -4894,19 +5064,25 @@ export class EvalCenter {
       });
       if (ctx.signal.aborted) throw new Error("已取消");
       return { kind: "eval_proposal", id: result.id };
-    }, {
+    };
+    return this.jobs.enqueue("proposal_evaluate", this.wrapAutomationRunner(runner, options.automation), {
       ...(cycleId ? { cycleId } : {}),
       targetId: id,
+      ...this.jobRegistrationMeta(options),
     });
   }
 
-  generateEvalCycleCandidateAsync(cycleId: string, input: GenerateEvalCycleCandidateInput = {}): EvalJob {
+  generateEvalCycleCandidateAsync(
+    cycleId: string,
+    input: GenerateEvalCycleCandidateInput = {},
+    options: EvalJobEnqueueOptions = {},
+  ): EvalJob {
     const cycle = this.requireCycle(cycleId);
     this.assertCycleActive(cycle, "生成候选");
     if (!cycle.suiteId) throw new RuntimeError("INVALID_COMMAND", "改进循环还没有任务集");
     if (!cycle.diagnosisId) throw new RuntimeError("INVALID_COMMAND", "改进循环还没有诊断结果，无法生成分析候选");
     const quick = input.mode === "quick";
-    return this.jobs.enqueue("cycle_candidate", async (ctx) => {
+    const runner: (ctx: EvalJobContext) => Promise<EvalJobResultRef> = async (ctx) => {
       ctx.progress(0, 3, quick ? "准备快速验证" : "准备生成候选");
       const proposal = await this.generateCycleCandidate(cycleId, {
         quick,
@@ -4915,7 +5091,12 @@ export class EvalCenter {
       });
       if (ctx.signal.aborted) throw new Error("已取消");
       return { kind: "eval_proposal", id: proposal.id };
-    }, { cycleId, targetId: cycleId });
+    };
+    return this.jobs.enqueue("cycle_candidate", this.wrapAutomationRunner(runner, options.automation), {
+      cycleId,
+      targetId: cycleId,
+      ...this.jobRegistrationMeta(options),
+    });
   }
 }
 

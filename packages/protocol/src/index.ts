@@ -1691,6 +1691,10 @@ export const EvalJobSchema = z.object({
   cycleId: z.string().optional(),
   /** Target record the job works on (suite / proposal / evolution / cycle id), known before completion. */
   targetId: z.string(),
+  /** Automation step operation key persisted alongside the job at registration (A03). */
+  operationKey: z.string().trim().min(1).max(240).optional(),
+  /** Attempt revision captured at job registration (A03 completion callback check). */
+  attemptRevision: z.number().int().nonnegative().optional(),
   progress: EvalJobProgressSchema.optional(),
   resultRef: z.object({ kind: z.string(), id: z.string() }).optional(),
   error: z.string().optional(),
@@ -2953,6 +2957,7 @@ export const AUTOMATION_EXTRA_REASON_CODES = [
   "paused_by_user",
   "cancelled_by_user",
   "taken_over",
+  "restart_required",
 ] as const;
 export const AUTOMATION_REASON_CODES = [...EVAL_REASON_CODES, ...AUTOMATION_EXTRA_REASON_CODES] as const;
 export const AutomationReasonCodeSchema = z.enum(AUTOMATION_REASON_CODES);
@@ -3026,6 +3031,8 @@ export const AutomationRunSnapshotSchema = z.object({
   replayMode: EvalMcpReplayModeSchema,
   /** Fixture references / call ids / fixture-set ids frozen with the attempt. */
   fixtureRefs: z.array(z.string().trim().min(1).max(200)).max(50).default([]),
+  /** Workspace identity frozen with the attempt (A03 change guard). */
+  workspace: z.string().trim().max(500).optional(),
 });
 export type AutomationRunSnapshot = z.infer<typeof AutomationRunSnapshotSchema>;
 
@@ -3048,6 +3055,11 @@ export const AutomationAttemptSchema = z.object({
   replayMode: EvalMcpReplayModeSchema,
   sourceIssueId: z.string().trim().min(1).max(120).optional(),
   jobId: z.string().trim().min(1).max(120).optional(),
+  /** Operation key of the currently registered job (A03, persisted with jobId). */
+  jobOperationKey: z.string().trim().min(1).max(240).optional(),
+  /** Authorization flags persisted with the attempt so continuation stays inside the granted scope (A03). */
+  replayAuthorized: z.boolean().optional(),
+  nextRoundAuthorized: z.boolean().optional(),
   diagnosisId: z.string().trim().min(1).max(120).optional(),
   suiteId: z.string().trim().min(1).max(120).optional(),
   suiteUpdatedAt: z.number().int().nonnegative().optional(),
@@ -3075,6 +3087,8 @@ export const StepReceiptSchema = z.object({
   operationKey: z.string().trim().min(1).max(240),
   state: AutomationReceiptStateSchema,
   jobId: z.string().trim().min(1).max(120).optional(),
+  /** Attempt revision captured together with jobId/operationKey at registration (A03). */
+  attemptRevision: z.number().int().nonnegative().optional(),
   resultRef: AutomationResultRefSchema.optional(),
   reservedUsage: AutomationUsageSchema,
   actualUsage: AutomationUsageSchema.optional(),

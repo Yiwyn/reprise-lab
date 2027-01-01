@@ -97,7 +97,10 @@ import {
 import { RuntimeError } from "./errors.js";
 import { AttachmentStore } from "./attachments/store.js";
 import { DiscoveryRun } from "./evals/discovery.js";
-import { EvalCenter } from "./evals/center.js";
+import { EvalCenter, type EvalJobEnqueueOptions } from "./evals/center.js";
+import { AutomationBudgetLedger } from "./evals/budget.js";
+import { AutomationCoordinator, type AutomationCoordinatorActions } from "./evals/automation-coordinator.js";
+import { AutomationStore, isTerminalAutomationState } from "./evals/automation-store.js";
 import { extractEvalTasksFromSession } from "./evals/from-session.js";
 import { EvalStore } from "./evals/store.js";
 import { EventHub } from "./events/event-hub.js";
@@ -221,6 +224,8 @@ export class Runtime implements AgentService {
     private readonly configPath: string,
     rawConfig: Record<string, unknown>,
     settings: RuntimeSettings,
+    private readonly automationStore: AutomationStore,
+    private readonly automationCoordinator: AutomationCoordinator,
   ) {
     this.rawConfig = rawConfig;
     this.settings = settings;
@@ -299,8 +304,111 @@ export class Runtime implements AgentService {
       timeoutMs: options.permissionTimeoutMs,
     });
     const attachments = new AttachmentStore(path.join(kernel.agentHome, "attachments"));
-    runtime = new Runtime(kernel, hub, broker, sidecar, memory, evals, scenarios, modelStore, attachments, new Map(), configPath, rawConfig, settings);
+    const automationStore = new AutomationStore({ agentHome: kernel.agentHome });
+    const automationLedger = new AutomationBudgetLedger({ agentHome: kernel.agentHome });
+    const safeRead = <T,>(fn: () => T): T | null => {
+      try {
+        return fn();
+      } catch {
+        return null;
+      }
+    };
+    const automationActions: AutomationCoordinatorActions = {
+      getCycle: (cycleId) => {
+        const raw = evalStore.getCycle(cycleId);
+        if (!raw) return null;
+        return safeRead(() => evals.getCycle(cycleId));
+      },
+      getScenario: (scenarioId) => scenarios.get(scenarioId) ?? null,
+      getDiagnosis: (id) => safeRead(() => evals.getDiagnosis(id)),
+      getSuite: (id) => safeRead(() => evals.getSuite(id)),
+      getRun: (id) => evalStore.getRun(id),
+      getProposal: (id) => safeRead(() => evals.getProposal(id)),
+      getJob: (id) => evals.findJob(id),
+      precheckSuite: (suiteId) => evals.precheckSuite(suiteId),
+      approvalFacts: (proposalId) => evals.automationApproval(proposalId),
+      environment: (scenarioId, suiteId) => evals.automationEnvironment(scenarioId, suiteId),
+      isJobInFlight: (jobId) => evals.isJobInFlight(jobId),
+      waitForJobExit: (jobId) => evals.waitForJobExit(jobId),
+      cancelJob: (jobId) => evals.cancelJob(jobId),
+      enqueueAnalyze: (cycleId, request) => runtime.analyzeEvalCycleAsync(cycleId, {
+        jobId: request.jobId,
+        automation: request.automation,
+      }),
+      createSuite: (cycleId) => evals.createCycleSuiteFromDiagnosis(cycleId, {}),
+      enqueueBaseline: (_cycleId, suiteId, request) => evals.runEvalAsync(
+        { suiteId, ...(request.mcpMock ? { mcpMock: true } : {}) },
+        { baseline: "update", jobId: request.jobId, automation: request.automation },
+      ),
+      enqueueQuick: (cycleId, request) => evals.generateEvalCycleCandidateAsync(
+        cycleId,
+        { mode: "quick" },
+        { jobId: request.jobId, automation: request.automation },
+      ),
+      enqueueFull: (_cycleId, proposalId, request) => evals.evaluateProposalAsync(
+        proposalId,
+        {},
+        { jobId: request.jobId, automation: request.automation },
+      ),
+    };
+    const automationCoordinator = new AutomationCoordinator({
+      store: automationStore,
+      ledger: automationLedger,
+      actions: automationActions,
+      now: () => Date.now(),
+    });
+    runtime = new Runtime(
+      kernel, hub, broker, sidecar, memory, evals, scenarios, modelStore, attachments,
+      new Map(), configPath, rawConfig, settings, automationStore, automationCoordinator,
+    );
+    // Startup order: EvalCenter constructed first (old jobs/cycles cleaned above), then
+    // automation receipts/budget/evidence reconciliation; recovery never sends paid calls.
+    automationCoordinator.recoverOnStartup();
     return runtime;
+  }
+
+  /** Access to the runtime-injected automation coordinator (A04 wires HTTP controls). */
+  getAutomationCoordinator(): AutomationCoordinator {
+    return this.automationCoordinator;
+  }
+
+  private assertNoActiveAutomationForCycle(cycleId: string | null | undefined, action: string): void {
+    if (!cycleId) return;
+    const open = this.automationStore.listOpenAttemptsForCycle(cycleId);
+    if (open.length === 0) return;
+    throw new RuntimeError(
+      "BUSY",
+      `自动推进 ${open[0]!.id} 尚未结束，无法${action}；请先停止并接管`,
+    );
+  }
+
+  private assertNoActiveAutomationForSuite(suiteId: string, action: string): void {
+    const cycle = this.evals.ownerCycleForSuite(suiteId);
+    if (cycle) {
+      this.assertNoActiveAutomationForCycle(cycle.id, action);
+      return;
+    }
+    const open = this.automationStore.listAttempts().find(
+      (attempt) => attempt.suiteId === suiteId && !isTerminalAutomationState(attempt.state),
+    );
+    if (open) {
+      throw new RuntimeError(
+        "BUSY",
+        `自动推进 ${open.id} 尚未结束，无法${action}；请先停止并接管`,
+      );
+    }
+  }
+
+  private assertNoActiveAutomationForProposal(proposalId: string, action: string): void {
+    let proposal: EvalProposal | null = null;
+    try {
+      proposal = this.evals.getProposal(proposalId);
+    } catch {
+      proposal = null;
+    }
+    if (!proposal) return;
+    const cycleId = proposal.cycleId ?? this.evals.ownerCycleForSuite(proposal.suiteId)?.id;
+    this.assertNoActiveAutomationForCycle(cycleId, action);
   }
 
   private recordSidecar(event: SessionEvent): void {
@@ -2188,10 +2296,12 @@ export class Runtime implements AgentService {
   }
 
   async updateEvalSuite(id: string, input: EvalSuiteInput): Promise<EvalSuite> {
+    this.assertNoActiveAutomationForSuite(id, "修改任务集");
     return this.evals.updateSuite(id, input);
   }
 
   async deleteEvalSuite(id: string): Promise<void> {
+    this.assertNoActiveAutomationForSuite(id, "删除任务集");
     this.evals.deleteSuite(id);
   }
 
@@ -2212,18 +2322,23 @@ export class Runtime implements AgentService {
   }
 
   async createEvalProposal(input: CreateEvalProposalInput): Promise<EvalProposal> {
+    const cycle = this.evals.ownerCycleForSuite(input.suiteId);
+    this.assertNoActiveAutomationForCycle(cycle?.id, "手动创建候选");
     return this.evals.createProposal(input);
   }
 
   async updateEvalProposal(id: string, input: UpdateEvalProposalInput): Promise<EvalProposal> {
+    this.assertNoActiveAutomationForProposal(id, "修改候选");
     return this.evals.updateProposal(id, input);
   }
 
   async approveEvalProposal(id: string): Promise<EvalProposal> {
+    this.assertNoActiveAutomationForProposal(id, "审批候选");
     return this.evals.approveProposal(id);
   }
 
   async rejectEvalProposal(id: string, input: RejectProposalInput = {}): Promise<EvalProposal> {
+    this.assertNoActiveAutomationForProposal(id, "驳回候选");
     return this.evals.rejectProposal(id, input);
   }
 
@@ -2280,14 +2395,17 @@ export class Runtime implements AgentService {
   }
 
   async updateEvalCycle(id: string, input: UpdateEvalCycleInput): Promise<EvalCycle> {
+    this.assertNoActiveAutomationForCycle(id, "修改循环目标");
     return this.evals.updateCycleFields(id, input);
   }
 
   async archiveEvalCycle(id: string): Promise<EvalCycle> {
+    this.assertNoActiveAutomationForCycle(id, "归档改进循环");
     return this.evals.archiveCycle(id);
   }
 
   async abandonEvalCycle(id: string): Promise<EvalCycle> {
+    this.assertNoActiveAutomationForCycle(id, "放弃改进循环");
     return this.evals.abandonCycle(id);
   }
 
@@ -2296,6 +2414,7 @@ export class Runtime implements AgentService {
   }
 
   async deleteEvalCycle(id: string): Promise<void> {
+    this.assertNoActiveAutomationForCycle(id, "删除改进循环");
     this.evals.deleteCycle(id);
   }
 
@@ -2343,7 +2462,8 @@ export class Runtime implements AgentService {
     }
   }
 
-  async analyzeEvalCycleAsync(cycleId: string): Promise<EvalJob> {
+  async analyzeEvalCycleAsync(cycleId: string, options: EvalJobEnqueueOptions = {}): Promise<EvalJob> {
+    if (!options.automation) this.assertNoActiveAutomationForCycle(cycleId, "手动重新分析");
     const cycle = this.evals.getCycle(cycleId);
     if (cycle.status === "archived" || cycle.status === "abandoned") {
       throw new RuntimeError("INVALID_STATE", "改进循环已归档或放弃，无法重新分析；请先重新打开");
@@ -2374,7 +2494,7 @@ export class Runtime implements AgentService {
       if (ctx.signal.aborted) throw new Error("已取消");
       ctx.progress(1, 1, "链路分析完成");
       return { kind: "eval_diagnosis", id: diagnosis.id };
-    }, { cycleId, targetId: cycleId });
+    }, { cycleId, targetId: cycleId }, options);
   }
 
   async createEvalCycleSuite(cycleId: string, input: CreateEvalCycleSuiteInput = {}): Promise<EvalSuite> {
@@ -2430,6 +2550,7 @@ export class Runtime implements AgentService {
   }
 
   async createEvalCycleProposal(cycleId: string, input: CreateEvalCycleProposalInput): Promise<EvalProposal> {
+    this.assertNoActiveAutomationForCycle(cycleId, "手动创建候选");
     return this.evals.createCycleProposal(cycleId, input);
   }
 
@@ -2438,6 +2559,7 @@ export class Runtime implements AgentService {
   }
 
   async generateEvalCycleCandidateAsync(cycleId: string, input: GenerateEvalCycleCandidateInput = {}): Promise<EvalJob> {
+    this.assertNoActiveAutomationForCycle(cycleId, "手动生成候选");
     return this.evals.generateEvalCycleCandidateAsync(cycleId, input);
   }
 
@@ -2445,6 +2567,7 @@ export class Runtime implements AgentService {
     cycleId: string,
     input: StartEvalCycleEvolutionInput = {},
   ): Promise<{ job: EvalJob; evolution: EvolutionRun }> {
+    this.assertNoActiveAutomationForCycle(cycleId, "手动启动演化");
     return this.evals.startCycleEvolution(cycleId, input);
   }
 
@@ -2453,6 +2576,7 @@ export class Runtime implements AgentService {
   }
 
   async startEvalCyclePostCheck(id: string): Promise<{ job: EvalJob; cycle: EvalCycle }> {
+    this.assertNoActiveAutomationForCycle(id, "手动上线后复测");
     return this.evals.startCyclePostCheck(id);
   }
 
@@ -2481,10 +2605,12 @@ export class Runtime implements AgentService {
   }
 
   async confirmEvalTaskExpectations(suiteId: string, taskId: string, input: ConfirmEvalTaskExpectationsInput = {}): Promise<EvalSuite> {
+    this.assertNoActiveAutomationForSuite(suiteId, "修改任务期望");
     return this.evals.confirmTaskExpectations(suiteId, taskId, input);
   }
 
   async confirmRecordedMcpReplay(suiteId: string, taskId: string, includeCallIds?: string[]): Promise<McpFixtureSet> {
+    this.assertNoActiveAutomationForSuite(suiteId, "修改回放夹具选择");
     return this.evals.confirmRecordedMcpReplay(suiteId, taskId, includeCallIds);
   }
 
@@ -2537,6 +2663,7 @@ export class Runtime implements AgentService {
   }
 
   async evaluateEvalProposalAsync(id: string, input: EvaluateProposalInput = {}): Promise<EvalJob> {
+    this.assertNoActiveAutomationForProposal(id, "手动评测候选");
     return this.evals.evaluateProposalAsync(id, input);
   }
 

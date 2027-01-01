@@ -11,9 +11,9 @@
 | 记录 | 归属卡 | 管什么 | 不管什么 | 现状 |
 | --- | --- | --- | --- | --- |
 | `EvalCycle` | 已有（center.ts） | 一条改进循环的**业务生命周期**：来源会话、目标、绑定套件/诊断、工作基线、提案/演化引用、状态（`draft/analyzing/ready/evolving/awaiting_approval/promoted/abandoned/archived`）、业务事件时间线 | 队列状态、当前步骤、自动推进预算/用量、复测调度状态 | 已存在。**不得**把自动化步骤塞进 `EvalCycle.status`，也不得用 `promoted` 表示“最近一次自动任务成功” |
-| `EvalJob` | 已有（jobs.ts） | **一次异步执行**：`queued/running/completed/failed/cancelled`、`kind`、`cycleId?`、`targetId`、`progress`、`resultRef`、时间戳 | 业务状态与审批依据；不是可恢复的工作流定义 | 已存在。单进程串行；重启把非终态置 `failed`（`上次进程中断，作业未完成`）；`cancel` 后以 `isInFlight` 收尾为准 |
-| `AutomationAttempt` | A01 已实现 | **一次自动推进**：`schemaVersion:1` + `id, cycleId, scenarioId, requestId, revision, createdAt, updatedAt, initiatedBy, mode, policyRevision, state, step, budget, usage, replayMode`；可选 `sourceIssueId, jobId, diagnosisId, suiteId, suiteUpdatedAt, baselineRunId, proposalId, fullRunId, reasonCode, nextAction, snapshot` | 不复制 `EvalCycle` 历史事件；不从旧循环回填；不自动调用 `approveProposal` 或写生效资源 | 已实现（协议 + `automation-store.ts`）；旧数据无此记录属正常，读取方必须容忍缺失 |
-| `StepReceipt` | A01 已实现 / A02 接入 | 自动推进每一步的幂等收据：`schemaVersion:1` + `attemptId, step, ordinal, operationKey, state, jobId?, resultRef?, reservedUsage, actualUsage?, startedAt?, settledAt?`；唯一键 `attemptId + step + ordinal`；`state` 为 `reserved/running/completed/failed/cancelled/unknown` | 不按当前时间重建键；恢复沿用原键；已结算收据不能重复结算 | 已实现协议与 store；A02 预算核销接入 |
+| `EvalJob` | 已有（jobs.ts）/ A03 扩展 | **一次异步执行**：`queued/running/completed/failed/cancelled`、`kind`、`cycleId?`、`targetId`、`progress`、`resultRef`、时间戳；A03 增补可选 `operationKey`、`attemptRevision`（与预分配 `jobId` 在注册时一并持久化） | 业务状态与审批依据；不是可恢复的工作流定义 | 已存在。单进程串行；重启把非终态置 `failed`（`上次进程中断，作业未完成`），保留 `startedAt` 区分未启动/已启动；`cancel` 后以 `isInFlight` 收尾为准，新增 `waitForExit` 等待 runner 真正退出 |
+| `AutomationAttempt` | A01 已实现 / A03 扩展 | **一次自动推进**：`schemaVersion:1` + `id, cycleId, scenarioId, requestId, revision, createdAt, updatedAt, initiatedBy, mode, policyRevision, state, step, budget, usage, replayMode`；可选 `sourceIssueId, jobId, jobOperationKey, replayAuthorized, nextRoundAuthorized, diagnosisId, suiteId, suiteUpdatedAt, baselineRunId, proposalId, fullRunId, reasonCode, nextAction, snapshot`（快照可选 `workspace`） | 不复制 `EvalCycle` 历史事件；不从旧循环回填；不自动调用 `approveProposal` 或写生效资源 | 已实现（协议 + `automation-store.ts`）；A03 持久化 `jobId+jobOperationKey` 与授权范围；旧数据无此记录属正常，读取方必须容忍缺失 |
+| `StepReceipt` | A01 已实现 / A02 接入 / A03 运行 | 自动推进每一步的幂等收据：`schemaVersion:1` + `attemptId, step, ordinal, operationKey, state, jobId?, attemptRevision?, resultRef?, reservedUsage, actualUsage?, startedAt?, settledAt?`；唯一键 `attemptId + step + ordinal`；`state` 为 `reserved/running/completed/failed/cancelled/unknown` | 不按当前时间重建键；恢复沿用原键；已结算收据不能重复结算 | 已实现协议与 store；A02 预算核销接入；A03 将 `jobId+operationKey+attemptRevision` 写入收据并在 coordinator 中驱动/对账 |
 | 控制事件 | A01 已实现 | `automation.started / step_scheduled / step_completed / paused / stopped / cancelled / awaiting_approval / taken_over`；`schemaVersion:1` + `id, attemptId, cycleId, scenarioId, kind, actor, ts, reasonCode?, reason?, refs?`；记录 actor、时间、原因、引用；strict schema 拒绝额外 prompt/日志字段 | 不作为业务时间线唯一来源（`EvalCycle.events` 仍保留业务事件）；`id` 去重 | 已实现（协议 + `automation-store.ts`） |
 | `Signal` | 拟新增 · D01/D02 | 一次可定位的纠错/反馈/工具故障原始线索；唯一键 = 工作区+场景+session+run/entry+kind+稳定证据 ID；重复投递不增加次数，改票按 `revision` 更新 | 不复制整段会话/图片/请求头；不扫描未授权历史 | 未实现。已有 `EvalCycle.source.discovery` 仅作**历史证据**保留，不回填为 Signal |
 | `Issue` | 拟新增 · D02 | 同一业务问题的证据集合：`open/linked/dismissed/resolved`、`firstSeen/lastSeen/uniqueRuns/sourceRefs/confidenceReason/cycleId?` | 不能凭“你错了”或同工具名跨场景合并；合并/拆分必须可审计 | 未实现。旧自动草稿循环不会被回填 Issue |
@@ -46,6 +46,7 @@
 - 新记录必须在顶层写 `schemaVersion: 1`（整数）。**旧记录没有 `schemaVersion` 时按 legacy v1 读取**，不得为了补字段重写旧文件。
 - 读取/解码使用 Zod（与 protocol schema 一致）：未知版本（`schemaVersion` 大于已实现）、损坏 JSON、缺必填字段都按“不可读”处理，进入 §2.3 的保守失败流程。
 - 目录扫描一律按文件名排序（F03 已把 `EvalStore` 的 `readCollection` / `readCollectionStrict` 改为 `readdirSync(dir).sort()`），避免同一时间戳下读取顺序不确定。
+- A03：`evals/jobs/<jobId>.json` 仍在既有 jobs 目录，仅增加可选 `operationKey/attemptRevision`；自动化收据/事件/尝试沿用 `automation/` 命名空间，运行结果保留由 `EvalStore.referencedRunIds()` 扫描 cycles/proposals/evolutions + automation attempts/receipts/events（含未结束 attempt 与结果引用），损坏或未知版本自动化文件使 `pruneRuns` fail-closed 跳过裁剪。
 
 ### 2.2 单文件写入
 
@@ -316,3 +317,50 @@ baseSHA + schemaVersion
 - `packages/protocol/test/automation-budget.test.ts`（2 项；protocol 总计 38 项）：显式 token 限额/硬上限校验、quick 上限、账本/活动尝试 strict schema。
 - `packages/runtime/test/evals-budget.test.ts`（20 项；runtime 总计 306 项）：假时钟 + 同步屏障覆盖刚好到限、差一个单位、两个并发申请最后一份额度、跨 UTC 日、缺 usage、重复核销/冲突、崩溃重启后预留/未知/对账、排队取消零消费、运行中取消实耗不丢、时长与 token 逐任务复核、每日 attempt 额度与 post_check、锁定基线复用不重复扣；`EvalCenter` 接入覆盖诊断/反思/候选/临时基线/快验/正式套件计数及手工流程零影响；账本合计与明细逐字段核对。
 - A03 可用 `beginAttempt/endAttempt` + `withAutomationBudgetContext` 包裹现有作业，并从 `AutomationBudgetLedger` 读取 `getDayUsage/getAttemptUsage/previewStart/listUnsettled`；A04 展示 `previewStart` 的限额/复用计划/不可估项与 `tokenAccounting` 标签（post_metered 明示“事后计量”，硬上限模式才可宣称硬封顶）。
+
+---
+
+## 10. A03 落地回补（队列外调度、取消、重启与运行时守卫，`schemaVersion: 1`）
+
+### 10.1 协议增补（`packages/protocol/src/index.ts`）
+
+- `EvalJobSchema`：可选 `operationKey`（`trim min1 max240`）与 `attemptRevision`（非负整数），随预分配 `jobId` 在注册作业时保存。
+- `AUTOMATION_REASON_CODES`：追加 `restart_required`（重启后暂停、确认恢复态）。
+- `AutomationRunSnapshotSchema`：可选 `workspace`（创建工作区身份冻结，用于执行前后工作区变化检测）。
+- `AutomationAttemptSchema`：可选 `jobOperationKey`、`replayAuthorized`、`nextRoundAuthorized`（恢复/续步沿用授权范围与作业关联）。
+- `StepReceiptSchema`：可选 `attemptRevision`（与 `jobId/operationKey` 一起登记，完成回调核对）。
+- 兼容：以上均为可选字段，A01/A02 既有记录与 fixtures 不改写、仍可解析；未对旧循环回填 attempt。
+
+### 10.2 队列外协调器（`packages/runtime/src/evals/automation-coordinator.ts`）
+
+- `AutomationCoordinator` 由 `runtime.ts` 注入既有服务动作（`AutomationCoordinatorActions`：`getCycle/getScenario/getDiagnosis/getSuite/getRun/getProposal/getJob/precheckSuite/approvalFacts/environment/isJobInFlight/waitForJobExit/cancelJob/enqueueAnalyze/createSuite/enqueueBaseline/enqueueQuick/enqueueFull`），**不把总控作为 EvalJob 入队**；每条 attempt 使用独立 Promise 锁（`withLock`）与单驱动循环（`driving` 去重），每次持锁只读快照 → `decide()` → 写意图/收据 → 最多入队一个既有 job → 释放锁 → 在锁外 `waitForJobExit` 等作业真正退出，再按 attempt 新修订继续。
+- 作业注册：`jobId = "job_" + sha256(operationKey).slice(0,12)` 确定；分配 `ordinal`/`operationKey = automationOperationKey(attemptId, step, ordinal)`；先写 `reserved` 收据（含 `jobId/attemptRevision/reservedUsage`）并保存 attempt 的 `jobId+jobOperationKey`/修订与 `automation.step_scheduled` 事件（意图崩溃点），再调用注入动作注册作业；`EvalCenter` 在 `enqueueJob/runEvalAsync/evaluateProposalAsync/generateEvalCycleCandidateAsync/analyzeEvalCycleAsync` 接收 `{jobId, automation}`，把 runner 包在 `withAutomationBudgetContext` 中，并把 `jobId+operationKey+attemptRevision` 写入 `EvalJob`。完成/恢复时校验 `jobId === receipt.jobId`、`job.operationKey === receipt.operationKey`、`job.attemptRevision === receipt.attemptRevision`；不匹配的旧回调/重复事件不消费结果，转人工暂停并保留未知预留。
+- 步骤：同步步骤 `analyze`（复用诊断）、`prepare_suite`（调用注入 `createSuite`，写 `completed` 收据与 `resultRef`）、`validate`（预检/授权复核）、状态机决定步骤均写收据；异步步骤 `analyze/baseline/quick/full` 各对应一个既有 job。执行前按 `AutomationBudgetLedger.checkCapacity` 做容量预检（A02 账本仍是唯一权威）；作业结束后按结果/失败分类推进；`decide()` 的停止结果落为 `paused/stopped/failed/cancelled` 并记录原因码；循环有 `maxStepsPerRun`（默认 40）上限，超出转 `failed/unsupported_operation` 并写明确下一步，不递归空转。
+- 完成/回调幂等：作业完成先写收据 `settledAt`（`after_receipt_settled` 崩溃点）再更新 attempt 引用（`after_job_result` 崩溃点），重复消费同一 job/收据为 no-op；中断/缺失/未知结果的作业把仍 `reserved` 的账本条目 `markUnknown`（保留预留、置 `usage_unknown`）、收据置 `unknown`、attempt 暂停转人工，不猜测成功也不自动重发。
+- 控制：`start` 请求幂等（`AutomationStore` 的 `requestId` scope `{cycleId, resourceKey: attemptId}` + payload digest；重放返回原 attempt 零额外调用，冲突抛错），校验策略/授权/修订/预算/硬上限要求后 `beginAttempt` 并驱动；`pause` 持久化 `paused/paused_by_user`（在飞作业继续完成当前步但不派新步骤）；`resume` 仅接受 `paused`，重新校验未知收据/`usage_unknown`、授权/策略修订、证据漂移与预算后显式继续；`cancel`/`takeover` 先持久化 `stopping`（保留 `jobId`）并禁止续步，再取消子作业、传播 AbortSignal、等待 `waitForJobExit` 与 `isInFlight` 为假，最后释放锁写 `cancelled`/`stopped(taken_over)`、`endAttempt` 并结束账本活动注册；`cancelled` 终态不代表 runner 已退出。重复 control 幂等；`expectedRevision` 冲突抛 `INVALID_STATE`（409）。
+- 启动恢复 `recoverOnStartup()`：顺序依赖 `EvalJobManager` 先标记非终态作业失败（保留 `startedAt`）与 `EvalCenter` 先完成 cycle/evolution 中断清理；扫描 `queued/running/stopping` 与带 `jobId` 的 `paused` attempt，核对收据/账本/证据：确认完成的 job 结果只消费一次并置 `paused/restart_required`；未启动/排队被中断且无已预留消费的 `reserved` 意图保留 `jobId+operationKey` 并暂停，等待显式 `resume` 沿用原键重试；已启动/未知/缺失作业把预留标未知、收据标 `unknown`、暂停转人工；同步未完成收据取消；恢复过程不调用 enqueue/wait/cancel、不发任何付费模型调用；二次恢复零写入。`Runtime.create` 构建 `EvalCenter` 后再构造 `AutomationCoordinator` 并调用 `recoverOnStartup()`（顺序：已有 job 清理 → cycle 中断清理 → 收据/预算/证据核对 → 暂停/消费确认结果）。
+- 执行前后漂移：冻结快照包含来源/目标摘要/场景/套件/任务修订/评分版本/模型/环境摘要/回放模式/夹具引用/工作区；每次继续/恢复/重新派发前（含恢复出的 pending 意图）比较场景存在与权限归属、工作区、模型、环境摘要、评分版本、任务修订、夹具引用、回放模式、目标摘要与工作基线；变化时 `stale_evidence` 暂停、取消未执行的陈旧收据、保留已完成旧结果（`baselineRunId`/`fullRunId`/收据 `resultRef` 可追溯），修题后必须重新 validate/新基线，不复用旧快验；holdout 明细不进入协调器决策/事件/生成提示。
+- 预算：启动走 `previewStart` + `beginAttempt`（拒绝未配置策略/未验证硬上限/并发超限）；每步预检 `checkCapacity`；作业通过 `EvalCenter` 的自动化 runner 使用 `withAutomationBudgetContext` 记账；结束/取消/接管 `endAttempt`；未知预留保留并阻塞后续（`usage_unknown`）。
+
+### 10.3 作业作用域与保留集合（`jobs.ts` / `center.ts` / `store.ts` / `runtime.ts`）
+
+- `jobs.ts`：`enqueue` 支持预分配 `jobId`（安全字符校验）并持久化 `operationKey/attemptRevision`；仅允许覆盖“已失败且 `startedAt===undefined`”的旧排队记录（重启恢复重试同一意图），已启动/完成作业不可覆盖；新增 `waitForExit(id)` 等待队列/运行 Promise 真正退出，既有 `wait` 语义保持不变。
+- `center.ts`：新增只读 `automationEnvironment(scenarioId, suiteId?)`（场景存在/模型/环境摘要/评分版本/任务修订/工作区）、`automationApproval(proposalId)`（复用 `proposalApprovalIssue`/原因码映射，含 cycle 非活跃→`cycle_inactive`）、`ownerCycleForSuite(suiteId)`；所有异步作业入口支持 `EvalJobEnqueueOptions`（`jobId`、`automation` 上下文含 `ledger/attemptId/scenarioId/step/ordinal/operationKey/attemptRevision/quick/signal`）并在自动化 `runEvalAsync` 基线失败时返回 `resultRef` 供状态机分类；非自动化调用路径不变。
+- `store.ts`：`referencedRunIds()` 增加严格扫描 `automation/{attempts,receipts,events}`（`schemaVersion===1`、字段结构校验；JSON/版本/结构损坏抛错使 `pruneRuns` 跳过裁剪并保留原文件），把 attempt 的 `baselineRunId/fullRunId`、收据 `resultRef.id`、事件 `refs[].id` 加入保留集合；既有 cycles/proposals/evolutions 与未结束引用继续保护；夹具、审批记录与快照文件本身不参与 run 裁剪，其引用/来源不被改写。对应测试覆盖自动化引用 run 保留、收据独占引用保留、旧无引用 run 被裁剪、损坏自动化记录 fail-closed。
+- `runtime.ts`：`Runtime.create` 构造 `AutomationStore`、`AutomationBudgetLedger`、注入动作映射（`runtime.analyzeEvalCycleAsync`/`evals.runEvalAsync`/`generateEvalCycleCandidateAsync`/`evaluateProposalAsync`）与 `AutomationCoordinator`，完成启动恢复后暴露 `getAutomationCoordinator()`；`analyzeEvalCycleAsync` 增加可选 `EvalJobEnqueueOptions` 并仅在非自动化调用时做占用守卫。手动竞争守卫（抛 `RuntimeError("BUSY")`，HTTP 映射 409，消息含“请先停止并接管”）：修改/删除任务集、任务期望确认、回放夹具选择、创建/修改/审批/驳回候选、手动评测候选、改目标/归档/放弃/删除循环、手动重新分析、手动生成候选、手动演化、上线后复测；`assertNoActiveAutomationForCycle/Suite/Proposal` 检查非终态 attempt（`awaiting_approval` 等终态视为已结束，可接管）；既有逐任务评测/演化互斥保留。普通手工 `runEvalAsync` 作业不与自动流程共用总控锁，可在自动作业旁排队完成。
+
+### 10.4 验证
+
+- `packages/runtime/test/evals-automation-coordinator.test.ts`（25 项）：
+  - 端到端 analyze 复用 → prepare_suite → validate → baseline → quick 草稿 → full → `awaiting_approval`，逐收据/事件/账本合计核对；assist 模式 `assist_complete` 与 `not_reproduced` 零反思；同步 `prepare_suite` 创建套件与收据；真实 `analyze` job 注入动作 + 诊断预算核销。
+  - 控制：start 幂等重放/冲突/修订冲突/归档拒绝/并发 BUSY/硬上限未验证拒绝与已验证运行；`maxStepsPerRun` 防空转；`pause` 在飞作业收尾后停 + 显式 `resume`；策略修订后 `resume` → `paused/not_authorized`；执行中任务修订/恢复前目标摘要漂移 → `stale_evidence` 保留旧结果并取消陈旧意图；排队取消零模型调用且 `stopping` 持久化到 runner 退出；执行中取消不发布 passed 候选、已核销实耗保留、未知预留保留；`takeover` 排队作业收尾后解锁并幂等；手工 `runEvalAsync` 作业与自动流程并排完成，证明队列不自锁。
+  - 崩溃注入（`onHook`）：`after_intent`（无 job 记录）、`after_job_saved`（排队未启动 job 被重启清理）、`after_job_result`（结果已落盘未核销）、`after_receipt_settled`（收据已结算未续步）、运行中模型调用未返回（未知结果/账本 unknown）、quick 草稿完成但未续步（重启只消费一次、无重复提案）、篡改 `operationKey` 的完成回调被拒绝；每例重建 `EvalCenter/AutomationCoordinator`，核对收据、调用计数、草稿/提案数量、账本实际/未知、二次恢复零写入与无额外消费。
+  - 保留：`pruneRuns(1)` 保留 attempt/receipt 引用的 run、裁剪无引用旧 run，损坏 automation JSON 时跳过裁剪。
+- `packages/runtime/test/evals-automation-runtime-guards.test.ts`（1 项）：真实 `Runtime.create` 下活跃自动推进与手动改目标/改删任务集/确认期望/手动生成/审批/评测/演化/复测竞争均返回 `RuntimeError("BUSY")` 且消息含“先停止并接管”，零状态变更；终态清理后手动编辑恢复可用。
+- 相关既有测试保持通过：`packages/runtime/test/evals-jobs.test.ts`（jobs 等待/取消/串行队列）、`evals-budget.test.ts`（20 项 A02 账本与接入）、`evals-automation.test.ts`（20 项 A01 状态机/store）；`pnpm verify:offline` 全量构建/类型/单测/HTTP 冒烟/benchmark 见 `artifacts/verify/summary.json`。
+- 未做/未验证：HTTP GET/POST 自动化路由与 Web 面板属 A04（本卡不接生产入口）；启动顺序中 V02 release 意图恢复待 V02；真实模型/真实业务样本（B04/R02）与浏览器人工点按（R01）不在本卡范围；无任何外部网络/凭据调用。
+
+### 10.5 后续交接
+
+- A04：`Runtime.getAutomationCoordinator()` 已提供 `start/pause/resume/cancel/takeover` 与只读 `store`/`ledger`；路由层按 §3.2 对输入做 `requestId/expectedRevision`、`actor` 服务端生成、`previewStart` 展示；`GET` 只读返回最新 attempt/步骤/活动 job/预算/停止原因/下一步（不返回原始快照），无 attempt 旧循环返回空值；`RuntimeError("BUSY")` 已映射 409 并带“先停止并接管”，`INVALID_STATE` 同 409。审批/写生效目录不在 coordinator 路径中。
+- B04/V02/D01：继续遵守只写自己的命名空间与文件锁；保留集合扫描已覆盖 `automation/`，新增版本/发布记录引用 run 时在 `EvalStore.referencedRunIds()` 按严格解析扩展，损坏记录继续 fail-closed 跳过裁剪。

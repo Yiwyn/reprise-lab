@@ -12,6 +12,8 @@ function genJobId(): string {
   return `job_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
 }
 
+const SAFE_JOB_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+
 function isTerminal(status: EvalJobStatus): boolean {
   return status === "completed" || status === "failed" || status === "cancelled";
 }
@@ -70,14 +72,35 @@ export class EvalJobManager {
   enqueue(
     kind: EvalJobKind,
     runner: JobRunner,
-    meta: { cycleId?: string; targetId: string },
+    meta: {
+      cycleId?: string;
+      targetId: string;
+      /** Pre-allocated job id so attempt/receipt/job can persist the same id at registration. */
+      jobId?: string;
+      /** Automation operation key persisted together with the job id. */
+      operationKey?: string;
+      /** Automation attempt revision persisted together with jobId/operationKey. */
+      attemptRevision?: number;
+    },
   ): EvalJob {
+    const jobId = meta.jobId ?? genJobId();
+    if (!SAFE_JOB_ID.test(jobId)) throw new RuntimeError("INVALID_COMMAND", `作业 ID 无效：${jobId}`);
+    const existing = this.store.getJob(jobId);
+    if (existing) {
+      // Recovery may re-register an interrupted queued job that never started; never overwrite
+      // a job that actually ran or completed.
+      if (!(existing.status === "failed" && existing.startedAt === undefined)) {
+        throw new RuntimeError("INVALID_STATE", `作业已存在：${jobId}`);
+      }
+    }
     const job: EvalJob = {
-      id: genJobId(),
+      id: jobId,
       kind,
       status: "queued",
       ...(meta.cycleId ? { cycleId: meta.cycleId } : {}),
       targetId: meta.targetId,
+      ...(meta.operationKey ? { operationKey: meta.operationKey } : {}),
+      ...(meta.attemptRevision !== undefined ? { attemptRevision: meta.attemptRevision } : {}),
       createdAt: this.now(),
     };
     this.store.saveJob(job);
@@ -156,6 +179,16 @@ export class EvalJobManager {
     this.controllers.get(id)?.abort();
     const next: EvalJob = { ...job, status: "cancelled", finishedAt: this.now() };
     return this.save(next);
+  }
+
+  /**
+   * Wait until the job's queued/executing promise has actually exited (including cancellation
+   * unwinding). A cancelled job record may be terminal while its runner is still in flight.
+   */
+  async waitForExit(id: string): Promise<EvalJob> {
+    const running = this.running.get(id);
+    if (running) await running.catch(() => undefined);
+    return this.get(id);
   }
 
   /** Resolve once the job reaches a terminal state (or immediately when already terminal). */

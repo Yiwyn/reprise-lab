@@ -115,6 +115,8 @@ export interface BudgetReserveResultOk {
 
 export type BudgetReserveResult = BudgetReserveResultOk | BudgetDenyResult;
 
+export type BudgetCapacityResult = { ok: true } | BudgetDenyResult;
+
 export interface BudgetSettleResult {
   ok: true;
   entry: BudgetLedgerEntry;
@@ -634,6 +636,38 @@ export class AutomationBudgetLedger {
     dayRecord.updatedAt = now;
     this.writeDayRecord(dayRecord);
     return { ok: true, entry };
+  }
+
+  /**
+   * Dry-run capacity check (no mutation): verifies a planned billable action against the
+   * authoritative attempt/day ledger, including unknown-usage blocking and token/duration
+   * exhaustion boundaries. Used by the coordinator before scheduling a step.
+   */
+  checkCapacity(input: {
+    scenarioId: string;
+    attemptId: string;
+    counters?: Partial<BudgetCounters>;
+  }): BudgetCapacityResult {
+    const requested = normalizeBudgetCounters(input.counters ?? {});
+    const policy = this.getPolicy(input.scenarioId);
+    if (!policy) {
+      return { ok: false, reason: "not_configured", message: `场景 ${input.scenarioId} 未配置自动化预算策略` };
+    }
+    const utcDay = utcDayFor(this.nowMs());
+    const dayRecord = this.readDayRecord(input.scenarioId, utcDay);
+    const all = this.allEntries(input.scenarioId);
+    if (
+      dayRecord.entries.some(entryHasUnknownUsage) ||
+      all.some((item) => item.entry.attemptId === input.attemptId && entryHasUnknownUsage(item.entry))
+    ) {
+      return { ok: false, reason: "usage_unknown", message: "存在用量未知的预留，已暂停后续调用，需人工对账" };
+    }
+    const dayUsed = this.effectiveTotals(dayRecord.entries);
+    const attemptUsed = this.effectiveTotals(
+      all.filter((item) => item.entry.attemptId === input.attemptId).map((item) => item.entry),
+    );
+    const denied = this.checkLimits(requested, dayUsed, attemptUsed, policy.daily, policy.perAttempt);
+    return denied ?? { ok: true };
   }
 
   /**
