@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import type { EvalCycle, EvalDiagnosis, EvalProposal, EvalRun, EvalSuite, EvolutionRun } from "@reprise-lab/protocol";
+import type { AutomationAttempt, EvalCycle, EvalCycleAutomationView, EvalDiagnosis, EvalProposal, EvalRun, EvalSuite, EvolutionRun } from "@reprise-lab/protocol";
 import { EVAL_GRADING_VERSION } from "@reprise-lab/protocol";
-import { buildNextActionContext, cycleOutcome, getNextAction, type NextActionContext } from "./nextAction";
+import { automationSummaryText, buildNextActionContext, cycleOutcome, getNextAction, type NextActionContext } from "./nextAction";
 
 function cycle(partial: Partial<EvalCycle> = {}): EvalCycle {
   return {
@@ -429,4 +429,172 @@ describe("cycleOutcome", () => {
       startedAt: 1, status: "completed", results: [{ taskId: "t1", passed: true, score: 1, checks: [] }] };
     expect(cycleOutcome(withWorkingBaseline("base", { suiteId: tasks.id, baselineRunId: "base" }), ctx({ suite: tasks, baseline })).label).toBe("未复现");
   });
+  describe("single-cycle automation priority", () => {
+    function attempt(partial: Partial<AutomationAttempt> = {}): AutomationAttempt {
+      return {
+        schemaVersion: 1,
+        id: "att_1",
+        cycleId: "cyc_test",
+        scenarioId: "scn",
+        requestId: "req-1",
+        revision: 2,
+        createdAt: 1,
+        updatedAt: 2,
+        initiatedBy: { role: "user", id: "platform" },
+        mode: "improve",
+        policyRevision: 1,
+        state: "running",
+        step: "baseline",
+        budget: {
+          maxDurationMs: 60000,
+          maxDiagnoses: 1,
+          maxReflections: 1,
+          maxCandidates: 1,
+          maxSuiteRuns: 2,
+          maxQuickRuns: 1,
+          maxModelRequests: 10,
+          maxTokens: 1000,
+        },
+        usage: {
+          diagnoses: 0, reflections: 0, candidates: 0, suiteRuns: 0, quickRuns: 0,
+          modelRequests: 0, tokens: null, durationMs: 0, usageUnknown: false,
+        },
+        replayMode: "recorded",
+        ...partial,
+      };
+    }
+
+    function view(partial: Partial<AutomationAttempt> = {}, patch: Partial<EvalCycleAutomationView> = {}): EvalCycleAutomationView {
+      const a = attempt(partial);
+      const { snapshot: _snapshot, ...summary } = a;
+      return {
+        cycleId: "cyc_test",
+        revision: a.revision,
+        attempt: summary,
+        state: a.state,
+        step: a.step,
+        activeJob: null,
+        budget: {
+          configured: true,
+          allowed: true,
+          perAttempt: {
+            maxDurationMs: 60000, maxDiagnoses: 1, maxReflections: 1, maxCandidates: 1,
+            maxSuiteRuns: 2, maxQuickRuns: 1, maxModelRequests: 10, maxTokens: 1000,
+            maxIsolatedTasks: 10, maxQuickBaselineRuns: 1, maxModelRequestsPerIsolatedTask: 3,
+          },
+          dailyUsed: {
+            attempts: 1, diagnoses: 0, reflections: 0, candidates: 0, suiteRuns: 0, quickRuns: 0,
+            quickBaselineRuns: 0, isolatedTasks: 0, modelRequests: 0, tokens: 0, durationMs: 0,
+          },
+          activeAttempts: 1,
+          maxConcurrentAttempts: 1,
+          tokenHardCapGuaranteed: false,
+          requireHardTokenCap: false,
+          reuseBaselinePlan: false,
+          unestimable: ["tokens（事后计量，无法保证硬封顶）"],
+        },
+        reasonCode: null,
+        nextAction: "下一步：运行或复用同回放模式基线",
+        source: { sessionId: "s1" },
+        ...patch,
+      };
+    }
+
+    it("prioritizes running, readonly, stopping and paused states over manual suggestions", () => {
+      const running = getNextAction(cycle({ suiteId: "suite_1" }), ctx({
+        suite: suite(),
+        automation: view({ state: "running", step: "baseline" }),
+      }));
+      expect(running.kind).toBe("automation-running");
+      expect(running.label).toContain("基线评测");
+      expect(running.stage).toBe("tasks");
+
+      const archived = getNextAction(cycle({ status: "archived", suiteId: "suite_1" }), ctx({
+        suite: suite(),
+        automation: view({ state: "running" }),
+      }));
+      expect(archived.kind).toBe("automation-readonly");
+
+      const stopping = getNextAction(cycle({ suiteId: "suite_1" }), ctx({
+        suite: suite(),
+        automation: view({ state: "stopping" }),
+      }));
+      expect(stopping.kind).toBe("automation-stopping");
+      expect(stopping.hint).toContain("退出");
+
+      const paused = getNextAction(cycle({ suiteId: "suite_1" }), ctx({
+        suite: suite(),
+        automation: view({
+          state: "paused",
+          reasonCode: "evidence_missing",
+          nextAction: "请人工修题并确认有效校验后重新开始",
+        }, { nextAction: "请人工修题并确认有效校验后重新开始" }),
+      }));
+      expect(paused.kind).toBe("automation-paused");
+      expect(paused.hint).toContain("已暂停：");
+      expect(paused.hint).toContain("未生成候选");
+      expect(paused.hint).toContain("查看反例并修题");
+    });
+
+    it("maps budget-unknown and timeout pauses truthfully and handles awaiting/failed states", () => {
+      const unknown = getNextAction(cycle({ suiteId: "suite_1" }), ctx({
+        suite: suite(),
+        automation: view({
+          state: "paused",
+          reasonCode: "budget_exhausted",
+          usage: {
+            diagnoses: 0, reflections: 0, candidates: 0, suiteRuns: 0, quickRuns: 0,
+            modelRequests: 1, tokens: null, durationMs: 1, usageUnknown: true,
+          },
+        }),
+      }));
+      expect(unknown.hint).toContain("模型用量未知");
+
+      const timeout = getNextAction(cycle({ suiteId: "suite_1" }), ctx({
+        suite: suite(),
+        automation: view({ state: "paused", reasonCode: "model_timeout" }),
+      }));
+      expect(timeout.hint).toContain("超时");
+      expect(timeout.hint).toContain("不计为质量 0 分");
+
+      const awaiting = getNextAction(cycle({ suiteId: "suite_1" }), ctx({
+        suite: suite(),
+        automation: view({ state: "awaiting_approval", reasonCode: "ready_for_approval", step: "decide" }),
+      }));
+      expect(awaiting.kind).toBe("automation-awaiting-approval");
+      expect(awaiting.stage).toBe("approve");
+      expect(awaiting.hint).toContain("不会自动批准");
+
+      const failed = getNextAction(cycle({ suiteId: "suite_1" }), ctx({
+        suite: suite(),
+        automation: view({ state: "failed", reasonCode: "tool_error", nextAction: "查看运行错误后由人工决定" }),
+      }));
+      expect(failed.kind).toBe("automation-failed");
+      expect(failed.hint).toContain("查看运行错误");
+    });
+
+    it("falls back to the original manual suggestion for terminal automation while keeping the stop reason", () => {
+      const base = view({ state: "stopped", reasonCode: "quality_failure", step: "full", nextAction: "门禁未通过" });
+      expect(automationSummaryText(base)).toBe("快验通过，完整验收未通过。原版本未变");
+      const manualCycle = withWorkingBaseline("run_1", {
+        diagnosisId: "diag_1",
+        suiteId: "suite_1",
+        baselineRunId: "run_1",
+        proposalIds: ["prop_1"],
+        status: "ready",
+      });
+      const action = getNextAction(manualCycle, ctx({
+        diagnosis: diagnosis(),
+        suite: suite(),
+        proposals: [proposal({ status: "failed", gatePassed: false })],
+        automation: base,
+      }));
+      expect(action.kind).toBe("review-candidates");
+      expect(action.hint).toContain("快验通过，完整验收未通过。原版本未变");
+      expect(buildNextActionContext(manualCycle, {
+        runs: [], diagnoses: [diagnosis()], suites: [suite()], proposals: [proposal({ status: "failed" })], evolutions: [],
+      }, undefined, base).automation).toBe(base);
+    });
+  });
+
 });

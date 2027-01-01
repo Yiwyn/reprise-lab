@@ -36,6 +36,23 @@ function planResponse(payload) {
   const rawLastUser = [...messages].reverse().find((m) => m?.role === "user" && !textOf(m.content).startsWith("MEMORY-INJECT:"));
   const rawLastUserText = rawLastUser ? textOf(rawLastUser.content) : "";
   if (rawLastUserText.includes("EVAL_ANALYSIS_REQUEST")) {
+    if (rawLastUserText.includes("AUTO_HTTP_GOAL")) {
+      return {
+        thinking: "Analyzing an automation smoke slice.",
+        text: JSON.stringify({
+          summary: "提示词缺少输出格式约束",
+          findings: [{
+            turnIndex: 1,
+            category: "prompt",
+            rootCause: "回答未输出结构化 GOOD",
+            evidence: [{ entryId: "a1", excerpt: "MOCK-REPLY" }],
+            confidence: 0.9,
+            suggestion: "补充提示词输出格式约束",
+            expectation: "GOOD",
+          }],
+        }),
+      };
+    }
     return {
       thinking: "Analyzing the selected scenario conversation slice.",
       text: JSON.stringify({
@@ -95,6 +112,12 @@ function planResponse(payload) {
         rationale: "根据链路诊断补充输出格式约束",
       }),
     };
+  }
+  if (rawLastUserText.includes("AUTO_HTTP_TARGET")) {
+    return { thinking: "A04 automation target evaluation.", text: JSON.stringify({ answer: systemText.includes("P2_EVAL_GOOD") ? "GOOD" : "BAD" }) };
+  }
+  if (rawLastUserText.includes("AUTO_HTTP_REGRESSION") || rawLastUserText.includes("AUTO_HTTP_HOLDOUT")) {
+    return { thinking: "A04 automation regression/holdout evaluation.", text: JSON.stringify({ answer: systemText.includes("AUTO_HTTP_BREAK") ? "BAD" : "GOOD" }) };
   }
   if (rawLastUserText.includes("P2_EVAL_QUESTION")) {
     const applied = systemText.includes("P2_EVAL_GOOD");

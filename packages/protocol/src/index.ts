@@ -3276,6 +3276,117 @@ export const BudgetActiveAttemptsRecordSchema = z.object({
 export type BudgetActiveAttemptsRecord = z.infer<typeof BudgetActiveAttemptsRecordSchema>;
 
 // ---------------------------------------------------------------------------
+// M7.2 A04 — platform automation HTTP contract (read view + start/control inputs).
+// ---------------------------------------------------------------------------
+
+/** Partial per-attempt budget override for start; merged over the scenario policy (never above it). */
+export const EvalAutomationStartBudgetSchema = BudgetAttemptBudgetSchema.partial();
+export type EvalAutomationStartBudget = z.infer<typeof EvalAutomationStartBudgetSchema>;
+
+export const EvalAutomationStartInputSchema = z.object({
+  requestId: z.string().trim().min(1).max(120),
+  expectedRevision: z.number().int().nonnegative(),
+  mode: AutomationModeSchema,
+  budget: EvalAutomationStartBudgetSchema.default({}),
+  replayMode: EvalMcpReplayModeSchema,
+  requireHardTokenCap: z.boolean().optional(),
+  replayAuthorized: z.boolean().optional(),
+  nextRoundAuthorized: z.boolean().optional(),
+});
+export type EvalAutomationStartInput = z.infer<typeof EvalAutomationStartInputSchema>;
+
+export const EvalAutomationControlInputSchema = z.object({
+  requestId: z.string().trim().min(1).max(120),
+  expectedRevision: z.number().int().nonnegative(),
+  authorized: z.boolean().optional(),
+  replayAuthorized: z.boolean().optional(),
+  nextRoundAuthorized: z.boolean().optional(),
+});
+export type EvalAutomationControlInput = z.infer<typeof EvalAutomationControlInputSchema>;
+
+export interface EvalAutomationSourceSummary {
+  sessionId: string;
+  sessionTitle?: string;
+  turnRange?: { from: number; to: number };
+  timeRange?: { from: number; to: number };
+}
+
+export interface EvalAutomationAttemptSummary {
+  id: string;
+  cycleId: string;
+  scenarioId: string;
+  requestId: string;
+  revision: number;
+  state: AutomationState;
+  step: AutomationStep;
+  mode: AutomationMode;
+  replayMode: EvalMcpReplayMode;
+  policyRevision: number;
+  createdAt: number;
+  updatedAt: number;
+  initiatedBy: AutomationActor;
+  budget: AutomationBudget;
+  usage: AutomationUsage;
+  reasonCode?: AutomationReasonCode;
+  nextAction?: string;
+  diagnosisId?: string;
+  suiteId?: string;
+  suiteUpdatedAt?: number;
+  baselineRunId?: string;
+  proposalId?: string;
+  fullRunId?: string;
+  jobId?: string;
+  jobOperationKey?: string;
+  replayAuthorized?: boolean;
+  nextRoundAuthorized?: boolean;
+}
+
+export interface EvalAutomationBudgetView {
+  configured: boolean;
+  allowed: boolean;
+  reason?: string;
+  message?: string;
+  policyRevision?: number;
+  perAttempt?: BudgetAttemptBudget;
+  daily?: AutomationDailyBudget;
+  quickLimits?: AutomationBudgetQuickLimits;
+  dailyUsed: BudgetCounters;
+  dailyRemaining?: BudgetCounters;
+  activeAttempts: number;
+  maxConcurrentAttempts?: number;
+  tokenAccounting?: AutomationTokenAccounting;
+  tokenHardCapGuaranteed: boolean;
+  requireHardTokenCap: boolean;
+  reuseBaselinePlan: boolean;
+  unestimable: string[];
+}
+
+/** Read view for GET /api/evals/cycles/:id/automation (never includes the raw frozen snapshot). */
+export interface EvalCycleAutomationView {
+  cycleId: string;
+  /** Latest attempt revision; 0 when the cycle has no automation attempt (valid expectedRevision for start). */
+  revision: number;
+  attempt: EvalAutomationAttemptSummary | null;
+  state: AutomationState | null;
+  step: AutomationStep | null;
+  activeJob: EvalJob | null;
+  budget: EvalAutomationBudgetView;
+  reasonCode: AutomationReasonCode | null;
+  nextAction: string | null;
+  source: EvalAutomationSourceSummary | null;
+}
+
+/** Accepted control response (HTTP 202 for start/resume/cancel/takeover, 200 for pause). */
+export interface EvalAutomationControlResult {
+  attemptId: string;
+  status: AutomationState;
+  state: AutomationState;
+  step: AutomationStep;
+  revision: number;
+  jobId?: string;
+}
+
+// ---------------------------------------------------------------------------
 // WebSocket frames
 // ---------------------------------------------------------------------------
 

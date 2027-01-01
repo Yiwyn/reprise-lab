@@ -97,3 +97,19 @@ export function jobProgressPercent(job: EvalJob): number {
   if (total <= 0) return 0;
   return Math.max(0, Math.min(100, Math.round((done / total) * 100)));
 }
+
+/** Compact one-line job summary used by the automation panel (kind · status [progress]). */
+export function evalJobProgressSummary(job: EvalJob): string {
+  const head = `${evalJobKindLabel(job.kind)} · ${evalJobStatusLabel(job.status)}`;
+  const total = job.progress?.total ?? 0;
+  if (total > 0) {
+    const done = Math.max(0, Math.min(total, job.progress?.done ?? 0));
+    return `${head}（${done}/${total}）`;
+  }
+  return head;
+}
+
+/** True while the job is still queued/running (not terminal). */
+export function isActiveEvalJob(job: EvalJob): boolean {
+  return !isTerminalEvalJob(job.status);
+}

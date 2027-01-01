@@ -11,6 +11,7 @@ import type {
     EvalCheck,
     EvalContextMessage,
     EvalCycle,
+    EvalCycleAutomationView,
     EvalCycleReport,
     EvalDiagnosis,
     EvalExample,
@@ -58,6 +59,7 @@ import {
     type CycleStage,
 } from "../components/EvalReport";
 import { AlertBox, CheckboxField, SelectField } from "../components/ui";
+import { EvalAutomationPanel } from "../components/EvalAutomationPanel";
 import { baselineTargetSaturated, buildNextActionContext, cycleOutcome, getNextAction, type NextActionKind } from "../evals/nextAction";
 import { isReportBaselineOption } from "../evals/report";
 import {
@@ -737,6 +739,7 @@ export function EvalsPage({ onToggleSidebar }: {
     const [diagnoses, setDiagnoses] = useState<EvalDiagnosis[] | null>(null);
     const [evolutions, setEvolutions] = useState<EvolutionRun[] | null>(null);
     const [cycles, setCycles] = useState<EvalCycle[] | null>(null);
+    const [automationView, setAutomationView] = useState<EvalCycleAutomationView | null>(null);
     const [evolutionMaxGenerations, setEvolutionMaxGenerations] = useState("3");
     const [evolutionMaxEvalRuns, setEvolutionMaxEvalRuns] = useState("12");
     const [mcpMock, setMcpMock] = useState(false);
@@ -921,6 +924,7 @@ export function EvalsPage({ onToggleSidebar }: {
         if (candidate.proposalId)
             reportApprovalIssues[candidate.proposalId] = candidate.approvalIssue;
     }
+    const cycleAutomation = automationView && automationView.cycleId === cycleId ? automationView : null;
     const cycleContext = cycle
         ? buildNextActionContext(cycle, {
             runs: runs ?? [],
@@ -928,7 +932,7 @@ export function EvalsPage({ onToggleSidebar }: {
             suites: suites ?? [],
             proposals: proposals ?? [],
             evolutions: evolutions ?? [],
-        }, activeReport ? reportApprovalIssues : undefined)
+        }, activeReport ? reportApprovalIssues : undefined, cycleAutomation)
         : null;
     const cycleNextAction = cycle && cycleContext ? getNextAction(cycle, cycleContext) : null;
     const stage: CycleStage = route.stage ?? (cycleNextAction?.stage ?? "analyze");
@@ -1082,6 +1086,7 @@ export function EvalsPage({ onToggleSidebar }: {
         return () => window.clearInterval(timer);
     }, [activeJobs.length, evolutions, diagnoses]);
     useEffect(() => {
+        setAutomationView(null);
         setDetailKey(null);
         setPendingApprove(null);
         setNotice(null);
@@ -2109,6 +2114,14 @@ export function EvalsPage({ onToggleSidebar }: {
                 goStage("approve");
                 setManualProposalOpen(true);
                 scrollToTestId("eval-proposal-manual");
+                break;
+            case "automation-readonly":
+            case "automation-stopping":
+            case "automation-running":
+            case "automation-paused":
+            case "automation-awaiting-approval":
+            case "automation-failed":
+                scrollToTestId("cycle-automation-panel");
                 break;
             case "none":
                 break;
@@ -3528,6 +3541,43 @@ export function EvalsPage({ onToggleSidebar }: {
                         )}
                     </Card>
 
+                    {cycle && (
+                        <EvalAutomationPanel
+                            cycleId={cycle.id}
+                            cycle={cycle}
+                            readOnly={readOnly}
+                            onChanged={() => {
+                                setReportTick((v) => v + 1);
+                                void load(true);
+                            }}
+                            onViewChange={(next) => {
+                                setAutomationView((prev) => {
+                                    if (prev === next)
+                                        return prev;
+                                    if (
+                                        prev &&
+                                        next &&
+                                        prev.cycleId === next.cycleId &&
+                                        prev.revision === next.revision &&
+                                        prev.state === next.state &&
+                                        prev.step === next.step &&
+                                        prev.reasonCode === next.reasonCode &&
+                                        prev.nextAction === next.nextAction &&
+                                        prev.activeJob?.id === next.activeJob?.id &&
+                                        prev.activeJob?.status === next.activeJob?.status &&
+                                        prev.activeJob?.progress?.done === next.activeJob?.progress?.done &&
+                                        prev.activeJob?.progress?.total === next.activeJob?.progress?.total &&
+                                        prev.budget.allowed === next.budget.allowed &&
+                                        prev.budget.policyRevision === next.budget.policyRevision &&
+                                        prev.attempt?.updatedAt === next.attempt?.updatedAt
+                                    ) {
+                                        return prev;
+                                    }
+                                    return next;
+                                });
+                            }}
+                        />
+                    )}
                     {!readOnly && cycleNextAction && (
                         <Card
                             data-testid="cycle-action-bar"

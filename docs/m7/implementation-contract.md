@@ -364,3 +364,43 @@ baseSHA + schemaVersion
 
 - A04：`Runtime.getAutomationCoordinator()` 已提供 `start/pause/resume/cancel/takeover` 与只读 `store`/`ledger`；路由层按 §3.2 对输入做 `requestId/expectedRevision`、`actor` 服务端生成、`previewStart` 展示；`GET` 只读返回最新 attempt/步骤/活动 job/预算/停止原因/下一步（不返回原始快照），无 attempt 旧循环返回空值；`RuntimeError("BUSY")` 已映射 409 并带“先停止并接管”，`INVALID_STATE` 同 409。审批/写生效目录不在 coordinator 路径中。
 - B04/V02/D01：继续遵守只写自己的命名空间与文件锁；保留集合扫描已覆盖 `automation/`，新增版本/发布记录引用 run 时在 `EvalStore.referencedRunIds()` 按严格解析扩展，损坏记录继续 fail-closed 跳过裁剪。
+
+## 11. A04 落地回补（内部接口、四阶段体验与浏览器证据）
+
+### 11.1 协议增补（`packages/protocol/src/index.ts`）
+
+- `EvalAutomationStartBudgetSchema = BudgetAttemptBudgetSchema.partial()`：启动请求只允许显式覆盖单次 attempt 预算子集，完整预算由服务端合并策略 `perAttempt` 后产生（`attempt.budget` 为完整值）；覆盖值高于策略上限时服务端拒绝（`INVALID_COMMAND` → HTTP 400），不产生 attempt。
+- `EvalAutomationStartInputSchema`：`requestId`（trim 1–120）、`expectedRevision`（非负整数）、`mode: assist|improve`、`budget`（默认 `{}`）、`replayMode`，可选 `requireHardTokenCap/replayAuthorized/nextRoundAuthorized`；身份 `actor`、来源会话/场景/目标摘要均不从请求体读取，由服务端按循环与运行时注入。
+- `EvalAutomationControlInputSchema`：`requestId`、`expectedRevision`，可选 `authorized/replayAuthorized/nextRoundAuthorized`；不接收自由文本/审批字段。
+- 视图类型：`EvalAutomationSourceSummary`（sessionId/sessionTitle/scenarioId/scenarioName）、`EvalAutomationAttemptSummary`（仅白名单字段：id/cycleId/scenarioId/requestId/revision/mode/state/step/budget/usage/policyRevision/replayMode/replayAuthorized/nextRoundAuthorized/baselineRunId/quickRunId/fullRunId/proposalId/reasonCode/nextAction/createdAt/updatedAt，**不含原始 `snapshot`**）、`EvalAutomationBudgetView`（policyRevision/perAttempt/activeAttempts/today/remaining/reusePlan/unestimable/tokenAccounting/tokenHardCapGuaranteed/configured/allowed/reasons）、`EvalCycleAutomationView`（cycleId/revision/attempt/state/step/activeJob/budget/reasonCode/nextAction/source）、`EvalAutomationControlResult`（attemptId/status/state/step/revision/jobId?）。全部仅新增导出，不影响 A01–A03 旧记录。
+
+### 11.2 Runtime 与协调器入口（`runtime.ts` / `automation-coordinator.ts`）
+
+- `AutomationCoordinator` 新增异步入口 `startAsync/resumeAsync/cancelAsync/takeoverAsync`：在返回前持久化 attempt/`stopping` 状态与请求记录，把驱动/清理循环放到后台（`void driveAttempt/finishStop(...).catch()`），使 HTTP 202/200 快速返回；既有同步 `start/resume/cancel/takeover` 保持供测试与内嵌调用使用。`resolveAttemptBudget(requested, policy)` 拒绝超过策略 `perAttempt` 的覆盖并合并缺省值；`prepareStart` 将预算纳入 payload digest 并随 attempt 持久化。
+- `Runtime` 新增 `getEvalCycleAutomation/startEvalCycleAutomation/pauseEvalCycleAutomation/resumeEvalCycleAutomation/cancelEvalCycleAutomation/takeoverEvalCycleAutomation`；每个循环按 `withAutomationLock(cycleId)` 串行化 start/control，防止双击/多标签竞态。
+- `GET` 视图：校验循环存在（未知 404）；调用 `previewStart` 构造预算视图（`configured` 仅在存在策略时 true，`tokenHardCapGuaranteed` 仅在 `hard_capped` 且已验证明细时为 true，`unestimable` 明示事后计量不可硬封顶）；`attempt` 为安全摘要（删除 `snapshot` 字段，不返回冻结环境原始快照）；`activeJob` 仅在子作业 `queued/running` 时给出 id/kind/status/progress；`revision = attempt?.revision ?? 0`；旧循环无 attempt 返回 `attempt:null/state:null/step:null/activeJob:null/reasonCode:null/nextAction:null`；来源优先 attempt 冻结来源，否则循环来源。
+- `start`：由运行时注入 `actor={role:"user",id:"platform"}`、`authorized:true`，按输入透传 `replayAuthorized/nextRoundAuthorized/requireHardTokenCap/budget`；重复 `requestId` 同内容返回原 attempt（零额外调用/零模型请求），异内容 409；`expectedRevision` 冲突 409。
+- 控制命令：按 `action:attemptId` 作用域与 `{action,cycleId,attemptId,expectedRevision,...}` payload digest 写 `AutomationRequestRecord` 幂等记录；`pause` 只阻止新步骤并让当前步收尾；`resume` 仅接受可恢复的 paused attempt 并重新校验授权/策略/证据/预算；`cancel`/`takeover` 先进入 `stopping` 取消子作业并等待清理，再落 `cancelled`/`stopped(taken_over)`；无 attempt 的控制请求 409 `INVALID_STATE`。
+- 状态机/协调器无 `approveProposal` 或写生效提示词目录的调用路径；自动推进只到 `awaiting_approval`，审批仍由既有手工 `cycle/proposal` 流程执行。
+
+### 11.3 内部 HTTP 路由（`packages/server/src/app.ts`）
+
+- `GET /api/evals/cycles/:id/automation` → 200（未知循环 404）。
+- `POST /api/evals/cycles/:id/automation/start` → 202 `{attemptId,status:"running",state,step,revision,jobId?}`；先归属/存在性检查（未知循环 404）再 Zod 校验（错误 400 `INVALID_COMMAND`），随后幂等/版本/预算/并发校验（409 `INVALID_STATE`/`BUSY` 或 400 超预算），最后异步受理。
+- `POST /api/evals/cycles/:id/automation/pause` → 200；`resume|/cancel|/takeover` → 202；重复 requestId 返回当前 attempt 状态与修订；手动编辑/归档被自动化守卫以 409 `BUSY` 拒绝且消息含“先停止并接管”；终止/取消/接管清理后手动流程恢复可用。全部路由沿用服务端管理员鉴权。
+
+### 11.4 Web API、面板与下一步优先级（`packages/web`）
+
+- `api.ts` 新增对应 GET/5 个 POST 客户端方法。
+- `evals/jobs.ts`：`evalJobProgressSummary(job)`（`kind · status（done/total）`）与 `isActiveEvalJob(job)`；`jobs.test.ts` 覆盖进度摘要与活动判定。
+- `evals/nextAction.ts`：`NextActionKind` 扩展 `automation-readonly/stopping/running/paused/awaiting-approval/failed`；`NextActionContext.automation`；`buildNextActionContext(..., automation?)`；优先级：只读/接管清理 → stopping（含 `stopping`）→ running → paused/预算或证据阻塞（`budget_exhausted/model_timeout/usage_unknown/quality_failure` 等）→ awaiting_approval → failed → 终态回退原手工建议（stopped 且 `quality_failure` 显示“快验通过，完整验收未通过。原版本未变”，usage unknown 显示“模型用量未知，已停止新调用”，暂停显示“已暂停：…未生成候选。查看反例并修题”，超时不当作 0 分）。`nextAction.test.ts` 覆盖优先级、文案与终态回退。
+- `components/EvalAutomationPanel.tsx`：挂载于循环工作区，显示当前步骤、状态/原因、来源/模式/回放、已花费/限额、下一步、活动子作业摘要与进度、预算政策/事后计量/不可估项/复用计划、开始表单（模式/回放/下一步授权）与控制按钮（开始/暂停/恢复/取消/接管，均带 `data-testid`）；仅活动/stopping 状态按 1.5s 轮询，窗口聚焦/可见性恢复时重读；`busyRef` 即时防双击/重复提交；`activeCycleRef+fetchSeqRef` 丢弃切换循环后的迟到响应；`cycleId` 变化重置本地状态；组件只读取服务端状态并在启动时生成一次 requestId，浏览器刷新不会自动重发 start。
+- `pages/EvalsPage.tsx`：仅窄接线——读取面板视图作为 `buildNextActionContext` 第四参、重置切换时状态、`onChanged` 触发报告/job 重载、`onViewChange` 仅在关键字段变化时更新；自动化优先动作只滚动到面板（保持当前阶段），四阶段路由与全部手工按钮保留。
+
+### 11.5 验证与浏览器证据
+
+- 单测：protocol 38 / web 44（新增 `jobs.test.ts` 进度、`nextAction.test.ts` 自动化优先级/停止文案/终态回退）/ runtime 332 / server 13 = **427**；`pnpm verify:offline` 通过，e2e **345/345**，benchmark **1131/1131**。
+- 服务测试 `packages/server/test/automation.test.ts`（3 项，真实 Fastify + Runtime + 本地合成 mock LLM）：鉴权/未知/坏输入/超预算/修订冲突/requestId 重放与冲突；improve 自动推进至 `awaiting_approval` 并验证无 `snapshot` 字段、预算视图、来源、提案通过但循环未晋升；关闭重建应用后状态保留、重放 start 零额外模型调用；pause→手动编辑/归档 409→resume→终态；cancel/takeover 幂等、空循环 409/旧循环空值。
+- E2E `e2e/smoke.mjs` 新增 2 项：真实 HTTP 流程（空视图→start 202→重放同 attempt→第二标签页 409→等待 awaiting_approval 无 snapshot/用量>0/预算合并 10000/提案 gatePassed 且未晋升/未写生效目录→暂停态守卫归档与改目标 409 BUSY“先停止并接管”→cancel 幂等→归档成功→takeover 转 stopped/taken_over）；E2E 共 345 项通过。`e2e/mock-llm.mjs` 增加合成 `AUTO_HTTP_*` 输出分支，仅离线使用。
+- 浏览器证据：用 `.claude/launch.json` 的 `reprise-lab`（`e2e/demo.mjs`，本地 mock LLM + 临时 agentHome）在 Browser 面板登录管理员令牌，经页面同源 API 合成 `auto-ui` 场景/来源会话/套件/策略并启动自动推进，打开 `/evals/cycles/<id>/decide` 验证面板展示“待人工审批 / att_… / 当前步骤：审批资格复核 / 修订 r14 / 来源与模式 / 下一步 / 已花费 Tokens 1344/10000 / 预算与可用额度（事后计量、policy r1、今日已用/剩余、单次上限、复用计划、不可估项）/ 下一步建议”，并确认无原始快照展示；截图保存为 `docs/screenshots/m7-a04-automation-panel.jpg`。浏览器点按交互（开始/暂停/恢复/取消/接管按钮、切循环迟到响应、刷新不重发）由面板代码守卫及服务端/E2E 测试覆盖，未引入 Playwright 自动化点击。
+- 未做/未验证：未在浏览器中自动点按全部控制按钮与双标签页 UI（由 HTTP 测试 + 面板守卫覆盖）；真实模型/真实业务数据（B04/R02）不涉及；未接 V02 release 意图恢复；G2 退回按运维步骤执行：撤下/禁用启动入口或移除场景策略 `policy.json` 阻止新 start，使用 `pause/cancel/takeover` 结束在途并等待清理，保留自动化 attempts/receipts/ledger 与草稿，随后手工四阶段流程继续可用（`Runtime` 手动守卫在终态清理后放行）。

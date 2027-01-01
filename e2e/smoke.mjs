@@ -6265,6 +6265,269 @@ try {
   const oldCampaignRoute = await http(baseUrl, "/api/evals/campaigns");
   check("legacy /api/evals/campaigns routes are removed", oldCampaignRoute.status === 404, JSON.stringify({ status: oldCampaignRoute.status }));
 
+  // ---------- A04 single-cycle automation HTTP + control panel contract ----------
+  const autoScenario = await http(baseUrl, "/api/scenarios", {
+    method: "POST",
+    body: {
+      id: "auto-e2e",
+      name: "Auto 自动推进场景",
+      model: "mockllm/mock-1",
+      mcpServers: [],
+      skills: [],
+      systemPrompt: "AUTO_HTTP_RULE",
+    },
+  });
+  const autoSessionRes = await http(baseUrl, "/api/sessions", { method: "POST", body: { scenarioId: "auto-e2e" } });
+  const autoSessionId = autoSessionRes.json?.id;
+  const wsAuto = await openWs(wsUrl);
+  const autoSnap = autoSessionId ? await http(baseUrl, `/api/sessions/${autoSessionId}`) : { status: 0, json: null };
+  if (autoSessionId) {
+    await wsAuto.request("session.subscribe", { sessionId: autoSessionId, afterSeq: autoSnap.json?.lastSeq });
+    const autoSeedSeq = wsAuto.nextSeq();
+    await wsAuto.request("session.command", { sessionId: autoSessionId, command: { type: "prompt", text: "AUTO_HTTP_SEED 自动推进来源" } });
+    await wsAuto.waitEvent((e) => e.type === "run.completed", { from: autoSeedSeq });
+  }
+  wsAuto.close();
+  const autoCycleCreate = await http(baseUrl, "/api/evals/cycles", {
+    method: "POST",
+    body: {
+      scenarioId: "auto-e2e",
+      sessionId: autoSessionId,
+      sessionTitle: "自动推进来源会话",
+      title: "A04 自动推进循环",
+      goal: "AUTO_HTTP_GOAL 修复自动推进格式",
+    },
+  });
+  const autoCycleId = autoCycleCreate.json?.id;
+  const autoAnalyze = autoCycleId
+    ? await evalJobRequest(`/api/evals/cycles/${autoCycleId}/analyze`, { method: "POST" })
+    : { status: 0, json: null };
+  const autoSuiteCreate = autoCycleId
+    ? await http(baseUrl, `/api/evals/cycles/${autoCycleId}/suite`, { method: "POST", body: {} })
+    : { status: 0, json: null };
+  const autoSuite = autoSuiteCreate.json;
+  const autoStructuredCheck = { type: "structured_output", version: 1, assertions: [{ field: "answer", op: "equals", value: "GOOD" }] };
+  const autoTask = (id, split, prompt) => ({
+    id,
+    name: id,
+    prompt,
+    split,
+    checks: [autoStructuredCheck],
+    calibration: {
+      positive: { finalText: JSON.stringify({ answer: "GOOD" }), toolCalls: [] },
+      negative: { finalText: JSON.stringify({ answer: "BAD" }), toolCalls: [] },
+    },
+    expectations: [{ check: autoStructuredCheck, source: "user", confirmed: true }],
+    source: { sessionId: autoSessionId, entryIds: [`auto-${id}`], importedAt: Date.now() },
+  });
+  const autoSuiteUpdate = autoSuite?.id
+    ? await http(baseUrl, `/api/evals/suites/${autoSuite.id}`, {
+        method: "PUT",
+        body: {
+          id: autoSuite.id,
+          name: autoSuite.name,
+          scenarioId: "auto-e2e",
+          tasks: [
+            autoTask("auto-target", "target", "AUTO_HTTP_TARGET target"),
+            autoTask("auto-regression", "regression", "AUTO_HTTP_REGRESSION regression"),
+            autoTask("auto-holdout", "holdout", "AUTO_HTTP_HOLDOUT holdout"),
+          ],
+        },
+      })
+    : { status: 0, json: null };
+  const autoPolicyDir = path.join(agentHome, "evals", "automation", "ledger", "auto-e2e");
+  await mkdir(autoPolicyDir, { recursive: true });
+  const autoPolicy = {
+    schemaVersion: 1,
+    scenarioId: "auto-e2e",
+    revision: 1,
+    maxConcurrentAttempts: 1,
+    perAttempt: {
+      maxDurationMs: 900000,
+      maxDiagnoses: 1,
+      maxReflections: 1,
+      maxCandidates: 1,
+      maxSuiteRuns: 2,
+      maxQuickRuns: 1,
+      maxQuickBaselineRuns: 1,
+      maxIsolatedTasks: 24,
+      maxModelRequests: 48,
+      maxTokens: 20000,
+      maxModelRequestsPerIsolatedTask: 4,
+    },
+    daily: {
+      maxAttempts: 3,
+      maxDiagnoses: 3,
+      maxReflections: 3,
+      maxCandidates: 3,
+      maxSuiteRuns: 6,
+      maxQuickRuns: 3,
+      maxQuickBaselineRuns: 3,
+      maxIsolatedTasks: 72,
+      maxModelRequests: 144,
+      maxTokens: 100000,
+      maxDurationMs: 3600000,
+    },
+    quickLimits: { maxSingleTaskMs: 90000, maxReflectionMs: 45000, maxTotalMs: 150000 },
+    tokenAccounting: "post_metered",
+    providerTokenLimitVerified: false,
+    updatedAt: Date.now(),
+  };
+  await writeFile(path.join(autoPolicyDir, "policy.json"), `${JSON.stringify(autoPolicy, null, 2)}\n`, "utf8");
+  const autoBase = autoCycleId ? `/api/evals/cycles/${autoCycleId}/automation` : "/api/evals/cycles/missing/automation";
+  const autoEmpty = autoCycleId ? await http(baseUrl, autoBase) : { status: 0, json: null };
+  const autoStartBody = {
+    requestId: "e2e-auto-start-1",
+    expectedRevision: 0,
+    mode: "improve",
+    replayMode: "recorded",
+    budget: { maxTokens: 10000 },
+  };
+  const autoStart = autoCycleId ? await http(baseUrl, `${autoBase}/start`, { method: "POST", body: autoStartBody }) : { status: 0, json: null };
+  const autoStartReplay = autoCycleId ? await http(baseUrl, `${autoBase}/start`, { method: "POST", body: autoStartBody }) : { status: 0, json: null };
+  const autoOtherTab = autoCycleId
+    ? await http(baseUrl, `${autoBase}/start`, {
+        method: "POST",
+        body: { requestId: "e2e-auto-start-tab2", expectedRevision: 0, mode: "assist", replayMode: "recorded", budget: {} },
+      })
+    : { status: 0, json: null };
+  let autoAwaiting = null;
+  const autoDeadline = Date.now() + 20000;
+  while (Date.now() < autoDeadline) {
+    await sleep(100);
+    const r = await http(baseUrl, autoBase);
+    if (r.status === 200 && ["awaiting_approval", "paused", "failed", "stopped", "cancelled"].includes(r.json?.state)) {
+      autoAwaiting = r.json;
+      break;
+    }
+  }
+  const autoProposals = await http(baseUrl, "/api/evals/proposals");
+  const autoPassed = (autoProposals.json ?? []).filter((p) => p.suiteId === autoSuite?.id);
+  const autoCycleAfter = autoCycleId ? await http(baseUrl, `/api/evals/cycles/${autoCycleId}`) : { status: 0, json: null };
+  const autoPromptFile = path.join(agentHome, "scenarios", "auto-e2e", "prompts", "p2-style.md");
+  check(
+    "A04 automation routes: empty read view, idempotent start, second-tab 409, budget view and awaiting_approval without snapshot leakage or auto-promotion",
+    autoScenario.status === 200 && autoSessionRes.status === 200 && autoAnalyze.status === 200 &&
+      autoCycleCreate.status === 200 && autoSuiteCreate.status === 200 && autoSuiteUpdate.status === 200 &&
+      autoEmpty.status === 200 && autoEmpty.json?.attempt === null && autoEmpty.json?.revision === 0 &&
+      autoEmpty.json?.budget?.configured === true && autoEmpty.json?.budget?.allowed === true &&
+      autoEmpty.json?.budget?.tokenHardCapGuaranteed === false &&
+      autoStart.status === 202 && /^att_/.test(autoStart.json?.attemptId ?? "") &&
+      autoStartReplay.status === 202 && autoStartReplay.json?.attemptId === autoStart.json?.attemptId &&
+      autoOtherTab.status === 409 &&
+      autoAwaiting?.state === "awaiting_approval" && autoAwaiting?.step === "decide" &&
+      autoAwaiting?.reasonCode === "ready_for_approval" && autoAwaiting?.activeJob === null &&
+      autoAwaiting?.attempt?.id === autoStart.json?.attemptId &&
+      autoAwaiting?.attempt?.snapshot === undefined &&
+      autoAwaiting?.attempt?.usage?.tokens > 0 && autoAwaiting?.attempt?.usage?.usageUnknown === false &&
+      autoAwaiting?.attempt?.budget?.maxTokens === 10000 &&
+      autoAwaiting?.budget?.dailyUsed?.tokens > 0 &&
+      typeof autoAwaiting?.nextAction === "string" && autoAwaiting?.nextAction?.length > 0 &&
+      autoAwaiting?.source?.sessionId === autoSessionId &&
+      !JSON.stringify(autoAwaiting).includes("\"snapshot\"") &&
+      autoPassed.length === 1 && autoPassed[0]?.status === "passed" && autoPassed[0]?.gatePassed === true &&
+      autoCycleAfter.json?.status !== "promoted" &&
+      !(await exists(autoPromptFile)),
+    JSON.stringify({
+      analyze: autoAnalyze.status,
+      suite: autoSuiteUpdate.status,
+      empty: autoEmpty.json?.attempt,
+      start: autoStart.status,
+      replay: autoStartReplay.status,
+      otherTab: autoOtherTab.status,
+      awaiting: autoAwaiting && { state: autoAwaiting.state, step: autoAwaiting.step, reason: autoAwaiting.reasonCode, tokens: autoAwaiting.attempt?.usage?.tokens },
+      passed: autoPassed.map((p) => [p.status, p.gatePassed]),
+      cycleStatus: autoCycleAfter.json?.status,
+      promptWritten: await exists(autoPromptFile),
+    }),
+  );
+
+  // Seeded paused attempt demonstrates 409 guards, cancellation and takeover cleanup via HTTP.
+  const guardCycleCreate = await http(baseUrl, "/api/evals/cycles", {
+    method: "POST",
+    body: { scenarioId: "auto-e2e", sessionId: autoSessionId, title: "A04 守卫循环" },
+  });
+  const guardCycleId = guardCycleCreate.json?.id;
+  const guardAttemptDir = path.join(agentHome, "evals", "automation", "attempts");
+  await mkdir(guardAttemptDir, { recursive: true });
+  const guardNow = Date.now();
+  const guardAttempt = (id, cycleId) => ({
+    schemaVersion: 1,
+    id,
+    cycleId,
+    scenarioId: "auto-e2e",
+    requestId: `seed-${id}`,
+    revision: 1,
+    createdAt: guardNow,
+    updatedAt: guardNow,
+    initiatedBy: { role: "user", id: "e2e-seed" },
+    mode: "assist",
+    policyRevision: 1,
+    state: "paused",
+    step: "analyze",
+    budget: {
+      maxDurationMs: 900000, maxDiagnoses: 1, maxReflections: 1, maxCandidates: 1,
+      maxSuiteRuns: 2, maxQuickRuns: 1, maxQuickBaselineRuns: 1, maxIsolatedTasks: 24,
+      maxModelRequests: 48, maxTokens: 20000, maxModelRequestsPerIsolatedTask: 4,
+    },
+    usage: {
+      diagnoses: 0, reflections: 0, candidates: 0, suiteRuns: 0, quickRuns: 0,
+      modelRequests: 0, tokens: null, durationMs: 0, usageUnknown: false,
+    },
+    replayMode: "recorded",
+    replayAuthorized: true,
+    nextRoundAuthorized: false,
+  });
+  if (guardCycleId) {
+    await writeFile(path.join(guardAttemptDir, "att_e2e_guard.json"), `${JSON.stringify(guardAttempt("att_e2e_guard", guardCycleId), null, 2)}\n`, "utf8");
+  }
+  const guardBase = guardCycleId ? `/api/evals/cycles/${guardCycleId}/automation` : "/api/evals/cycles/missing/automation";
+  const guardView = guardCycleId ? await http(baseUrl, guardBase) : { status: 0, json: null };
+  const guardArchiveBlocked = guardCycleId ? await http(baseUrl, `/api/evals/cycles/${guardCycleId}/archive`, { method: "POST" }) : { status: 0, json: null };
+  const guardPatchBlocked = guardCycleId
+    ? await http(baseUrl, `/api/evals/cycles/${guardCycleId}`, { method: "PATCH", body: { goal: "不能修改" } })
+    : { status: 0, json: null };
+  const guardCancelBody = { requestId: "e2e-guard-cancel", expectedRevision: 1 };
+  const guardCancel = guardCycleId ? await http(baseUrl, `${guardBase}/cancel`, { method: "POST", body: guardCancelBody }) : { status: 0, json: null };
+  const guardCancelReplay = guardCycleId ? await http(baseUrl, `${guardBase}/cancel`, { method: "POST", body: guardCancelBody }) : { status: 0, json: null };
+  const guardAfterCancel = guardCycleId ? await http(baseUrl, guardBase) : { status: 0, json: null };
+  const guardArchiveAfter = guardCycleId ? await http(baseUrl, `/api/evals/cycles/${guardCycleId}/archive`, { method: "POST" }) : { status: 0, json: null };
+  const takeoverCycleCreate = await http(baseUrl, "/api/evals/cycles", {
+    method: "POST",
+    body: { scenarioId: "auto-e2e", sessionId: autoSessionId, title: "A04 接管循环" },
+  });
+  const takeoverCycleId = takeoverCycleCreate.json?.id;
+  if (takeoverCycleId) {
+    await writeFile(path.join(guardAttemptDir, "att_e2e_takeover.json"), `${JSON.stringify(guardAttempt("att_e2e_takeover", takeoverCycleId), null, 2)}\n`, "utf8");
+  }
+  const takeoverBase = takeoverCycleId ? `/api/evals/cycles/${takeoverCycleId}/automation` : "/api/evals/cycles/missing/automation";
+  const takeover = takeoverCycleId
+    ? await http(baseUrl, `${takeoverBase}/takeover`, { method: "POST", body: { requestId: "e2e-takeover", expectedRevision: 1 } })
+    : { status: 0, json: null };
+  const takeoverAfter = takeoverCycleId ? await http(baseUrl, takeoverBase) : { status: 0, json: null };
+  check(
+    "A04 automation guards/cancel/takeover: paused attempt blocks archive/edit with 409 先停止并接管, cancel is idempotent, takeover unlocks manual flow",
+    guardView.status === 200 && guardView.json?.state === "paused" && guardView.json?.revision === 1 &&
+      guardArchiveBlocked.status === 409 && guardArchiveBlocked.json?.code === "BUSY" &&
+      (guardArchiveBlocked.json?.message ?? "").includes("先停止并接管") &&
+      guardPatchBlocked.status === 409 && guardPatchBlocked.json?.code === "BUSY" &&
+      guardCancel.status === 202 && guardCancel.json?.state === "cancelled" &&
+      guardCancelReplay.status === 202 && guardCancelReplay.json?.revision === guardCancel.json?.revision &&
+      guardAfterCancel.json?.state === "cancelled" && guardAfterCancel.json?.reasonCode === "cancelled_by_user" &&
+      guardArchiveAfter.status === 200 && guardArchiveAfter.json?.status === "archived" &&
+      takeover.status === 202 && takeover.json?.state === "stopped" &&
+      takeoverAfter.json?.state === "stopped" && takeoverAfter.json?.reasonCode === "taken_over",
+    JSON.stringify({
+      guard: guardView.json?.state,
+      archiveBlocked: [guardArchiveBlocked.status, guardArchiveBlocked.json?.code],
+      patchBlocked: [guardPatchBlocked.status, guardPatchBlocked.json?.code],
+      cancel: [guardCancel.status, guardCancel.json?.state, guardCancelReplay.json?.revision],
+      afterCancel: guardAfterCancel.json?.state,
+      archiveAfter: guardArchiveAfter.status,
+      takeover: [takeover.status, takeoverAfter.json?.state, takeoverAfter.json?.reasonCode],
+    }),
+  );
+
   // Precedence check: persist a config.json apiServerKey first; AGENT_TOKEN must override and ignore it.
   const authPreConfigKey = await http(baseUrl, "/api/api-server", { method: "PUT", body: { action: "set", key: "config-under-env-12345" } });
   check("config key prepared before starting the AGENT_TOKEN server (used for precedence)", authPreConfigKey.status === 200, authPreConfigKey.text);

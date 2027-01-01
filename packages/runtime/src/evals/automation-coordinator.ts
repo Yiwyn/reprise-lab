@@ -21,6 +21,7 @@ import {
   type AutomationActor,
   type AutomationAttempt,
   type AutomationBudget,
+  type BudgetAttemptBudget,
   type BudgetCounters,
   type AutomationControlEventKind,
   type AutomationMode,
@@ -138,6 +139,8 @@ export interface AutomationStartInput {
   replayAuthorized?: boolean;
   nextRoundAuthorized?: boolean;
   requireHardTokenCap?: boolean;
+  /** Optional per-attempt budget override (must not exceed the scenario policy limits). */
+  budget?: Partial<BudgetAttemptBudget>;
 }
 
 export interface AutomationControlInput {
@@ -2146,7 +2149,25 @@ export class AutomationCoordinator {
   // Start / control commands (called by A04 routes later; zero calls on reject)
   // -------------------------------------------------------------------------
 
-  async start(input: AutomationStartInput): Promise<AutomationAttempt> {
+  private resolveAttemptBudget(
+    requested: Partial<BudgetAttemptBudget> | undefined,
+    policy: { perAttempt: BudgetAttemptBudget },
+  ): AutomationBudget {
+    const limits = policy.perAttempt as Record<string, number | undefined>;
+    const overrides = (requested ?? {}) as Record<string, number | undefined>;
+    for (const [key, value] of Object.entries(overrides)) {
+      if (value === undefined) continue;
+      const limit = limits[key];
+      if (limit !== undefined && value > limit) {
+        throw new RuntimeError("INVALID_COMMAND", `请求预算超过场景自动化策略上限：${key}=${value} > ${limit}`);
+      }
+    }
+    return { ...policy.perAttempt, ...(requested ?? {}) } as AutomationBudget;
+  }
+
+  private async prepareStart(
+    input: AutomationStartInput,
+  ): Promise<{ attempt: AutomationAttempt; shouldDrive: boolean }> {
     const attemptId = `att_${sha256(`${input.cycleId}:${input.requestId}`).slice(0, 12)}`;
     const scope = { cycleId: input.cycleId, resourceKey: attemptId };
     const payloadDigest = automationPayloadDigest({
@@ -2158,6 +2179,7 @@ export class AutomationCoordinator {
       replayAuthorized: input.replayAuthorized ?? true,
       nextRoundAuthorized: input.nextRoundAuthorized ?? false,
       requireHardTokenCap: input.requireHardTokenCap === true,
+      ...(input.budget ? { budget: input.budget } : {}),
     });
     const existingRequest = this.store.getRequest(input.requestId);
     if (existingRequest) {
@@ -2165,12 +2187,12 @@ export class AutomationCoordinator {
       if (check.kind === "replay") {
         const existing = (check.record.attemptId ? this.store.getAttempt(check.record.attemptId) : null) ??
           this.store.findAttemptByRequestId(input.requestId);
-        if (existing) return existing;
+        if (existing) return { attempt: existing, shouldDrive: false };
         throw new RuntimeError("INVALID_STATE", `幂等请求记录存在但 attempt 缺失：${input.requestId}`);
       }
     }
     const byRequest = this.store.findAttemptByRequestId(input.requestId);
-    if (byRequest) return byRequest;
+    if (byRequest) return { attempt: byRequest, shouldDrive: false };
 
     const cycle = this.actions.getCycle(input.cycleId);
     if (!cycle) throw new RuntimeError("NOT_FOUND", `改进循环不存在：${input.cycleId}`);
@@ -2181,6 +2203,7 @@ export class AutomationCoordinator {
     if (!policy) {
       throw new RuntimeError("INVALID_STATE", "场景未配置自动化预算策略（付费 token/日限额必须显式设置，禁止无人值守消费）");
     }
+    const attemptBudget = this.resolveAttemptBudget(input.budget, policy);
     const actor = input.actor ?? { role: "user" };
     const snapshot = this.buildStartSnapshot(cycle, input.replayMode);
     const authorization = {
@@ -2220,7 +2243,9 @@ export class AutomationCoordinator {
       budgetState,
     }));
     if (decision.kind === "stop") {
-      if (decision.reasonCode === "idempotent_replay" && decisionAttempt) return decisionAttempt;
+      if (decision.reasonCode === "idempotent_replay" && decisionAttempt) {
+        return { attempt: decisionAttempt, shouldDrive: false };
+      }
       const code = decision.reasonCode === "job_in_flight" || decision.reasonCode === "revision_conflict"
         ? "BUSY"
         : "INVALID_STATE";
@@ -2251,7 +2276,7 @@ export class AutomationCoordinator {
         policyRevision: policy.revision,
         state: "running",
         step: "analyze",
-        budget: policy.perAttempt as AutomationBudget,
+        budget: attemptBudget,
         usage: this.ledgerUsageForAttempt(cycle.scenarioId, attemptId),
         replayMode: input.replayMode,
         replayAuthorized: input.replayAuthorized ?? true,
@@ -2277,7 +2302,22 @@ export class AutomationCoordinator {
       createdAt: now,
       updatedAt: now,
     }));
-    return this.driveAttempt(attemptId);
+    return { attempt: saved, shouldDrive: true };
+  }
+
+  async start(input: AutomationStartInput): Promise<AutomationAttempt> {
+    const prepared = await this.prepareStart(input);
+    if (!prepared.shouldDrive) return prepared.attempt;
+    return await this.driveAttempt(prepared.attempt.id);
+  }
+
+  /** Accept start durably and drive in the background (HTTP 202 contract; never awaits model jobs). */
+  async startAsync(input: AutomationStartInput): Promise<AutomationAttempt> {
+    const prepared = await this.prepareStart(input);
+    if (prepared.shouldDrive) {
+      void this.driveAttempt(prepared.attempt.id).catch(() => undefined);
+    }
+    return prepared.attempt;
   }
 
   private assertExpectedRevision(attempt: AutomationAttempt, expectedRevision?: number): void {
@@ -2327,12 +2367,13 @@ export class AutomationCoordinator {
     });
   }
 
-  async resume(input: AutomationControlInput): Promise<AutomationAttempt> {
+  private async prepareResume(
+    input: AutomationControlInput,
+  ): Promise<{ kind: "done"; attempt: AutomationAttempt } | { kind: "drive"; attempt: AutomationAttempt }> {
     const initial = this.requireAttempt(input.attemptId);
     this.assertExpectedRevision(initial, input.expectedRevision);
     const actor = input.actor ?? { role: "user" };
-    type ResumeOutcome = { kind: "done"; attempt: AutomationAttempt } | { kind: "drive"; attempt: AutomationAttempt };
-    const outcome = await this.withLock(input.attemptId, (): ResumeOutcome => {
+    return await this.withLock(input.attemptId, () => {
       const attempt = this.requireAttempt(input.attemptId);
       this.assertExpectedRevision(attempt, input.expectedRevision);
       if (attempt.state !== "paused") {
@@ -2411,10 +2452,23 @@ export class AutomationCoordinator {
         reason: "人工确认恢复自动推进",
         revision: updated.revision,
       });
-      return { kind: "drive", attempt: updated };
+      return { kind: "drive" as const, attempt: updated };
     });
+  }
+
+  async resume(input: AutomationControlInput): Promise<AutomationAttempt> {
+    const outcome = await this.prepareResume(input);
     if (outcome.kind === "done") return outcome.attempt;
     return await this.driveAttempt(outcome.attempt.id);
+  }
+
+  /** Accept resume durably and continue in the background (HTTP 202 contract). */
+  async resumeAsync(input: AutomationControlInput): Promise<AutomationAttempt> {
+    const outcome = await this.prepareResume(input);
+    if (outcome.kind === "drive") {
+      void this.driveAttempt(outcome.attempt.id).catch(() => undefined);
+    }
+    return outcome.attempt;
   }
 
   private finalizeControlAttempt(
@@ -2452,18 +2506,21 @@ export class AutomationCoordinator {
     return updated;
   }
 
-  private async stopByControl(input: AutomationControlInput, mode: "cancel" | "takeover"): Promise<AutomationAttempt> {
+  private async acceptStop(
+    input: AutomationControlInput,
+    mode: "cancel" | "takeover",
+  ): Promise<
+    | { kind: "done"; attempt: AutomationAttempt }
+    | { kind: "stopping"; attempt: AutomationAttempt; jobId: string | null }
+  > {
     const initial = this.requireAttempt(input.attemptId);
     this.assertExpectedRevision(initial, input.expectedRevision);
     const actor = input.actor ?? { role: "user" };
-    type FirstOutcome =
-      | { kind: "done"; attempt: AutomationAttempt }
-      | { kind: "stopping"; jobId: string | null };
-    const first = await this.withLock(input.attemptId, (): FirstOutcome => {
+    return await this.withLock(input.attemptId, () => {
       const attempt = this.requireAttempt(input.attemptId);
       this.assertExpectedRevision(attempt, input.expectedRevision);
       if (isTerminalAutomationState(attempt.state) || attempt.state === "stopping") {
-        return { kind: "done", attempt };
+        return { kind: "done" as const, attempt };
       }
       const cycle = this.actions.getCycle(attempt.cycleId) ?? this.fallbackCycleForAttempt(attempt);
       const decision = decide(this.buildDecisionSnapshot({
@@ -2475,7 +2532,7 @@ export class AutomationCoordinator {
         actor,
         ...(input.expectedRevision !== undefined ? { expectedRevision: input.expectedRevision } : {}),
       }));
-      if (decision.kind !== "stop") return { kind: "done", attempt };
+      if (decision.kind !== "stop") return { kind: "done" as const, attempt };
       if (decision.reasonCode === "revision_conflict") {
         throw new RuntimeError("INVALID_STATE", decision.reason);
       }
@@ -2486,14 +2543,14 @@ export class AutomationCoordinator {
           reasonCode: decision.reasonCode,
           nextAction: (decision.nextAction ?? "等待子作业退出后再解锁").slice(0, 400),
         }));
-        return { kind: "stopping", jobId: attempt.jobId ?? updated.jobId ?? null };
+        return { kind: "stopping" as const, attempt: updated, jobId: attempt.jobId ?? updated.jobId ?? null };
       }
       const finalState: "cancelled" | "stopped" = mode === "cancel" ? "cancelled" : "stopped";
       const reasonCode: AutomationReasonCode = mode === "cancel"
         ? (decision.reasonCode ?? "cancelled_by_user")
         : "taken_over";
       return {
-        kind: "done",
+        kind: "done" as const,
         attempt: this.finalizeControlAttempt(
           attempt,
           finalState,
@@ -2502,10 +2559,14 @@ export class AutomationCoordinator {
         ),
       };
     });
-    if (first.kind === "done") return first.attempt;
+  }
 
+  private async finishStop(
+    attemptId: string,
+    jobId: string | null,
+    mode: "cancel" | "takeover",
+  ): Promise<AutomationAttempt> {
     // stopping persisted: cancel child job and wait until its runner truly exits.
-    const jobId = first.jobId;
     if (jobId) {
       const job = this.actions.getJob(jobId);
       if (job) {
@@ -2525,8 +2586,8 @@ export class AutomationCoordinator {
         await new Promise<void>((resolve) => setTimeout(resolve, 5));
       }
     }
-    return await this.withLock(input.attemptId, () => {
-      const attempt = this.requireAttempt(input.attemptId);
+    return await this.withLock(attemptId, () => {
+      const attempt = this.requireAttempt(attemptId);
       if (isTerminalAutomationState(attempt.state)) return attempt;
       const finalState: "cancelled" | "stopped" = mode === "cancel" ? "cancelled" : "stopped";
       const reasonCode: AutomationReasonCode = mode === "cancel" ? "cancelled_by_user" : "taken_over";
@@ -2539,11 +2600,33 @@ export class AutomationCoordinator {
     });
   }
 
+  private async stopByControl(input: AutomationControlInput, mode: "cancel" | "takeover"): Promise<AutomationAttempt> {
+    const first = await this.acceptStop(input, mode);
+    if (first.kind === "done") return first.attempt;
+    return await this.finishStop(first.attempt.id, first.jobId, mode);
+  }
+
   async cancel(input: AutomationControlInput): Promise<AutomationAttempt> {
     return await this.stopByControl(input, "cancel");
   }
 
   async takeover(input: AutomationControlInput): Promise<AutomationAttempt> {
     return await this.stopByControl(input, "takeover");
+  }
+
+  /** Persist stopping immediately, finish child-job cancellation in the background (HTTP 202 contract). */
+  async cancelAsync(input: AutomationControlInput): Promise<AutomationAttempt> {
+    return await this.stopAsync(input, "cancel");
+  }
+
+  async takeoverAsync(input: AutomationControlInput): Promise<AutomationAttempt> {
+    return await this.stopAsync(input, "takeover");
+  }
+
+  private async stopAsync(input: AutomationControlInput, mode: "cancel" | "takeover"): Promise<AutomationAttempt> {
+    const first = await this.acceptStop(input, mode);
+    if (first.kind === "done") return first.attempt;
+    void this.finishStop(first.attempt.id, first.jobId, mode).catch(() => undefined);
+    return first.attempt;
   }
 }

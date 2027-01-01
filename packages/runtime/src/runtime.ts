@@ -88,6 +88,17 @@ import type {
   UploadSkillsResult,
 } from "@reprise-lab/protocol";
 import { ModelProviderIdSchema } from "@reprise-lab/protocol";
+import type {
+  AutomationAttempt,
+  AutomationStep,
+  EvalAutomationAttemptSummary,
+  EvalAutomationBudgetView,
+  EvalAutomationControlInput,
+  EvalAutomationControlResult,
+  EvalAutomationSourceSummary,
+  EvalAutomationStartInput,
+  EvalCycleAutomationView,
+} from "@reprise-lab/protocol";
 import {
   ScenarioPromptInputSchema,
   ScenarioPromptUpdateInputSchema,
@@ -100,7 +111,7 @@ import { DiscoveryRun } from "./evals/discovery.js";
 import { EvalCenter, type EvalJobEnqueueOptions } from "./evals/center.js";
 import { AutomationBudgetLedger } from "./evals/budget.js";
 import { AutomationCoordinator, type AutomationCoordinatorActions } from "./evals/automation-coordinator.js";
-import { AutomationStore, isTerminalAutomationState } from "./evals/automation-store.js";
+import { AutomationStore, automationPayloadDigest, isTerminalAutomationState } from "./evals/automation-store.js";
 import { extractEvalTasksFromSession } from "./evals/from-session.js";
 import { EvalStore } from "./evals/store.js";
 import { EventHub } from "./events/event-hub.js";
@@ -209,6 +220,7 @@ export class Runtime implements AgentService {
   private settings: RuntimeSettings;
   private rawConfig: Record<string, unknown>;
   private modelOpQueue: Promise<unknown> = Promise.resolve();
+  private readonly automationLocks = new Map<string, Promise<void>>();
 
   private constructor(
     private readonly kernel: Kernel,
@@ -224,6 +236,7 @@ export class Runtime implements AgentService {
     private readonly configPath: string,
     rawConfig: Record<string, unknown>,
     settings: RuntimeSettings,
+    private readonly automationLedger: AutomationBudgetLedger,
     private readonly automationStore: AutomationStore,
     private readonly automationCoordinator: AutomationCoordinator,
   ) {
@@ -359,7 +372,7 @@ export class Runtime implements AgentService {
     });
     runtime = new Runtime(
       kernel, hub, broker, sidecar, memory, evals, scenarios, modelStore, attachments,
-      new Map(), configPath, rawConfig, settings, automationStore, automationCoordinator,
+      new Map(), configPath, rawConfig, settings, automationLedger, automationStore, automationCoordinator,
     );
     // Startup order: EvalCenter constructed first (old jobs/cycles cleaned above), then
     // automation receipts/budget/evidence reconciliation; recovery never sends paid calls.
@@ -370,6 +383,284 @@ export class Runtime implements AgentService {
   /** Access to the runtime-injected automation coordinator (A04 wires HTTP controls). */
   getAutomationCoordinator(): AutomationCoordinator {
     return this.automationCoordinator;
+  }
+
+  private async withAutomationLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.automationLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = previous.then(() => current);
+    this.automationLocks.set(key, chained);
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.automationLocks.get(key) === chained) this.automationLocks.delete(key);
+    }
+  }
+
+  private latestAutomationAttempt(cycleId: string): AutomationAttempt | null {
+    const attempts = this.automationStore.listAttemptsForCycle(cycleId);
+    return attempts.find((attempt) => !isTerminalAutomationState(attempt.state)) ??
+      attempts[attempts.length - 1] ??
+      null;
+  }
+
+  private automationControlResult(attempt: AutomationAttempt): EvalAutomationControlResult {
+    return {
+      attemptId: attempt.id,
+      status: attempt.state,
+      state: attempt.state,
+      step: attempt.step,
+      revision: attempt.revision,
+      ...(attempt.jobId ? { jobId: attempt.jobId } : {}),
+    };
+  }
+
+  private automationNextAction(attempt: AutomationAttempt): string {
+    if (attempt.nextAction) return attempt.nextAction;
+    const stepHint: Record<AutomationStep, string> = {
+      analyze: "分析来源会话并绑定诊断",
+      prepare_suite: "准备并绑定任务集",
+      validate: "校验任务集、校准与回放条件",
+      baseline: "运行或复用同回放模式基线",
+      quick: "生成一个最小候选并执行单题快验",
+      full: "对同一候选执行完整验收",
+      decide: "复核报告与审批资格，等待人工审批",
+    };
+    if (attempt.state === "stopping") return "正在收尾：等待子作业真正退出后解锁";
+    if (attempt.state === "paused") return "等待人工处理后显式恢复或取消";
+    if (attempt.state === "awaiting_approval") return "等待人工审批；自动流程不写入生效资源";
+    if (attempt.state === "running" || attempt.state === "queued") {
+      return `下一步：${stepHint[attempt.step]}`;
+    }
+    if (attempt.state === "failed") return "自动推进失败；查看原因后转人工处理";
+    if (attempt.state === "cancelled") return "本次自动推进已取消；人工手动流程可继续";
+    return attempt.reasonCode === "assist_complete"
+      ? "辅助模式已完成；人工确认后可重新授权继续改进"
+      : "本次自动推进已停止；可按手动建议继续";
+  }
+
+  async getEvalCycleAutomation(cycleId: string): Promise<EvalCycleAutomationView> {
+    const cycle = this.evals.getCycle(cycleId);
+    const attempt = this.latestAutomationAttempt(cycleId);
+    const preview = this.automationLedger.previewStart({
+      scenarioId: cycle.scenarioId,
+      reuseBaseline: Boolean(cycle.workingBaselineRunIds?.[attempt?.replayMode ?? "recorded"]),
+    });
+    const budget: EvalAutomationBudgetView = {
+      configured: preview.policyRevision !== undefined,
+      allowed: preview.allowed,
+      ...(preview.reason ? { reason: preview.reason } : {}),
+      ...(preview.message ? { message: preview.message } : {}),
+      ...(preview.policyRevision !== undefined ? { policyRevision: preview.policyRevision } : {}),
+      ...(preview.perAttempt ? { perAttempt: preview.perAttempt } : {}),
+      ...(preview.daily ? { daily: preview.daily } : {}),
+      ...(preview.quickLimits ? { quickLimits: preview.quickLimits } : {}),
+      dailyUsed: preview.dailyUsed,
+      ...(preview.dailyRemaining ? { dailyRemaining: preview.dailyRemaining } : {}),
+      activeAttempts: preview.activeAttempts,
+      ...(preview.maxConcurrentAttempts !== undefined ? { maxConcurrentAttempts: preview.maxConcurrentAttempts } : {}),
+      ...(preview.tokenAccounting ? { tokenAccounting: preview.tokenAccounting } : {}),
+      tokenHardCapGuaranteed: preview.tokenHardCapGuaranteed,
+      requireHardTokenCap: preview.requireHardTokenCap,
+      reuseBaselinePlan: preview.reuseBaselinePlan,
+      unestimable: [...preview.unestimable],
+    };
+    const snapshotSource = attempt?.snapshot?.source ?? cycle.source;
+    const source: EvalAutomationSourceSummary = {
+      sessionId: snapshotSource.sessionId,
+      ...(snapshotSource.sessionTitle ? { sessionTitle: snapshotSource.sessionTitle } : {}),
+      ...(snapshotSource.turnRange ? { turnRange: { ...snapshotSource.turnRange } } : {}),
+      ...(snapshotSource.timeRange ? { timeRange: { ...snapshotSource.timeRange } } : {}),
+    };
+    if (!attempt) {
+      return {
+        cycleId,
+        revision: 0,
+        attempt: null,
+        state: null,
+        step: null,
+        activeJob: null,
+        budget,
+        reasonCode: null,
+        nextAction: null,
+        source,
+      };
+    }
+    const summary: EvalAutomationAttemptSummary = {
+      id: attempt.id,
+      cycleId: attempt.cycleId,
+      scenarioId: attempt.scenarioId,
+      requestId: attempt.requestId,
+      revision: attempt.revision,
+      state: attempt.state,
+      step: attempt.step,
+      mode: attempt.mode,
+      replayMode: attempt.replayMode,
+      policyRevision: attempt.policyRevision,
+      createdAt: attempt.createdAt,
+      updatedAt: attempt.updatedAt,
+      initiatedBy: attempt.initiatedBy,
+      budget: attempt.budget,
+      usage: attempt.usage,
+      ...(attempt.reasonCode ? { reasonCode: attempt.reasonCode } : {}),
+      ...(attempt.nextAction ? { nextAction: attempt.nextAction } : {}),
+      ...(attempt.diagnosisId ? { diagnosisId: attempt.diagnosisId } : {}),
+      ...(attempt.suiteId ? { suiteId: attempt.suiteId } : {}),
+      ...(attempt.suiteUpdatedAt !== undefined ? { suiteUpdatedAt: attempt.suiteUpdatedAt } : {}),
+      ...(attempt.baselineRunId ? { baselineRunId: attempt.baselineRunId } : {}),
+      ...(attempt.proposalId ? { proposalId: attempt.proposalId } : {}),
+      ...(attempt.fullRunId ? { fullRunId: attempt.fullRunId } : {}),
+      ...(attempt.jobId ? { jobId: attempt.jobId } : {}),
+      ...(attempt.jobOperationKey ? { jobOperationKey: attempt.jobOperationKey } : {}),
+      ...(attempt.replayAuthorized !== undefined ? { replayAuthorized: attempt.replayAuthorized } : {}),
+      ...(attempt.nextRoundAuthorized !== undefined ? { nextRoundAuthorized: attempt.nextRoundAuthorized } : {}),
+    };
+    const job = attempt.jobId ? this.evals.findJob(attempt.jobId) : null;
+    const activeJob = job && (job.status === "queued" || job.status === "running") ? job : null;
+    return {
+      cycleId,
+      revision: attempt.revision,
+      attempt: summary,
+      state: attempt.state,
+      step: attempt.step,
+      activeJob,
+      budget,
+      reasonCode: attempt.reasonCode ?? null,
+      nextAction: this.automationNextAction(attempt),
+      source,
+    };
+  }
+
+  async startEvalCycleAutomation(
+    cycleId: string,
+    input: EvalAutomationStartInput,
+  ): Promise<EvalAutomationControlResult> {
+    return await this.withAutomationLock(`automation:${cycleId}`, async () => {
+      this.evals.getCycle(cycleId);
+      const actor = { role: "user" as const, id: "platform" };
+      const attempt = await this.automationCoordinator.startAsync({
+        cycleId,
+        requestId: input.requestId,
+        expectedRevision: input.expectedRevision,
+        mode: input.mode,
+        replayMode: input.replayMode,
+        actor,
+        authorized: true,
+        replayAuthorized: input.replayAuthorized ?? true,
+        nextRoundAuthorized: input.nextRoundAuthorized ?? false,
+        requireHardTokenCap: input.requireHardTokenCap === true,
+        budget: input.budget,
+      });
+      return this.automationControlResult(attempt);
+    });
+  }
+
+  private async controlEvalCycleAutomation(
+    cycleId: string,
+    action: "pause" | "resume" | "cancel" | "takeover",
+    input: EvalAutomationControlInput,
+  ): Promise<EvalAutomationControlResult> {
+    return await this.withAutomationLock(`automation:${cycleId}`, async () => {
+      this.evals.getCycle(cycleId);
+      const attempt = this.latestAutomationAttempt(cycleId);
+      if (!attempt) {
+        throw new RuntimeError("INVALID_STATE", "该循环尚无自动推进记录，无需执行该控制操作");
+      }
+      const actor = { role: "user" as const, id: "platform" };
+      const scope = { cycleId, resourceKey: `${action}:${attempt.id}` };
+      const payloadDigest = automationPayloadDigest({
+        action,
+        cycleId,
+        attemptId: attempt.id,
+        expectedRevision: input.expectedRevision,
+        ...(action === "resume"
+          ? {
+              authorized: input.authorized ?? true,
+              replayAuthorized: input.replayAuthorized ?? attempt.replayAuthorized ?? true,
+              nextRoundAuthorized: input.nextRoundAuthorized ?? attempt.nextRoundAuthorized ?? false,
+            }
+          : {}),
+      });
+      const existing = this.automationStore.getRequest(input.requestId);
+      if (existing) {
+        const check = this.automationStore.checkRequestIdempotency({
+          requestId: input.requestId,
+          scope,
+          payloadDigest,
+        });
+        if (check.kind === "replay") {
+          const current = (check.record.attemptId ? this.automationStore.getAttempt(check.record.attemptId) : null) ?? attempt;
+          return this.automationControlResult(current);
+        }
+      }
+      let updated: AutomationAttempt;
+      if (action === "pause") {
+        updated = await this.automationCoordinator.pause({
+          attemptId: attempt.id,
+          requestId: input.requestId,
+          expectedRevision: input.expectedRevision,
+          actor,
+        });
+      } else if (action === "resume") {
+        updated = await this.automationCoordinator.resumeAsync({
+          attemptId: attempt.id,
+          requestId: input.requestId,
+          expectedRevision: input.expectedRevision,
+          actor,
+          authorized: input.authorized ?? true,
+          replayAuthorized: input.replayAuthorized ?? attempt.replayAuthorized ?? true,
+          nextRoundAuthorized: input.nextRoundAuthorized ?? attempt.nextRoundAuthorized ?? false,
+        });
+      } else if (action === "cancel") {
+        updated = await this.automationCoordinator.cancelAsync({
+          attemptId: attempt.id,
+          requestId: input.requestId,
+          expectedRevision: input.expectedRevision,
+          actor,
+        });
+      } else {
+        updated = await this.automationCoordinator.takeoverAsync({
+          attemptId: attempt.id,
+          requestId: input.requestId,
+          expectedRevision: input.expectedRevision,
+          actor,
+        });
+      }
+      const now = Date.now();
+      this.automationStore.saveRequest({
+        schemaVersion: 1,
+        requestId: input.requestId,
+        scope,
+        payloadDigest,
+        status: "accepted",
+        attemptId: attempt.id,
+        responseRef: { kind: "automation_attempt", id: attempt.id },
+        createdAt: now,
+        updatedAt: now,
+      });
+      return this.automationControlResult(updated);
+    });
+  }
+
+  async pauseEvalCycleAutomation(cycleId: string, input: EvalAutomationControlInput): Promise<EvalAutomationControlResult> {
+    return await this.controlEvalCycleAutomation(cycleId, "pause", input);
+  }
+
+  async resumeEvalCycleAutomation(cycleId: string, input: EvalAutomationControlInput): Promise<EvalAutomationControlResult> {
+    return await this.controlEvalCycleAutomation(cycleId, "resume", input);
+  }
+
+  async cancelEvalCycleAutomation(cycleId: string, input: EvalAutomationControlInput): Promise<EvalAutomationControlResult> {
+    return await this.controlEvalCycleAutomation(cycleId, "cancel", input);
+  }
+
+  async takeoverEvalCycleAutomation(cycleId: string, input: EvalAutomationControlInput): Promise<EvalAutomationControlResult> {
+    return await this.controlEvalCycleAutomation(cycleId, "takeover", input);
   }
 
   private assertNoActiveAutomationForCycle(cycleId: string | null | undefined, action: string): void {

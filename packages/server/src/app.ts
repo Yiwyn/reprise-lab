@@ -26,6 +26,8 @@ import {
   CreateMemoryInputSchema,
   CreateSessionInputSchema,
   CreateSkillInputSchema,
+  EvalAutomationControlInputSchema,
+  EvalAutomationStartInputSchema,
   EvalSuiteInputSchema,
   EvaluateProposalInputSchema,
   ExportFormatSchema,
@@ -1336,6 +1338,84 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     const { id } = request.params as { id: string };
     try {
       return await runtime.startEvalCyclePostCheck(id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  // Single-cycle automation control surface (A04). Reads are server-derived; callers never
+  // supply the source snapshot, actor or effective budget policy.
+  app.get("/api/evals/cycles/:id/automation", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      await runtime.getEvalCycle(id);
+      return await runtime.getEvalCycleAutomation(id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/cycles/:id/automation/start", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      // Ownership/not-found is checked before body validation (contract §3.2 order).
+      await runtime.getEvalCycle(id);
+      const parsed = parseJsonSafe(EvalAutomationStartInputSchema, request.body ?? {});
+      if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+      const result = await runtime.startEvalCycleAutomation(id, parsed.data);
+      return reply.code(202).send(result);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/cycles/:id/automation/pause", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      await runtime.getEvalCycle(id);
+      const parsed = parseJsonSafe(EvalAutomationControlInputSchema, request.body ?? {});
+      if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+      const result = await runtime.pauseEvalCycleAutomation(id, parsed.data);
+      return reply.code(200).send(result);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/cycles/:id/automation/resume", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      await runtime.getEvalCycle(id);
+      const parsed = parseJsonSafe(EvalAutomationControlInputSchema, request.body ?? {});
+      if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+      const result = await runtime.resumeEvalCycleAutomation(id, parsed.data);
+      return reply.code(202).send(result);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/cycles/:id/automation/cancel", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      await runtime.getEvalCycle(id);
+      const parsed = parseJsonSafe(EvalAutomationControlInputSchema, request.body ?? {});
+      if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+      const result = await runtime.cancelEvalCycleAutomation(id, parsed.data);
+      return reply.code(202).send(result);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/cycles/:id/automation/takeover", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      await runtime.getEvalCycle(id);
+      const parsed = parseJsonSafe(EvalAutomationControlInputSchema, request.body ?? {});
+      if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+      const result = await runtime.takeoverEvalCycleAutomation(id, parsed.data);
+      return reply.code(202).send(result);
     } catch (err) {
       return sendError(reply, err);
     }

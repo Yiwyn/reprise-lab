@@ -4,8 +4,10 @@ import {
   evalJobBusyKey,
   evalJobKindLabel,
   evalJobNotice,
+  evalJobProgressSummary,
   evalJobStatusColor,
   evalJobStatusLabel,
+  isActiveEvalJob,
   isTerminalEvalJob,
   jobProgressPercent,
 } from "./jobs";
@@ -66,6 +68,17 @@ describe("eval job helpers", () => {
       status: "danger",
       text: "评测候选失败：未知错误",
     });
+  });
+
+  it("summarizes active jobs with progress for the automation panel", () => {
+    expect(evalJobProgressSummary(job({ kind: "cycle_analyze", status: "running" }))).toBe("链路分析 · 运行中");
+    expect(evalJobProgressSummary(job({ kind: "proposal_evaluate", status: "queued", progress: { done: 1, total: 3 } }))).toBe("评测候选 · 排队中（1/3）");
+    expect(evalJobProgressSummary(job({ kind: "eval_run", status: "completed", progress: { done: 9, total: 4 } }))).toBe("运行基线评测 · 已完成（4/4）");
+    expect(isActiveEvalJob(job({ status: "queued" }))).toBe(true);
+    expect(isActiveEvalJob(job({ status: "running" }))).toBe(true);
+    expect(isActiveEvalJob(job({ status: "completed" }))).toBe(false);
+    expect(isActiveEvalJob(job({ status: "failed" }))).toBe(false);
+    expect(isActiveEvalJob(job({ status: "cancelled" }))).toBe(false);
   });
 
   it("maps running jobs to CandidateWorkbench busy keys", () => {

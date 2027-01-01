@@ -22,7 +22,11 @@ import type {
   CreateEvalCycleProposalInput,
   CreateEvalCycleSuiteInput,
   EvalCycle,
+  EvalCycleAutomationView,
   EvalCycleReport,
+  EvalAutomationControlInput,
+  EvalAutomationControlResult,
+  EvalAutomationStartInput,
   ImportEvalCycleSessionInput,
   StartEvalCycleEvolutionInput,
   UpdateEvalCycleInput,
@@ -413,6 +417,33 @@ export const api = {
   startEvalCyclePostCheck: (id: string) =>
     apiFetch<{ job: EvalJob; cycle: EvalCycle }>(`/api/evals/cycles/${encodeURIComponent(id)}/post-check`, {
       method: "POST",
+    }),
+  getEvalCycleAutomation: (id: string) =>
+    apiFetch<EvalCycleAutomationView>(`/api/evals/cycles/${encodeURIComponent(id)}/automation`),
+  startEvalCycleAutomation: (id: string, input: EvalAutomationStartInput) =>
+    apiFetch<EvalAutomationControlResult>(`/api/evals/cycles/${encodeURIComponent(id)}/automation/start`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  pauseEvalCycleAutomation: (id: string, input: EvalAutomationControlInput) =>
+    apiFetch<EvalAutomationControlResult>(`/api/evals/cycles/${encodeURIComponent(id)}/automation/pause`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  resumeEvalCycleAutomation: (id: string, input: EvalAutomationControlInput) =>
+    apiFetch<EvalAutomationControlResult>(`/api/evals/cycles/${encodeURIComponent(id)}/automation/resume`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  cancelEvalCycleAutomation: (id: string, input: EvalAutomationControlInput) =>
+    apiFetch<EvalAutomationControlResult>(`/api/evals/cycles/${encodeURIComponent(id)}/automation/cancel`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  takeoverEvalCycleAutomation: (id: string, input: EvalAutomationControlInput) =>
+    apiFetch<EvalAutomationControlResult>(`/api/evals/cycles/${encodeURIComponent(id)}/automation/takeover`, {
+      method: "POST",
+      body: JSON.stringify(input),
     }),
   getEvalDiagnosis: (id: string) => apiFetch<EvalDiagnosis>(`/api/evals/analyses/${encodeURIComponent(id)}`),
   deleteEvalDiagnosis: (id: string) =>

@@ -19,7 +19,11 @@ import type {
   CreateEvalCycleProposalInput,
   CreateEvalCycleSuiteInput,
   EvalCycle,
+  EvalCycleAutomationView,
   EvalCycleReport,
+  EvalAutomationControlInput,
+  EvalAutomationControlResult,
+  EvalAutomationStartInput,
   ImportEvalCycleSessionInput,
   StartEvalCycleEvolutionInput,
   UpdateEvalCycleInput,
@@ -209,6 +213,13 @@ export interface AgentService {
   startEvalCycleEvolution(cycleId: string, input: StartEvalCycleEvolutionInput): Promise<{ job: EvalJob; evolution: EvolutionRun }>;
   getEvalCycleReport(id: string, options?: { baselineRunId?: string }): Promise<EvalCycleReport>;
   startEvalCyclePostCheck(id: string): Promise<{ job: EvalJob; cycle: EvalCycle }>;
+  // Automation control surface (A04; internal platform API)
+  getEvalCycleAutomation(cycleId: string): Promise<EvalCycleAutomationView>;
+  startEvalCycleAutomation(cycleId: string, input: EvalAutomationStartInput): Promise<EvalAutomationControlResult>;
+  pauseEvalCycleAutomation(cycleId: string, input: EvalAutomationControlInput): Promise<EvalAutomationControlResult>;
+  resumeEvalCycleAutomation(cycleId: string, input: EvalAutomationControlInput): Promise<EvalAutomationControlResult>;
+  cancelEvalCycleAutomation(cycleId: string, input: EvalAutomationControlInput): Promise<EvalAutomationControlResult>;
+  takeoverEvalCycleAutomation(cycleId: string, input: EvalAutomationControlInput): Promise<EvalAutomationControlResult>;
   startEvalEvolution(input: CreateEvolutionRunInput): Promise<{ job: EvalJob; evolution: EvolutionRun }>;
   listEvalEvolutions(): Promise<EvolutionRun[]>;
   getEvalEvolution(id: string): Promise<EvolutionRun>;

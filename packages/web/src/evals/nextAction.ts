@@ -1,4 +1,4 @@
-import type { EvalCycle, EvalDiagnosis, EvalProposal, EvalRun, EvalSuite, EvolutionCandidate, EvolutionRun } from "@reprise-lab/protocol";
+import type { AutomationStep, EvalCycle, EvalCycleAutomationView, EvalDiagnosis, EvalProposal, EvalRun, EvalSuite, EvolutionCandidate, EvolutionRun } from "@reprise-lab/protocol";
 import { EVAL_GRADING_VERSION, evalCriteriaIssue } from "@reprise-lab/protocol";
 import type { CycleStage } from "../components/EvalReport";
 import { zh } from "../i18n/zh";
@@ -15,7 +15,13 @@ export type NextActionKind =
   | "view-advice"
   | "import-session"
   | "open-evolve"
-  | "manual-proposal";
+  | "manual-proposal"
+  | "automation-readonly"
+  | "automation-stopping"
+  | "automation-running"
+  | "automation-paused"
+  | "automation-awaiting-approval"
+  | "automation-failed";
 
 export interface NextActionOption {
   kind: NextActionKind;
@@ -42,6 +48,8 @@ export interface NextActionContext {
   evolutions: EvolutionRun[];
   /** Why a passed proposal or feasible evolution candidate cannot be approved now, keyed by proposal id or `${evolutionId}#${candidateId}`. */
   approvalIssues?: Record<string, string>;
+  /** Server-side single-cycle automation view (GET /api/evals/cycles/:id/automation). */
+  automation?: EvalCycleAutomationView | null;
 }
 
 export interface NextActionSources {
@@ -138,6 +146,7 @@ export function buildNextActionContext(
   cycle: EvalCycle,
   sources: NextActionSources,
   approvalIssues?: Record<string, string>,
+  automation?: EvalCycleAutomationView | null,
 ): NextActionContext {
   const proposalSet = new Set(cycle.proposalIds);
   const evolutionSet = new Set(cycle.evolutionIds);
@@ -153,6 +162,7 @@ export function buildNextActionContext(
     proposals,
     evolutions,
     ...(Object.keys(issues).length > 0 ? { approvalIssues: issues } : {}),
+    ...(automation ? { automation } : {}),
   };
 }
 
@@ -202,12 +212,146 @@ export function cycleOutcome(cycle: EvalCycle, ctx: NextActionContext): CycleOut
   return { label: zh.cycleOutcomeFixing, color: "warning" };
 }
 
+export function automationStepLabel(step: AutomationStep): string {
+  switch (step) {
+    case "analyze":
+      return zh.automationStepAnalyze;
+    case "prepare_suite":
+      return zh.automationStepPrepareSuite;
+    case "validate":
+      return zh.automationStepValidate;
+    case "baseline":
+      return zh.automationStepBaseline;
+    case "quick":
+      return zh.automationStepQuick;
+    case "full":
+      return zh.automationStepFull;
+    case "decide":
+      return zh.automationStepDecide;
+  }
+}
+
+export function automationStepStage(step: AutomationStep | null | undefined): CycleStage {
+  switch (step) {
+    case "analyze":
+      return "analyze";
+    case "prepare_suite":
+    case "validate":
+    case "baseline":
+      return "tasks";
+    case "quick":
+    case "full":
+      return "evolve";
+    case "decide":
+      return "approve";
+    default:
+      return "analyze";
+  }
+}
+
+/** Product-language summary of the automation state; keeps stop reasons truthful (timeout != 0 score). */
+export function automationSummaryText(view: EvalCycleAutomationView): string {
+  const attempt = view.attempt;
+  if (!attempt) return "";
+  const reason = attempt.reasonCode;
+  if (attempt.state === "paused") {
+    if (reason === "budget_exhausted" && attempt.usage.usageUnknown) return zh.automationExampleUsageUnknown;
+    if (reason === "model_timeout") return zh.automationExampleTimeout;
+    const detail = (attempt.nextAction ?? view.nextAction ?? "").replace(/[。.]+$/, "");
+    const noCandidate = attempt.proposalId ? "" : zh.automationNoCandidateSuffix;
+    return `${zh.automationPausedPrefix}${detail || zh.automationStatusPaused}。${noCandidate}${zh.automationFixHint}`;
+  }
+  if (attempt.state === "stopped" && reason === "quality_failure") return zh.automationExampleQualityFailure;
+  if (reason === "budget_exhausted" && attempt.usage.usageUnknown) return zh.automationExampleUsageUnknown;
+  if (attempt.state === "awaiting_approval") return zh.automationAwaitingHint;
+  if (attempt.state === "stopping") return zh.automationStoppingHint;
+  if (attempt.state === "running" || attempt.state === "queued") {
+    return view.nextAction ?? zh.nextActionAutomationRunningHint;
+  }
+  if (attempt.state === "failed") return attempt.nextAction ?? view.nextAction ?? zh.nextActionAutomationFailedHint;
+  return attempt.nextAction ?? view.nextAction ?? "";
+}
+
+function automationPriorityAction(cycle: EvalCycle, view: EvalCycleAutomationView): NextAction | null {
+  const attempt = view.attempt;
+  if (!attempt) return null;
+  const stage = automationStepStage(view.step ?? attempt.step);
+  const summary = automationSummaryText(view);
+  if (cycle.status === "archived" || cycle.status === "abandoned") {
+    if (attempt.state === "stopping" || attempt.state === "running" || attempt.state === "queued" || attempt.state === "paused") {
+      return {
+        stage,
+        kind: "automation-readonly",
+        label: zh.automationReadOnlyLabel,
+        hint: zh.nextActionAutomationReadOnlyHint,
+        secondary: [],
+      };
+    }
+    return null;
+  }
+  if (attempt.state === "stopping") {
+    return { stage, kind: "automation-stopping", label: zh.automationStoppingLabel, hint: summary, secondary: [] };
+  }
+  if (attempt.state === "running" || attempt.state === "queued") {
+    return {
+      stage,
+      kind: "automation-running",
+      label: zh.automationRunningLabel.replace("{step}", automationStepLabel(attempt.step)),
+      hint: summary || zh.nextActionAutomationRunningHint,
+      secondary: [],
+    };
+  }
+  if (attempt.state === "paused") {
+    return {
+      stage,
+      kind: "automation-paused",
+      label: zh.automationPausedLabel,
+      hint: summary || zh.nextActionAutomationPausedHint,
+      secondary: [],
+    };
+  }
+  if (attempt.state === "awaiting_approval") {
+    return {
+      stage: "approve",
+      kind: "automation-awaiting-approval",
+      label: zh.automationDecisionLabel,
+      hint: summary || zh.nextActionAutomationAwaitingHint,
+      secondary: [],
+    };
+  }
+  if (attempt.state === "failed") {
+    return {
+      stage,
+      kind: "automation-failed",
+      label: zh.automationFailedLabel,
+      hint: summary || zh.nextActionAutomationFailedHint,
+      secondary: [],
+    };
+  }
+  return null;
+}
+
 /**
  * Single source of truth for "what is the next useful step" of an improvement cycle.
  * Used by the action bar inside a cycle, the cycle list card and the default stage redirect,
- * so the header, list and stage pages never disagree.
+ * so the header, list and stage pages never disagree. When server-side automation exists,
+ * priority is: read-only/takeover cleanup → running → blocked/paused → awaiting decision → manual.
  */
 export function getNextAction(cycle: EvalCycle, ctx: NextActionContext): NextAction {
+  const automation = ctx.automation ?? null;
+  if (automation?.attempt) {
+    const priority = automationPriorityAction(cycle, automation);
+    if (priority) return priority;
+  }
+  const manual = getManualNextAction(cycle, ctx);
+  if (automation?.attempt && (automation.state === "stopped" || automation.state === "cancelled")) {
+    const summary = automationSummaryText(automation);
+    if (summary) return { ...manual, hint: manual.hint ? `${summary} ${manual.hint}` : summary };
+  }
+  return manual;
+}
+
+function getManualNextAction(cycle: EvalCycle, ctx: NextActionContext): NextAction {
   if (cycle.status === "archived" || cycle.status === "abandoned") {
     return {
       stage: cycle.suiteId ? "tasks" : "analyze",
