@@ -84,7 +84,7 @@ export function evaluationPackApprovalValid(
 }
 
 /** Validation issue for stored suite integrity before full evaluation/approval/automation. */
-export function suiteIntegrityIssue(suite: Pick<EvalSuite, "id" | "scenarioId" | "tasks" | "evaluationPack" | "holdoutIndependent">): string | undefined {
+export function suiteIntegrityIssue(suite: Pick<EvalSuite, "id" | "scenarioId" | "tasks" | "evaluationPack" | "holdoutIndependent" | "retiredPackVersions">): string | undefined {
   if (suite.evaluationPack) {
     const meta = suite.evaluationPack;
     if (!meta.version?.trim() || !meta.reviewedBy?.trim()) {
@@ -97,6 +97,9 @@ export function suiteIntegrityIssue(suite: Pick<EvalSuite, "id" | "scenarioId" |
   const computed = computeHoldoutIndependent(suite.tasks);
   if (computed === false) {
     return "holdout 与 target 同源（题面相同或来源/轮次重叠），不构成独立留出，请更换独立留出题并重新审核";
+  }
+  if (!suite.evaluationPack && suite.retiredPackVersions?.length) {
+    return "评测包内容已变更，请先重新审核当前任务集";
   }
   if (suite.holdoutIndependent === true && computed !== true) {
     return "holdout 独立性无法由当前任务内容验证，请重新确认独立留出题";

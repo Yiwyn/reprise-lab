@@ -36,6 +36,7 @@ import type {
   ReleaseListQuery,
   ReleasePostCheck,
   ReleasePostCheckTriggerInput,
+  BudgetLedgerEntry,
   ResourceRevision,
   ResourceRevisionView,
   RollbackInput,
@@ -63,6 +64,7 @@ import type {
   EvalRun,
   EvalSuite,
   EvalSuiteInput,
+  ReviewEvaluationPackInput,
   EvaluateProposalInput,
   EvolutionRun,
   ExportFormat,
@@ -154,7 +156,7 @@ import { observationRatio } from "./evals/observation.js";
 import { AttachmentStore } from "./attachments/store.js";
 import { DiscoveryRun, classifyToolFailure } from "./evals/discovery.js";
 import { EvalCenter, type EvalJobEnqueueOptions } from "./evals/center.js";
-import { AutomationBudgetLedger } from "./evals/budget.js";
+import { AutomationBudgetLedger, withAutomationBudgetContext } from "./evals/budget.js";
 import { AutomationCoordinator, type AutomationCoordinatorActions } from "./evals/automation-coordinator.js";
 import { AutomationStore, automationPayloadDigest, isTerminalAutomationState } from "./evals/automation-store.js";
 import { extractEvalTasksFromSession } from "./evals/from-session.js";
@@ -296,18 +298,6 @@ export class Runtime implements AgentService {
       abortReason?: "cancelled" | "revoked";
     }
   >();
-  private readonly releasePostCheckReservations = new Map<
-    string,
-    {
-      scenarioId: string;
-      attemptId: string;
-      operationKey: string;
-      taskCount: number;
-      perTaskUpper: number;
-      reserved: { suiteRuns: number; isolatedTasks: number; modelRequests: number };
-    }
-  >();
-
   private constructor(
     private readonly kernel: Kernel,
     private readonly hub: EventHub,
@@ -1437,14 +1427,7 @@ export class Runtime implements AgentService {
       let status: ReleasePostCheck["status"] = "queued";
       let reason = ctx.reason;
       let comparison = ctx.comparison;
-      let reservationInfo: {
-        scenarioId: string;
-        attemptId: string;
-        operationKey: string;
-        taskCount: number;
-        perTaskUpper: number;
-        reserved: { suiteRuns: number; isolatedTasks: number; modelRequests: number };
-      } | null = null;
+      let reservation: BudgetLedgerEntry | undefined;
       if (!ctx.suite) {
         status = "waiting_manual";
         comparison = "incomparable";
@@ -1490,17 +1473,10 @@ export class Runtime implements AgentService {
               });
               if (!reserved.ok) {
                 blocked = `自动复测预算不足，等待手动复测：${reserved.message}`;
-              } else if (reserved.duplicate && reserved.entry.state !== "reserved") {
-                blocked = "自动复测预算操作已完成，等待手动复测";
+              } else if (reserved.duplicate) {
+                blocked = "自动复测已有预算记录，请先核对该次执行";
               } else {
-                reservationInfo = {
-                  scenarioId: scenario.id,
-                  attemptId,
-                  operationKey,
-                  taskCount,
-                  perTaskUpper,
-                  reserved: counters,
-                };
+                reservation = reserved.entry;
               }
             } catch (err) {
               blocked = `预算策略不可用，等待手动复测：${err instanceof Error ? err.message : String(err)}`;
@@ -1524,13 +1500,17 @@ export class Runtime implements AgentService {
         createdAt: now,
         updatedAt: now,
       };
-      this.evals.versions.saveReleasePostCheck(releaseId, record);
+      try {
+        this.evals.versions.saveReleasePostCheck(releaseId, record);
+      } catch (err) {
+        if (reservation) this.automationLedger.release(reservation);
+        throw err;
+      }
       if (status === "queued") {
         const controller = new AbortController();
         const scenarioId = release.resourceKey.scenarioId ?? ctx.cycle?.scenarioId ?? null;
         this.releasePostCheckControllers.set(record.id, { releaseId, scenarioId, controller, manual });
-        if (reservationInfo) this.releasePostCheckReservations.set(record.id, reservationInfo);
-        const promise = this.runReleasePostCheck(releaseId, record.id).catch(() => undefined);
+        const promise = this.runReleasePostCheck(releaseId, record.id, reservation).catch(() => undefined);
         this.releasePostCheckRuns.set(record.id, promise);
       }
       return record;
@@ -1600,72 +1580,11 @@ export class Runtime implements AgentService {
     return stopped;
   }
 
-  private async runReleasePostCheck(releaseId: string, postCheckId: string): Promise<void> {
+  private async runReleasePostCheck(releaseId: string, postCheckId: string, reservation?: BudgetLedgerEntry): Promise<void> {
     const controllerInfo = this.releasePostCheckControllers.get(postCheckId);
     const signal = controllerInfo?.controller.signal;
-    const reservation = this.releasePostCheckReservations.get(postCheckId) ?? null;
     const isManual = controllerInfo?.manual === true;
-    let budgetSettled = false;
-    const settleReservation = (
-      outcome:
-        | { kind: "zero"; aborted?: boolean; reasonCode?: string }
-        | {
-            kind: "actual";
-            run: EvalRun | null;
-            aborted?: boolean;
-            failed?: boolean;
-            reasonCode?: string;
-            startedAt: number;
-          },
-    ): void => {
-      if (!reservation || budgetSettled) return;
-      budgetSettled = true;
-      try {
-        if (outcome.kind === "zero") {
-          this.automationLedger.settle({
-            scenarioId: reservation.scenarioId,
-            operationKey: reservation.operationKey,
-            state: outcome.aborted ? "cancelled" : "settled",
-            actual: { suiteRuns: reservation.reserved.suiteRuns, isolatedTasks: 0, modelRequests: 0, durationMs: 0 },
-            reasonCode: outcome.reasonCode ?? (outcome.aborted ? "cancelled_before_start" : "failed_before_start"),
-          });
-          return;
-        }
-        const run = outcome.run;
-        const startedTasks = run?.results.length ?? 0;
-        const usageKnown =
-          startedTasks > 0 && run !== null && run.results.every((result) => typeof result.usage?.totalTokens === "number");
-        if (!usageKnown && startedTasks > 0) {
-          this.automationLedger.settle({
-            scenarioId: reservation.scenarioId,
-            operationKey: reservation.operationKey,
-            state: "unknown",
-            usageUnknown: true,
-            reasonCode: outcome.reasonCode ?? "usage_missing",
-          });
-          return;
-        }
-        const totalTokens = usageKnown
-          ? run!.results.reduce((sum, result) => sum + (result.usage?.totalTokens ?? 0), 0)
-          : 0;
-        const durationMs = run?.finishedAt !== undefined ? Math.max(0, run.finishedAt - run.startedAt) : Math.max(0, Date.now() - outcome.startedAt);
-        this.automationLedger.settle({
-          scenarioId: reservation.scenarioId,
-          operationKey: reservation.operationKey,
-          state: outcome.aborted ? "cancelled" : "settled",
-          actual: {
-            suiteRuns: reservation.reserved.suiteRuns,
-            isolatedTasks: startedTasks,
-            modelRequests: startedTasks > 0 ? reservation.reserved.modelRequests : 0,
-            tokens: totalTokens,
-            durationMs,
-          },
-          reasonCode: outcome.reasonCode ?? (outcome.aborted ? "cancelled" : outcome.failed ? "failed" : undefined),
-        });
-      } catch {
-        // Settlement failure is surfaced by ledger APIs; release/post-check status still updates below.
-      }
-    };
+    let dispatched = false;
     const readRecord = (): ReleasePostCheck | null =>
       this.evals.versions.store.getRelease(releaseId)?.postChecks?.find((item) => item.id === postCheckId) ?? null;
     const update = (patch: Partial<ReleasePostCheck>): ReleasePostCheck | null => {
@@ -1675,131 +1594,58 @@ export class Runtime implements AgentService {
       this.evals.versions.saveReleasePostCheck(releaseId, next);
       return next;
     };
-    const startedAt = Date.now();
     try {
-      if (!readRecord()) {
-        settleReservation({ kind: "zero", aborted: true, reasonCode: "record_missing" });
-        return;
-      }
+      if (!readRecord()) return;
       update({ status: "running" });
       const release = this.evals.versions.store.getRelease(releaseId);
-      if (!release) {
-        settleReservation({ kind: "zero", aborted: true, reasonCode: "release_missing" });
-        update({ status: "failed", reason: "发布记录不存在" });
-        return;
-      }
+      if (!release) throw new RuntimeError("NOT_FOUND", "发布记录不存在");
       const ctx = await this.releasePostCheckContext(release);
       if (!ctx.suite) {
-        settleReservation({ kind: "zero", reasonCode: "no_suite" });
         update({ status: "waiting_manual", comparison: "incomparable", reason: "没有可比套件，仅保留版本历史" });
         return;
       }
       const head = this.evals.versions.store.getHead(release.resourceKey);
       if (!release.afterRevisionId || head?.id !== release.afterRevisionId) {
-        settleReservation({ kind: "zero", aborted: true, reasonCode: "superseded_before_start" });
-        update({
-          status: "superseded",
-          comparison: ctx.comparison,
-          reason: `执行前发布已被后续版本取代${head ? `（当前 ${head.id}）` : ""}`,
-        });
+        update({ status: "superseded", reason: "执行前发布已被后续版本取代" });
         return;
       }
-      const scenarioId = release.resourceKey.scenarioId ?? ctx.cycle?.scenarioId ?? null;
-      const policyStillAuthorized = (): boolean => {
-        if (isManual) return true;
-        const scenario = scenarioId ? this.scenarios.get(scenarioId) : null;
-        if (!scenario) return false;
-        if (scenario.policy.autoPostCheck !== true) return false;
-        if (scenario.policy.mode !== "assist" && scenario.policy.mode !== "improve") return false;
-        try {
-          return Boolean(this.automationLedger.getPolicy(scenario.id));
-        } catch {
-          return false;
+      const suiteId = ctx.suite.id;
+      const budgetRevision = reservation ? this.automationLedger.getPolicy(reservation.scenarioId)?.revision : undefined;
+      const assertAuthorized = () => {
+        if (signal?.aborted) throw new Error("已取消");
+        if (isManual) return;
+        if (!reservation) throw new Error("自动复测缺少预算预留");
+        const policy = this.scenarios.get(reservation.scenarioId)?.policy;
+        if (!policy?.autoPostCheck || (policy.mode !== "assist" && policy.mode !== "improve") ||
+            policy.policyRevision !== budgetRevision || this.automationLedger.getPolicy(reservation.scenarioId)?.revision !== budgetRevision) {
+          throw new Error("自动复测策略已撤权");
         }
       };
-      if (!isManual && !policyStillAuthorized()) {
-        settleReservation({ kind: "zero", aborted: true, reasonCode: "policy_revoked" });
-        update({ status: "waiting_manual", comparison: ctx.comparison, reason: "自动复测授权或预算策略已撤销，等待手动复测" });
-        return;
-      }
-      update({
-        comparison: ctx.comparison,
-        ...(ctx.baselineRunId ? { baselineRunId: ctx.baselineRunId } : {}),
+      assertAuthorized();
+      const execute = () => this.evals.runEval({ suiteId }, {
+        baseline: "skip", signal, beforeTask: () => {
+          assertAuthorized();
+          dispatched = true;
+        },
       });
-      let revoked = controllerInfo?.abortReason === "revoked" || (!isManual && !policyStillAuthorized());
-      let run: EvalRun;
-      try {
-        run = await this.evals.runEval(
-          { suiteId: ctx.suite.id },
-          {
-            baseline: "skip",
-            ...(signal ? { signal } : {}),
-            beforeTask: () => {
-              if (!policyStillAuthorized()) {
-                revoked = true;
-                throw new Error("自动复测策略已撤权");
-              }
-              if (signal?.aborted) {
-                if (controllerInfo?.abortReason === "revoked") {
-                  revoked = true;
-                  throw new Error("自动复测策略已撤权");
-                }
-                throw new Error("已取消");
-              }
-            },
-          },
-        );
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        if (signal?.aborted || revoked || /已取消|撤权/.test(message)) {
-          revokeOrAbort: {
-            if (!revoked && controllerInfo?.abortReason === "revoked") revoked = true;
-            if (revoked) {
-              settleReservation({ kind: "zero", aborted: true, reasonCode: "policy_revoked" });
-              update({ status: "waiting_manual", comparison: ctx.comparison, reason: "自动复测策略已撤权，等待手动复测" });
-              break revokeOrAbort;
-            }
-            if (signal?.aborted) {
-              settleReservation({ kind: "zero", aborted: true, reasonCode: "cancelled" });
-              update({ status: "failed", comparison: ctx.comparison, reason: "自动复测已取消" });
-              break revokeOrAbort;
-            }
-            settleReservation({ kind: "zero", aborted: true, reasonCode: "cancelled" });
-            update({ status: "failed", comparison: ctx.comparison, reason: message.slice(0, 300) });
-            break revokeOrAbort;
-          }
-        }
-        settleReservation({
-          kind: "actual",
-          run: null,
-          failed: true,
-          startedAt,
-          reasonCode: "run_error",
-        });
-        update({ status: "failed", comparison: ctx.comparison, reason: message.slice(0, 300) });
-        return;
-      }
-      if (controllerInfo?.abortReason === "revoked") revoked = true;
-      const aborted = signal?.aborted === true;
-      if (aborted || revoked) {
-        settleReservation({
-          kind: "actual",
-          run,
-          aborted: true,
-          reasonCode: revoked ? "policy_revoked" : "cancelled",
-          startedAt,
-        });
+      // Hand off the existing reservation. EvalCenter meters each task and settles once,
+      // including partially completed, cancelled and unknown-usage runs.
+      const run = reservation
+        ? await withAutomationBudgetContext({
+            ledger: this.automationLedger, scenarioId: reservation.scenarioId, attemptId: reservation.attemptId,
+            step: "post_check", ordinal: 0, signal, postCheck: reservation,
+          }, execute)
+        : await execute();
+      if (signal?.aborted || run.error?.includes("撤权")) {
+        const revoked = controllerInfo?.abortReason === "revoked" || run.error?.includes("撤权");
         update({
-          status: revoked ? "waiting_manual" : "failed",
-          runId: run.id,
-          comparison: ctx.comparison,
-          reason: revoked ? "自动复测策略已撤权，等待手动复测" : "自动复测已取消",
+          status: revoked ? "waiting_manual" : "failed", runId: run.id,
+          reason: revoked ? "自动复测策略已撤权，等待手动复测" : "复测已取消",
         });
         return;
       }
       const afterHead = this.evals.versions.store.getHead(release.resourceKey);
       if (afterHead?.id !== release.afterRevisionId) {
-        settleReservation({ kind: "actual", run, startedAt });
         update({
           status: "superseded",
           runId: run.id,
@@ -1809,25 +1655,9 @@ export class Runtime implements AgentService {
         return;
       }
       if (run.status !== "completed") {
-        const failedReason = run.error ?? `复测运行失败：${run.status}`;
-        const policyRevoked = /撤权/.test(failedReason);
-        settleReservation({
-          kind: "actual",
-          run,
-          failed: true,
-          aborted: policyRevoked,
-          reasonCode: policyRevoked ? "policy_revoked" : "failed",
-          startedAt,
-        });
-        update({
-          status: policyRevoked ? "waiting_manual" : "failed",
-          runId: run.id,
-          comparison: ctx.comparison,
-          reason: (policyRevoked ? "自动复测策略已撤权，等待手动复测" : failedReason).slice(0, 300),
-        });
+        update({ status: "failed", runId: run.id, reason: (run.error ?? `复测运行失败：${run.status}`).slice(0, 300) });
         return;
       }
-      settleReservation({ kind: "actual", run, startedAt });
       if (release.action === "promote" && ctx.cycle && release.proposalId && ctx.cycle.promotedProposalId === release.proposalId) {
         this.evals.attachReleasePostCheckRun(ctx.cycle.id, release.proposalId, run);
       }
@@ -1839,11 +1669,23 @@ export class Runtime implements AgentService {
         ...(ctx.comparison === "incomparable" && ctx.reason ? { reason: ctx.reason } : {}),
       });
     } catch (err) {
-      settleReservation({ kind: "zero", aborted: signal?.aborted === true, reasonCode: "post_check_error" });
-      update({ status: "failed", reason: (err instanceof Error ? err.message : String(err)).slice(0, 300) });
+      const message = err instanceof Error ? err.message : String(err);
+      const revoked = controllerInfo?.abortReason === "revoked" || message.includes("撤权");
+      update({
+        status: revoked ? "waiting_manual" : "failed",
+        reason: revoked ? "自动复测策略已撤权，等待手动复测" : message.slice(0, 300),
+      });
     } finally {
       this.releasePostCheckControllers.delete(postCheckId);
-      this.releasePostCheckReservations.delete(postCheckId);
+      this.releasePostCheckRuns.delete(postCheckId);
+      // Early exits before the suite runner takes ownership must not leak quota.
+      if (reservation) {
+        const usage = this.automationLedger.getAttemptUsage(reservation.scenarioId, reservation.attemptId);
+        if (usage.entries.some(e => e.operationKey === reservation.operationKey && e.state === "reserved")) {
+          if (dispatched) this.automationLedger.markUnknown({ ...reservation, reasonCode: "post_check_interrupted" });
+          else this.automationLedger.release(reservation);
+        }
+      }
     }
   }
 
@@ -4294,6 +4136,11 @@ export class Runtime implements AgentService {
   async updateEvalSuite(id: string, input: EvalSuiteInput): Promise<EvalSuite> {
     this.assertNoActiveAutomationForSuite(id, "修改任务集");
     return this.evals.updateSuite(id, input);
+  }
+
+  async reviewEvaluationPack(id: string, input: ReviewEvaluationPackInput): Promise<EvalSuite> {
+    this.assertNoActiveAutomationForSuite(id, "审核评测包");
+    return this.evals.reviewEvaluationPack(id, input);
   }
 
   async deleteEvalSuite(id: string): Promise<void> {

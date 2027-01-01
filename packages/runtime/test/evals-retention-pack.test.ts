@@ -317,14 +317,19 @@ describe("P1-3 evaluation pack and holdout integrity", () => {
       tasks: pack.tasks.map((task) => (task.split === "holdout" ? { ...task, prompt: "unreviewed new problem" } : task)),
     });
     expect(() => bind()).toThrow(/缺少版本或审核人|重新审核/);
-    // Fresh explicit re-review restores eligibility with a new content-bound approval.
-    h.center.updateSuite("pack-a", {
-      id: "pack-a",
-      name: "pack",
-      scenarioId: "packed2",
-      evaluationPack: { version: "2", reviewedBy: "qa2" },
-      tasks: pack.tasks.map((task) => (task.split === "holdout" ? { ...task, prompt: "unreviewed new problem" } : task)),
+    // Editing, including a second save with a reviewer field, cannot sign a revision.
+    const edited = h.center.getSuite(pack.id);
+    const saved = h.center.updateSuite(pack.id, {
+      id: pack.id, name: pack.name, scenarioId: pack.scenarioId, tasks: edited.tasks,
+      evaluationPack: { version: "1", reviewedBy: "qa" },
     });
+    expect(saved.evaluationPack).toBeUndefined();
+    expect(() => bind()).toThrow(/审核/);
+    const review = { version: "2", reviewedBy: "qa2", expectedUpdatedAt: saved.updatedAt };
+    expect(() => h.center.reviewEvaluationPack(pack.id, { ...review, expectedUpdatedAt: edited.updatedAt })).toThrow(/刷新/);
+    expect(() => h.center.reviewEvaluationPack(pack.id, { ...review, version: "1" })).toThrow(/新版本/);
+    const approved = h.center.reviewEvaluationPack(pack.id, review);
+    expect(approved.evaluationPack?.contentDigest).not.toEqual(pack.evaluationPack?.contentDigest);
     const bound = bind();
     expect(bound.holdoutIndependent).toBe(true);
     expect(bound.evaluationPack).toMatchObject({ ref: "pack-a", version: "2", reviewedBy: "qa2" });

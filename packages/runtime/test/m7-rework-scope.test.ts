@@ -98,6 +98,35 @@ describe("M7 rework P0-1 analysis scope", () => {
     expect(calls).toBe(1);
   });
 
+  it("keeps disjoint time hits numbered and drops the intervening turn from prompts, context and calibration", async () => {
+    let sent = "";
+    const h = createM7Harness({ handler: input => {
+      sent = input.prompt;
+      return textReply(JSON.stringify({ summary: "demo", findings: [{
+        turnIndex: 3, category: "prompt", rootCause: "missing result", suggestion: "include result",
+        confidence: 0.9, evidence: [{ entryId: "a3", excerpt: "third reply" }], expectation: "GOOD",
+        positiveExample: { finalText: "GOOD", toolCalls: [] },
+      }] }));
+    } });
+    harnesses.push(h);
+    const scenario = h.scenarios.create({ id: "window", name: "Window", model: "mock/mock-1" });
+    const entries = [
+      user("u1", "first", 200), assistant("a1", "first reply", 201),
+      user("u2", "EXCLUDED_QUESTION", 500), assistant("a2", "EXCLUDED_REPLY", 501),
+      user("u3", "third", 210), assistant("a3", "third reply", 211),
+    ];
+    const diagnosis = await h.center.analyzeSession({
+      input: { sessionId: "s1", timeRange: { from: 190, to: 220 } }, scenario, entries, sessionId: "s1",
+    });
+    expect(diagnosis.source.entryIds).toEqual(["u1", "a1", "u3", "a3"]);
+    expect(sent).toContain("第 3 轮 · 用户");
+    expect(sent).not.toContain("EXCLUDED");
+    expect(diagnosis.taskDrafts).toMatchObject([{
+      id: "turn-3", prompt: "third", calibration: { negative: { finalText: "third reply" } },
+    }]);
+    expect(JSON.stringify(diagnosis.taskDrafts)).not.toContain("EXCLUDED");
+  });
+
   it("maps automatic discovery evidence entryIds to the owning original turn (including tool results)", () => {
     const entries: SessionEntryView[] = [
       user("u1", "BEFORE_ENABLE_MARKER", 10),
@@ -114,7 +143,7 @@ describe("M7 rework P0-1 analysis scope", () => {
     expect(turnOrdinalForEntryId(entries, "missing")).toBeNull();
     const scope = selectAnalysisScope(entries, { turnRange: { from: 2, to: 2 } });
     expect(scope.entryIds).toEqual(["u2", "t2", "a2"]);
-    expect(scope.turnOrdinalOffset).toBe(1);
+    expect(scope.originalOrdinals.get(0)).toBe(2);
     expect(scope.entries.map((e) => e.id)).not.toContain("u3");
   });
 });

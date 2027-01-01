@@ -555,6 +555,7 @@ export class AutomationCoordinator {
     } catch {
       precheckStatus = "invalid";
     }
+    if (!suite.evaluationPack && suite.retiredPackVersions?.length) precheckStatus = "needs_review";
     const tasks = suite.tasks.map((task) => {
       const expectationsConfirmed = !task.expectations || task.expectations.length === 0
         ? true

@@ -1255,6 +1255,11 @@ export const EvaluationPackInputSchema = z
   .strict();
 export type EvaluationPackInput = z.infer<typeof EvaluationPackInputSchema>;
 
+export const ReviewEvaluationPackInputSchema = EvaluationPackInputSchema.omit({ ref: true }).extend({
+  expectedUpdatedAt: z.number().int().nonnegative(),
+}).strict();
+export type ReviewEvaluationPackInput = z.infer<typeof ReviewEvaluationPackInputSchema>;
+
 export const EvalSuiteInputSchema = z.object({
   id: EvalSuiteIdSchema,
   name: z.string().trim().min(1).max(120),
@@ -1289,6 +1294,8 @@ export const EvalSuiteSchema = z.object({
     })
     .strict()
     .optional(),
+  /** Server-owned; a retired approval version cannot be used again for this suite. */
+  retiredPackVersions: z.array(z.string()).optional(),
   holdoutIndependent: z.boolean().optional(),
   tasks: z.array(EvalTaskSchema),
   createdAt: z.number(),

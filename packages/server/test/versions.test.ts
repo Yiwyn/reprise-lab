@@ -340,6 +340,7 @@ describe("V01/V02/V03 release HTTP and rollback", () => {
       });
       expect(res.status).toBe(200);
     };
+    const executeSuite = center.runEval.bind(center);
     let runCalls = 0;
     let runImpl: (input: any, opts: any) => Promise<any> = async () => {
       throw new Error("not configured");
@@ -376,7 +377,10 @@ describe("V01/V02/V03 release HTTP and rollback", () => {
     // Normal budget: promotion post-check completes, ledger settles once; repeated schedule is idempotent.
     await setPolicy({});
     const okRelease = await attachRelease("pc-ok");
-    runImpl = async () => okRun(12);
+    center.kernel.runIsolated = async () => ({
+      finalText: "x", stopReason: "stop", toolCalls: [], modelRequests: 1, usage: { totalTokens: 12 },
+    });
+    runImpl = executeSuite;
     const [okCheck, okCheckConcurrent] = await Promise.all([
       rt.scheduleReleasePostCheck(okRelease, "promotion", false),
       rt.scheduleReleasePostCheck(okRelease, "promotion", false),
@@ -500,5 +504,87 @@ describe("V01/V02/V03 release HTTP and rollback", () => {
     expect(blockedByUnknown.reason).toMatch(/用量未知|预算策略/);
     expect(runCalls).toBe(callsBeforeUnknown);
   });
+
+  it("requires a separate review against the exact revision after editing a pack", async () => {
+    const { built } = await startEnv();
+    const input = {
+      id: "pack", name: "Review", scenarioId: "s1", evaluationPack: { version: "1", reviewedBy: "qa" },
+      tasks: ["regression", "holdout"].map(split => ({ id: split, split, prompt: split, checks: [{ type: "contains", value: "OK" }] })),
+    };
+    const created = await inject(built, "POST", "/api/evals/suites", input);
+    expect(created.status).toBe(200);
+    const path = "/api/evals/suites/pack";
+    input.tasks[1]!.prompt = "changed";
+    const edited = await inject(built, "PUT", path, input);
+    expect(edited.status).toBe(200);
+    expect(edited.json.evaluationPack).toBeUndefined();
+    const review = { version: "2", reviewedBy: "qa", expectedUpdatedAt: edited.json.updatedAt };
+    const stale = await inject(built, "POST", `${path}/review-pack`, { ...review, expectedUpdatedAt: created.json.updatedAt });
+    expect(stale.status).toBe(409);
+    const approved = await inject(built, "POST", `${path}/review-pack`, review);
+    expect(approved.status).toBe(200);
+    expect(approved.json.evaluationPack.version).toBe("2");
+    expect(approved.json.evaluationPack.contentDigest).not.toEqual(created.json.evaluationPack.contentDigest);
+  });
+
+  it.each(["daily", "attempt", "missingTokens", "missingRequests", "measured", "zero"] as const)(
+    "meters each task through the real post-check suite runner: %s", async mode => {
+      const env = await startEnv();
+      const rt = env.runtime as any;
+      const center = rt.evals;
+      const scene = (await inject(env.built, "GET", "/api/scenarios/s1")).json;
+      const policy = {
+        mode: "assist", allowedSources: ["web"], autoPostCheck: true,
+        dailyBudget: { ...scene.policy.dailyBudget, maxTokens: mode === "zero" ? 0 : mode === "daily" ? 10 : 100000 },
+        perAttemptBudget: { ...scene.policy.perAttemptBudget, maxTokens: mode === "attempt" ? 10 : 100000 },
+      };
+      expect((await inject(env.built, "PUT", "/api/scenarios/s1", {
+        id: scene.id, name: scene.name, model: scene.model, policy,
+      })).status).toBe(200);
+      const suite = center.createSuite({
+        id: "postcheck-usage", name: "Two tasks", scenarioId: scene.id,
+        tasks: ["one", "two"].map(id => ({ id, prompt: id, checks: [{ type: "contains", value: "OK" }] })),
+      });
+      const cycle = center.createCycle({ scenarioId: scene.id, sessionId: "session" });
+      center.store.saveCycle({ ...cycle, suiteId: suite.id });
+      await inject(env.built, "POST", "/api/scenarios/s1/prompts", { name: "meter", content: "V1" });
+      const [release] = center.versions.store.listReleases();
+      center.versions.store.saveRelease({ ...release, cycleId: cycle.id });
+      let calls = 0;
+      center.kernel.runIsolated = async () => {
+        calls++;
+        return {
+          stopReason: "stop", finalText: "OK", toolCalls: [],
+          modelRequests: mode === "missingRequests" ? undefined : calls,
+          usage: mode === "missingTokens" ? undefined : { totalTokens: 10 },
+        };
+      };
+      const check = await rt.scheduleReleasePostCheck(release.id, "promotion", false);
+      const done = await rt.waitEvalReleasePostCheck(release.id, check.id);
+      const entries = rt.automationLedger.listEntries(scene.id);
+      if (mode === "zero") {
+        expect(calls).toBe(0);
+        expect(entries).toHaveLength(0);
+        expect(done.status).toBe("waiting_manual");
+        return;
+      }
+      expect(entries).toHaveLength(1);
+      if (mode === "measured") {
+        expect(calls).toBe(2);
+        expect(done.status).toBe("completed");
+        expect(entries[0]).toMatchObject({ state: "settled", actual: { modelRequests: 3, tokens: 20, isolatedTasks: 2 } });
+        return;
+      }
+      expect(calls).toBe(1);
+      expect(done.status).toBe("failed");
+      if (mode === "daily" || mode === "attempt") {
+        expect(done.reason).toContain("预算");
+        expect(entries[0]).toMatchObject({ state: "settled", actual: { modelRequests: 1, tokens: 10, isolatedTasks: 1 } });
+      } else {
+        expect(done.reason).toContain("用量未知");
+        expect(entries[0]).toMatchObject({ state: "unknown", usageUnknown: true });
+      }
+    },
+  );
 
 });

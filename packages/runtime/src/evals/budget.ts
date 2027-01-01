@@ -147,12 +147,14 @@ export interface BudgetPreviewResult {
 export interface PromotionBudgetState {
   scenarioId: string;
   attemptId: string;
-  step: AutomationStep;
+  step: AutomationStep | "post_check";
   ordinal: number;
   quick?: boolean;
   signal?: AbortSignal;
   maxModelRequestsPerTask?: number;
   tokenReservePerModelCall?: number;
+  /** Single-use reservation acquired before queuing a release post-check. */
+  postCheck?: BudgetLedgerEntry;
 }
 
 export interface AutomationBudgetContextOptions extends PromotionBudgetState {
@@ -963,7 +965,7 @@ export function withAutomationBudgetContext<T>(
 export function getAutomationBudgetContext(): Readonly<{
   scenarioId: string;
   attemptId: string;
-  step: AutomationStep;
+  step: AutomationStep | "post_check";
   ordinal: number;
   quick: boolean;
   policy: AutomationBudgetPolicy;
@@ -1171,6 +1173,20 @@ export function reserveBudgetSuiteRun(
   if (!Number.isInteger(upper) || upper <= 0) {
     throw new RuntimeError("INVALID_COMMAND", "单任务模型请求上界无效");
   }
+  if (ctx.step === "post_check") {
+    const entry = ctx.postCheck;
+    if (!entry || kind !== "suite_run" || entry.kind !== "post_check" || entry.state !== "reserved" ||
+        entry.scenarioId !== ctx.scenarioId || entry.attemptId !== ctx.attemptId ||
+        entry.reserved.isolatedTasks !== taskCount || entry.reserved.modelRequests !== taskCount * upper) {
+      throw new RuntimeError("INVALID_STATE", "复测预算预留与当前套件不匹配，请重新确认");
+    }
+    // The regular suite runner owns continuation checks and settlement from here on.
+    delete ctx.postCheck;
+    return {
+      ledger: ctx.ledger, scenarioId: ctx.scenarioId, attemptId: ctx.attemptId,
+      operationKey: entry.operationKey, kind, taskCount, perTaskRequestUpperBound: upper, entry,
+    };
+  }
   const seq = nextSubSeq(ctx, `suite:${kind}`);
   const operationKey = `${baseOperationKey(ctx)}:suite:${kind}:${seq}`;
   const counters: Partial<BudgetCounters> = {
@@ -1345,14 +1361,16 @@ export function assertBudgetTaskContinuation(input: {
   if (!input.tokensKnown) {
     throw new RuntimeError("INVALID_STATE", "模型用量未知，停止后续任务并保留预留，等待人工对账");
   }
-  const reservation = ctx.ledger.getAttemptUsage(ctx.scenarioId, ctx.attemptId).entries
-    .find((entry) => entry.operationKey === input.reservationOperationKey);
-  if (!reservation) {
+  const attemptUsage = ctx.ledger.getAttemptUsage(ctx.scenarioId, ctx.attemptId);
+  const reservation = attemptUsage.entries.find((entry) => entry.operationKey === input.reservationOperationKey);
+  if (!reservation || reservation.state !== "reserved") {
     throw new RuntimeError("INVALID_STATE", "当前套件预算预留不存在，停止后续任务");
   }
   const reservedEffective = effectiveEntryCounters(reservation);
   const dayUsage = ctx.ledger.getDayUsage(ctx.scenarioId, reservation.utcDay);
-  const attemptUsage = ctx.ledger.getAttemptUsage(ctx.scenarioId, ctx.attemptId);
+  if (dayUsage.unknownUsage || attemptUsage.unknownUsage) {
+    throw new RuntimeError("INVALID_STATE", "存在用量未知的预留，停止后续任务，等待人工对账");
+  }
   const baseDaily = subtractBudgetCounters(dayUsage.totals, reservedEffective);
   const baseAttempt = subtractBudgetCounters(attemptUsage.totals, reservedEffective);
   const upper = ctx.maxModelRequestsPerTask ?? ctx.policy.perAttempt.maxModelRequestsPerIsolatedTask;

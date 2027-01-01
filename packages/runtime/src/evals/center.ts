@@ -64,6 +64,7 @@ import type {
   EvalRun,
   EvalSuite,
   EvalSuiteInput,
+  ReviewEvaluationPackInput,
   EvalTask,
   EvalTaskExpectation,
   EvalTaskResult,
@@ -1096,8 +1097,6 @@ export class EvalCenter {
       const calibrationIssue = evalCalibrationIssue(task);
       if (calibrationIssue) throw new RuntimeError("INVALID_COMMAND", `任务 ${task.id}：${calibrationIssue}`);
     }
-    const contentChanged =
-      scenarioId !== (existing.scenarioId ?? null) || !isDeepStrictEqual(existing.tasks, input.tasks);
     const suite: EvalSuite = {
       ...existing,
       id: input.id,
@@ -1110,23 +1109,45 @@ export class EvalCenter {
     if (!suite.description) delete suite.description;
     if (scenarioId) suite.scenarioId = scenarioId;
     else delete suite.scenarioId;
-    // Approval is bound to immutable content: any task/scenario edit revokes the old approval
-    // unless the update explicitly supplies a fresh review record (new version + reviewer).
-    if (input.evaluationPack) {
-      suite.evaluationPack = {
-        ref: input.evaluationPack.ref ?? input.id,
-        version: input.evaluationPack.version,
-        reviewedBy: input.evaluationPack.reviewedBy,
-        contentDigest: evaluationPackDigest(scenarioId, input.tasks),
-      };
-    } else if (contentChanged) {
+    // An edit never signs its own contents, even when the caller echoes approval metadata.
+    return this.saveSuiteEdit(suite);
+  }
+
+  private saveSuiteEdit(suite: EvalSuite): EvalSuite {
+    if (suite.evaluationPack && !evaluationPackApprovalValid(suite)) {
+      suite.retiredPackVersions = [...(suite.retiredPackVersions ?? []), suite.evaluationPack.version];
       delete suite.evaluationPack;
     }
-    const computedIndependent = computeHoldoutIndependent(input.tasks);
-    if (computedIndependent !== undefined) suite.holdoutIndependent = computedIndependent;
-    else delete suite.holdoutIndependent;
+    const independent = computeHoldoutIndependent(suite.tasks);
+    if (independent === undefined) delete suite.holdoutIndependent;
+    else suite.holdoutIndependent = independent;
     this.store.saveSuite(suite);
     return suite;
+  }
+
+  reviewEvaluationPack(id: string, input: ReviewEvaluationPackInput): EvalSuite {
+    const suite = this.requireSuite(id);
+    this.assertSuiteCycleActive(id, "审核评测包");
+    if (input.expectedUpdatedAt !== suite.updatedAt) {
+      throw new RuntimeError("INVALID_STATE", "任务集已变更，请刷新后重新审核");
+    }
+    const version = input.version.trim();
+    const reviewedBy = input.reviewedBy.trim();
+    if (!version || !reviewedBy || suite.retiredPackVersions?.includes(version) || suite.evaluationPack?.version === version) {
+      throw new RuntimeError("INVALID_COMMAND", "重新审核需要未使用的新版本号和审核人");
+    }
+    if (!suite.tasks.some(t => t.split === "regression") || !suite.tasks.some(t => t.split === "holdout") ||
+        computeHoldoutIndependent(suite.tasks) === false) {
+      throw new RuntimeError("INVALID_COMMAND", "审核需要回归题和独立留出题，不能与目标题同源");
+    }
+    if (suite.evaluationPack) {
+      suite.retiredPackVersions = [...(suite.retiredPackVersions ?? []), suite.evaluationPack.version];
+    }
+    suite.evaluationPack = {
+      ref: suite.id, version, reviewedBy, contentDigest: evaluationPackDigest(suite.scenarioId, suite.tasks),
+    };
+    suite.updatedAt = this.nextRevision(suite.updatedAt);
+    return this.saveSuiteEdit(suite);
   }
 
   deleteSuite(id: string): void {
@@ -1189,8 +1210,7 @@ export class EvalCenter {
       tasks: suite.tasks.map((t) => (t.id === taskId ? nextTask : t)),
       updatedAt: this.nextRevision(suite.updatedAt),
     };
-    this.store.saveSuite(updated);
-    return updated;
+    return this.saveSuiteEdit(updated);
   }
 
   // -------------------------------------------------------------------------
@@ -1618,6 +1638,9 @@ export class EvalCenter {
         run.results.push(this.buildTaskResult(run.id, index, task, trajectory, this.now() - started, persist));
         if (persist) this.store.saveRun(run);
         opts.onProgress?.(index + 1, suite.tasks.length, task.id);
+        if (budgetReservation?.entry.kind === "post_check" && (!budgetTokensKnown || !budgetRequestsKnown)) {
+          throw new RuntimeError("INVALID_STATE", "模型用量未知，停止自动复测并保留预留，等待人工对账");
+        }
         if (budgetReservation && getAutomationBudgetContext() && index < suite.tasks.length - 1) {
           assertBudgetTaskContinuation({
             reservationOperationKey: budgetReservation.operationKey,
@@ -1707,7 +1730,7 @@ export class EvalCenter {
           durationMs: (run.finishedAt ?? this.now()) - run.startedAt,
           aborted: budgetAborted,
           failed: run.status === "failed",
-          ...(run.error ? { reasonCode: budgetAborted ? "cancelled" : run.error } : {}),
+          ...(run.error ? { reasonCode: budgetAborted ? "cancelled" : run.error.slice(0, 80) } : {}),
           ...(zeroUsage ? { zeroUsage: true } : {}),
         });
       }
@@ -1872,7 +1895,7 @@ export class EvalCenter {
       ),
       updatedAt: this.nextRevision(suite.updatedAt),
     };
-    this.store.saveSuite(nextSuite);
+    this.saveSuiteEdit(nextSuite);
     return set;
   }
 
@@ -2552,7 +2575,7 @@ export class EvalCenter {
           ? { timeRange: input.timeRange }
           : { includeAllTurns: true }),
       now,
-      turnOrdinalOffset: scope.turnOrdinalOffset,
+      originalOrdinals: scope.originalOrdinals,
     };
     const selectedTasks = extractEvalTasksFromSession(scope.entries, { ...extractOptions, includeUnchecked: true });
     if (selectedTasks.length === 0) {
@@ -2564,7 +2587,7 @@ export class EvalCenter {
       scenario,
       prompts,
       entries: scope.entries,
-      turnOrdinalOffset: scope.turnOrdinalOffset,
+      originalOrdinals: scope.originalOrdinals,
       sessionId,
       skills: this.skillContentsFor(scenario),
       ...(input.problemNote?.trim() ? { problemNote: input.problemNote.trim() } : {}),
@@ -2633,7 +2656,7 @@ export class EvalCenter {
       sessionId,
       now,
       scope.entries,
-      scope.turnOrdinalOffset,
+      scope.originalOrdinals,
     );
     const entryIds = scope.entryIds;
     const diagnosis: EvalDiagnosis = {

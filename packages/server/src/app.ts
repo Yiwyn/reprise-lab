@@ -41,6 +41,7 @@ import {
   EvalAutomationStartInputSchema,
   EvalFeedbackInputSchema,
   EvalSuiteInputSchema,
+  ReviewEvaluationPackInputSchema,
   EvaluateProposalInputSchema,
   ExportFormatSchema,
   GenerateEvalCandidateInputSchema,
@@ -946,6 +947,17 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     if (parsed.data.id !== id) return sendError(reply, new RuntimeError("INVALID_COMMAND", "请求体 id 与路径不一致"));
     try {
       return await runtime.updateEvalSuite(id, parsed.data);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post("/api/evals/suites/:id/review-pack", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = parseJsonSafe(ReviewEvaluationPackInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return await runtime.reviewEvaluationPack(id, parsed.data);
     } catch (err) {
       return sendError(reply, err);
     }

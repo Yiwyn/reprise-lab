@@ -31,8 +31,8 @@ export interface ExtractSessionTasksOptions {
   includeUnchecked?: boolean;
   /** Timestamp used for importedAt/confirmedAt (defaults to Date.now()). */
   now?: number;
-  /** Original turn ordinal of the first entry in a pre-scoped slice minus one (keeps original turn ids). */
-  turnOrdinalOffset?: number;
+  /** Map scoped user entry indices to their original turn numbers. */
+  originalOrdinals?: ReadonlyMap<number, number>;
 }
 
 const MAX_REPLAY_PER_TASK = 50;
@@ -163,12 +163,12 @@ interface TurnInfo {
   ordinal: number;
 }
 
-function collectTurns(entries: SessionEntryView[], turnOrdinalOffset = 0): TurnInfo[] {
+function collectTurns(entries: SessionEntryView[], originalOrdinals?: ReadonlyMap<number, number>): TurnInfo[] {
   const turns: TurnInfo[] = [];
   entries.forEach((entry, index) => {
     if (entry.author !== "user") return;
     const text = userText(entry);
-    if (text) turns.push({ index, text, ordinal: turns.length + 1 + turnOrdinalOffset });
+    if (text) turns.push({ index, text, ordinal: originalOrdinals?.get(index) ?? turns.length + 1 });
   });
   return turns;
 }
@@ -184,7 +184,7 @@ function validateRange(label: string, range: { from: number; to: number }): void
 
 /** Returns tasks for the last user turn (default), every user turn, or a selected turn/time range (with context). */
 export function extractEvalTasksFromSession(entries: SessionEntryView[], options: ExtractSessionTasksOptions = {}): EvalTask[] {
-  const turns = collectTurns(entries, options.turnOrdinalOffset ?? 0);
+  const turns = collectTurns(entries, options.originalOrdinals);
   if (turns.length === 0) return [];
 
   if (options.turnRange && options.timeRange) {

@@ -600,10 +600,17 @@ baseSHA + schemaVersion
 
 ---
 
-## 18. 独立复核返工修复（b0440c9 复核报告）
+## 18. 独立复核返工修复（b0440c9 复核报告，历史记录；以下三处以 §19 为准）
 
 - **P0-1 选区范围隔离**：`evals/analyze.ts` 新增 `selectAnalysisScope(entries, range)`（按原轮次/时间段切出唯一条目集合、保留原始轮次偏移 `turnOrdinalOffset` 与选区 `entryIds`）和 `turnOrdinalForEntryId`（把原始 entryId 映射到所属用户轮次，工具结果归入其用户轮次）。`EvalCenter.analyzeSession` 只把选区条目送入诊断提示、出题、校准与证据过滤（模型若引用选区外 entryId 会被剔除），禁用了无范围时对自动线索的整会话放宽；`extractEvalTasksFromSession` 新增 `turnOrdinalOffset` 使 task id/校准仍用原始轮次号，任务上下文只来自选区条目。`Runtime.analyzeEvalCycle` 对 `source.discovery` 自动线索按 `discovery.entryId` 推导单轮 `turnRange`，缺少或无法定位 entryId 时在零模型调用前失败并提示选择范围。测试：`m7-rework-scope.test.ts` 覆盖轮次范围、时间窗口、工具结果、空范围零调用与 entryId→原始轮次映射。
 - **P0-2 自动复测预算与停止**：`scheduleReleasePostCheck`（自动复测）在排队前的锁内按 `scenario + postcheck:<releaseId>:<kind>` 独立操作号向 `AutomationBudgetLedger` 预留 `kind:"post_check"`（`suiteRuns/isolatedTasks/modelRequests` 上界），每日/单次预算不足、用量未知或缺少预算策略时保持发布事实不变并标 `waiting_manual` 及原因，不发起模型调用；并发/重复调度返回同一条记录。`runReleasePostCheck` 运行时维护 AbortController，`runEval` 新增 `beforeTask` 守卫逐题校验撤权（场景策略/预算策略失效）与取消；`stopAllAutomation` 先中止并等待在途自动/手动复测并返回 `stoppedPostChecks`；场景策略降级/关闭 `autoPostCheck` 时 `revokePolicyAutomation` 立即中止在途复测（非阻塞避免自锁）；结束时按实际任务/token 幂等结算（缺失 usage 标 `usage_unknown` 保留预留；取消/撤权/无任务零用量结算），启动时 `reconcileReleasePostChecksOnStartup` 将遗留未结算 `post_check` 预留标用量未知并把卡住的复测记录标失败。晋升与回滚复测都走该路径。测试：`packages/server/test/versions.test.ts` 新增 0 额度无调用、正常额度仅一条已结算账本、重复/并发调度幂等、回滚复测独立操作号、stop-all 取消、策略撤权后 task 守卫停止且后续零调用、重启对账、未知用量阻断；另用复核补丁的零预算 e2e 变体实测 `351/351` 通过（原正向 e2e 保留）。
 - **P1-3 评测包与留出独立性完整性**：新增 `evals/suite-integrity.ts`：`evaluationPackDigest(scenarioId, tasks)` 绑定不可变内容摘要并存入 `EvalSuite.evaluationPack.contentDigest`（协议可选字段）；`computeHoldoutIndependent(tasks)` 由服务端按当前题面、来源、entryIds、轮次/时间区间重叠实时计算，不信任旧布尔值；`suiteIntegrityIssue(suite)` 校验包摘要/审核人及 holdout 独立性。`createSuite/updateSuite` 内容变更即撤销旧 `evaluationPack` 审批（除非显式提交新版本+审核人重新审核）并重算独立性；`applyApprovedEvaluationPack` 校验包摘要与当前内容一致且合并后目标/留出不同源/轮次不重叠；`assertCriteria`（全评、候选运行、人工批准等入口）与协调器 `suiteFacts`/A01 `decideValidate` 都重新校验，协调器 `taskSourceKey` 附带题面标识以检测同题复制。测试：`evals-retention-pack.test.ts` 扩充到 5 项，覆盖修改包后校验失败/重新审核、已绑定套件复制留出后独立性失效且全评拒绝、同题复制/同源/轮次重叠拒绝及真实独立题通过。
 - **验证**：`pnpm verify:offline` PASSED — protocol 43 / web 45 / runtime **366** / server **22** = **476** 单测；e2e **351/351**；benchmark **1131/1131**。验收记录 `docs/m7/r01-acceptance.md` 已同步修正 T04 与 T10 区分（T04 离线审题自行核对为 PARTIAL，T10 真实数据 BLOCKED）、T26 改 PARTIAL（未注入磁盘写满/kill -9）、T31 改为 PASS（预算/关停反例已补），并注明独立验收/真实部署/B04/R02 仍未完成。
 
+
+## 19. 第二轮返工（基于 be9a0c3）
+
+- **选区**：`selectAnalysisScope` 按会话次序遍历，以每轮用户消息的时间决定整轮是否命中；不对消息重新排序，不用首尾位置推断连续区间。`originalOrdinals` 从选中片段内的用户消息位置映射到原始轮号。诊断、任务、来源、前序上下文及校准只消费命中轮次。
+- **自动复测**：排队前仍按发布和复测类型预留一次，`withAutomationBudgetContext` 将同一条 `post_check` 预留交给套件执行器，不再另扣一次。逐题检查撤权、取消、已知用量和剩余额度。日或单次 token 用尽不再启动下一题；只结算已发生的任务、请求和 token。请求数或 token 未知时中止并保留未知预留待对账，不发布完整复测成功结论。零额度排队前拒绝为 `waiting_manual`；已运行但被预算中止的复测为 `failed` 并给原因，不撤销已生效发布。此为事后计量，不是单次调用硬上限。
+- **编辑与重新审核**：已有任务集的 PUT 不再授予审核资格。任务集、检查项确认、回放选择改变经审内容时，撤销 `evaluationPack` 并记录 `retiredPackVersions`，重算留出独立性；未重新审核时不能把它当作未受管的新套件继续自动推进或审批。管理端审阅当前套件后，独立调用 `POST /api/evals/suites/:id/review-pack`，请求体仅含 `expectedUpdatedAt`（当前套件 `updatedAt`）、`version`（未用过的非空版本号）、`reviewedBy`（非空审核人）。版本重复 400，修订过期 409；成功返回套件及服务端根据当前场景和任务生成的审核摘要。首次创建时的预置包元数据仍由创建入口处理。
+- 实测数据及签收范围见 [R01 §2.2](r01-acceptance.md)。

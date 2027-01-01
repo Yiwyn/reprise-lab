@@ -63,6 +63,7 @@ import type {
   EvalRun,
   EvalSuite,
   EvalSuiteInput,
+  ReviewEvaluationPackInput,
   EvaluateProposalInput,
   EvolutionRun,
   GenerateEvalCandidateInput,
@@ -211,6 +212,7 @@ export interface AgentService {
   /** Build a scenario-bound eval suite from a recorded scenario conversation (with offline MCP replay fixtures). */
   createEvalSuiteFromSession(input: CreateEvalSuiteFromSessionInput): Promise<EvalSuite>;
   updateEvalSuite(id: string, input: EvalSuiteInput): Promise<EvalSuite>;
+  reviewEvaluationPack(id: string, input: ReviewEvaluationPackInput): Promise<EvalSuite>;
   deleteEvalSuite(id: string): Promise<void>;
   listEvalRuns(): Promise<EvalRun[]>;
   getEvalRun(id: string): Promise<EvalRun>;
