@@ -21,6 +21,10 @@ import type {
   EvalCycle,
   EvalCycleAutomationView,
   EvalCycleReport,
+  EvalFeedbackExport,
+  EvalFeedbackInput,
+  EvalFeedbackSessionView,
+  EvalFeedbackView,
   EvalAutomationControlInput,
   EvalAutomationControlResult,
   EvalAutomationStartInput,
@@ -220,6 +224,10 @@ export interface AgentService {
   resumeEvalCycleAutomation(cycleId: string, input: EvalAutomationControlInput): Promise<EvalAutomationControlResult>;
   cancelEvalCycleAutomation(cycleId: string, input: EvalAutomationControlInput): Promise<EvalAutomationControlResult>;
   takeoverEvalCycleAutomation(cycleId: string, input: EvalAutomationControlInput): Promise<EvalAutomationControlResult>;
+  // D01 feedback / evidence lifecycle
+  getEvalFeedback(sessionId: string): Promise<EvalFeedbackSessionView>;
+  putEvalFeedback(entryId: string, input: EvalFeedbackInput): Promise<EvalFeedbackView>;
+  exportEvalFeedback(): Promise<EvalFeedbackExport>;
   startEvalEvolution(input: CreateEvolutionRunInput): Promise<{ job: EvalJob; evolution: EvolutionRun }>;
   listEvalEvolutions(): Promise<EvolutionRun[]>;
   getEvalEvolution(id: string): Promise<EvolutionRun>;

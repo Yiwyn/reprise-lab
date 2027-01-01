@@ -125,6 +125,8 @@ export const SessionEntryViewSchema = z.object({
   author: z.enum(["user", "assistant", "tool", "summary"]),
   blocks: z.array(ContentBlockSchema),
   meta: SessionEntryMetaSchema.optional(),
+  /** Stable run reference for a completed final assistant reply (persisted mapping; absent for historical/other entries). */
+  runId: z.string().optional(),
 });
 export type SessionEntryView = z.infer<typeof SessionEntryViewSchema>;
 
@@ -2832,6 +2834,8 @@ export const SessionEventPayloadSchemas = {
     runId: z.string(),
     stopReason: z.enum(["completed", "aborted", "error"]),
     error: ApiErrorSchema.optional(),
+    /** Stable session entry id of the final assistant reply (present when a persistent mapping entry exists). */
+    replyEntryId: z.string().optional(),
   }),
   error: z.object({ code: z.string(), message: z.string(), retryable: z.boolean().optional() }),
   "session.updated": z.object({
@@ -3385,6 +3389,141 @@ export interface EvalAutomationControlResult {
   revision: number;
   jobId?: string;
 }
+
+// ---------------------------------------------------------------------------
+// D01 feedback (evidence lifecycle, server-derived ownership)
+// ---------------------------------------------------------------------------
+
+/** Custom session JSONL entry written after a completed final assistant reply persists runId -> entryId. */
+export const FEEDBACK_RUN_ENTRY_CUSTOM_TYPE = "reprise-lab.run_entry";
+
+export const EVAL_FEEDBACK_RATINGS = ["useful", "unsolved"] as const;
+export const EvalFeedbackRatingSchema = z.enum(EVAL_FEEDBACK_RATINGS);
+export type EvalFeedbackRating = z.infer<typeof EvalFeedbackRatingSchema>;
+
+export const EVAL_FEEDBACK_REASON_CODES = [
+  "fact_wrong",
+  "missing_evidence",
+  "missed_requirement",
+  "tool_failure",
+  "other",
+] as const;
+export const EvalFeedbackReasonCodeSchema = z.enum(EVAL_FEEDBACK_REASON_CODES);
+export type EvalFeedbackReasonCode = z.infer<typeof EvalFeedbackReasonCodeSchema>;
+
+export const EvalFeedbackInputRatingSchema = z.enum(["useful", "unsolved", "clear"]);
+export type EvalFeedbackInputRating = z.infer<typeof EvalFeedbackInputRatingSchema>;
+
+export const EvalFeedbackInputSchema = z
+  .object({
+    requestId: z.string().trim().min(1).max(120),
+    sessionId: z.string().trim().min(1).max(120),
+    expectedRevision: z.number().int().nonnegative(),
+    rating: EvalFeedbackInputRatingSchema,
+    reasonCode: EvalFeedbackReasonCodeSchema.optional(),
+    note: z.string().trim().max(500).optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.rating !== "unsolved" && value.reasonCode !== undefined) {
+      ctx.addIssue({ code: "custom", path: ["reasonCode"], message: "只有「没解决」反馈可以带原因" });
+    }
+    if (value.rating === "clear" && value.note !== undefined && value.note.trim().length > 0) {
+      ctx.addIssue({ code: "custom", path: ["note"], message: "撤销反馈不能附带说明" });
+    }
+  });
+export type EvalFeedbackInput = z.infer<typeof EvalFeedbackInputSchema>;
+
+export const EvalFeedbackRecordSchema = z.object({
+  schemaVersion: z.literal(1),
+  feedbackId: z.string(),
+  scenarioId: z.string().nullable(),
+  workspaceId: z.string(),
+  sessionId: z.string(),
+  entryId: z.string(),
+  runId: z.string(),
+  rating: EvalFeedbackRatingSchema.nullable(),
+  reasonCode: EvalFeedbackReasonCodeSchema.optional(),
+  note: z.string().max(500).optional(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+  revision: z.number().int().positive(),
+  /** Resource-version references effective at run start (D01 leaves empty; V03 fills; unknown stays absent). */
+  resourceRevisionRefs: z.array(z.string().trim().min(1).max(200)).max(50).optional(),
+});
+export type EvalFeedbackRecord = z.infer<typeof EvalFeedbackRecordSchema>;
+
+export const EvalFeedbackSourceStatusSchema = z.enum(["available", "unavailable"]);
+export type EvalFeedbackSourceStatus = z.infer<typeof EvalFeedbackSourceStatusSchema>;
+
+export const EvalFeedbackViewSchema = z.object({
+  feedbackId: z.string(),
+  scenarioId: z.string().nullable(),
+  workspaceId: z.string(),
+  sessionId: z.string(),
+  entryId: z.string(),
+  runId: z.string(),
+  rating: EvalFeedbackRatingSchema.nullable(),
+  reasonCode: EvalFeedbackReasonCodeSchema.optional(),
+  note: z.string().max(500).optional(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+  revision: z.number().int().positive(),
+  resourceRevisionRefs: z.array(z.string().trim().min(1).max(200)).max(50).optional(),
+  sourceStatus: EvalFeedbackSourceStatusSchema,
+});
+export type EvalFeedbackView = z.infer<typeof EvalFeedbackViewSchema>;
+
+export const EvalFeedbackStatsSchema = z.object({
+  useful: z.number().int().nonnegative(),
+  unsolved: z.number().int().nonnegative(),
+  /** Active unsolved feedback waiting for review/adoption. */
+  pending: z.number().int().nonnegative(),
+  total: z.number().int().nonnegative(),
+  /** Active votes whose source session/entry/run reference is no longer verifiable. */
+  unavailable: z.number().int().nonnegative(),
+});
+export type EvalFeedbackStats = z.infer<typeof EvalFeedbackStatsSchema>;
+
+export const EvalFeedbackSessionViewSchema = z.object({
+  sessionId: z.string(),
+  items: z.array(EvalFeedbackViewSchema),
+  stats: EvalFeedbackStatsSchema,
+});
+export type EvalFeedbackSessionView = z.infer<typeof EvalFeedbackSessionViewSchema>;
+
+export const EvalFeedbackExportSchema = z.object({
+  generatedAt: z.number(),
+  totals: EvalFeedbackStatsSchema,
+  byScenario: z.array(
+    z.object({
+      scenarioId: z.string().nullable(),
+      useful: z.number().int().nonnegative(),
+      unsolved: z.number().int().nonnegative(),
+      pending: z.number().int().nonnegative(),
+      total: z.number().int().nonnegative(),
+    }),
+  ),
+  byReason: z.array(
+    z.object({
+      reasonCode: z.union([EvalFeedbackReasonCodeSchema, z.literal("unspecified")]),
+      count: z.number().int().nonnegative(),
+    }),
+  ),
+  retentionDays: z.number().int().positive(),
+});
+export type EvalFeedbackExport = z.infer<typeof EvalFeedbackExportSchema>;
+
+export const EvalFeedbackRequestRecordSchema = z.object({
+  schemaVersion: z.literal(1),
+  requestId: z.string(),
+  scope: z.object({ sessionId: z.string(), entryId: z.string() }),
+  payloadDigest: z.string(),
+  status: z.literal("completed"),
+  response: EvalFeedbackViewSchema,
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+export type EvalFeedbackRequestRecord = z.infer<typeof EvalFeedbackRequestRecordSchema>;
 
 // ---------------------------------------------------------------------------
 // WebSocket frames

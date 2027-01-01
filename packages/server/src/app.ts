@@ -28,6 +28,7 @@ import {
   CreateSkillInputSchema,
   EvalAutomationControlInputSchema,
   EvalAutomationStartInputSchema,
+  EvalFeedbackInputSchema,
   EvalSuiteInputSchema,
   EvaluateProposalInputSchema,
   ExportFormatSchema,
@@ -1416,6 +1417,38 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
       if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
       const result = await runtime.takeoverEvalCycleAutomation(id, parsed.data);
       return reply.code(202).send(result);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  // D01 feedback: explicit user votes for completed replies with stable server-derived references.
+  // Read/submit never triggers discovery scans or model calls; source ownership is verified server-side.
+  app.get("/api/evals/feedback", async (request, reply) => {
+    const query = request.query as Record<string, unknown>;
+    const sessionId = typeof query.sessionId === "string" ? query.sessionId.trim() : "";
+    if (!sessionId) return sendError(reply, new RuntimeError("INVALID_COMMAND", "缺少 sessionId"));
+    try {
+      return await runtime.getEvalFeedback(sessionId);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.get("/api/evals/feedback/export", async (_request, reply) => {
+    try {
+      return await runtime.exportEvalFeedback();
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.put("/api/evals/feedback/:entryId", async (request, reply) => {
+    const { entryId } = request.params as { entryId: string };
+    const parsed = parseJsonSafe(EvalFeedbackInputSchema, request.body ?? {});
+    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
+    try {
+      return await runtime.putEvalFeedback(entryId, parsed.data);
     } catch (err) {
       return sendError(reply, err);
     }

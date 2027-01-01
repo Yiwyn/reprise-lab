@@ -27,6 +27,10 @@ import type {
   EvalAutomationControlInput,
   EvalAutomationControlResult,
   EvalAutomationStartInput,
+  EvalFeedbackExport,
+  EvalFeedbackInput,
+  EvalFeedbackSessionView,
+  EvalFeedbackView,
   ImportEvalCycleSessionInput,
   StartEvalCycleEvolutionInput,
   UpdateEvalCycleInput,
@@ -445,6 +449,14 @@ export const api = {
       method: "POST",
       body: JSON.stringify(input),
     }),
+  getEvalFeedback: (sessionId: string) =>
+    apiFetch<EvalFeedbackSessionView>(`/api/evals/feedback?sessionId=${encodeURIComponent(sessionId)}`),
+  putEvalFeedback: (entryId: string, input: EvalFeedbackInput) =>
+    apiFetch<EvalFeedbackView>(`/api/evals/feedback/${encodeURIComponent(entryId)}`, {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+  exportEvalFeedback: () => apiFetch<EvalFeedbackExport>("/api/evals/feedback/export"),
   getEvalDiagnosis: (id: string) => apiFetch<EvalDiagnosis>(`/api/evals/analyses/${encodeURIComponent(id)}`),
   deleteEvalDiagnosis: (id: string) =>
     apiFetch<{ ok: true }>(`/api/evals/analyses/${encodeURIComponent(id)}`, { method: "DELETE" }),

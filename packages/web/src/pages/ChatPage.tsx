@@ -554,7 +554,13 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
                   {zh.scenarioRequiredSession}
                 </AlertBox>
               )}
-              {ready && <Timeline onRespondPermission={respondPermission} onRetry={retryLast} />}
+              {ready && (
+                <Timeline
+                  onRespondPermission={respondPermission}
+                  onRetry={retryLast}
+                  feedbackEnabled={config.accessRole !== "normal"}
+                />
+              )}
             </>
           )}
         </div>

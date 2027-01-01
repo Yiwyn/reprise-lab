@@ -88,6 +88,17 @@ export type {
   AutomationRecoverySummary,
   AutomationStartInput,
 } from "./evals/automation-coordinator.js";
+export {
+  FeedbackStore,
+  DEFAULT_FEEDBACK_RETENTION_DAYS,
+  buildFeedbackExport,
+  feedbackIdFor,
+  feedbackPayloadDigest,
+  feedbackView,
+  isFeedbackEvidenceAvailable,
+  summarizeFeedbackViews,
+} from "./evals/feedback.js";
+export type { FeedbackPruneResult, FeedbackStoreOptions } from "./evals/feedback.js";
 export { EvalStore, isSafeEvalId } from "./evals/store.js";
 export type { EvalStoreOptions } from "./evals/store.js";
 export { AUTOMATION_DECISION_COMMANDS, automationOperationKey, decide, isAutomationReasonCode } from "./evals/automation.js";

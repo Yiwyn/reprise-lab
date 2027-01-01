@@ -24,6 +24,11 @@ import type {
   EvalCheck,
   EvalCycle,
   EvalCycleReport,
+  EvalFeedbackExport,
+  EvalFeedbackInput,
+  EvalFeedbackRecord,
+  EvalFeedbackSessionView,
+  EvalFeedbackView,
   EvalDiagnosis,
   EvalJob,
   EvalPrecheckResult,
@@ -100,6 +105,7 @@ import type {
   EvalCycleAutomationView,
 } from "@reprise-lab/protocol";
 import {
+  EvalFeedbackInputSchema,
   ScenarioPromptInputSchema,
   ScenarioPromptUpdateInputSchema,
   ScenarioSkillInputSchema,
@@ -113,6 +119,14 @@ import { AutomationBudgetLedger } from "./evals/budget.js";
 import { AutomationCoordinator, type AutomationCoordinatorActions } from "./evals/automation-coordinator.js";
 import { AutomationStore, automationPayloadDigest, isTerminalAutomationState } from "./evals/automation-store.js";
 import { extractEvalTasksFromSession } from "./evals/from-session.js";
+import {
+  FeedbackStore,
+  buildFeedbackExport,
+  feedbackIdFor,
+  feedbackPayloadDigest,
+  feedbackView,
+  summarizeFeedbackViews,
+} from "./evals/feedback.js";
 import { EvalStore } from "./evals/store.js";
 import { EventHub } from "./events/event-hub.js";
 import {
@@ -221,6 +235,7 @@ export class Runtime implements AgentService {
   private rawConfig: Record<string, unknown>;
   private modelOpQueue: Promise<unknown> = Promise.resolve();
   private readonly automationLocks = new Map<string, Promise<void>>();
+  private readonly feedbackLocks = new Map<string, Promise<void>>();
 
   private constructor(
     private readonly kernel: Kernel,
@@ -239,6 +254,7 @@ export class Runtime implements AgentService {
     private readonly automationLedger: AutomationBudgetLedger,
     private readonly automationStore: AutomationStore,
     private readonly automationCoordinator: AutomationCoordinator,
+    private readonly feedbackStore: FeedbackStore,
   ) {
     this.rawConfig = rawConfig;
     this.settings = settings;
@@ -370,9 +386,10 @@ export class Runtime implements AgentService {
       actions: automationActions,
       now: () => Date.now(),
     });
+    const feedbackStore = new FeedbackStore({ agentHome: kernel.agentHome });
     runtime = new Runtime(
       kernel, hub, broker, sidecar, memory, evals, scenarios, modelStore, attachments,
-      new Map(), configPath, rawConfig, settings, automationLedger, automationStore, automationCoordinator,
+      new Map(), configPath, rawConfig, settings, automationLedger, automationStore, automationCoordinator, feedbackStore,
     );
     // Startup order: EvalCenter constructed first (old jobs/cycles cleaned above), then
     // automation receipts/budget/evidence reconciliation; recovery never sends paid calls.
@@ -663,6 +680,186 @@ export class Runtime implements AgentService {
     return await this.controlEvalCycleAutomation(cycleId, "takeover", input);
   }
 
+  private async withFeedbackLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.feedbackLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = previous.then(() => current);
+    this.feedbackLocks.set(key, chained);
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.feedbackLocks.get(key) === chained) this.feedbackLocks.delete(key);
+    }
+  }
+
+  private async readFeedbackSource(sessionId: string): Promise<{
+    exists: boolean;
+    entries: Map<string, SessionEntryView>;
+    scenarioId: string | null;
+  }> {
+    let file: string | null = null;
+    try {
+      file = (await this.kernel.findSessionFile(sessionId)) ?? (await this.kernel.findArchivedSessionFile(sessionId)) ?? null;
+    } catch {
+      file = null;
+    }
+    const live = this.live.get(sessionId);
+    if (!file && live?.kernel.file) file = live.kernel.file;
+    if (!file) {
+      return { exists: Boolean(live), entries: new Map(), scenarioId: null };
+    }
+    let entries: SessionEntryView[] = [];
+    try {
+      entries = await this.readEntries(file);
+    } catch {
+      entries = [];
+    }
+    let marker: string | null = null;
+    try {
+      marker = await this.kernel.readSessionScenarioId(file);
+    } catch {
+      marker = null;
+    }
+    const scenarioId = marker && this.scenarios.get(marker) ? marker : null;
+    return { exists: true, entries: new Map(entries.map((entry) => [entry.id, entry])), scenarioId };
+  }
+
+  private feedbackSourceAvailable(
+    record: Pick<EvalFeedbackRecord, "entryId" | "runId">,
+    source: { exists: boolean; entries: Map<string, SessionEntryView> },
+  ): boolean {
+    if (!source.exists) return false;
+    const entry = source.entries.get(record.entryId);
+    if (!entry || entry.author !== "assistant" || entry.runId !== record.runId) return false;
+    return entry.blocks.some((block) => block.type === "text" && block.text.trim().length > 0);
+  }
+
+  async getEvalFeedback(sessionId: string): Promise<EvalFeedbackSessionView> {
+    const id = (sessionId ?? "").trim();
+    if (!id || id.length > 120) throw new RuntimeError("INVALID_COMMAND", "sessionId 无效");
+    const records = this.feedbackStore.listRecords().filter((record) => record.sessionId === id);
+    const source = await this.readFeedbackSource(id);
+    if (!source.exists && records.length === 0) throw new RuntimeError("NOT_FOUND", `会话不存在：${id}`);
+    const items: EvalFeedbackView[] = records
+      .map((record) =>
+        feedbackView(record, this.feedbackSourceAvailable(record, source) ? "available" : "unavailable"),
+      )
+      .sort((a, b) => a.entryId.localeCompare(b.entryId));
+    return { sessionId: id, items, stats: summarizeFeedbackViews(items) };
+  }
+
+  async putEvalFeedback(entryId: string, rawInput: EvalFeedbackInput): Promise<EvalFeedbackView> {
+    const entry = (entryId ?? "").trim();
+    if (!entry || entry.length > 240) throw new RuntimeError("INVALID_COMMAND", "entryId 无效");
+    const parsed = EvalFeedbackInputSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new RuntimeError(
+        "INVALID_COMMAND",
+        `反馈输入无效：${parsed.error.issues[0]?.message ?? "invalid"}`,
+      );
+    }
+    const input = parsed.data;
+    return await this.withFeedbackLock(`${input.sessionId}\0${entry}`, async () => {
+      const source = await this.readFeedbackSource(input.sessionId);
+      if (!source.exists) throw new RuntimeError("NOT_FOUND", `会话不存在：${input.sessionId}`);
+      const target = source.entries.get(entry);
+      if (!target || target.author !== "assistant") {
+        throw new RuntimeError("NOT_FOUND", "回答不存在或不属于该会话");
+      }
+      if (!target.blocks.some((block) => block.type === "text" && block.text.trim().length > 0)) {
+        throw new RuntimeError("NOT_FOUND", "回答不存在或不属于该会话");
+      }
+      const runId = target.runId;
+      if (!runId) throw new RuntimeError("INVALID_STATE", "该回答缺少稳定运行引用，无法记录反馈");
+
+      const digest = feedbackPayloadDigest(input.sessionId, entry, input);
+      const priorRequest = this.feedbackStore.getRequest(input.sessionId, entry, input.requestId);
+      if (priorRequest) {
+        if (priorRequest.payloadDigest !== digest) {
+          throw new RuntimeError("INVALID_STATE", "请求冲突：requestId 重放内容不一致");
+        }
+        return priorRequest.response;
+      }
+
+      const existing = this.feedbackStore.getRecord(input.sessionId, entry);
+      const currentRevision = existing?.revision ?? 0;
+      if (input.expectedRevision !== currentRevision) {
+        throw new RuntimeError(
+          "INVALID_STATE",
+          `修订冲突：反馈期望 revision=${input.expectedRevision}，当前=${currentRevision}`,
+        );
+      }
+      const now = Date.now();
+      const rating = input.rating === "clear" ? null : input.rating;
+      const reasonCode = input.rating === "unsolved" ? input.reasonCode : undefined;
+      const note = input.rating === "clear" ? undefined : input.note?.trim() ? input.note.trim() : undefined;
+      const record: EvalFeedbackRecord = {
+        schemaVersion: 1,
+        feedbackId: existing?.feedbackId ?? feedbackIdFor(input.sessionId, entry),
+        scenarioId: source.scenarioId,
+        workspaceId: this.kernel.workspaceId,
+        sessionId: input.sessionId,
+        entryId: entry,
+        runId,
+        rating,
+        ...(reasonCode !== undefined ? { reasonCode } : {}),
+        ...(note !== undefined ? { note } : {}),
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+        revision: currentRevision + 1,
+      };
+      const response = feedbackView(record, "available");
+      const requestRecord = {
+        schemaVersion: 1 as const,
+        requestId: input.requestId,
+        scope: { sessionId: input.sessionId, entryId: entry },
+        payloadDigest: digest,
+        status: "completed" as const,
+        response,
+        createdAt: now,
+        updatedAt: now,
+      };
+      let recordSaved = false;
+      try {
+        this.feedbackStore.saveRecord(record);
+        recordSaved = true;
+        this.feedbackStore.saveRequest(requestRecord);
+      } catch {
+        if (recordSaved) {
+          try {
+            if (existing) this.feedbackStore.saveRecord(existing);
+            else this.feedbackStore.deleteRecord(input.sessionId, entry);
+          } catch {
+            // best-effort rollback; original error is reported below
+          }
+        }
+        throw new RuntimeError("INTERNAL", "保存反馈失败，请稍后重试");
+      }
+      return response;
+    });
+  }
+
+  async exportEvalFeedback(): Promise<EvalFeedbackExport> {
+    const records = this.feedbackStore.listRecords();
+    const sources = new Map<string, { exists: boolean; entries: Map<string, SessionEntryView>; scenarioId: string | null }>();
+    for (const record of records) {
+      if (!sources.has(record.sessionId)) {
+        sources.set(record.sessionId, await this.readFeedbackSource(record.sessionId));
+      }
+    }
+    const views = records.map((record) => {
+      const source = sources.get(record.sessionId);
+      const available = source ? this.feedbackSourceAvailable(record, source) : false;
+      return feedbackView(record, available ? "available" : "unavailable");
+    });
+    return buildFeedbackExport(views, Date.now());
+  }
+
   private assertNoActiveAutomationForCycle(cycleId: string | null | undefined, action: string): void {
     if (!cycleId) return;
     const open = this.automationStore.listOpenAttemptsForCycle(cycleId);
@@ -766,7 +963,13 @@ export class Runtime implements AgentService {
         live.userTexts = [];
         const observation = live.discoveryRun;
         delete live.discoveryRun;
-        if (live.scenarioId && observation?.runId === draft.payload.runId && draft.payload.stopReason !== "aborted") {
+        const authorizedScenario = live.scenarioId ? this.scenarios.get(live.scenarioId) : null;
+        if (
+          live.scenarioId &&
+          authorizedScenario?.discoveryEnabled === true &&
+          observation?.runId === draft.payload.runId &&
+          draft.payload.stopReason !== "aborted"
+        ) {
           try {
             const evidence = observation.evidence(texts);
             if (evidence) {

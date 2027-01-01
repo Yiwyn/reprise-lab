@@ -1,11 +1,20 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, Button } from "@heroui/react";
 import { ChevronDown, ChevronRight, GitFork, ListTree } from "lucide-react";
-import type { ContentBlock, ImageAttachmentRef, PermissionDecision, SessionEntryView } from "@reprise-lab/protocol";
+import type {
+  ContentBlock,
+  EvalFeedbackInput,
+  EvalFeedbackView,
+  ImageAttachmentRef,
+  PermissionDecision,
+  SessionEntryView,
+} from "@reprise-lab/protocol";
+import { api } from "../api";
 import { zh } from "../i18n/zh";
 import { useSessionStore } from "../state/sessionStore";
 import type { ToolStatus, ToolView } from "../state/reducer";
 import { AttachmentImage } from "./AttachmentImage";
+import { FeedbackControls, type FeedbackSubmitPayload } from "./FeedbackControls";
 import { Markdown } from "./Markdown";
 import { PermissionCard } from "./PermissionCard";
 import { ThinkingBlock } from "./ThinkingBlock";
@@ -113,11 +122,13 @@ function AssistantBubble({
   tools,
   toolResults,
   onFork,
+  footer,
 }: {
   entry: SessionEntryView;
   tools: Record<string, ToolView>;
   toolResults: Map<string, ToolResultBlock>;
   onFork?: () => void;
+  footer?: ReactNode;
 }) {
   if (entry.blocks.length === 0) return null;
   const duration = formatDuration(entry.meta?.durationMs);
@@ -136,6 +147,7 @@ function AssistantBubble({
           <BlockView key={i} block={b} tools={tools} toolResults={toolResults} />
         ))}
       </div>
+      {footer}
     </div>
   );
 }
@@ -267,15 +279,30 @@ function StreamingBubble({ thinking, text }: { thinking: string; text: string })
   );
 }
 
+export interface FeedbackViewBinding {
+  items: Record<string, EvalFeedbackView>;
+  busyEntryId: string | null;
+  errors: Record<string, string>;
+  onSubmit: (entryId: string, payload: FeedbackSubmitPayload) => Promise<boolean>;
+  onClear: (entryId: string) => Promise<boolean>;
+  onRetry: (entryId: string) => void;
+}
+
+function hasFeedbackEligibleText(entry: SessionEntryView): boolean {
+  return entry.blocks.some((block) => block.type === "text" && block.text.trim().length > 0);
+}
+
 /** Render a list of session entries as chat bubbles. Shared by the live timeline and the replay page. */
 export function EntriesView({
   entries,
   tools = EMPTY_TOOLS,
   onFork,
+  feedback,
 }: {
   entries: SessionEntryView[];
   tools?: Record<string, ToolView>;
   onFork?: (entryId: string) => void;
+  feedback?: FeedbackViewBinding;
 }) {
   const toolResults = useMemo(() => {
     const map = new Map<string, ToolResultBlock>();
@@ -334,6 +361,8 @@ export function EntriesView({
         );
         i = j - 1;
       } else {
+        const eligibleFeedback =
+          feedback && entry.runId && !isProcessEntry(entry) && hasFeedbackEligibleText(entry);
         items.push(
           <AssistantBubble
             key={entry.id}
@@ -341,6 +370,19 @@ export function EntriesView({
             tools={tools}
             toolResults={toolResults}
             onFork={onFork ? () => onFork(entry.id) : undefined}
+            footer={
+              eligibleFeedback ? (
+                <FeedbackControls
+                  entryId={entry.id}
+                  view={feedback.items[entry.id]}
+                  busy={feedback.busyEntryId === entry.id}
+                  error={feedback.errors[entry.id] ?? null}
+                  onSubmit={(payload) => feedback.onSubmit(entry.id, payload)}
+                  onClear={() => feedback.onClear(entry.id)}
+                  onRetry={() => feedback.onRetry(entry.id)}
+                />
+              ) : undefined
+            }
           />,
         );
       }
@@ -349,14 +391,125 @@ export function EntriesView({
   return <>{items}</>;
 }
 
+function newFeedbackRequestId(): string {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return `ui-feedback-${crypto.randomUUID()}`;
+    }
+  } catch {
+    // fall through
+  }
+  return `ui-feedback-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export function Timeline({
   onRespondPermission,
   onRetry,
+  feedbackEnabled = false,
 }: {
   onRespondPermission: (requestId: string, decision: PermissionDecision) => Promise<void>;
   onRetry?: () => Promise<void>;
+  feedbackEnabled?: boolean;
 }) {
   const state = useSessionStore();
+  const sessionId = state.sessionId;
+  const [feedbackItems, setFeedbackItems] = useState<Record<string, EvalFeedbackView>>({});
+  const feedbackItemsRef = useRef<Record<string, EvalFeedbackView>>({});
+  const [feedbackBusy, setFeedbackBusy] = useState<string | null>(null);
+  const feedbackBusyRef = useRef<string | null>(null);
+  const [feedbackErrors, setFeedbackErrors] = useState<Record<string, string>>({});
+  const lastAttemptRef = useRef<Map<string, EvalFeedbackInput>>(new Map());
+
+  const setItems = (updater: (prev: Record<string, EvalFeedbackView>) => Record<string, EvalFeedbackView>) => {
+    setFeedbackItems((prev) => {
+      const next = updater(prev);
+      feedbackItemsRef.current = next;
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    setItems(() => ({}));
+    setFeedbackErrors({});
+    lastAttemptRef.current.clear();
+    feedbackBusyRef.current = null;
+    setFeedbackBusy(null);
+    if (!feedbackEnabled || !sessionId) return;
+    let cancelled = false;
+    api
+      .getEvalFeedback(sessionId)
+      .then((res) => {
+        if (cancelled) return;
+        const map: Record<string, EvalFeedbackView> = {};
+        for (const item of res.items) map[item.entryId] = item;
+        setItems(() => map);
+      })
+      .catch(() => {
+        // Feedback state is optional: load failures must never block the conversation.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId, feedbackEnabled]);
+
+  const sendFeedbackInput = async (entryId: string, input: EvalFeedbackInput): Promise<boolean> => {
+    if (!feedbackEnabled) return false;
+    if (feedbackBusyRef.current === entryId) return false;
+    feedbackBusyRef.current = entryId;
+    setFeedbackBusy(entryId);
+    lastAttemptRef.current.set(entryId, input);
+    try {
+      const view = await api.putEvalFeedback(entryId, input);
+      setItems((prev) => ({ ...prev, [entryId]: view }));
+      setFeedbackErrors((prev) => {
+        const next = { ...prev };
+        delete next[entryId];
+        return next;
+      });
+      lastAttemptRef.current.delete(entryId);
+      return true;
+    } catch (err) {
+      setFeedbackErrors((prev) => ({
+        ...prev,
+        [entryId]: err instanceof Error ? err.message : String(err),
+      }));
+      return false;
+    } finally {
+      feedbackBusyRef.current = null;
+      setFeedbackBusy(null);
+    }
+  };
+
+  const submitFeedback = async (entryId: string, payload: FeedbackSubmitPayload): Promise<boolean> => {
+    if (!sessionId) return false;
+    const current = feedbackItemsRef.current[entryId];
+    const input: EvalFeedbackInput = {
+      requestId: newFeedbackRequestId(),
+      sessionId,
+      expectedRevision: current?.revision ?? 0,
+      rating: payload.rating,
+      ...(payload.reasonCode ? { reasonCode: payload.reasonCode } : {}),
+      ...(payload.note ? { note: payload.note } : {}),
+    };
+    return await sendFeedbackInput(entryId, input);
+  };
+
+  const clearFeedback = async (entryId: string): Promise<boolean> => {
+    if (!sessionId) return false;
+    const current = feedbackItemsRef.current[entryId];
+    const input: EvalFeedbackInput = {
+      requestId: newFeedbackRequestId(),
+      sessionId,
+      expectedRevision: current?.revision ?? 0,
+      rating: "clear",
+    };
+    return await sendFeedbackInput(entryId, input);
+  };
+
+  const retryFeedback = (entryId: string) => {
+    const input = lastAttemptRef.current.get(entryId);
+    if (input) void sendFeedbackInput(entryId, input);
+  };
 
   const empty =
     state.entries.length === 0 && !state.streaming && state.pendingPermissions.length === 0 && !state.lastError;
@@ -364,7 +517,22 @@ export function Timeline({
   return (
     <div className="flex flex-col gap-4">
       {empty && <div className="py-12 text-center text-sm text-muted">{zh.emptyTimeline}</div>}
-      <EntriesView entries={state.entries} tools={state.tools} />
+      <EntriesView
+        entries={state.entries}
+        tools={state.tools}
+        feedback={
+          feedbackEnabled
+            ? {
+                items: feedbackItems,
+                busyEntryId: feedbackBusy,
+                errors: feedbackErrors,
+                onSubmit: submitFeedback,
+                onClear: clearFeedback,
+                onRetry: retryFeedback,
+              }
+            : undefined
+        }
+      />
       {state.streaming && <StreamingBubble thinking={state.streaming.thinking} text={state.streaming.text} />}
       {state.pendingPermissions.map((p) => (
         <PermissionCard key={p.requestId} request={p} onRespond={onRespondPermission} />

@@ -293,6 +293,27 @@ export function applySessionEvent(state: SessionViewState, event: SessionEvent):
         }
         next.streaming = null;
       }
+      if (event.payload.replyEntryId && event.payload.runId) {
+        // The server persisted runId -> stable session entry id after the final reply was stored.
+        // Replace the synthetic live id so feedback always posts against the stable reference.
+        let index = -1;
+        for (let i = next.entries.length - 1; i >= 0; i--) {
+          const e = next.entries[i];
+          if (
+            e.author === "assistant" &&
+            e.blocks.some((b) => b.type === "text" && b.text.trim().length > 0) &&
+            !e.blocks.some((b) => b.type === "tool_call")
+          ) {
+            index = i;
+            break;
+          }
+        }
+        if (index >= 0) {
+          const stableId = event.payload.replyEntryId;
+          const runId = event.payload.runId;
+          next.entries = next.entries.map((e, i) => (i === index ? { ...e, id: stableId, runId } : e));
+        }
+      }
       let toolsChanged = false;
       const tools: Record<string, ToolView> = { ...next.tools };
       for (const [id, t] of Object.entries(tools)) {

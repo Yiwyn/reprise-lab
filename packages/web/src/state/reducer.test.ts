@@ -189,6 +189,36 @@ describe("session reducer", () => {
     expect(s.info?.title).toBe("新标题");
   });
 
+  it("replaces the synthetic live reply id with the persisted stable entryId and runId", () => {
+    seq = 0;
+    let s = stateFromSnapshot(snapshot);
+    s = applySessionEvent(s, ev("run.started", { runId: "run_1", model: "mockllm/mock-1" }));
+    s = applySessionEvent(s, ev("message.delta", { messageId: "m_1", channel: "text", delta: "先查一下" }));
+    s = applySessionEvent(
+      s,
+      ev("message.completed", {
+        messageId: "m_1",
+        blocks: [
+          { type: "text", text: "先查一下" },
+          { type: "tool_call", id: "c1", name: "read", arguments: {} },
+        ],
+        meta: {},
+      }),
+    );
+    s = applySessionEvent(s, ev("message.delta", { messageId: "m_2", channel: "text", delta: "最终回答" }));
+    s = applySessionEvent(
+      s,
+      ev("message.completed", { messageId: "m_2", blocks: [{ type: "text", text: "最终回答" }], meta: { stopReason: "stop" } }),
+    );
+    expect(s.entries.filter((e) => e.author === "assistant").every((e) => !e.runId)).toBe(true);
+    s = applySessionEvent(s, ev("run.completed", { runId: "run_1", stopReason: "completed", replyEntryId: "entry_stable_1" }));
+    const assistants = s.entries.filter((e) => e.author === "assistant");
+    expect(assistants[0]).toMatchObject({ id: "m_1" });
+    expect(assistants[0]?.runId).toBeUndefined();
+    expect(assistants[1]).toMatchObject({ id: "entry_stable_1", runId: "run_1" });
+    expect(s.entries.filter((e) => e.id === "entry_stable_1")).toHaveLength(1);
+  });
+
   it("carries usage from snapshot", () => {
     const s = stateFromSnapshot({
       ...snapshot,

@@ -35,6 +35,7 @@ import {
   type Tool as PiMcpTool,
 } from "@earendil-works/pi-mcp";
 import { projectSkillsDirFor, workspaceIdFor } from "../skills/dirs.js";
+import { FEEDBACK_RUN_ENTRY_CUSTOM_TYPE } from "@reprise-lab/protocol";
 import type {
   ContentBlock,
   CreateMcpServerInput,
@@ -463,7 +464,43 @@ function emitUsage(st: MapState, emit: (draft: SessionEventInput) => void): void
   emit({ type: "usage.updated", payload });
 }
 
-function mapSessionEvent(event: AgentSessionEvent, emit: (draft: SessionEventInput) => void, st: MapState): void {
+function hasToolCallContent(content: unknown): boolean {
+  return Array.isArray(content) && content.some((part) => part && typeof part === "object" && (part as { type?: unknown }).type === "toolCall");
+}
+
+/** Last persisted final assistant reply entry (ignores intermediate tool-use messages). */
+function lastCompletedReplyEntryId(entries: readonly unknown[]): string | undefined {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i] as { type?: unknown; id?: unknown; message?: Record<string, unknown> } | null;
+    if (!entry || entry.type !== "message" || typeof entry.id !== "string") continue;
+    const msg = entry.message;
+    if (!msg || msg.role !== "assistant") continue;
+    if (msg.stopReason === "toolUse" || hasToolCallContent(msg.content)) continue;
+    if (extractText(msg.content).trim().length === 0) continue;
+    return entry.id;
+  }
+  return undefined;
+}
+
+/** Continue run_N numbering after reopening an existing session so runIds stay unique per session. */
+function maxPersistedRunSeq(entries: readonly unknown[]): number {
+  let max = 0;
+  for (const entry of entries) {
+    const e = entry as { type?: unknown; customType?: unknown; data?: Record<string, unknown> } | null;
+    if (!e || e.type !== "custom" || e.customType !== FEEDBACK_RUN_ENTRY_CUSTOM_TYPE) continue;
+    const runId = typeof e.data?.runId === "string" ? e.data.runId : "";
+    const match = /^run_(\d+)$/.exec(runId);
+    if (match) max = Math.max(max, Number(match[1]));
+  }
+  return max;
+}
+
+function mapSessionEvent(
+  event: AgentSessionEvent,
+  emit: (draft: SessionEventInput) => void,
+  st: MapState,
+  extra?: { replyEntryId?: string },
+): void {
   switch (event.type) {
     case "agent_start": {
       st.currentRunId = `run_${++st.runSeq}`;
@@ -570,7 +607,12 @@ function mapSessionEvent(event: AgentSessionEvent, emit: (draft: SessionEventInp
       const error = stopReason === "error" ? { code: "KERNEL_ERROR", message: st.lastError ?? "模型调用失败" } : undefined;
       emit({
         type: "run.completed",
-        payload: { runId: st.currentRunId, stopReason, ...(error ? { error } : {}) },
+        payload: {
+          runId: st.currentRunId,
+          stopReason,
+          ...(error ? { error } : {}),
+          ...(extra?.replyEntryId ? { replyEntryId: extra.replyEntryId } : {}),
+        },
       });
       st.lastError = null;
       break;
@@ -2356,7 +2398,7 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
       const state: MapState = {
         messageSeq: 0,
         currentMessageId: "",
-        runSeq: 0,
+        runSeq: maxPersistedRunSeq(sessionManager.getEntries()),
         currentRunId: "",
         toolStarts: new Map(),
         lastUsage: null,
@@ -2366,7 +2408,28 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
         onUserMessage: (text) => hooks.onUserMessage?.(session.sessionId, text),
       };
       const emit = (draft: SessionEventInput) => hooks.emit(session.sessionId, draft);
-      const unsubscribe = session.subscribe((event) => mapSessionEvent(event, emit, state));
+      const unsubscribe = session.subscribe((event) => {
+        let extra: { replyEntryId?: string } | undefined;
+        if (event.type === "agent_settled") {
+          const aborted = Boolean((event as { aborted?: unknown }).aborted);
+          const stopReason = aborted ? "aborted" : state.lastError ? "error" : "completed";
+          if (stopReason === "completed") {
+            const replyEntryId = lastCompletedReplyEntryId(sessionManager.getEntries());
+            if (replyEntryId) {
+              try {
+                sessionManager.appendCustomEntry(FEEDBACK_RUN_ENTRY_CUSTOM_TYPE, {
+                  runId: state.currentRunId,
+                  entryId: replyEntryId,
+                });
+                extra = { replyEntryId };
+              } catch {
+                // Persisting the stable feedback reference is best-effort; never break the chat run.
+              }
+            }
+          }
+        }
+        mapSessionEvent(event, emit, state, extra);
+      });
       await session.bindExtensions({});
 
       return {

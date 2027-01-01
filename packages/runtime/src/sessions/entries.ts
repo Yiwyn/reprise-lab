@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { FEEDBACK_RUN_ENTRY_CUSTOM_TYPE } from "@reprise-lab/protocol";
 import type { ContentBlock, SessionEntryMeta, SessionEntryView, Usage } from "@reprise-lab/protocol";
 
 /** Inline image extracted from a pi session log (base64) for persistence into the attachment store. */
@@ -103,17 +104,36 @@ export function parseSessionEntriesJsonl(
   raw: string,
   onImage?: (image: ParsedEntryImage) => void,
 ): SessionEntryView[] {
-  const out: SessionEntryView[] = [];
+  const records: Record<string, unknown>[] = [];
   for (const line of raw.split("\n")) {
     if (!line.trim()) continue;
-    let entry: Record<string, unknown>;
     try {
-      entry = JSON.parse(line) as Record<string, unknown>;
+      const parsed = JSON.parse(line) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        records.push(parsed as Record<string, unknown>);
+      }
     } catch {
-      continue;
+      // skip malformed lines
     }
+  }
+  // Persisted run mappings may appear after the assistant entry they annotate.
+  const runByEntryId = new Map<string, string>();
+  for (const entry of records) {
+    if (entry.type !== "custom" || entry.customType !== FEEDBACK_RUN_ENTRY_CUSTOM_TYPE) continue;
+    const data = entry.data as Record<string, unknown> | undefined;
+    if (data && typeof data.runId === "string" && data.runId && typeof data.entryId === "string" && data.entryId) {
+      runByEntryId.set(data.entryId, data.runId);
+    }
+  }
+  const out: SessionEntryView[] = [];
+  for (const entry of records) {
     const view = toEntryView(entry, onImage);
-    if (view) out.push(view);
+    if (!view) continue;
+    if (view.author === "assistant") {
+      const runId = runByEntryId.get(view.id);
+      if (runId) view.runId = runId;
+    }
+    out.push(view);
   }
   return out;
 }

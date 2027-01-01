@@ -43,6 +43,13 @@ import {
   AutomationRequestRecordSchema,
   AutomationRunSnapshotSchema,
   StepReceiptSchema,
+  EvalFeedbackInputSchema,
+  EvalFeedbackRecordSchema,
+  EvalFeedbackViewSchema,
+  EvalFeedbackRequestRecordSchema,
+  EvalFeedbackExportSchema,
+  SessionEntryViewSchema,
+  SessionEventPayloadSchemas,
   ExportFormatSchema,
   ForkSessionInputSchema,
   McpServerConfigInputSchema,
@@ -1530,5 +1537,84 @@ describe("automation protocol schemas (A01)", () => {
     });
     expect(request.status).toBe("accepted");
     expect(() => AutomationAttemptSchema.parse({ ...attempt, mode: "off" })).toThrow();
+  });
+});
+
+
+describe("feedback protocol schemas (D01)", () => {
+  it("validates feedback input, record, view, request and grouped export schemas", () => {
+    const input = EvalFeedbackInputSchema.parse({
+      requestId: "req_1",
+      sessionId: "sess_1",
+      expectedRevision: 0,
+      rating: "unsolved",
+      reasonCode: "missing_evidence",
+      note: "  缺少日志证据  ",
+    });
+    expect(input.note).toBe("缺少日志证据");
+    expect(() => EvalFeedbackInputSchema.parse({ ...input, note: "x".repeat(501) })).toThrow();
+    expect(() => EvalFeedbackInputSchema.parse({ ...input, rating: "useful" })).toThrow();
+    expect(() => EvalFeedbackInputSchema.parse({ ...input, rating: "clear" })).toThrow();
+    expect(EvalFeedbackInputSchema.parse({ ...input, rating: "clear", reasonCode: undefined, note: undefined }).rating).toBe("clear");
+
+    const record = EvalFeedbackRecordSchema.parse({
+      schemaVersion: 1,
+      feedbackId: "fb_1",
+      scenarioId: "crm",
+      workspaceId: "w_1",
+      sessionId: "sess_1",
+      entryId: "a1",
+      runId: "run_1",
+      rating: "useful",
+      createdAt: 1,
+      updatedAt: 2,
+      revision: 1,
+    });
+    expect(() => EvalFeedbackRecordSchema.parse({ ...record, schemaVersion: 2 })).toThrow();
+    expect(() => EvalFeedbackRecordSchema.parse({ ...record, rating: "clear" })).toThrow();
+    expect(record.note).toBeUndefined();
+
+    const view = EvalFeedbackViewSchema.parse({ ...record, schemaVersion: undefined, sourceStatus: "available" });
+    expect(view.sourceStatus).toBe("available");
+    expect(EvalFeedbackViewSchema.parse({ ...view, rating: null, sourceStatus: "unavailable" }).rating).toBeNull();
+    const request = EvalFeedbackRequestRecordSchema.parse({
+      schemaVersion: 1,
+      requestId: "req_1",
+      scope: { sessionId: "sess_1", entryId: "a1" },
+      payloadDigest: "digest",
+      status: "completed",
+      response: view,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    expect(request.response.entryId).toBe("a1");
+    const exported = EvalFeedbackExportSchema.parse({
+      generatedAt: 3,
+      totals: { useful: 0, unsolved: 1, pending: 1, total: 1, unavailable: 0 },
+      byScenario: [{ scenarioId: "crm", useful: 0, unsolved: 1, pending: 1, total: 1 }],
+      byReason: [{ reasonCode: "missing_evidence", count: 1 }],
+      retentionDays: 30,
+    });
+    expect(exported.totals.pending).toBe(1);
+  });
+
+  it("keeps runId and optional replyEntryId backward compatible", () => {
+    const entry = SessionEntryViewSchema.parse({
+      id: "a1",
+      parentId: "u1",
+      ts: 1,
+      author: "assistant",
+      blocks: [{ type: "text", text: "ok" }],
+      runId: "run_1",
+    });
+    expect(entry.runId).toBe("run_1");
+    expect(SessionEntryViewSchema.parse({ ...entry, runId: undefined }).runId).toBeUndefined();
+    expect(SessionEventPayloadSchemas["run.completed"].parse({ runId: "run_1", stopReason: "completed" })).toEqual({
+      runId: "run_1",
+      stopReason: "completed",
+    });
+    expect(
+      SessionEventPayloadSchemas["run.completed"].parse({ runId: "run_1", stopReason: "completed", replyEntryId: "a1" }).replyEntryId,
+    ).toBe("a1");
   });
 });

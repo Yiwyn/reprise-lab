@@ -15,7 +15,8 @@
 | `AutomationAttempt` | A01 已实现 / A03 扩展 | **一次自动推进**：`schemaVersion:1` + `id, cycleId, scenarioId, requestId, revision, createdAt, updatedAt, initiatedBy, mode, policyRevision, state, step, budget, usage, replayMode`；可选 `sourceIssueId, jobId, jobOperationKey, replayAuthorized, nextRoundAuthorized, diagnosisId, suiteId, suiteUpdatedAt, baselineRunId, proposalId, fullRunId, reasonCode, nextAction, snapshot`（快照可选 `workspace`） | 不复制 `EvalCycle` 历史事件；不从旧循环回填；不自动调用 `approveProposal` 或写生效资源 | 已实现（协议 + `automation-store.ts`）；A03 持久化 `jobId+jobOperationKey` 与授权范围；旧数据无此记录属正常，读取方必须容忍缺失 |
 | `StepReceipt` | A01 已实现 / A02 接入 / A03 运行 | 自动推进每一步的幂等收据：`schemaVersion:1` + `attemptId, step, ordinal, operationKey, state, jobId?, attemptRevision?, resultRef?, reservedUsage, actualUsage?, startedAt?, settledAt?`；唯一键 `attemptId + step + ordinal`；`state` 为 `reserved/running/completed/failed/cancelled/unknown` | 不按当前时间重建键；恢复沿用原键；已结算收据不能重复结算 | 已实现协议与 store；A02 预算核销接入；A03 将 `jobId+operationKey+attemptRevision` 写入收据并在 coordinator 中驱动/对账 |
 | 控制事件 | A01 已实现 | `automation.started / step_scheduled / step_completed / paused / stopped / cancelled / awaiting_approval / taken_over`；`schemaVersion:1` + `id, attemptId, cycleId, scenarioId, kind, actor, ts, reasonCode?, reason?, refs?`；记录 actor、时间、原因、引用；strict schema 拒绝额外 prompt/日志字段 | 不作为业务时间线唯一来源（`EvalCycle.events` 仍保留业务事件）；`id` 去重 | 已实现（协议 + `automation-store.ts`） |
-| `Signal` | 拟新增 · D01/D02 | 一次可定位的纠错/反馈/工具故障原始线索；唯一键 = 工作区+场景+session+run/entry+kind+稳定证据 ID；重复投递不增加次数，改票按 `revision` 更新 | 不复制整段会话/图片/请求头；不扫描未授权历史 | 未实现。已有 `EvalCycle.source.discovery` 仅作**历史证据**保留，不回填为 Signal |
+| `EvalFeedback` | D01 已实现 | 一条 assistant 回复的当前有效反馈：`schemaVersion:1` + 会话/条目/run/场景/工作区引用、`rating(useful|unsolved|null)`、`reasonCode?`、`note?<=500`、`revision`；同 session+entry 唯一记录，撤销置 null | 不复制整段回答/图片/工具返回/请求头；无稳定 runId 不建记录；来源失效标 unavailable 且禁自动分析 | 已实现（`evals/feedback.ts` + HTTP/Web）；`resourceRevisionRefs` 留待 V03 |
+| `Signal` | 拟新增 · D02（复用 D01 反馈） | 一次可定位的纠错/反馈/工具故障原始线索；唯一键 = 工作区+场景+session+run/entry+kind+稳定证据 ID；重复投递不增加次数，改票按 `revision` 更新 | 不复制整段会话/图片/请求头；不扫描未授权历史 | D01 反馈记录与稳定 runId 映射已就绪；Signal/Issue/Link 仍待 D02。已有 `EvalCycle.source.discovery` 仅作**历史证据**保留，不回填为 Signal |
 | `Issue` | 拟新增 · D02 | 同一业务问题的证据集合：`open/linked/dismissed/resolved`、`firstSeen/lastSeen/uniqueRuns/sourceRefs/confidenceReason/cycleId?` | 不能凭“你错了”或同工具名跨场景合并；合并/拆分必须可审计 | 未实现。旧自动草稿循环不会被回填 Issue |
 | `Link` | 拟新增 · D02 | `issueId + generation` 唯一的处理周期；先持久化意图再建循环；恢复时先查引用 | 不凭“列表没有”重复建循环 | 未实现 |
 | `ResourceRevision` | 拟新增 · V01 | 生效资源的**不可变快照**引用：版本 ID、资源键 `{target, workspaceId?, scenarioId?, name}`、父版本、时间、操作人、来源、内容摘要、存在性（`missing`/空串/空列表/`null` 分别编码）、快照引用、依赖摘要 | 不把演化环境快照当作生产发布快照；不存通用密钥/认证/会话/环境值/MCP 请求头 | 未实现。旧提案的 `previousContent` 只作历史对照，**不是完整可回滚版本** |
@@ -404,3 +405,39 @@ baseSHA + schemaVersion
 - E2E `e2e/smoke.mjs` 新增 2 项：真实 HTTP 流程（空视图→start 202→重放同 attempt→第二标签页 409→等待 awaiting_approval 无 snapshot/用量>0/预算合并 10000/提案 gatePassed 且未晋升/未写生效目录→暂停态守卫归档与改目标 409 BUSY“先停止并接管”→cancel 幂等→归档成功→takeover 转 stopped/taken_over）；E2E 共 345 项通过。`e2e/mock-llm.mjs` 增加合成 `AUTO_HTTP_*` 输出分支，仅离线使用。
 - 浏览器证据：用 `.claude/launch.json` 的 `reprise-lab`（`e2e/demo.mjs`，本地 mock LLM + 临时 agentHome）在 Browser 面板登录管理员令牌，经页面同源 API 合成 `auto-ui` 场景/来源会话/套件/策略并启动自动推进，打开 `/evals/cycles/<id>/decide` 验证面板展示“待人工审批 / att_… / 当前步骤：审批资格复核 / 修订 r14 / 来源与模式 / 下一步 / 已花费 Tokens 1344/10000 / 预算与可用额度（事后计量、policy r1、今日已用/剩余、单次上限、复用计划、不可估项）/ 下一步建议”，并确认无原始快照展示；截图保存为 `docs/screenshots/m7-a04-automation-panel.jpg`。浏览器点按交互（开始/暂停/恢复/取消/接管按钮、切循环迟到响应、刷新不重发）由面板代码守卫及服务端/E2E 测试覆盖，未引入 Playwright 自动化点击。
 - 未做/未验证：未在浏览器中自动点按全部控制按钮与双标签页 UI（由 HTTP 测试 + 面板守卫覆盖）；真实模型/真实业务数据（B04/R02）不涉及；未接 V02 release 意图恢复；G2 退回按运维步骤执行：撤下/禁用启动入口或移除场景策略 `policy.json` 阻止新 start，使用 `pause/cancel/takeover` 结束在途并等待清理，保留自动化 attempts/receipts/ledger 与草稿，随后手工四阶段流程继续可用（`Runtime` 手动守卫在终态清理后放行）。
+
+## 12. D01 落地回补（反馈入口、稳定引用与证据生命周期）
+
+### 12.1 协议与存储（`packages/protocol/src/index.ts` / `evals/feedback.ts`）
+
+- 协议新增：`EvalFeedbackRatingSchema`（`useful/unsolved`）、`EvalFeedbackReasonCodeSchema`（`fact_wrong/missing_evidence/missed_requirement/tool_failure/other`）、`EvalFeedbackInputSchema`（`requestId/sessionId/expectedRevision/rating: useful|unsolved|clear/reasonCode?/note?<=500`；仅 unsolved 可带 reasonCode，clear 不可带 note）、`EvalFeedbackRecordSchema`（`schemaVersion:1` + `feedbackId/scenarioId(null 允许)/workspaceId/sessionId/entryId/runId/rating(null 表示已撤销)/reasonCode?/note?/createdAt/updatedAt/revision/resourceRevisionRefs?`（D01 省略，V03 补运行开始生效资源引用，历史未知保持缺省））、`EvalFeedbackViewSchema`（追加 `sourceStatus: available|unavailable`）、`EvalFeedbackSessionViewSchema`（`sessionId/items/stats`）、`EvalFeedbackStatsSchema`（`useful/unsolved/pending(=active unsolved)/total/unavailable`）、`EvalFeedbackExportSchema`（`generatedAt/totals/byScenario/byReason/retentionDays`）、`EvalFeedbackRequestRecordSchema`（幂等请求记录，响应快照）。
+- 稳定引用：常量 `FEEDBACK_RUN_ENTRY_CUSTOM_TYPE = "reprise-lab.run_entry"`；`SessionEntryViewSchema` 增补可选 `runId`；`run.completed` 事件 payload 增补可选 `replyEntryId`。均为可选，旧会话/旧事件零回填。
+- 存储命名空间 `$AGENT_HOME/evals/feedback/`：`entries/<sha256(sessionId + "\0" + entryId)>.json` 与 `requests/<sha256(sessionId + "\0" + entryId + "\0" + requestId)>.json`（按会话+条目+请求分桶，避免不同会话相同 entryId/requestId 串用）；同目录临时文件+rename；读取不创建目录、不重写原件；未知 `schemaVersion`/损坏 JSON/字段无效/请求归属不一致抛 `RuntimeError("INVALID_STATE")` 并保留原件。记录只存引用与 ≤500 字备注，不复制整段回答、图片、工具返回或请求头。
+- 生命周期：`FeedbackStore.pruneExpired({now, retentionDays=30, keepFeedbackIds})` 删除超期未采纳记录及其幂等请求（备注一并删除）；`keepFeedbackIds` 中的已采纳记录仅去除备注并保留最小审计字段（问题/关联由 D02 提供对应 ID 集合）；默认保留期 30 天为建议值，需负责人上线前确认。
+
+### 12.2 运行时、稳定映射与发现授权（`kernel/sdk.ts` / `sessions/entries.ts` / `runtime.ts`）
+
+- 稳定映射：内核在 `agent_settled` 且 `stopReason=completed` 时从会话持久化条目中找到最后一条最终 assistant 回复（忽略 toolUse/含 toolCall 中间消息与空文本），先 `appendCustomEntry("reprise-lab.run_entry", {runId, entryId})` 再发出 `run.completed`（携带 `replyEntryId`）；持久化失败仅跳过映射，不阻断聊天。重新打开既有会话时从已有 `run_entry` 映射恢复最大 `run_N` 序号，重启后新运行续号为 `run_2` 等，避免 runId 重复。`parseSessionEntriesJsonl` 两遍解析，将映射写入 assistant 条目的 `runId`，忽略未知/无效 custom 条目；旧会话条目无 `runId`，不伪造。
+- Runtime 新增 `getEvalFeedback(sessionId)` / `putEvalFeedback(entryId, input)` / `exportEvalFeedback()`；`feedbackLocks` 按 `sessionId+entryId` 串行化投票写入。PUT 顺序：输入校验 → 会话/条目归属与回答角色/文本校验（session 可 active 或 archived；不存在 404；用户条目/错误条目 404；无稳定 `runId` 409 `INVALID_STATE`）→ `requestId` 幂等检查（同 payloadDigest 返回存储的首次响应且零写入，异内容 409 消息含 `requestId`）→ `expectedRevision` 校验（0 表示尚无记录，过期 409 消息含“修订冲突”）→ 生成/更新同一 `feedbackId`（`fb_` + 哈希），`scenarioId` 从会话场景标记且场景仍存在才关联（否则 null，不主动编造），`workspaceId` 取运行时工作区；保存记录与幂等响应（失败回滚并返回 500 `INTERNAL`“保存反馈失败，请稍后重试”，不泄漏路径）。
+- 视图与来源状态：GET 按会话返回全部记录（含 `rating:null` 的已撤销记录，供 UI 获取当前 revision）与实时统计；`sourceStatus` 在会话文件仍可定位（active 或 archive 可恢复）且条目仍为 assistant、`entry.runId === record.runId` 且包含非空文本时为 `available`，否则 `unavailable`（“证据不可用”）。来源失效后不得进入自动分析（导出 `isFeedbackEvidenceAvailable(view)`），也不能再新提交反馈；归档不失效、永久删除归档会话后失效。`clear` 将同记录 `rating` 置 null、移除 reasonCode/note、revision+1，统计与 pending 同步减少；不触碰任何已审批版本/发布。
+- 导出：`buildFeedbackExport` 仅输出总数、按场景（仅 scenarioId 与计数）和按原因分组计数，不含备注、entryId、sessionId、runId 或回答文本；`exportEvalFeedback` 异步计算来源可用计数（`unavailable`）。
+- 发现授权与解耦：活跃会话的旧版 `discoveryEnabled` 观察在 `run.started` 与 `run.completed` 各检查一次；运行中关闭场景或删除场景后不再创建自动草稿循环；关闭/无场景时显式反馈仍可读写；反馈读写、重连订阅不触发扫描、不创建 eval job/run、不调用模型。
+
+### 12.3 内部 HTTP 路由（`packages/server/src/app.ts`）
+
+- `GET /api/evals/feedback?sessionId=<id>` → 200 `{sessionId, items[EvalFeedbackView], stats}`；缺 sessionId 400 `INVALID_COMMAND`；无来源且无记录 404；有记录但来源失效仍返回 200 且条目带 `sourceStatus:"unavailable"`。
+- `PUT /api/evals/feedback/:entryId` → 200 `EvalFeedbackView`；body 为 `EvalFeedbackInputSchema`（失败 400）；未知资源/归属错误 404；无稳定引用/幂等冲突/修订冲突 409；存储失败 500 `INTERNAL`（可修正后重试）。全部沿用 `/api/evals` 管理员鉴权（普通 AK 403）。
+- `GET /api/evals/feedback/export` → 200 分组统计（无正文/标识）。
+
+### 12.4 Web 交互与现场映射（`Timeline.tsx` / `ChatPage.tsx` / `FeedbackControls.tsx` / `reducer.ts` / `api.ts`）
+
+- 协议类型与 `api.ts` 新增 3 个客户端方法；`reducer.ts` 在 `run.completed`（带 `replyEntryId` 与 `runId`）时把最后一条最终 assistant 文本条目（非 tool_call 过程块）的临时 `m_N` id 替换为持久化稳定 `entryId` 并附上 `runId`；过程条目与无映射历史条目保持无 `runId`。
+- `Timeline` 仅在管理员会话（`ChatPage` 传入 `feedbackEnabled = config.accessRole !== "normal"`）为带 `runId` 的最终非过程 assistant 文本回复渲染 `FeedbackControls`；加载失败静默降级不阻塞聊天；按 entry 使用 `feedbackBusyRef` 防双击；PUT 成功更新该条目并清错，失败保留旧视图、显示错误与“重试”按钮并复用同一 `requestId` 重试（网络未知结果也能幂等重放）；不写入聊天全局错误。
+- 控件：有用 / 没解决（展开负向面板：5 个原因单选 + 可选备注 500 字上限与计数 + 保存/取消）/ 撤销（仅有效票显示）；`sourceStatus=unavailable` 显示“证据不可用”并禁用提交；`data-testid`：`feedback-useful/unsolved/clear/reason-*/note/submit/cancel/error/retry/unavailable`。刷新只读取服务端状态，不自动产生反馈。
+
+### 12.5 验证与浏览器证据
+
+- 单测与全量：protocol **40**（新增 D01 schema 2 项）/ web **45**（reducer 稳定 entryId+runId）/ runtime **337**（新增 `evals-feedback.test.ts` 5 项：store 隔离/损坏 fail-closed、30 天清理与已采纳去备注、session 解析映射、Runtime 投票/改票/撤销/幂等/跨会话隔离/来源失效/导出去标识、非法输入与零模型/eval 作业）/ server **16**（新增 `feedback.test.ts` 3 项：HTTP 契约、实时聊天稳定映射+运行中关闭场景不发现+反馈存储故障后聊天已完成且重试成功+重连不产生反馈、跨重启 runId 续号与旧反馈来源可验）；`pnpm verify:offline` 通过（**438** 单测；e2e **346/346**；benchmark **1131/1131**）。
+- E2E `e2e/smoke.mjs` 新增 1 项 D01 流程：合成场景创建与 WS 运行、`run.completed` 带 `replyEntryId/runId` 与快照一致、空状态→有用→重放→同 requestId 异内容 409→修订冲突 409→没解决+原因+备注→统计/导出无正文与标识→撤销清空统计且关闭场景无自动循环。
+- 浏览器证据：`e2e/demo.mjs` 隔离 demo 经 Browser 面板进入合成会话 `/sessions/<id>`，验证“这条回答有帮助吗？”控件仅出现在带稳定 `runId` 的完成回复下；实际点按“有用”（服务端 revision 1）→“没解决”选“缺少证据”填写备注并保存（revision 2，统计 unsolved/pending 1）→刷新页面后仅一个有效记录且状态恢复（未自动产生新反馈）→点“撤销”后统计归零、撤销按钮消失；截图 `docs/screenshots/m7-d01-feedback.jpg`。
+- 未做/未验证：未引入 Playwright 自动点击；保存失败重试在服务端测试与控件逻辑中验证，浏览器未自动注入存储故障；D02 的 Signal/Issue/Link 与自动分析消费尚未接入（本卡只提供 `FeedbackStore`/视图与 `isFeedbackEvidenceAvailable` 守门）；V03 负责 `resourceRevisionRefs` 资源版本归因（当前为空/未设，历史 unknown 不回填）；保留期 30 天需负责人确认；未使用真实会话/真实模型（B04/R02）。

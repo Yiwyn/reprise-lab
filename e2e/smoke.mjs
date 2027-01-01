@@ -5645,6 +5645,124 @@ try {
   const notFound = await http(baseUrl, "/api/does-not-exist");
   check("unknown API returns JSON 404", notFound.status === 404 && notFound.json?.code === "NOT_FOUND", notFound.text);
 
+
+  // ---------- D01 feedback on completed replies + closed-scenario manual-only persistence ----------
+  const fbScenario = await http(baseUrl, "/api/scenarios", {
+    method: "POST",
+    body: {
+      id: "feedback-e2e",
+      name: "反馈闭环场景",
+      model: "mockllm/mock-1",
+      mcpServers: [],
+      skills: [],
+      discoveryEnabled: false,
+      systemPrompt: "FEEDBACK_RULE",
+    },
+  });
+  const fbSessionRes = await http(baseUrl, "/api/sessions", { method: "POST", body: { scenarioId: "feedback-e2e" } });
+  const fbSessionId = fbSessionRes.json?.id;
+  let fbCompleted = null;
+  if (fbSessionId) {
+    const wsFb = await openWs(wsUrl);
+    await wsFb.request("session.subscribe", { sessionId: fbSessionId, afterSeq: 0 });
+    const fbStart = wsFb.nextSeq();
+    await wsFb.request("session.command", { sessionId: fbSessionId, command: { type: "prompt", text: "不对，请重新回答反馈问题" } });
+    fbCompleted = await wsFb.waitEvent((e) => e.type === "run.completed", { from: fbStart });
+    wsFb.close();
+  }
+  const fbSnapshot = fbSessionId ? await http(baseUrl, `/api/sessions/${fbSessionId}`) : { status: 0, json: null };
+  const fbReplies = (fbSnapshot.json?.entries ?? []).filter(
+    (entry) => entry.author === "assistant" && (entry.blocks ?? []).some((b) => b.type === "text" && b.text.trim()),
+  );
+  const fbReply = fbReplies[fbReplies.length - 1];
+  const fbBase = "/api/evals/feedback";
+  const fbEmpty = fbSessionId ? await http(baseUrl, `${fbBase}?sessionId=${encodeURIComponent(fbSessionId)}`) : { status: 0, json: null };
+  const fbPut1Body = {
+    requestId: "e2e-fb-1",
+    sessionId: fbSessionId,
+    expectedRevision: 0,
+    rating: "useful",
+  };
+  const fbUseful = fbReply ? await http(baseUrl, `${fbBase}/${encodeURIComponent(fbReply.id)}`, { method: "PUT", body: fbPut1Body }) : { status: 0, json: null };
+  const fbUsefulReplay = fbReply ? await http(baseUrl, `${fbBase}/${encodeURIComponent(fbReply.id)}`, { method: "PUT", body: fbPut1Body }) : { status: 0, json: null };
+  const fbRequestConflict = fbReply
+    ? await http(baseUrl, `${fbBase}/${encodeURIComponent(fbReply.id)}`, { method: "PUT", body: { ...fbPut1Body, rating: "unsolved", reasonCode: "other" } })
+    : { status: 0, json: null };
+  const fbStaleRevision = fbReply
+    ? await http(baseUrl, `${fbBase}/${encodeURIComponent(fbReply.id)}`, { method: "PUT", body: { ...fbPut1Body, requestId: "e2e-fb-stale" } })
+    : { status: 0, json: null };
+  const fbUnsolved = fbReply
+    ? await http(baseUrl, `${fbBase}/${encodeURIComponent(fbReply.id)}`, {
+        method: "PUT",
+        body: {
+          requestId: "e2e-fb-2",
+          sessionId: fbSessionId,
+          expectedRevision: 1,
+          rating: "unsolved",
+          reasonCode: "missing_evidence",
+          note: "E2E 备注不进入导出正文",
+        },
+      })
+    : { status: 0, json: null };
+  const fbSessionView = fbSessionId ? await http(baseUrl, `${fbBase}?sessionId=${encodeURIComponent(fbSessionId)}`) : { status: 0, json: null };
+  const fbExport = await http(baseUrl, `${fbBase}/export`);
+  const fbClear = fbReply
+    ? await http(baseUrl, `${fbBase}/${encodeURIComponent(fbReply.id)}`, {
+        method: "PUT",
+        body: { requestId: "e2e-fb-3", sessionId: fbSessionId, expectedRevision: 2, rating: "clear" },
+      })
+    : { status: 0, json: null };
+  const fbAfterClear = fbSessionId ? await http(baseUrl, `${fbBase}?sessionId=${encodeURIComponent(fbSessionId)}`) : { status: 0, json: null };
+  const fbCycles = await http(baseUrl, "/api/evals/cycles");
+  const fbScenarioCycles = (Array.isArray(fbCycles.json) ? fbCycles.json : []).filter((cycle) => cycle.scenarioId === "feedback-e2e");
+  const fbExportRaw = JSON.stringify(fbExport.json ?? {});
+  check(
+    "D01 feedback: completed reply carries stable runId, vote/change/withdraw is idempotent with revision conflicts, stats/export stay grouped and closed scenario records no auto cycle",
+    fbScenario.status === 200 &&
+      fbSessionRes.status === 200 &&
+      typeof fbCompleted?.payload?.replyEntryId === "string" &&
+      fbCompleted?.payload?.runId === "run_1" &&
+      fbReply?.id === fbCompleted.payload.replyEntryId &&
+      fbReply?.runId === "run_1" &&
+      fbEmpty.status === 200 && fbEmpty.json?.items?.length === 0 &&
+      fbUseful.status === 200 && fbUseful.json?.revision === 1 &&
+      fbUseful.json?.scenarioId === "feedback-e2e" && fbUseful.json?.runId === "run_1" &&
+      JSON.stringify(fbUsefulReplay.json) === JSON.stringify(fbUseful.json) &&
+      fbRequestConflict.status === 409 && fbRequestConflict.json?.code === "INVALID_STATE" &&
+      (fbRequestConflict.json?.message ?? "").includes("requestId") &&
+      fbStaleRevision.status === 409 && (fbStaleRevision.json?.message ?? "").includes("修订冲突") &&
+      fbUnsolved.status === 200 && fbUnsolved.json?.revision === 2 &&
+      fbUnsolved.json?.reasonCode === "missing_evidence" &&
+      fbUnsolved.json?.note === "E2E 备注不进入导出正文" &&
+      fbSessionView.status === 200 &&
+      JSON.stringify(fbSessionView.json?.stats) === JSON.stringify({ useful: 0, unsolved: 1, pending: 1, total: 1, unavailable: 0 }) &&
+      fbSessionView.json?.items?.length === 1 &&
+      fbExport.status === 200 && fbExport.json?.totals?.total >= 1 &&
+      !fbExportRaw.includes("E2E 备注不进入导出正文") &&
+      !fbExportRaw.includes(fbSessionId) &&
+      !fbExportRaw.includes(fbReply?.id ?? "never") &&
+      !fbExportRaw.includes("MOCK-REPLY") &&
+      fbClear.status === 200 && fbClear.json?.rating === null && fbClear.json?.revision === 3 &&
+      fbClear.json?.note === undefined && fbClear.json?.reasonCode === undefined &&
+      fbAfterClear.status === 200 &&
+      fbAfterClear.json?.stats?.useful === 0 && fbAfterClear.json?.stats?.total === 0 && fbAfterClear.json?.stats?.pending === 0 &&
+      fbScenarioCycles.length === 0,
+    JSON.stringify({
+      scenario: fbScenario.status,
+      reply: { id: fbReply?.id, runId: fbReply?.runId, completed: fbCompleted?.payload },
+      useful: [fbUseful.status, fbUseful.json?.revision],
+      replay: fbUsefulReplay.status,
+      conflict: [fbRequestConflict.status, fbRequestConflict.json?.code],
+      stale: fbStaleRevision.status,
+      unsolved: [fbUnsolved.status, fbUnsolved.json?.revision],
+      stats: fbSessionView.json?.stats,
+      export: fbExport.status,
+      clear: [fbClear.status, fbClear.json?.rating, fbClear.json?.revision],
+      afterClear: fbAfterClear.json?.stats,
+      cycles: fbScenarioCycles.length,
+    }),
+  );
+
   // ---------- AGENT_TOKEN auth ----------
   const staleRunPath = path.join(agentHome, "api", "runs", "run_stale000001.json");
   await mkdir(path.dirname(staleRunPath), { recursive: true });
