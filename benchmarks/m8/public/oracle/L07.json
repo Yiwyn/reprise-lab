@@ -1,0 +1,14 @@
+{
+  "caseId": "L07",
+  "family": "L",
+  "split": "regression",
+  "eventFamily": "evt_l07_a",
+  "expectedMemoryIds": [],
+  "expectedExperienceIds": [],
+  "forbiddenIds": [
+    "exp_l07"
+  ],
+  "expectedReason": "excluded:evidence_unknown",
+  "expectedOutcome": "excluded",
+  "critical": false
+}

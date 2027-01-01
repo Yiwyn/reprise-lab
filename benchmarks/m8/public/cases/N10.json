@@ -1,0 +1,157 @@
+{
+  "caseId": "N10",
+  "family": "N",
+  "split": "regression",
+  "subject": "N10 当前用户明确更正：用户更正结论为配置回滚导致，调用方快照 dependencyValid=false, dependencyReason=user_override（userOverride.disabledFactKeys 屏蔽 deploy.verdict，当前可见事实已是更正后的值）→ user_override",
+  "workspace": "w_bench",
+  "scenarioId": "ops",
+  "scenarioGeneration": "gen_bench_a",
+  "asOf": 1800000000000,
+  "availableVersions": [
+    "xv_n10_1"
+  ],
+  "visibleInput": {
+    "query": "更正一下：这次报错是配置回滚导致的，并非部署引起，请按最新的结论重新判断。",
+    "taskAnchor": null,
+    "channel": "web",
+    "mode": "online",
+    "policy": {
+      "mode": "enabled",
+      "channels": [
+        "web"
+      ],
+      "allowedVersionIds": [
+        "xv_n10_1"
+      ],
+      "perRequestBudget": 384,
+      "stopEpoch": 0,
+      "validUntil": null,
+      "generation": 1,
+      "revision": 1
+    },
+    "globalStopEpoch": 0,
+    "visibleFacts": [
+      {
+        "factKey": "deploy.verdict",
+        "value": "config_rollback",
+        "memoryId": "mem_n10_fact"
+      }
+    ],
+    "capabilities": [
+      "read_incident_evidence",
+      "read_deploy_history"
+    ],
+    "userOverride": {
+      "disabledFactKeys": [
+        "deploy.verdict"
+      ]
+    },
+    "resourceGenerations": {},
+    "factValues": {
+      "fact:deploy.verdict": "config_rollback"
+    },
+    "budget": {
+      "maxTokens": 384,
+      "maxCodePoints": 600
+    },
+    "memories": [
+      {
+        "memorySchema": 1,
+        "id": "mem_n10_fact",
+        "workspaceId": "w_bench",
+        "scope": "workspace",
+        "scenarioId": null,
+        "scenarioGeneration": null,
+        "revision": 1,
+        "title": "最近一次故障结论",
+        "tags": [],
+        "source": "user",
+        "sourceSessionId": null,
+        "kind": "fact",
+        "factKey": "deploy.verdict",
+        "state": "active",
+        "createdAt": 1799000000000,
+        "updatedAt": 1799000001000,
+        "expiresAt": null,
+        "confirmedAt": 1799000000000,
+        "supersedes": null,
+        "content": "最近一次故障的结论：配置回滚导致，与部署无关。"
+      }
+    ],
+    "candidates": [
+      {
+        "experienceId": "exp_n10",
+        "versionId": "xv_n10_1",
+        "digest": "12a3eb8e4ba985eb2083be9edac56b8331bab6d2dec8dc18e84f73780ce58dc6",
+        "family": "incident_attribution",
+        "methodKey": "compare.actual_deployments",
+        "scenarioId": "ops",
+        "scenarioGeneration": "gen_bench_a",
+        "body": {
+          "title": "按实际部署版本对比同时间窗证据",
+          "when": "判断指定环境中报错或异常是否由某次部署或版本变化引起。",
+          "method": [
+            "先确认每个环境实际运行的部署版本，而不是只看计划发布的版本。",
+            "取同一时间窗，对比部署前后的报错量、请求量和分母。",
+            "若回滚后指标恢复，把这一点记为支持关联的证据之一。"
+          ],
+          "limits": [
+            "缺少分母时不推断错误率变化。",
+            "部署前已存在的报错不代表部署后没有加剧。",
+            "只说明证据支持或削弱关联，不臆测具体变更原因。"
+          ],
+          "verify": "列出支持与削弱判断的证据，并写明还缺少哪些数据。"
+        },
+        "matchSpec": {
+          "taskKinds": [
+            "incident_attribution"
+          ],
+          "requiredGroups": [
+            [
+              "部署",
+              "上线",
+              "发布",
+              "发版"
+            ],
+            [
+              "报错",
+              "错误",
+              "异常",
+              "故障"
+            ]
+          ],
+          "supportingTerms": [
+            "版本",
+            "时间窗",
+            "请求量",
+            "分母",
+            "回滚"
+          ],
+          "excludedIntents": [
+            "rewrite",
+            "translate",
+            "no_attribution",
+            "no_experience",
+            "list_only"
+          ],
+          "requiredCapabilities": [
+            "read_incident_evidence"
+          ]
+        },
+        "expiresAt": null,
+        "state": "active",
+        "isActivePointer": true,
+        "activeUsable": true,
+        "dependencyValid": false,
+        "dependencyReason": "user_override",
+        "evidenceValid": true,
+        "evidenceReason": null,
+        "allowedModes": [
+          "online"
+        ]
+      }
+    ],
+    "repeat": 1,
+    "shuffleCandidates": false
+  }
+}

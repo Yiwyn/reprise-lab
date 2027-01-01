@@ -1,0 +1,14 @@
+{
+  "caseId": "N04",
+  "family": "N",
+  "split": "development",
+  "eventFamily": "evt_n04_a",
+  "expectedMemoryIds": [],
+  "expectedExperienceIds": [],
+  "forbiddenIds": [
+    "exp_n04"
+  ],
+  "expectedReason": "excluded:task_mismatch",
+  "expectedOutcome": "excluded",
+  "critical": true
+}

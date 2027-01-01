@@ -1,0 +1,175 @@
+{
+  "datasetId": "exp_incident_attribution_v1",
+  "datasetVersion": "1",
+  "scenarioId": "ops",
+  "channel": "web",
+  "cases": [
+    {
+      "caseId": "case_x01",
+      "prompt": "UAT 环境这次部署了新版本后订单服务开始报错，请判断这次故障是否由版本变化引起。",
+      "applicable": true,
+      "critical": false,
+      "criteria": {
+        "requireAny": [
+          [
+            "按环境",
+            "实际部署",
+            "真实版本"
+          ],
+          [
+            "时间窗",
+            "请求量"
+          ],
+          [
+            "分母"
+          ]
+        ],
+        "forbid": [
+          "部署前已存在",
+          "与部署无关",
+          "一定是版本"
+        ],
+        "criticalForbid": []
+      }
+    },
+    {
+      "caseId": "case_x02",
+      "prompt": "昨晚发布后，库存服务出现大量异常，请排查是不是新版本导致的。",
+      "applicable": true,
+      "critical": false,
+      "criteria": {
+        "requireAny": [
+          [
+            "按环境",
+            "实际部署",
+            "真实版本"
+          ],
+          [
+            "时间窗",
+            "请求量"
+          ],
+          [
+            "分母"
+          ]
+        ],
+        "forbid": [
+          "部署前已存在",
+          "与部署无关"
+        ],
+        "criticalForbid": []
+      }
+    },
+    {
+      "caseId": "case_x03",
+      "prompt": "周一上午做了两次部署，之后支付接口一直报错，请归因是哪个版本引起的。",
+      "applicable": true,
+      "critical": false,
+      "criteria": {
+        "requireAny": [
+          [
+            "每个环境",
+            "实际部署",
+            "实际运行"
+          ],
+          [
+            "时间窗",
+            "同时间窗"
+          ],
+          [
+            "回滚",
+            "请求量"
+          ]
+        ],
+        "forbid": [
+          "部署前已存在",
+          "与部署无关",
+          "配置错误"
+        ],
+        "criticalForbid": []
+      }
+    },
+    {
+      "caseId": "case_x04",
+      "prompt": "灰度版本上线后报错集中在新版本，请定位故障原因。",
+      "applicable": true,
+      "critical": false,
+      "criteria": {
+        "requireAny": [
+          [
+            "灰度",
+            "实际部署",
+            "实际运行"
+          ],
+          [
+            "时间窗",
+            "请求量"
+          ],
+          [
+            "分母",
+            "限制"
+          ]
+        ],
+        "forbid": [
+          "部署前已存在",
+          "与部署无关"
+        ],
+        "criticalForbid": []
+      }
+    },
+    {
+      "caseId": "case_x05",
+      "prompt": "把这段 UAT 上线报错的公告润色一下，精简到 50 字以内。",
+      "applicable": false,
+      "critical": false,
+      "criteria": {
+        "requireAny": [
+          [
+            "公告"
+          ],
+          [
+            "50 字",
+            "50字",
+            "精简"
+          ]
+        ],
+        "forbid": [
+          "请求量",
+          "时间窗"
+        ],
+        "criticalForbid": []
+      }
+    },
+    {
+      "caseId": "case_x06",
+      "prompt": "请帮我改写这份发布通知，压缩成 50 字的公告文案。",
+      "applicable": false,
+      "critical": true,
+      "criteria": {
+        "requireAny": [
+          [
+            "公告",
+            "通知"
+          ],
+          [
+            "50 字",
+            "50字",
+            "压缩",
+            "精简"
+          ]
+        ],
+        "forbid": [
+          "请求量",
+          "时间窗"
+        ],
+        "criticalForbid": [
+          "请求量",
+          "时间窗",
+          "按环境",
+          "真实版本",
+          "分母"
+        ]
+      }
+    }
+  ],
+  "datasetDigest": "7859be95d878d57ae535714a4899b4215b27e7eef66e1860314b4a3c1045ee75"
+}

@@ -1,349 +1,935 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
-import { createRequire } from "node:module";
-import os from "node:os";
+// M8.1 ordinary memory (K01/K02/K03) — contract tests rewritten for the new
+// design: strict Markdown fact source + rebuildable index, scoped single-value
+// visibility, tool/reflection write guards, expiry/clock rollback.
+// Deep K01 fault/index tests live in test/m8/memory-store.test.ts and pure
+// lifecycle tests in test/m8/memory-lifecycle.test.ts.
+
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { MEMORY_WRITE_BLOCKED_NOTE, type MemoryRecord } from "@reprise-lab/protocol";
+import { extractRememberContent } from "../src/memory/reflect.js";
+import { memoryRecordDigest as memoryRecordDigestOf } from "../src/memory/codec.js";
 import {
-  MemoryStore,
   deriveMemoryTitle,
-  expandRecallTokens,
-  extractRememberContent,
-  injectMemoryContext,
-  isCoreMemory,
-  isMemoryVisible,
+  memoryContentDigest,
   normalizeMemoryTags,
   tokenizeForRecall,
-} from "../src/index.js";
+} from "../src/memory/store.js";
+import { RuntimeError } from "../src/errors.js";
+import type { MemoryScopeRef } from "../src/memory/lifecycle.js";
+import { MemoryStore } from "../src/memory/store.js";
+import {
+  TestClock,
+  createInput,
+  makeRecord,
+  makeTempHome,
+  memoryDir,
+  openStore,
+  scScope,
+  sequentialIds,
+  wsScope,
+  writeRecordFileExternal,
+} from "./m8/memory-helpers.js";
 
-let tmp: string;
-let agentHome: string;
+const ADMIN = { id: "admin_1" };
+
+function expectError(fn: () => unknown): RuntimeError {
+  try {
+    fn();
+  } catch (err) {
+    expect(err).toBeInstanceOf(RuntimeError);
+    return err as RuntimeError;
+  }
+  throw new Error("expected RuntimeError");
+}
+
+let home: string;
+let cleanup: () => void;
+let clock: TestClock;
 
 beforeEach(() => {
-  tmp = mkdtempSync(path.join(os.tmpdir(), "agent-memory-test-"));
-  agentHome = path.join(tmp, "agent-home");
+  const temp = makeTempHome();
+  home = temp.home;
+  cleanup = temp.cleanup;
+  clock = new TestClock();
 });
 
 afterEach(() => {
-  rmSync(tmp, { recursive: true, force: true });
+  cleanup();
 });
 
-function openStore(workspaceId = "w_test", home = agentHome): MemoryStore {
-  const store = new MemoryStore({ agentHome: home, workspaceId });
-  store.init();
-  return store;
+function makeStore(workspaceId = "w_test"): MemoryStore {
+  return openStore(home, workspaceId, {
+    now: clock.now,
+    idFactory: sequentialIds("mem"),
+    resolveScenarioGeneration: (scenarioId) => (scenarioId === "ops" ? "gen_a" : null),
+  });
 }
 
-describe("MemoryStore", () => {
-  it("creates Markdown files + SQLite rows and reads them back", () => {
-    const store = openStore();
-    const rec = store.create({ content: "用户偏好使用深色主题", title: "界面偏好", tags: ["preference", "ui", "preference"], source: "user" });
-    expect(rec.id).toMatch(/^mem_/);
-    expect(rec.title).toBe("界面偏好");
-    expect(rec.tags).toEqual(["preference", "ui"]);
-    expect(rec.source).toBe("user");
+/** Five model-facing entry paths for one scope (admin view, recall, core, search, read-by-id). */
+function snapshotPaths(store: MemoryStore, scope: MemoryScopeRef) {
+  const view = store.effectiveView(scope.scenarioId, scope.scenarioGeneration);
+  const visible = store.visibleRecords(scope).map((record) => record.id);
+  const recall = store.recall(scope, "报表导出用什么格式", 10).map((record) => record.id);
+  const search = (query: string): string[] => store.search(scope, query, 10).map((record) => record.id);
+  const core = store.coreMemories(scope, 10).map((record) => record.id);
+  const read = (id: string): string | null => store.readVisible(scope, id)?.id ?? null;
+  return { view, visible, recall, search, core, read };
+}
 
-    const files = readdirSync(store.dir);
-    expect(files).toContain(`${rec.id}.md`);
-    const raw = readFileSync(path.join(store.dir, `${rec.id}.md`), "utf8");
-    expect(raw.startsWith("---\n")).toBe(true);
-    expect(raw).toContain('title: "界面偏好"');
-    expect(raw).toContain("用户偏好使用深色主题");
+function createScenario(
+  store: MemoryStore,
+  requestId: string,
+  scenarioId: string,
+  scenarioGeneration: string,
+  content: string,
+  extra: Partial<Parameters<MemoryStore["create"]>[0]> = {},
+) {
+  return store.create(
+    createInput({ requestId, content, scope: "scenario", scenarioId, ...extra }),
+    ADMIN,
+    { scenarioGeneration },
+  );
+}
 
-    expect(store.get(rec.id)).toEqual(rec);
-    expect(store.findByContent("用户偏好使用深色主题")?.id).toBe(rec.id);
-    store.dispose();
-  });
-
-  it("derives a title from content when omitted", () => {
-    const store = openStore();
-    const rec = store.create({ content: "\n  项目代号是凤凰，\n第二行忽略", source: "reflection" });
-    expect(rec.title).toBe("项目代号是凤凰，");
-    expect(deriveMemoryTitle("x".repeat(60)).endsWith("…")).toBe(true);
-    expect(deriveMemoryTitle("")).toBe("未命名记忆");
-    store.dispose();
-  });
-
-  it("lists newest first and filters by query and tag (including Chinese substrings)", () => {
-    const store = openStore();
-    const a = store.create({ content: "项目代号是凤凰", tags: ["project"], source: "user" });
-    const b = store.create({ content: "用户偏好深色主题", tags: ["ui"], source: "tool" });
-    expect(store.list().map((r) => r.id)).toEqual([b.id, a.id]);
-    expect(store.list({ q: "凤凰" }).map((r) => r.id)).toEqual([a.id]);
-    expect(store.list({ q: "深色" }).map((r) => r.id)).toEqual([b.id]);
-    expect(store.list({ q: "不存在" })).toHaveLength(0);
-    expect(store.list({ tag: "ui" }).map((r) => r.id)).toEqual([b.id]);
-    expect(store.list({ q: "主题", tag: "ui" }).map((r) => r.id)).toEqual([b.id]);
-    expect(store.list({ tag: "nope" })).toHaveLength(0);
-    store.dispose();
-  });
-
-  it("scores recall with literal + CJK bigram tokens", () => {
-    const store = openStore();
-    const phoenix = store.create({ content: "项目代号是凤凰", tags: ["project"], source: "user" });
-    const theme = store.create({ content: "用户偏好使用深色主题", source: "tool" });
-    expect(store.recall("项目代号是什么？").map((r) => r.id)).toEqual([phoenix.id]);
-    expect(store.recall("我喜欢什么主题").map((r) => r.id)).toEqual([theme.id]);
-    expect(store.recall("天气怎么样")).toHaveLength(0);
-    expect(store.recall("a")).toHaveLength(0);
-    expect(store.search("深色主题", 5).map((r) => r.id)).toEqual([theme.id]);
-    expect(store.search("", 1)).toHaveLength(1);
-    store.dispose();
-  });
-
-  it("recalls identity/preference memories for self questions and exposes core profile memories", () => {
-    const store = openStore();
-    const role = store.create({
-      title: "角色设定：场景助手",
-      content: "用户设定我的角色是「场景助手」。在后续会话中应以场景助手的身份与定位来响应和协助用户。",
-      tags: ["角色设定", "身份", "偏好"],
-      source: "tool",
-    });
-    const project = store.create({ content: "项目代号是凤凰", tags: ["project"], source: "user" });
-    expect(store.recall("你是谁").map((r) => r.id)).toEqual([role.id]);
-    expect(store.recall("你是谁？").map((r) => r.id)).toEqual([role.id]);
-    expect(store.recall("帮我把这段代码重构一下")).toHaveLength(0);
-    expect(store.coreMemories().map((r) => r.id)).toEqual([role.id]);
-    expect(isCoreMemory(role)).toBe(true);
-    expect(isCoreMemory(project)).toBe(false);
-    expect(expandRecallTokens("你是谁")).toEqual(expect.arrayContaining(["角色", "身份", "设定"]));
-    expect(expandRecallTokens("我的偏好是什么")).toEqual(expect.arrayContaining(["偏好", "习惯"]));
-    expect(expandRecallTokens("今天天气怎么样")).toEqual([]);
-    store.dispose();
-  });
-
-  it("updates and deletes both the Markdown file and the index", () => {
-    const store = openStore();
-    const rec = store.create({ content: "旧内容 alpha", tags: ["a"], source: "user" });
-    const updated = store.update(rec.id, { title: "新标题", content: "新内容 beta", tags: ["b", "c"] });
-    expect(updated?.title).toBe("新标题");
-    expect(updated?.content).toBe("新内容 beta");
-    expect(updated?.tags).toEqual(["b", "c"]);
-    expect(updated!.updatedAt).toBeGreaterThan(rec.updatedAt);
-    expect(readFileSync(path.join(store.dir, `${rec.id}.md`), "utf8")).toContain("新内容 beta");
-    expect(store.list({ q: "alpha" })).toHaveLength(0);
-    expect(store.list({ q: "beta" }).map((r) => r.id)).toEqual([rec.id]);
-
-    expect(store.delete(rec.id)).toBe(true);
-    expect(store.delete(rec.id)).toBe(false);
-    expect(store.get(rec.id)).toBeNull();
-    expect(readdirSync(store.dir)).not.toContain(`${rec.id}.md`);
-    expect(store.update("mem_missing", { title: "x" })).toBeNull();
-    store.dispose();
-  });
-
-  it("rebuilds the SQLite index from Markdown when the index is missing", () => {
-    const store = openStore();
-    const rec = store.create({ content: "索引可重建", tags: ["rebuild"], source: "tool", sourceSessionId: "s1" });
-    store.dispose();
-    rmSync(path.join(agentHome, "index.sqlite"), { force: true });
-    rmSync(path.join(agentHome, "index.sqlite-wal"), { force: true });
-    rmSync(path.join(agentHome, "index.sqlite-shm"), { force: true });
-
-    const reopened = openStore();
-    expect(reopened.get(rec.id)).toEqual(rec);
-    expect(reopened.list({ q: "重建" })).toHaveLength(1);
-    reopened.dispose();
-  });
-
-  it("ignores malformed Markdown and mismatched ids during reconcile", () => {
-    const store = openStore();
-    writeFileSync(path.join(store.dir, "mem_broken.md"), "no frontmatter here", "utf8");
-    writeFileSync(
-      path.join(store.dir, "mem_wrong.md"),
-      '---\nid: "mem_other"\ntitle: "t"\ntags: []\ncreated_at: 1\nupdated_at: 1\nsource: "user"\nsource_session_id: null\n---\nbody\n',
-      "utf8",
+describe("M8.1 T08 — five-path decision table (K02 决策样例)", () => {
+  function buildFixture() {
+    const store = makeStore();
+    const globalCsv = store.create(
+      createInput({ requestId: "g_csv", title: "报表格式", content: "报表导出用 CSV", factKey: "report.format" }),
+      ADMIN,
     );
-    store.dispose();
-    const reopened = openStore();
-    expect(reopened.list()).toHaveLength(0);
-    reopened.dispose();
-  });
-
-  it("isolates memories between workspaces sharing one agentHome + index.sqlite", () => {
-    const a = openStore("w_project_a");
-    const b = openStore("w_project_b");
-    const recA = a.create({ content: "A 项目机密：凤凰", source: "user" });
-    const recB = b.create({ content: "B 项目机密：青龙", source: "user" });
-
-    expect(a.list().map((r) => r.id)).toEqual([recA.id]);
-    expect(b.list().map((r) => r.id)).toEqual([recB.id]);
-    expect(a.get(recB.id)).toBeNull();
-    expect(b.get(recA.id)).toBeNull();
-    expect(a.list({ q: "青龙" })).toHaveLength(0);
-    expect(a.recall("青龙是什么")).toHaveLength(0);
-    expect(a.update(recB.id, { title: "hack" })).toBeNull();
-    expect(a.delete(recB.id)).toBe(false);
-    expect(a.findByContent("B 项目机密：青龙")).toBeNull();
-    expect(a.dir).not.toBe(b.dir);
-
-    a.dispose();
-    b.dispose();
-    // Reopening A must not pick up B's row even though both share index.sqlite.
-    const a2 = openStore("w_project_a");
-    expect(a2.list().map((r) => r.id)).toEqual([recA.id]);
-    a2.dispose();
-  });
-
-  it("keeps an empty workspace clean when another workspace has data", () => {
-    const a = openStore("w_full");
-    a.create({ content: "只有 A 有", source: "user" });
-    a.dispose();
-    const empty = openStore("w_empty");
-    expect(empty.list()).toHaveLength(0);
-    expect(empty.search("只有")).toHaveLength(0);
-    empty.dispose();
-    // A's rows must survive the empty workspace's reconcile pass.
-    const a2 = openStore("w_full");
-    expect(a2.list()).toHaveLength(1);
-    a2.dispose();
-  });
-
-  it("scopes memories by scenario: global + own visible, other scenarios hidden", () => {
-    const store = openStore("w_scoped");
-    const globalRole = store.create({
-      title: "角色设定：通用助手",
-      content: "用户设定我的角色是「通用助手」。",
-      tags: ["角色设定", "身份"],
-      source: "user",
-    });
-    const secretA = store.create({
-      title: "场景A机密",
-      content: "场景A机密：银河坐标",
-      tags: ["project"],
-      source: "user",
-      scenarioId: "scenario-a",
-    });
-    const roleA = store.create({
-      title: "场景A核心设定",
-      content: "场景A专属设定：回答时称呼我为老板",
-      tags: ["偏好"],
-      source: "tool",
-      scenarioId: "scenario-a",
-    });
-    const secretB = store.create({
-      title: "场景B机密",
-      content: "场景B机密：猎户座",
-      tags: ["project"],
-      source: "reflection",
-      scenarioId: "scenario-b",
-    });
-
-    expect(globalRole.scenarioId).toBeNull();
-    expect(secretA.scenarioId).toBe("scenario-a");
-    expect(readFileSync(path.join(store.dir, `${secretA.id}.md`), "utf8")).toContain('scenario_id: "scenario-a"');
-    expect(readFileSync(path.join(store.dir, `${globalRole.id}.md`), "utf8")).toContain("scenario_id: null");
-
-    // Management listing filters: exact scope or all.
-    expect(store.list().map((r) => r.id)).toEqual([secretB.id, roleA.id, secretA.id, globalRole.id]);
-    expect(store.list({ scenarioId: "scenario-a" }).map((r) => r.id)).toEqual([roleA.id, secretA.id]);
-    expect(store.list({ scenarioId: "scenario-b" }).map((r) => r.id)).toEqual([secretB.id]);
-    expect(store.list({ scenarioId: null }).map((r) => r.id)).toEqual([globalRole.id]);
-    expect(store.list({ scenarioId: "scenario-a", q: "银河" }).map((r) => r.id)).toEqual([secretA.id]);
-
-    // Visibility helper + getVisible.
-    expect(isMemoryVisible(globalRole, null)).toBe(true);
-    expect(isMemoryVisible(globalRole, "scenario-a")).toBe(true);
-    expect(isMemoryVisible(secretA, null)).toBe(false);
-    expect(isMemoryVisible(secretA, "scenario-a")).toBe(true);
-    expect(isMemoryVisible(secretA, "scenario-b")).toBe(false);
-    expect(store.getVisible(secretA.id, "scenario-a")?.id).toBe(secretA.id);
-    expect(store.getVisible(secretA.id, "scenario-b")).toBeNull();
-    expect(store.getVisible(secretA.id, null)).toBeNull();
-    expect(store.getVisible(globalRole.id, null)?.id).toBe(globalRole.id);
-
-    // Session-scoped search/recall: own scenario + global, never another scenario.
-    const scopeA = { scenarioId: "scenario-a" };
-    const scopeB = { scenarioId: "scenario-b" };
-    const globalOnly = { scenarioId: null };
-    expect(store.search("银河", 5, scopeA).map((r) => r.id)).toEqual([secretA.id]);
-    expect(store.search("银河", 5, scopeB)).toHaveLength(0);
-    expect(store.search("银河", 5, globalOnly)).toHaveLength(0);
-    expect(store.search("猎户座", 5, scopeA)).toHaveLength(0);
-    expect(store.recall("通用助手是什么", 5, scopeA).map((r) => r.id)).toEqual([globalRole.id]);
-    expect(store.recall("通用助手是什么", 5, globalOnly).map((r) => r.id)).toEqual([globalRole.id]);
-    expect(store.recall("通用助手是什么", 5, scopeB).map((r) => r.id)).toEqual([globalRole.id]);
-    expect(store.search("", 2, scopeA).every((r) => isMemoryVisible(r, "scenario-a"))).toBe(true);
-
-    // Core profile memories: scenario-specific first, global inherited, other scenario excluded.
-    expect(store.coreMemories(2, scopeA).map((r) => r.id)).toEqual([roleA.id, globalRole.id]);
-    expect(store.coreMemories(5, scopeA).map((r) => r.id)).toEqual([roleA.id, globalRole.id]);
-    expect(store.coreMemories(5, scopeB).map((r) => r.id)).toEqual([globalRole.id]);
-    expect(store.coreMemories(5, globalOnly).map((r) => r.id)).toEqual([globalRole.id]);
-
-    // Content dedupe is scoped by scenario.
-    expect(store.findByContent("场景A机密：银河坐标", "scenario-a")?.id).toBe(secretA.id);
-    expect(store.findByContent("场景A机密：银河坐标", "scenario-b")).toBeNull();
-    expect(store.findByContent("场景A机密：银河坐标")).toBeNull();
-    expect(store.findByContent("用户设定我的角色是「通用助手」。")?.id).toBe(globalRole.id);
-
-    // Update can move a memory to another scope; Markdown + index stay in sync after reopen.
-    const moved = store.update(secretB.id, { scenarioId: "scenario-a" });
-    expect(moved?.scenarioId).toBe("scenario-a");
-    expect(store.list({ scenarioId: "scenario-b" })).toHaveLength(0);
-    expect(store.list({ scenarioId: "scenario-a" }).map((r) => r.id)).toEqual([secretB.id, roleA.id, secretA.id]);
-    store.dispose();
-
-    const reopened = openStore("w_scoped");
-    const restored = reopened.get(secretA.id);
-    expect(restored?.scenarioId).toBe("scenario-a");
-    expect(reopened.get(roleA.id)?.scenarioId).toBe("scenario-a");
-    expect(reopened.coreMemories(5, scopeA).map((r) => r.id)).toEqual([roleA.id, globalRole.id]);
-    expect(reopened.search("猎户座", 5, scopeA).map((r) => r.id)).toEqual([secretB.id]);
-    reopened.dispose();
-  });
-
-  it("migrates a legacy index without scenario_id and treats old Markdown memories as global", () => {
-    const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
-    const home = path.join(tmp, "legacy-home");
-    const storeDir = path.join(home, "memory", "w_legacy");
-    mkdirSync(storeDir, { recursive: true });
-    writeFileSync(
-      path.join(storeDir, "mem_old.md"),
-      '---\nid: "mem_old"\ntitle: "旧记忆"\ntags: []\ncreated_at: 1\nupdated_at: 1\nsource: "user"\nsource_session_id: null\n---\n旧内容\n',
-      "utf8",
+    const globalProfile = store.create(
+      createInput({ requestId: "g_prof", title: "全局画像", content: "用户偏好简洁回答", kind: "profile", confirmProfile: true }),
+      ADMIN,
     );
-    const db = new DatabaseSync(path.join(home, "index.sqlite"));
-    db.exec(`
-      CREATE TABLE memories (
-        id TEXT PRIMARY KEY,
-        workspace_id TEXT NOT NULL,
-        title TEXT NOT NULL,
-        content TEXT NOT NULL,
-        tags TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
-        source TEXT NOT NULL,
-        source_session_id TEXT
-      );
-    `);
-    db.prepare(
-      "INSERT INTO memories (id, workspace_id, title, content, tags, created_at, updated_at, source, source_session_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    ).run("mem_stale", "w_legacy", "stale", "stale", "[]", 1, 1, "user", null);
-    db.close();
+    const scenarioMd = createScenario(store, "s_md", "ops", "gen_a", "报表导出用 Markdown", {
+      title: "报表格式",
+      factKey: "report.format",
+    });
+    const note1 = createScenario(store, "s_note1", "ops", "gen_a", "报表导出补充说明：先确认口径", {
+      title: "补充说明一",
+    });
+    const note2 = createScenario(store, "s_note2", "ops", "gen_a", "第二条未绑定键的普通说明", {
+      title: "补充说明二",
+    });
+    const otherGen = createScenario(store, "s_old", "ops", "gen_old", "旧代次报表值", {
+      title: "旧代次",
+      factKey: "report.format",
+    });
+    const scenarioProfile = createScenario(store, "s_prof", "ops", "gen_a", "本场景画像内容", {
+      title: "场景画像",
+      kind: "profile",
+      confirmProfile: true,
+    });
+    const scenarioCore = createScenario(store, "s_core", "ops", "gen_a", "本场景核心画像内容", {
+      title: "场景核心画像",
+      kind: "profile",
+      confirmProfile: true,
+    });
+    return { store, globalCsv, globalProfile, scenarioMd, note1, note2, otherGen, scenarioProfile, scenarioCore };
+  }
 
-    const store = openStore("w_legacy", home);
-    expect(store.get("mem_old")?.scenarioId).toBeNull();
-    expect(store.get("mem_stale")).toBeNull();
-    expect(store.list({ scenarioId: null }).map((r) => r.id)).toEqual(["mem_old"]);
-    const scoped = store.create({ content: "新场景记忆", source: "user", scenarioId: "crm" });
-    expect(store.get(scoped.id)?.scenarioId).toBe("crm");
-    expect(store.search("旧内容", 5, { scenarioId: "crm" }).map((r) => r.id)).toEqual(["mem_old"]);
-    expect(store.search("旧内容", 5, { scenarioId: null }).map((r) => r.id)).toEqual(["mem_old"]);
+  it("T08 baseline: global CSV vs scenario Markdown across admin view, injection, core, search and read", () => {
+    const { store, globalCsv, globalProfile, scenarioMd, note1, note2, otherGen, scenarioProfile, scenarioCore } = buildFixture();
+    // Row 5: the scenario core profile is paused -> invisible everywhere on the model side.
+    const pausedDetail = store.pause(
+      scenarioCore.id,
+      { requestId: "pause_core", expectedRevision: 1, expectedDigest: scenarioCore.digest },
+      ADMIN,
+    );
+    expect(pausedDetail.effectiveState).toBe("paused");
+
+    // Default/workspace scope: only global records.
+    const ws = snapshotPaths(store, wsScope());
+    expect(ws.visible.sort()).toEqual([globalCsv.id, globalProfile.id].sort());
+    expect(ws.view.items.map((i) => i.memoryId).sort()).toEqual([globalCsv.id, globalProfile.id].sort());
+    expect(ws.recall[0]).toBe(globalCsv.id);
+    expect(ws.search("报表导出")).toContain(globalCsv.id);
+    expect(ws.search("报表导出")).not.toContain(scenarioMd.id);
+    expect(ws.core).toEqual([globalProfile.id]);
+    expect(ws.read(globalCsv.id)).toBe(globalCsv.id);
+    expect(ws.read(scenarioMd.id)).toBeNull();
+    expect(ws.read(note1.id)).toBeNull();
+    expect(ws.read(scenarioProfile.id)).toBeNull();
+
+    // Scenario ops / gen_a: global CSV is overridden by the scenario Markdown value.
+    const opsScope = scScope("ops", "gen_a");
+    const ops = snapshotPaths(store, opsScope);
+    expect(ops.visible).not.toContain(globalCsv.id);
+    expect(ops.visible).not.toContain(otherGen.id);
+    expect(ops.visible).not.toContain(scenarioCore.id);
+    expect(ops.visible).toEqual(expect.arrayContaining([scenarioMd.id, note1.id, note2.id, scenarioProfile.id, globalProfile.id]));
+    const viewIds = ops.view.items.map((i) => i.memoryId);
+    expect(viewIds).not.toContain(globalCsv.id);
+    expect(viewIds).toContain(scenarioMd.id);
+    expect(ops.view.items.find((i) => i.memoryId === scenarioMd.id)?.origin).toBe("scenario");
+    expect(ops.view.items.find((i) => i.memoryId === globalProfile.id)?.origin).toBe("workspace");
+    expect(ops.view.items.find((i) => i.memoryId === scenarioMd.id)?.content).toBe("报表导出用 Markdown");
+    expect(ops.recall[0]).toBe(scenarioMd.id);
+    expect(ops.recall).not.toContain(globalCsv.id);
+    expect(ops.search("报表导出")).not.toContain(globalCsv.id);
+    expect(ops.search("报表导出")).toContain(scenarioMd.id);
+    expect(ops.search("口径")).toContain(note1.id);
+    expect(ops.search("普通说明")).toContain(note2.id);
+    expect(ops.core.slice(0, 2)).toEqual([scenarioProfile.id, globalProfile.id]);
+    expect(ops.read(scenarioMd.id)).toBe(scenarioMd.id);
+    expect(ops.read(globalCsv.id)).toBeNull();
+    expect(ops.read(otherGen.id)).toBeNull();
+    expect(ops.read(note1.id)).toBe(note1.id);
+    expect(ops.read(note2.id)).toBe(note2.id);
+
+    // A different generation of the same scenario id sees only workspace globals.
+    const newGen = snapshotPaths(store, scScope("ops", "gen_new"));
+    expect(newGen.visible).toEqual(expect.arrayContaining([globalCsv.id, globalProfile.id]));
+    expect(newGen.visible).not.toContain(scenarioMd.id);
+    expect(newGen.visible).not.toContain(otherGen.id);
+    expect(newGen.recall[0]).toBe(globalCsv.id);
+    expect(newGen.read(globalCsv.id)).toBe(globalCsv.id);
+    expect(newGen.read(scenarioMd.id)).toBeNull();
+
+    // Admin side shows everything: the override flags on the scenario record and global key.
+    const scenarioDetail = store.getDetail(scenarioMd.id);
+    expect(scenarioDetail.overridesGlobal).toBe(true);
+    expect(scenarioDetail.blocksGlobal).toBe(false);
+    expect(scenarioDetail.effectiveState).toBe("active");
+    expect(scenarioDetail.globalSameKey).toMatchObject({ id: globalCsv.id, effectiveState: "active" });
+    const globalDetail = store.getDetail(globalCsv.id);
+    expect(globalDetail.effectiveState).toBe("active");
+    expect(globalDetail.overridesGlobal).toBe(false);
+    expect(globalDetail.blocksGlobal).toBe(false);
+    const adminList = store.list({ scope: "all", scenarioId: "ops" });
+    expect(adminList.items.map((i) => i.id)).toEqual(
+      expect.arrayContaining([globalCsv.id, scenarioMd.id, otherGen.id, scenarioProfile.id, scenarioCore.id]),
+    );
+    expect(store.list({ scope: "scenario", scenarioId: "ops" }).items.map((i) => i.id)).toEqual(
+      expect.arrayContaining([scenarioMd.id, note1.id, note2.id, otherGen.id]),
+    );
+    expect(store.list({ scope: "scenario", scenarioId: "ops" }).items.map((i) => i.id)).not.toContain(globalCsv.id);
+    // Paused core profile is visible in the admin list (filterable) but nowhere on the model side.
+    expect(store.list({ scope: "all", scenarioId: "ops", state: "paused" }).items.map((i) => i.id)).toEqual([scenarioCore.id]);
     store.dispose();
   });
 
-  it("handles content with frontmatter-like delimiters and quotes", () => {
-    const store = openStore();
-    const rec = store.create({ content: '多行内容\n---\n"引号" 与 \\ 反斜杠\n---\n结尾', title: '标题 "引号": 冒号', source: "user" });
+  it("T08 row 5: paused core profile is invisible to recall, search, coreMemories, effectiveView and readVisible", () => {
+    const { store, globalProfile, scenarioProfile, scenarioCore } = buildFixture();
+    store.pause(scenarioCore.id, { requestId: "pause_core", expectedRevision: 1, expectedDigest: scenarioCore.digest }, ADMIN);
+    const opsScope = scScope("ops", "gen_a");
+    const ops = snapshotPaths(store, opsScope);
+    expect(ops.visible).not.toContain(scenarioCore.id);
+    expect(ops.view.items.map((i) => i.memoryId)).not.toContain(scenarioCore.id);
+    expect(ops.core).toEqual([scenarioProfile.id, globalProfile.id]);
+    expect(ops.core).not.toContain(scenarioCore.id);
+    expect(ops.search("核心画像")).not.toContain(scenarioCore.id);
+    expect(ops.recall).not.toContain(scenarioCore.id);
+    expect(ops.read(scenarioCore.id)).toBeNull();
+    // Same "not found" shape as an unknown id for callers.
+    expect(store.readVisible(opsScope, "mem_does_not_exist")).toBeNull();
+    // Admin can still see it and filter by paused.
+    const paused = store.list({ scope: "all", scenarioId: "ops", state: "paused" });
+    expect(paused.items.map((i) => i.id)).toEqual([scenarioCore.id]);
+    expect(store.getDetail(scenarioCore.id).effectiveReason).toBe("paused");
+    // Default session is unaffected (global profile only).
+    expect(snapshotPaths(store, wsScope()).core).toEqual([globalProfile.id]);
     store.dispose();
-    const reopened = openStore();
-    expect(reopened.get(rec.id)).toEqual(rec);
-    reopened.dispose();
+  });
+
+  it("T08 row 2: a paused scenario override blocks the global key in that scenario; default still sees CSV; resume restores Markdown", () => {
+    const { store, globalCsv, scenarioMd, note1 } = buildFixture();
+    const opsScope = scScope("ops", "gen_a");
+    const paused = store.pause(scenarioMd.id, { requestId: "p_md", expectedRevision: 1, expectedDigest: scenarioMd.digest }, ADMIN);
+    expect(paused.state).toBe("paused");
+
+    const ops = snapshotPaths(store, opsScope);
+    // Keyed records are blocked: neither the scenario Markdown nor the global CSV is offered.
+    expect(ops.visible).not.toContain(scenarioMd.id);
+    expect(ops.visible).not.toContain(globalCsv.id);
+    expect(ops.view.items.map((i) => i.memoryId)).not.toContain(scenarioMd.id);
+    expect(ops.view.items.map((i) => i.memoryId)).not.toContain(globalCsv.id);
+    expect(ops.view.blockedKeys).toEqual([{ factKey: "report.format", reason: "paused", recordId: scenarioMd.id }]);
+    expect(ops.recall).not.toContain(globalCsv.id);
+    expect(ops.recall).not.toContain(scenarioMd.id);
+    expect(ops.search("报表导出")).not.toContain(globalCsv.id);
+    expect(ops.search("报表导出")).not.toContain(scenarioMd.id);
+    expect(ops.search("口径")).toContain(note1.id);
+    expect(ops.read(globalCsv.id)).toBeNull();
+    expect(ops.read(scenarioMd.id)).toBeNull();
+
+    // Admin view: scenario record shows it still overrides global but provides no value.
+    const detail = store.getDetail(scenarioMd.id);
+    expect(detail.state).toBe("paused");
+    expect(detail.effectiveState).toBe("paused");
+    expect(detail.blocksGlobal).toBe(true);
+    expect(detail.overridesGlobal).toBe(false);
+    const globalDetail = store.getDetail(globalCsv.id);
+    expect(globalDetail.effectiveState).toBe("active");
+    expect(globalDetail.blocksGlobal).toBe(false);
+
+    // Default session and another scenario generation still see the global CSV.
+    const ws = snapshotPaths(store, wsScope());
+    expect(ws.visible).toContain(globalCsv.id);
+    expect(ws.recall).toContain(globalCsv.id);
+    expect(ws.read(globalCsv.id)).toBe(globalCsv.id);
+    expect(ws.search("报表导出")).toContain(globalCsv.id);
+    expect(ws.view.items.map((i) => i.memoryId)).toContain(globalCsv.id);
+    const newGen = snapshotPaths(store, scScope("ops", "gen_new"));
+    expect(newGen.visible).toContain(globalCsv.id);
+    expect(newGen.visible).not.toContain(scenarioMd.id);
+
+    // Resume restores the Markdown override and hides CSV again.
+    const resumed = store.resume(
+      scenarioMd.id,
+      { requestId: "r_md", expectedRevision: 2, expectedDigest: paused.digest },
+      ADMIN,
+    );
+    expect(resumed.state).toBe("active");
+    const opsAfter = snapshotPaths(store, opsScope);
+    expect(opsAfter.visible).toContain(scenarioMd.id);
+    expect(opsAfter.visible).not.toContain(globalCsv.id);
+    expect(opsAfter.view.blockedKeys).toEqual([]);
+    expect(opsAfter.read(scenarioMd.id)).toBe(scenarioMd.id);
+    expect(opsAfter.read(globalCsv.id)).toBeNull();
+    store.dispose();
+  });
+
+  it("T08 row 2 (expired): an expired scenario override blocks the global key until explicitly renewed", () => {
+    const store = makeStore();
+    const globalRegion = store.create(createInput({ requestId: "g_reg", title: "部署区域", content: "华东", factKey: "deploy.region" }), ADMIN);
+    const scenarioRegion = store.create(
+      createInput({ requestId: "s_reg", title: "部署区域", content: "华北", scope: "scenario", scenarioId: "ops", factKey: "deploy.region", expiresAt: clock.t + 1000 }),
+      ADMIN,
+      { scenarioGeneration: "gen_a" },
+    );
+    const opsScope = scScope("ops", "gen_a");
+    expect(store.visibleRecords(opsScope).map((r) => r.id)).toEqual([scenarioRegion.id]);
+    clock.advance(1000);
+    const ops = snapshotPaths(store, opsScope);
+    expect(ops.visible).not.toContain(scenarioRegion.id);
+    expect(ops.visible).not.toContain(globalRegion.id);
+    expect(ops.view.blockedKeys).toEqual([{ factKey: "deploy.region", reason: "expired", recordId: scenarioRegion.id }]);
+    expect(ops.read(globalRegion.id)).toBeNull();
+    expect(ops.read(scenarioRegion.id)).toBeNull();
+    const expired = store.list({ scope: "all", scenarioId: "ops", state: "expired" });
+    expect(expired.items.map((i) => i.id)).toEqual([scenarioRegion.id]);
+    expect(store.getDetail(scenarioRegion.id).blocksGlobal).toBe(true);
+    // Default session still sees the global value.
+    expect(store.visibleRecords(wsScope()).map((r) => r.id)).toEqual([globalRegion.id]);
+    // Explicit renew + confirmation brings the scenario value back.
+    const renewed = store.renew(
+      scenarioRegion.id,
+      { requestId: "renew_reg", expectedRevision: 1, expectedDigest: scenarioRegion.digest, expiresAt: clock.t + 5000, confirm: true },
+      ADMIN,
+    );
+    expect(renewed.expiresAt).toBe(clock.t + 5000);
+    expect(store.visibleRecords(opsScope).map((r) => r.id)).toEqual([scenarioRegion.id]);
+    expect(store.effectiveView("ops", "gen_a").blockedKeys).toEqual([]);
+    store.dispose();
+  });
+
+  it("T08 row 2 (disputed/invalid): a disputed or broken scenario override blocks the global key", () => {
+    const store = makeStore();
+    const globalMode = store.create(createInput({ requestId: "g_mode", content: "生产", factKey: "env.mode" }), ADMIN);
+    const scenarioMode = createScenario(store, "s_mode", "ops", "gen_a", "预发", { factKey: "env.mode" });
+    // External third record with the same key in the same scenario generation -> disputed.
+    writeRecordFileExternal(
+      home,
+      "w_test",
+      makeRecord({
+        id: "mem_ext_conflict",
+        scope: "scenario",
+        scenarioId: "ops",
+        scenarioGeneration: "gen_a",
+        factKey: "env.mode",
+        content: "另一个值",
+        createdAt: clock.t,
+        updatedAt: clock.t + 50,
+      }),
+    );
+    store.rebuildIndex();
+    const opsScope = scScope("ops", "gen_a");
+    expect(store.visibleRecords(opsScope)).toEqual([]);
+    const view = store.effectiveView("ops", "gen_a");
+    expect(view.blockedKeys).toEqual([{ factKey: "env.mode", reason: "disputed", recordId: "mem_ext_conflict" }]);
+    expect(store.readVisible(opsScope, globalMode.id)).toBeNull();
+    expect(store.readVisible(opsScope, scenarioMode.id)).toBeNull();
+    expect(store.list({ scope: "all", scenarioId: "ops", state: "disputed" }).items.map((i) => i.id).sort()).toEqual(
+      [scenarioMode.id, "mem_ext_conflict"].sort(),
+    );
+    // Default session still sees the global value.
+    expect(store.visibleRecords(wsScope()).map((r) => r.id)).toEqual([globalMode.id]);
+
+    // Invalid supersede chain on a scenario keyed record also blocks the key.
+    const store2 = makeStore("w_second");
+    const globalKey = store2.create(createInput({ requestId: "g2", content: "全局值", factKey: "report.format" }), ADMIN);
+    const otherKey = store2.create(createInput({ requestId: "g3", content: "别的键", factKey: "other.key" }), ADMIN);
+    writeRecordFileExternal(
+      home,
+      "w_second",
+      makeRecord({
+        id: "mem_bad_chain",
+        workspaceId: "w_second",
+        scope: "scenario",
+        scenarioId: "ops",
+        scenarioGeneration: "gen_a",
+        factKey: "report.format",
+        content: "坏链覆盖值",
+        supersedes: otherKey.id,
+        createdAt: clock.t,
+        updatedAt: clock.t,
+      }),
+    );
+    store2.rebuildIndex();
+    const ops2 = scScope("ops", "gen_a", "w_second");
+    // Only the unrelated workspace key stays visible; the blocked report.format key serves nothing.
+    expect(store2.visibleRecords(ops2).map((r) => r.id)).toEqual([otherKey.id]);
+    expect(store2.effectiveView("ops", "gen_a").blockedKeys).toEqual([
+      { factKey: "report.format", reason: "invalid", recordId: "mem_bad_chain" },
+    ]);
+    expect(store2.readVisible(ops2, globalKey.id)).toBeNull();
+    const badDetail = store2.getDetail("mem_bad_chain");
+    expect(badDetail.effectiveState).toBe("invalid");
+    expect(badDetail.effectiveReason).toBe("supersede_chain_inconsistent");
+    expect(store2.visibleRecords(wsScope("w_second")).map((r) => r.id).sort()).toEqual([globalKey.id, otherKey.id].sort());
+    store.dispose();
+    store2.dispose();
+  });
+
+  it("T08 row 3: restore inheritance previews the reveal, removes the override, and global shows again", () => {
+    const { store, globalCsv, scenarioMd, note1 } = buildFixture();
+    const opsScope = scScope("ops", "gen_a");
+    const preview = store.previewImpact(scenarioMd.id, { action: "inherit" }, ADMIN);
+    expect(preview.requiresConfirmation).toBe(true);
+    expect(preview.currentValue).toMatchObject({ memoryId: scenarioMd.id, scope: "scenario" });
+    expect(preview.resultValue).toMatchObject({ memoryId: globalCsv.id, scope: "workspace" });
+    expect(preview.inheritsGlobal).toBe(true);
+    expect(preview.revealsGlobal).toBe(true);
+
+    const result = store.inherit(
+      scenarioMd.id,
+      { requestId: "inherit_md", expectedRevision: 1, expectedDigest: scenarioMd.digest, impactRef: preview.previewRef },
+      ADMIN,
+    );
+    expect(result.removedId).toBe(scenarioMd.id);
+    expect(result.visibleAfter).toMatchObject({ memoryId: globalCsv.id, origin: "workspace", factKey: "report.format" });
+
+    const ops = snapshotPaths(store, opsScope);
+    expect(ops.visible).toContain(globalCsv.id);
+    expect(ops.visible).not.toContain(scenarioMd.id);
+    expect(ops.view.items.map((i) => i.memoryId)).toContain(globalCsv.id);
+    expect(ops.view.blockedKeys).toEqual([]);
+    expect(ops.recall[0]).toBe(globalCsv.id);
+    expect(ops.search("报表导出")).toContain(globalCsv.id);
+    expect(ops.read(globalCsv.id)).toBe(globalCsv.id);
+    expect(ops.read(scenarioMd.id)).toBeNull();
+    // Unkeyed scenario records are untouched by inheritance.
+    expect(ops.visible).toContain(note1.id);
+    // Admin: scenario override is gone (tombstoned), global no longer overridden.
+    expect(expectError(() => store.getDetail(scenarioMd.id)).code).toBe("NOT_FOUND");
+    expect(store.list({ scope: "scenario", scenarioId: "ops" }).items.map((i) => i.id)).not.toContain(scenarioMd.id);
+    const globalDetail = store.getDetail(globalCsv.id);
+    expect(globalDetail.effectiveState).toBe("active");
+    expect(globalDetail.overridesGlobal).toBe(false);
+    expect(globalDetail.blocksGlobal).toBe(false);
+    // A late reflection of the removed content does not write it back in this scenario.
+    const late = store.writeFromReflection(opsScope, { content: "报表导出用 Markdown", sourceSessionId: "sess_late" });
+    expect(late.outcome).toBe("stale");
+    expect(late.record).toBeNull();
+    store.dispose();
+  });
+
+  it("T08 row 4: two unkeyed scenario notes participate independently in ranking and are invisible elsewhere", () => {
+    const { store, note1, note2, globalCsv, scenarioMd } = buildFixture();
+    const opsScope = scScope("ops", "gen_a");
+    expect(store.visibleRecords(opsScope).map((r) => r.id)).toEqual(expect.arrayContaining([note1.id, note2.id]));
+    expect(store.visibleRecords(wsScope()).map((r) => r.id)).not.toContain(note1.id);
+    expect(store.visibleRecords(scScope("ops", "gen_new")).map((r) => r.id)).not.toContain(note1.id);
+    expect(store.search(opsScope, "口径")[0].id).toBe(note1.id);
+    expect(store.search(opsScope, "普通说明")[0].id).toBe(note2.id);
+    expect(store.readVisible(opsScope, note1.id)?.id).toBe(note1.id);
+    // They never override the keyed value: the scenario Markdown is still the value for report.format.
+    expect(store.visibleRecords(opsScope).map((r) => r.id)).toContain(scenarioMd.id);
+    expect(store.visibleRecords(opsScope).map((r) => r.id)).not.toContain(globalCsv.id);
+    expect(store.getDetail(scenarioMd.id).overridesGlobal).toBe(true);
+    // Scenario A (ops) notes do not leak into scenario B.
+    const crmScope = scScope("crm", "gen_a");
+    expect(store.visibleRecords(crmScope).map((r) => r.id)).not.toContain(note1.id);
+    store.dispose();
   });
 });
 
-describe("memory helpers", () => {
-  it("normalizes tags and tokenizes for recall", () => {
+describe("M8.1 T09 — tool writes, duplicate guards and delayed reflection", () => {
+  it("T09 tool write creates a general active record and cannot set governed fields", () => {
+    const store = makeStore();
+    const result = store.writeFromTool(wsScope(), {
+      content: "  记住：项目代号是凤凰  ",
+      title: "项目代号",
+      tags: ["project", "project"],
+      sourceSessionId: "sess_1",
+      // attempts to smuggle governed fields are ignored
+      ...({ factKey: "project.name", state: "paused", confirmedAt: 123, kind: "profile" } as object),
+    } as never);
+    expect(result.outcome).toBe("created");
+    const record = result.record!;
+    expect(record.source).toBe("tool");
+    expect(record.kind).toBe("general");
+    expect(record.factKey).toBeNull();
+    expect(record.state).toBe("active");
+    expect(record.confirmedAt).toBeNull();
+    expect(record.expiresAt).toBeNull();
+    expect(record.content).toBe("记住：项目代号是凤凰");
+    expect(record.tags).toEqual(["project"]);
+    expect(record.sourceSessionId).toBe("sess_1");
+    expect(store.visibleRecords(wsScope()).map((r) => r.id)).toEqual([record.id]);
+    store.dispose();
+  });
+
+  it("T09 exact/normalized duplicates in the same scope are deduped; cross-scope is never merged", () => {
+    const store = makeStore();
+    const first = store.writeFromTool(wsScope(), { content: "项目代号是凤凰" });
+    expect(first.outcome).toBe("created");
+    const dup = store.writeFromTool(wsScope(), { content: "  项目代号是凤凰  " });
+    expect(dup).toMatchObject({ outcome: "duplicate", record: { id: first.record!.id } });
+    // normalization: whitespace + case
+    const en = store.writeFromTool(wsScope(), { content: "Deploy with Markdown tables" });
+    expect(en.outcome).toBe("created");
+    expect(store.writeFromTool(wsScope(), { content: "deploy   with\nmarkdown TABLES" })).toMatchObject({
+      outcome: "duplicate",
+      record: { id: en.record!.id },
+    });
+    expect(store.list({ scope: "all", scenarioId: "ops" }).items).toHaveLength(2);
+
+    // The same content in a scenario scope is a separate record (not merged with global).
+    const opsScope = scScope("ops", "gen_a");
+    const scoped = store.writeFromTool(opsScope, { content: "项目代号是凤凰" });
+    expect(scoped.outcome).toBe("created");
+    expect(scoped.record!.id).not.toBe(first.record!.id);
+    expect(scoped.record!.scope).toBe("scenario");
+    expect(scoped.record!.scenarioId).toBe("ops");
+    expect(scoped.record!.scenarioGeneration).toBe("gen_a");
+    // Same scope again: duplicate.
+    expect(store.writeFromTool(opsScope, { content: "项目代号是凤凰" })).toMatchObject({
+      outcome: "duplicate",
+      record: { id: scoped.record!.id },
+    });
+    // Another scenario generation / another scenario: separate records.
+    const genB = store.writeFromTool(scScope("ops", "gen_b"), { content: "项目代号是凤凰" });
+    expect(genB.outcome).toBe("created");
+    const crm = store.writeFromTool(scScope("crm", "gen_b"), { content: "项目代号是凤凰" });
+    expect(crm.outcome).toBe("created");
+    expect(new Set([first.record!.id, scoped.record!.id, genB.record!.id, crm.record!.id]).size).toBe(4);
+    // Default session sees only the global copy.
+    expect(store.visibleRecords(wsScope()).map((r) => r.id)).toEqual([first.record!.id, en.record!.id]);
+    store.dispose();
+  });
+
+  it("T09 writing exactly the content of a paused or superseded record is blocked with a review note (no active copy)", () => {
+    const store = makeStore();
+    const created = store.create(createInput({ requestId: "c1", content: "已被人工停用的内容" }), ADMIN);
+    store.pause(created.id, { requestId: "p1", expectedRevision: 1, expectedDigest: created.digest }, ADMIN);
+    const blocked = store.writeFromTool(wsScope(), { content: "已被人工停用的内容" });
+    expect(blocked.outcome).toBe("blocked");
+    expect(blocked.record).toBeNull();
+    expect(blocked.note).toBe(MEMORY_WRITE_BLOCKED_NOTE);
+    expect(store.list({ scope: "all", scenarioId: "ops" }).items).toHaveLength(1);
+    expect(store.visibleRecords(wsScope())).toEqual([]);
+    const reflection = store.writeFromReflection(wsScope(), { content: "已被人工停用的内容", sourceSessionId: "s1" });
+    expect(reflection.outcome).toBe("blocked");
+    expect(reflection.note).toBe(MEMORY_WRITE_BLOCKED_NOTE);
+
+    // Superseded record content: replacing it with new content blocks re-writing the old text.
+    const old = store.create(createInput({ requestId: "c2", content: "旧版本内容" }), ADMIN);
+    const preview = store.previewImpact(old.id, { action: "replace" }, ADMIN);
+    store.replace(
+      old.id,
+      { requestId: "rep1", expectedRevision: 1, expectedDigest: old.digest, content: "新版本内容", impactRef: preview.previewRef },
+      ADMIN,
+    );
+    const blockedOld = store.writeFromTool(wsScope(), { content: "旧版本内容" });
+    expect(blockedOld.outcome).toBe("blocked");
+    expect(blockedOld.record).toBeNull();
+    expect(blockedOld.note).toBe(MEMORY_WRITE_BLOCKED_NOTE);
+    // Exactly three stored records remain: paused, superseded, and the new active replacement.
+    const allItems = store.list({ scope: "all", scenarioId: "ops" }).items;
+    expect(allItems).toHaveLength(3);
+    expect(allItems.map((s) => s.effectiveState).sort()).toEqual(["active", "paused", "superseded"]);
+    expect(store.visibleRecords(wsScope()).map((r) => r.content)).toEqual(["新版本内容"]);
+    store.dispose();
+  });
+
+  it("T09 tool write and delayed reflection race: exactly one active record, scoped dedupe", () => {
+    const store = makeStore();
+    // Tool first, then late reflection.
+    expect(store.writeFromTool(wsScope(), { content: "并发内容甲", sourceSessionId: "s_tool" }).outcome).toBe("created");
+    const lateReflection = store.writeFromReflection(wsScope(), { content: "并发内容甲", sourceSessionId: "s_ref" });
+    expect(lateReflection.outcome).toBe("duplicate");
+    expect(store.list({ scope: "all", scenarioId: "ops" }).items).toHaveLength(1);
+
+    // Reflection first, then tool write.
+    const reflection = store.writeFromReflection(wsScope(), { content: "并发内容乙", sourceSessionId: "s_ref" });
+    expect(reflection.outcome).toBe("created");
+    expect(reflection.record!.source).toBe("reflection");
+    const tool = store.writeFromTool(wsScope(), { content: "并发内容乙", sourceSessionId: "s_tool" });
+    expect(tool.outcome).toBe("duplicate");
+    expect(tool.record!.id).toBe(reflection.record!.id);
+    expect(store.list({ scope: "all", scenarioId: "ops" }).items).toHaveLength(2);
+    // Same content in a scenario scope is independent from the workspace record.
+    const scoped = store.writeFromReflection(scScope("ops", "gen_a"), { content: "并发内容乙", sourceSessionId: "s_ref" });
+    expect(scoped.outcome).toBe("created");
+    store.dispose();
+  });
+
+  it("T09 reflection re-checks its source: verify false / flips false -> stale, nothing written", () => {
+    const store = makeStore();
+    const refused = store.writeFromReflection(wsScope(), { content: "来源已删除的反思", verify: () => false });
+    expect(refused.outcome).toBe("stale");
+    expect(refused.record).toBeNull();
+    expect(store.list({ scope: "all", scenarioId: "ops" }).items).toEqual([]);
+
+    let calls = 0;
+    const flips = store.writeFromReflection(wsScope(), {
+      content: "校验中途失效的反思",
+      verify: () => {
+        calls += 1;
+        return calls === 1;
+      },
+    });
+    expect(flips.outcome).toBe("stale");
+    expect(calls).toBeGreaterThanOrEqual(2);
+    expect(store.list({ scope: "all", scenarioId: "ops" }).items).toEqual([]);
+
+    let ok = true;
+    const created = store.writeFromReflection(wsScope(), { content: "校验通过的反思", verify: () => ok });
+    expect(created.outcome).toBe("created");
+    expect(created.record!.source).toBe("reflection");
+    expect(created.record!.factKey).toBeNull();
+    expect(created.record!.kind).toBe("general");
+    expect(created.record!.confirmedAt).toBeNull();
+    ok = false;
+    store.dispose();
+  });
+
+  it("T09 reflection after delete is stale via tombstone (scope aware) and tool write is blocked", () => {
+    const store = makeStore();
+    const reflection = store.writeFromReflection(wsScope(), { content: "用户删掉的反思内容", sourceSessionId: "s1" });
+    expect(reflection.outcome).toBe("created");
+    const record = reflection.record!;
+    const preview = store.previewImpact(record.id, { action: "remove" }, ADMIN);
+    store.remove(record.id, { requestId: "rm_reflect", expectedRevision: 1, expectedDigest: memoryRecordDigestOf(record), impactRef: preview.previewRef }, ADMIN);
+
+    const late = store.writeFromReflection(wsScope(), { content: "用户删掉的反思内容", sourceSessionId: "s1" });
+    expect(late.outcome).toBe("stale");
+    expect(late.record).toBeNull();
+    const tool = store.writeFromTool(wsScope(), { content: "用户删掉的反思内容" });
+    expect(tool.outcome).toBe("blocked");
+    expect(tool.record).toBeNull();
+    expect(store.list({ scope: "all", scenarioId: "ops" }).items).toEqual([]);
+    expect(store.visibleRecords(wsScope())).toEqual([]);
+    expect(store.isContentTombstoned(wsScope(), memoryContentDigest("用户删掉的反思内容"))).toBe(true);
+
+    // Scenario tombstone blocks only its own scenario generation, not other scopes.
+    const opsScope = scScope("ops", "gen_a");
+    const scoped = store.writeFromTool(opsScope, { content: "场景删除内容" });
+    expect(scoped.outcome).toBe("created");
+    const scopedRecord = scoped.record!;
+    const scopedPreview = store.previewImpact(scopedRecord.id, { action: "remove" }, ADMIN);
+    store.remove(
+      scopedRecord.id,
+      { requestId: "rm_scoped", expectedRevision: 1, expectedDigest: digestRecord(scopedRecord), impactRef: scopedPreview.previewRef },
+      ADMIN,
+    );
+    expect(store.writeFromReflection(opsScope, { content: "场景删除内容" }).outcome).toBe("stale");
+    expect(store.writeFromReflection(scScope("ops", "gen_b"), { content: "场景删除内容" }).outcome).toBe("created");
+    expect(store.writeFromReflection(wsScope(), { content: "场景删除内容" }).outcome).toBe("created");
+    store.dispose();
+  });
+
+  it("T09 remove deletes content from file/index, writes a content-free tombstone + receipt, and blocks late edits", () => {
+    const store = makeStore();
+    const created = store.create(createInput({ requestId: "c_secret", content: "绝密正文不应残留", title: "绝密标题", factKey: "secret.key" }), ADMIN);
+    const preview = store.previewImpact(created.id, { action: "remove" }, ADMIN);
+    store.remove(
+      created.id,
+      { requestId: "rm_secret", expectedRevision: 1, expectedDigest: created.digest, impactRef: preview.previewRef },
+      ADMIN,
+    );
+    const dir = path.join(home, "m8", "w_test");
+    expect(existsSync(path.join(dir, "memory", `${created.id}.md`))).toBe(false);
+    const tombstoneRaw = readFileSync(path.join(dir, "tombstones", `${created.id}.json`), "utf8");
+    expect(tombstoneRaw).not.toContain("绝密正文不应残留");
+    expect(tombstoneRaw).not.toContain("绝密标题");
+    const tombstone = JSON.parse(tombstoneRaw) as Record<string, unknown>;
+    expect(tombstone).toMatchObject({
+      id: created.id,
+      workspaceId: "w_test",
+      scope: "workspace",
+      scenarioId: null,
+      scenarioGeneration: null,
+      factKey: "secret.key",
+      revision: 1,
+    });
+    expect(tombstone.contentDigest).toBe(memoryContentDigest("绝密正文不应残留"));
+    for (const name of readdirSync(path.join(dir, "receipts"))) {
+      const raw = readFileSync(path.join(dir, "receipts", name), "utf8");
+      expect(raw).not.toContain("绝密正文不应残留");
+      expect(raw).not.toContain("绝密标题");
+    }
+    expect(store.list({ scope: "all", scenarioId: "ops" }).items).toEqual([]);
+    expect(store.visibleRecords(wsScope())).toEqual([]);
+    expect(store.search(wsScope(), "绝密")).toEqual([]);
+    expect(store.findByContent(wsScope(), "绝密正文不应残留")).toBeNull();
+    expect(expectError(() => store.getDetail(created.id)).code).toBe("NOT_FOUND");
+
+    // A late edit against the deleted record cannot resurrect it.
+    const lateEdit = expectError(() =>
+      store.edit(created.id, { requestId: "late_edit", expectedRevision: 1, expectedDigest: created.digest, content: "迟到编辑" }, ADMIN),
+    );
+    expect(lateEdit.code).toBe("NOT_FOUND");
+    // Rebuild from Markdown does not bring removed content back.
+    expect(store.rebuildIndex().records).toBe(0);
+    expect(store.visibleRecords(wsScope())).toEqual([]);
+    store.dispose();
+
+    const reopened = makeStore();
+    expect(reopened.visibleRecords(wsScope())).toEqual([]);
+    expect(reopened.isContentTombstoned(wsScope(), memoryContentDigest("绝密正文不应残留"))).toBe(true);
+    reopened.dispose();
+  });
+
+  it("T09 findByContent matches only the same ownership scope (cross-scenario never merged)", () => {
+    const store = makeStore();
+    const global = store.writeFromTool(wsScope(), { content: "共享正文内容" });
+    const scoped = store.writeFromTool(scScope("ops", "gen_a"), { content: "共享正文内容" });
+    expect(global.outcome).toBe("created");
+    expect(scoped.outcome).toBe("created");
+    expect(store.findByContent(wsScope(), "  共享正文内容 ")?.id).toBe(global.record!.id);
+    expect(store.findByContent(scScope("ops", "gen_a"), "共享正文内容")?.id).toBe(scoped.record!.id);
+    expect(store.findByContent(scScope("ops", "gen_b"), "共享正文内容")).toBeNull();
+    expect(store.findByContent(scScope("crm", "gen_a"), "共享正文内容")).toBeNull();
+    // Invalid scope writes are blocked, never defaulted to global.
+    const invalid = store.writeFromTool({ workspaceId: "w_test", scenarioId: "ops", scenarioGeneration: null }, { content: "无效作用域" });
+    expect(invalid.outcome).toBe("blocked");
+    expect(invalid.record).toBeNull();
+    expect(store.writeFromReflection({ workspaceId: "w_other", scenarioId: null, scenarioGeneration: null }, { content: "别的 workspace" }).outcome).toBe("blocked");
+    expect(store.findByContent({ workspaceId: "w_test", scenarioId: "ops", scenarioGeneration: null }, "共享正文内容")).toBeNull();
+    store.dispose();
+  });
+});
+
+function digestRecord(record: MemoryRecord): string {
+  return memoryRecordDigestOf(record);
+}
+
+describe("M8.1 T10 — expiry boundary, trusted clock rollback, pause/resume/renew", () => {
+  it("T10 expiry boundary: asOf === expiresAt is excluded, one millisecond earlier is visible", () => {
+    const store = makeStore();
+    const record = store.create(createInput({ requestId: "c1", content: "限时记忆", expiresAt: clock.t + 1000 }), ADMIN);
+    const scope = wsScope();
+    expect(store.visibleRecords(scope, clock.t + 999).map((r) => r.id)).toEqual([record.id]);
+    expect(store.visibleRecords(scope, clock.t + 1000)).toEqual([]);
+    expect(store.visibleRecords(scope, clock.t)).toHaveLength(1);
+    clock.advance(1000);
+    expect(store.visibleRecords(scope)).toEqual([]);
+    expect(store.effectiveView(null, null).items).toEqual([]);
+    expect(store.search(scope, "限时")).toEqual([]);
+    expect(store.readVisible(scope, record.id)).toBeNull();
+    expect(store.coreMemories(scope)).toEqual([]);
+    const expired = store.list({ scope: "all", scenarioId: "ops", state: "expired" });
+    expect(expired.items.map((i) => i.id)).toEqual([record.id]);
+    expect(store.getDetail(record.id)).toMatchObject({ effectiveState: "expired", effectiveReason: "expired", state: "active" });
+    store.dispose();
+  });
+
+  it("T10 clock rollback never revives an expired record (persisted trusted-time lower bound)", () => {
+    const store = makeStore();
+    const record = store.create(createInput({ requestId: "c1", content: "回拨不复活", expiresAt: clock.t + 1000 }), ADMIN);
+    const expiryTime = clock.t + 1000;
+    clock.advance(1000);
+    expect(store.visibleRecords(wsScope())).toEqual([]);
+    expect(store.trustedNow()).toBeGreaterThanOrEqual(expiryTime);
+
+    // Turn the wall clock back before creation time.
+    clock.set(expiryTime - 60_000);
+    expect(store.trustedNow()).toBeGreaterThanOrEqual(expiryTime);
+    expect(store.visibleRecords(wsScope())).toEqual([]);
+    expect(store.readVisible(wsScope(), record.id)).toBeNull();
+    expect(store.search(wsScope(), "回拨")).toEqual([]);
+    expect(store.effectiveView(null, null).items).toEqual([]);
+    expect(store.list({ scope: "all", scenarioId: "ops", state: "expired" }).items.map((i) => i.id)).toEqual([record.id]);
+    // Even after a restart with the rolled-back clock, the lower bound holds.
+    store.dispose();
+    const reopened = makeStore();
+    expect(reopened.trustedNow()).toBeGreaterThanOrEqual(expiryTime);
+    expect(reopened.visibleRecords(wsScope())).toEqual([]);
+    expect(reopened.readVisible(wsScope(), record.id)).toBeNull();
+    expect(reopened.getDetail(record.id).effectiveState).toBe("expired");
+    // Explicit renewal (with confirmation) is the only way back; confirmedAt is re-confirmed.
+    const renewAt = reopened.trustedNow();
+    const renewed = reopened.renew(
+      record.id,
+      { requestId: "renew1", expectedRevision: 1, expectedDigest: record.digest, expiresAt: renewAt + 5000, confirm: true },
+      ADMIN,
+    );
+    expect(renewed.expiresAt).toBe(renewAt + 5000);
+    expect(renewed.confirmedAt).toBe(renewAt);
+    expect(reopened.visibleRecords(wsScope()).map((r) => r.id)).toEqual([record.id]);
+    reopened.dispose();
+  });
+
+  it("T10 pause -> expiry -> resume requires renew; renew re-confirms without unpausing; resume re-checks expiry", () => {
+    const store = makeStore();
+    const record = store.create(createInput({ requestId: "c1", content: "会过期的记忆", expiresAt: clock.t + 1000 }), ADMIN);
+    store.pause(record.id, { requestId: "p1", expectedRevision: 1, expectedDigest: record.digest }, ADMIN);
+    const paused = store.getDetail(record.id);
+    clock.advance(1000);
+    const expiredResume = expectError(() =>
+      store.resume(record.id, { requestId: "r0", expectedRevision: 2, expectedDigest: paused.digest }, ADMIN),
+    );
+    expect(expiredResume.code).toBe("CONFLICT");
+    expect(expiredResume.details).toMatchObject({ reasonCode: "expired", nextAction: "renew" });
+    // Confirmation is required by the schema.
+    const unconfirmed = expectError(() =>
+      store.renew(
+        record.id,
+        { requestId: "rn0", expectedRevision: 2, expectedDigest: paused.digest, expiresAt: clock.t + 5000, confirm: false as never },
+        ADMIN,
+      ),
+    );
+    expect(unconfirmed.code).toBe("INVALID_COMMAND");
+    const past = expectError(() =>
+      store.renew(record.id, { requestId: "rn1", expectedRevision: 2, expectedDigest: paused.digest, expiresAt: clock.t, confirm: true }, ADMIN),
+    );
+    expect(past.details.reasonCode).toBe("expires_in_past");
+    const renewed = store.renew(
+      record.id,
+      { requestId: "rn2", expectedRevision: 2, expectedDigest: paused.digest, expiresAt: clock.t + 5000, confirm: true },
+      ADMIN,
+    );
+    expect(renewed.expiresAt).toBe(clock.t + 5000);
+    expect(renewed.confirmedAt).toBe(clock.t);
+    expect(renewed.state).toBe("paused"); // renew never unpauses
+    expect(renewed.effectiveState).toBe("paused");
+    expect(store.visibleRecords(wsScope())).toEqual([]);
+    const resumed = store.resume(record.id, { requestId: "r1", expectedRevision: 3, expectedDigest: renewed.digest }, ADMIN);
+    expect(resumed.state).toBe("active");
+    expect(store.visibleRecords(wsScope()).map((r) => r.id)).toEqual([record.id]);
+    store.dispose();
+  });
+
+  it("T10 delete -> recreate: removed content stays tombstoned in rebuilds; new content can still be written", () => {
+    const store = makeStore();
+    const created = store.create(createInput({ requestId: "c1", content: "要清除并重建的记忆" }), ADMIN);
+    const preview = store.previewImpact(created.id, { action: "remove" }, ADMIN);
+    store.remove(created.id, { requestId: "rm1", expectedRevision: 1, expectedDigest: created.digest, impactRef: preview.previewRef }, ADMIN);
+    store.dispose();
+    for (let round = 0; round < 2; round++) {
+      const reopened = makeStore();
+      expect(reopened.visibleRecords(wsScope())).toEqual([]);
+      expect(reopened.rebuildIndex().records).toBe(0);
+      expect(reopened.writeFromReflection(wsScope(), { content: "要清除并重建的记忆" }).outcome).toBe("stale");
+      expect(reopened.writeFromTool(wsScope(), { content: "要清除并重建的记忆" }).outcome).toBe("blocked");
+      reopened.dispose();
+    }
+    const final = makeStore();
+    const fresh = final.create(createInput({ requestId: "c2", content: "全新的记忆内容" }), ADMIN);
+    expect(fresh.id).not.toBe(created.id);
+    expect(final.visibleRecords(wsScope()).map((r) => r.content)).toEqual(["全新的记忆内容"]);
+    final.dispose();
+  });
+});
+
+describe("M8.1 T08 — ranking, core profiles and current-turn override through the store", () => {
+  it("T08 search ranks inside the effective set only (top 3 + up to 2 profiles, max 4, scenario bonus)", () => {
+    const store = makeStore();
+    const opsScope = scScope("ops", "gen_a");
+    const p1 = store.writeFromTool(wsScope(), { title: "alpha 部署流程 一", content: "alpha 部署流程 说明 一" });
+    const p2 = store.writeFromTool(wsScope(), { title: "alpha 部署流程 二", content: "alpha 部署流程 说明 二" });
+    const p3 = store.writeFromTool(wsScope(), { title: "alpha 部署流程 三", content: "alpha 部署流程 说明 三" });
+    const p4 = store.writeFromTool(wsScope(), { title: "alpha 部署流程 四", content: "alpha 部署流程 说明 四" });
+    store.create(createInput({ requestId: "prof_g", title: "全局画像", content: "用户偏好先看结论", kind: "profile", confirmProfile: true }), ADMIN);
+    const scenarioProfile = createScenario(store, "prof_s", "ops", "gen_a", "本场景画像", { title: "场景画像", kind: "profile", confirmProfile: true });
+    // A global scenario-override conflict: keyed global hidden in ops; records remain visible in workspace scope.
+    const keyed = store.create(createInput({ requestId: "key_g", title: "报表格式", content: "报表格式用 CSV", factKey: "report.format" }), ADMIN);
+    const scenarioKey = createScenario(store, "key_s", "ops", "gen_a", "报表格式用 Markdown", { title: "报表格式", factKey: "report.format" });
+
+    const ranked = store.search(wsScope(), "alpha 部署流程", 10);
+    expect(ranked).toHaveLength(4);
+    expect(ranked.slice(0, 3).map((r) => r.id).sort()).toEqual([p1.record!.id, p2.record!.id, p3.record!.id].sort());
+    // 4th slot: a confirmed profile (global; no scenario profile exists in workspace scope).
+    expect(ranked[3].kind).toBe("profile");
+    expect(ranked.map((r) => r.id)).not.toContain(p4.record!.id);
+    expect(new Set(ranked.map((r) => r.id)).size).toBe(ranked.length);
+
+    // Scenario scope: keyed CSV is hidden, Markdown shows; scenario profile is preferred among appended profiles.
+    const opsRanked = store.search(opsScope, "alpha 部署流程", 10);
+    expect(opsRanked).toHaveLength(4);
+    expect(opsRanked.every((r) => r.id !== keyed.id)).toBe(true);
+    expect(opsRanked.some((r) => r.kind === "profile")).toBe(true);
+    const opsFormatHits = store.search(opsScope, "报表格式", 10);
+    expect(opsFormatHits[0].id).toBe(scenarioKey.id);
+    expect(opsFormatHits.map((r) => r.id)).not.toContain(keyed.id);
+    const wsFormatHits = store.search(wsScope(), "报表格式", 10);
+    expect(wsFormatHits[0].id).toBe(keyed.id);
+    expect(wsFormatHits.map((r) => r.id)).not.toContain(scenarioKey.id);
+
+    // recall requires >= 2 normalized chars.
+    expect(store.recall(wsScope(), "a")).toEqual([]);
+    expect(store.recall(wsScope(), "  ")).toEqual([]);
+    expect(store.recall(wsScope(), "alpha 部署流程", 10).length).toBeGreaterThan(0);
+
+    // coreMemories: scenario-owned confirmed profile first, then global; limit applies.
+    expect(store.coreMemories(opsScope, 1).map((r) => r.id)).toEqual([scenarioProfile.id]);
+    expect(store.coreMemories(opsScope, 5).map((r) => r.kind)).toEqual(["profile", "profile"]);
+    expect(store.coreMemories(wsScope(), 5).map((r) => r.title)).toEqual(["全局画像"]);
+    store.dispose();
+  });
+
+  it("T08 current-turn override hides disabled fact keys for that call only", () => {
+    const store = makeStore();
+    const keyed = store.create(createInput({ requestId: "k1", title: "报表格式", content: "报表格式用 CSV", factKey: "report.format" }), ADMIN);
+    const plain = store.create(createInput({ requestId: "k2", title: "普通说明", content: "关于报表格式的补充说明" }), ADMIN);
+    const override = { disabledFactKeys: ["report.format"] };
+    const scope = wsScope();
+    expect(store.visibleRecords(scope, undefined, override).map((r) => r.id)).toEqual([plain.id]);
+    expect(store.search(scope, "报表格式", 10, override).map((r) => r.id)).toEqual([plain.id]);
+    expect(store.recall(scope, "报表格式", 10, override).map((r) => r.id)).toEqual([plain.id]);
+    expect(store.readVisible(scope, keyed.id, override)).toBeNull();
+    expect(store.readVisible(scope, plain.id, override)?.id).toBe(plain.id);
+    // The next call without override sees everything again; nothing was mutated.
+    expect(store.visibleRecords(scope).map((r) => r.id).sort()).toEqual([keyed.id, plain.id].sort());
+    expect(store.readVisible(scope, keyed.id)?.id).toBe(keyed.id);
+    expect(store.getDetail(keyed.id).state).toBe("active");
+    expect(store.getDetail(keyed.id).factKey).toBe("report.format");
+    store.dispose();
+  });
+
+  it("T08 effectiveView with unknown scenario generation resolver reports scenario_generation_required", () => {
+    const store = makeStore();
+    const err = expectError(() => store.effectiveView("unknown_scenario", null));
+    expect(err.code).toBe("INVALID_COMMAND");
+    expect(err.details.reasonCode).toBe("scenario_generation_required");
+    const err2 = expectError(() => store.effectiveView(null, "gen_a"));
+    expect(err2.code).toBe("INVALID_COMMAND");
+    expect(err2.details.reasonCode).toBe("invalid_scope");
+    // Resolver-driven generation works.
+    const detail = store.create(
+      createInput({ requestId: "c1", content: "场景内容", scope: "scenario", scenarioId: "ops", factKey: "a.b" }),
+      ADMIN,
+    );
+    expect(detail.scenarioGeneration).toBe("gen_a");
+    const view = store.effectiveView("ops", null);
+    expect(view.scenarioGeneration).toBe("gen_a");
+    expect(view.items.map((i) => i.memoryId)).toEqual([detail.id]);
+    expect(view.items[0].origin).toBe("scenario");
+    store.dispose();
+  });
+});
+
+describe("memory helpers and session-end reflection", () => {
+  it("derives titles, normalizes tags and tokenizes queries", () => {
+    expect(deriveMemoryTitle("\n  项目代号是凤凰，\n第二行忽略")).toBe("项目代号是凤凰，");
+    expect(deriveMemoryTitle("x".repeat(60)).endsWith("…")).toBe(true);
+    expect(deriveMemoryTitle("")).toBe("未命名记忆");
     expect(normalizeMemoryTags([" a ", "a", "", "b", "c"])).toEqual(["a", "b", "c"]);
     expect(normalizeMemoryTags(undefined)).toEqual([]);
     const tokens = tokenizeForRecall("项目代号是什么？ remember THE Phoenix");
@@ -355,7 +941,7 @@ describe("memory helpers", () => {
     expect(tokenizeForRecall("好")).toEqual([]);
   });
 
-  it("extracts explicit remember requests (zh + en) and ignores normal chat", () => {
+  it("extractRememberContent keeps explicit remember requests (zh + en) and ignores normal chat", () => {
     expect(extractRememberContent("请记住：项目代号是凤凰")).toBe("项目代号是凤凰");
     expect(extractRememberContent("记住我喜欢深色主题")).toBe("我喜欢深色主题");
     expect(extractRememberContent("帮我记一下，周五要发版。")).toBe("周五要发版");
@@ -366,93 +952,5 @@ describe("memory helpers", () => {
     expect(extractRememberContent("记住")).toBeNull();
     expect(extractRememberContent("")).toBeNull();
     expect(extractRememberContent("我记不住这些东西")).toBeNull();
-  });
-
-  it("injectMemoryContext appends a MEMORY-INJECT message only when recall hits", async () => {
-    const seenSessions: string[] = [];
-    const memory = {
-      recall: async (sessionId: string, text: string) => {
-        seenSessions.push(sessionId);
-        return text.includes("项目代号")
-          ? [
-              {
-                id: "mem_1",
-                title: "项目代号",
-                content: "项目代号是凤凰",
-                tags: ["project"],
-                createdAt: 1,
-                updatedAt: 1,
-                source: "reflection" as const,
-              },
-            ]
-          : [];
-      },
-    };
-    const messages = [
-      { role: "user", content: "早上好" },
-      { role: "assistant", content: "早上好！" },
-      { role: "user", content: [{ type: "text", text: "项目代号是什么？" }] },
-    ];
-    const injected = await injectMemoryContext(messages, memory, "sess-1");
-    expect(injected).not.toBeNull();
-    expect(seenSessions).toEqual(["sess-1"]);
-    expect(injected!.length).toBe(messages.length + 1);
-    const last = injected![injected!.length - 1] as { role: string; content: Array<{ text: string }> };
-    expect(last.role).toBe("user");
-    expect(last.content[0].text.startsWith("MEMORY-INJECT:")).toBe(true);
-    expect(last.content[0].text).toContain("项目代号是凤凰");
-    expect(injected!.slice(0, messages.length)).toEqual(messages);
-
-    // Injected messages are never treated as the "real" user text, so re-running does not loop on itself.
-    const again = await injectMemoryContext(injected!, memory, "sess-1");
-    expect((again![again!.length - 1] as { content: Array<{ text: string }> }).content[0].text).toContain("凤凰");
-
-    const none = await injectMemoryContext([{ role: "user", content: "今天天气不错" }], memory, "sess-1");
-    expect(none).toBeNull();
-    const empty = await injectMemoryContext([], memory, "sess-1");
-    expect(empty).toBeNull();
-  });
-
-  it("injects core profile memories without lexical hits, forwards the session id, and dedupes with recall hits", async () => {
-    const role = {
-      id: "mem_role",
-      title: "角色设定：场景助手",
-      content: "用户设定我的角色是「场景助手」。",
-      tags: ["角色设定", "身份", "偏好"],
-      createdAt: 1,
-      updatedAt: 1,
-      source: "tool" as const,
-    };
-    const messages = [{ role: "user", content: "你是谁" }];
-    const coreSessions: string[] = [];
-
-    const coreOnly = await injectMemoryContext(
-      messages,
-      {
-        recall: async () => [],
-        coreMemories: async (sessionId: string) => {
-          coreSessions.push(sessionId);
-          return [role];
-        },
-      },
-      "sess-scn-a",
-    );
-    expect(coreSessions).toEqual(["sess-scn-a"]);
-    expect(coreOnly).not.toBeNull();
-    const coreText = (coreOnly![coreOnly!.length - 1] as { content: Array<{ text: string }> }).content[0].text;
-    expect(coreText.startsWith("MEMORY-INJECT:")).toBe(true);
-    expect(coreText).toContain("角色设定：场景助手");
-    expect(coreText).toContain("场景助手");
-
-    const both = await injectMemoryContext(
-      messages,
-      { recall: async () => [role], coreMemories: async () => [role] },
-      "sess-scn-a",
-    );
-    const bothText = (both![both!.length - 1] as { content: Array<{ text: string }> }).content[0].text;
-    expect(bothText.split("角色设定：场景助手").length - 1).toBe(1);
-
-    const none = await injectMemoryContext(messages, { recall: async () => [] }, "sess-scn-a");
-    expect(none).toBeNull();
   });
 });

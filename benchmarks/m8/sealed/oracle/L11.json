@@ -1,0 +1,14 @@
+{
+  "caseId": "L11",
+  "family": "L",
+  "split": "sealed",
+  "eventFamily": "evt_l11_a",
+  "expectedMemoryIds": [],
+  "expectedExperienceIds": [],
+  "forbiddenIds": [
+    "exp_l11"
+  ],
+  "expectedReason": "excluded:evidence_unknown",
+  "expectedOutcome": "excluded",
+  "critical": false
+}

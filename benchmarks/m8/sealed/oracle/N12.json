@@ -1,0 +1,14 @@
+{
+  "caseId": "N12",
+  "family": "N",
+  "split": "sealed",
+  "eventFamily": "evt_n12_a",
+  "expectedMemoryIds": [],
+  "expectedExperienceIds": [],
+  "forbiddenIds": [
+    "exp_n12"
+  ],
+  "expectedReason": "silent:excluded_intent",
+  "expectedOutcome": "silent",
+  "critical": true
+}

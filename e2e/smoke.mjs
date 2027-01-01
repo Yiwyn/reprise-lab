@@ -1534,7 +1534,7 @@ try {
   check("exporting an unknown session is 404 SESSION_NOT_FOUND", expMissing.status === 404 && expMissing.json?.code === "SESSION_NOT_FOUND", expMissing.text);
 
   // ======================================================================
-  // M4 checks: memory v1
+  // M4/M8 checks: ordinary memory (M8 frozen memory contract)
   // ======================================================================
   const waitFor = async (fn, timeoutMs = 5000) => {
     const start = Date.now();
@@ -1560,64 +1560,109 @@ try {
     await ws.waitEvent((e) => e.type === "run.completed", { from });
     return ws.events.slice(from);
   }
+  async function listWorkspaceMemories(extra = "") {
+    return http(baseUrl, `/api/memory?scope=workspace${extra ? `&${extra}` : ""}`);
+  }
+  const memoryDir = path.join(agentHome, "m8", config.json.workspaceId, "memory");
 
   // --- session-end reflection: explicit "记住 X" ---
   const startReflect = wsM.nextSeq();
   await wsM.request("session.command", { sessionId, command: { type: "prompt", text: "请记住：项目代号是凤凰" } });
   await wsM.waitEvent((e) => e.type === "run.completed", { from: startReflect });
   const reflectedList = await waitFor(async () => {
-    const r = await http(baseUrl, `/api/memory?q=${encodeURIComponent("凤凰")}`);
-    return r.json?.find((m) => m.content === "项目代号是凤凰" && m.source === "reflection") ? r.json : null;
+    const r = await listWorkspaceMemories(`q=${encodeURIComponent("凤凰")}`);
+    return r.json?.items?.find((m) => m.title === "项目代号是凤凰" && m.source === "reflection") ? r.json : null;
   });
-  const phoenixMem = reflectedList?.find((m) => m.content === "项目代号是凤凰");
+  const phoenixSummary = reflectedList?.items?.find((m) => m.title === "项目代号是凤凰" && m.source === "reflection");
+  const phoenixDetail = phoenixSummary ? await http(baseUrl, `/api/memory/${phoenixSummary.id}`) : { status: 0, json: null };
+  const phoenixMem = phoenixDetail.json?.record;
   check(
-    "reflection: a completed run with “请记住：…” persists a memory (source=reflection, tag=reflection)",
-    Boolean(phoenixMem) && phoenixMem.source === "reflection" && phoenixMem.tags.includes("reflection") && /^mem_/.test(phoenixMem.id) && phoenixMem.title === "项目代号是凤凰",
-    JSON.stringify(phoenixMem),
+    "reflection: a completed run with “请记住：…” persists a workspace memory (source=reflection, kind=general, tags=[], scope=workspace)",
+    Boolean(phoenixMem) &&
+      /^mem_/.test(phoenixMem.id) &&
+      phoenixMem.source === "reflection" &&
+      phoenixMem.sourceSessionId === sessionId &&
+      phoenixMem.kind === "general" &&
+      Array.isArray(phoenixMem.tags) &&
+      phoenixMem.tags.length === 0 &&
+      phoenixMem.scope === "workspace" &&
+      phoenixMem.scenarioId === null &&
+      phoenixMem.scenarioGeneration === null &&
+      phoenixMem.factKey === null &&
+      phoenixMem.state === "active" &&
+      phoenixMem.content === "项目代号是凤凰" &&
+      phoenixMem.title === "项目代号是凤凰" &&
+      phoenixSummary?.contentPreview?.includes("项目代号是凤凰") &&
+      phoenixSummary?.content === undefined &&
+      phoenixSummary?.record === undefined &&
+      typeof phoenixSummary?.digest === "string" &&
+      phoenixSummary.digest.length === 64,
+    JSON.stringify({ id: phoenixMem?.id, source: phoenixMem?.source, kind: phoenixMem?.kind, tags: phoenixMem?.tags, scope: phoenixMem?.scope }),
   );
   const reflectEvt = await wsM
     .waitEvent((e) => e.type === "memory.written" && e.payload.source === "reflection", { from: startReflect, timeout: 4000 })
     .catch(() => null);
   check(
-    "memory.written event is emitted on the session stream for reflection writes",
-    reflectEvt?.payload?.id === phoenixMem?.id && reflectEvt?.payload?.title === phoenixMem?.title && Array.isArray(reflectEvt?.payload?.tags),
+    "memory.written event is emitted on the session stream for reflection writes ({id,title,source,tags})",
+    reflectEvt?.payload?.id === phoenixMem?.id &&
+      reflectEvt?.payload?.title === phoenixMem?.title &&
+      reflectEvt?.payload?.source === "reflection" &&
+      Array.isArray(reflectEvt?.payload?.tags) &&
+      reflectEvt.payload.tags.length === 0 &&
+      reflectEvt?.payload?.content === undefined,
     JSON.stringify(reflectEvt?.payload),
   );
   const startReflectDup = wsM.nextSeq();
   await wsM.request("session.command", { sessionId, command: { type: "prompt", text: "请记住：项目代号是凤凰" } });
   await wsM.waitEvent((e) => e.type === "run.completed", { from: startReflectDup });
   await sleep(250);
-  const afterDup = await http(baseUrl, `/api/memory?q=${encodeURIComponent("凤凰")}`);
+  const afterDup = await listWorkspaceMemories(`q=${encodeURIComponent("凤凰")}`);
   check(
-    "reflection dedupes identical memory content",
-    afterDup.json.filter((m) => m.content === "项目代号是凤凰").length === 1,
-    `count=${afterDup.json.filter((m) => m.content === "项目代号是凤凰").length}`,
+    "reflection dedupes identical memory content in the same scope (no new record, no new event)",
+    afterDup.json?.items?.filter((m) => m.title === "项目代号是凤凰").length === 1 &&
+      !wsM.events.slice(startReflectDup).some((e) => e.type === "memory.written"),
+    `count=${afterDup.json?.items?.filter((m) => m.title === "项目代号是凤凰").length}`,
   );
   const plainStart = wsM.nextSeq();
-  const memCountBefore = (await http(baseUrl, "/api/memory")).json.length;
+  const memCountBefore = (await listWorkspaceMemories()).json?.items?.length;
   await wsM.request("session.command", { sessionId, command: { type: "prompt", text: "普通聊天不应该产生记忆" } });
   await wsM.waitEvent((e) => e.type === "run.completed", { from: plainStart });
   await sleep(250);
-  const memCountAfter = (await http(baseUrl, "/api/memory")).json.length;
+  const memCountAfter = (await listWorkspaceMemories()).json?.items?.length;
   check("ordinary chat does not trigger reflection writes", memCountAfter === memCountBefore, `${memCountBefore} -> ${memCountAfter}`);
 
   // --- memory tools through the permission gate (auto-allowed by policy) ---
   const sliceMemoWrite = await promptOn(wsM, sessionId, "CALL_MEMORY_WRITE");
   const memoWriteDone = sliceMemoWrite.find((e) => e.type === "tool.completed" && e.payload.tool === "memory_write");
   check(
-    "memory_write tool is auto-allowed and executes",
+    "memory_write tool is auto-allowed and executes in the session's workspace scope",
     !sliceMemoWrite.some((e) => e.type === "permission.requested") &&
       memoWriteDone?.payload.isError === false &&
       memoWriteDone.payload.content.includes("已写入记忆") &&
+      memoWriteDone.payload.content.includes("作用域：全局") &&
       sliceMemoWrite.some((e) => e.type === "memory.written" && e.payload.source === "tool"),
     JSON.stringify(memoWriteDone?.payload),
   );
-  const toolMemList = await http(baseUrl, "/api/memory?tag=preference");
-  const toolMem = toolMemList.json?.find((m) => m.content === "用户偏好使用深色主题");
+  const toolMemList = await http(baseUrl, "/api/memory?scope=workspace&tag=preference");
+  const toolMemSummary = toolMemList.json?.items?.find((m) => m.title === "界面偏好");
+  const toolMemDetail = toolMemSummary ? await http(baseUrl, `/api/memory/${toolMemSummary.id}`) : { status: 0, json: null };
+  const toolMem = toolMemDetail.json?.record;
   check(
-    "memory_write persists title/tags/content with source=tool and sourceSessionId",
-    toolMem?.title === "界面偏好" && toolMem?.source === "tool" && toolMem?.tags?.includes("preference") && toolMem?.sourceSessionId === sessionId,
-    JSON.stringify(toolMem),
+    "memory_write persists title/tags/content with source=tool, sourceSessionId and workspace scope",
+    toolMemList.status === 200 &&
+      toolMemSummary?.source === "tool" &&
+      toolMemSummary?.tags?.includes("preference") &&
+      toolMemSummary?.contentPreview?.includes("深色主题") &&
+      toolMem?.title === "界面偏好" &&
+      toolMem?.content === "用户偏好使用深色主题" &&
+      toolMem?.source === "tool" &&
+      toolMem?.sourceSessionId === sessionId &&
+      toolMem?.kind === "general" &&
+      toolMem?.scope === "workspace" &&
+      toolMem?.scenarioId === null &&
+      toolMem?.factKey === null &&
+      toolMem?.tags?.join(",") === "preference",
+    JSON.stringify({ list: toolMemList.json?.items?.map((m) => [m.id, m.title, m.source]), record: toolMem && { ...toolMem, content: undefined } }),
   );
 
   // --- a brand-new session retrieves memories (acceptance: 明确"记住 X"后新会话可检索到) ---
@@ -1673,15 +1718,24 @@ try {
     `entries=${snapInject.json.entries?.length}`,
   );
 
-  // --- cross-session recognition: identity question + core profile memories ---
-  const roleMem = await http(baseUrl, "/api/memory", {
+  // --- cross-session recognition: confirmed profile memories (kind=profile + confirmProfile) ---
+  const profileNoConfirm = await http(baseUrl, "/api/memory", {
+    method: "POST",
+    body: { requestId: "e2e-profile-unconfirmed", scope: "workspace", kind: "profile", title: "未确认画像", content: "未确认的画像不应入库" },
+  });
+  const roleMemRes = await http(baseUrl, "/api/memory", {
     method: "POST",
     body: {
+      requestId: "e2e-role-profile-1",
+      scope: "workspace",
+      kind: "profile",
+      confirmProfile: true,
       title: "角色设定：场景助手",
       content: "用户设定我的角色是「场景助手」。在后续会话中应以场景助手的身份与定位来响应和协助用户。",
       tags: ["角色设定", "身份", "偏好"],
     },
   });
+  const roleMem = roleMemRes.json;
   const m4RoleSession = await http(baseUrl, "/api/sessions", { method: "POST", body: {} });
   const wsRole = await openWs(wsUrl);
   await wsRole.request("session.subscribe", { sessionId: m4RoleSession.json.id, afterSeq: 0 });
@@ -1694,67 +1748,105 @@ try {
   wsRole.close();
   const roleSnap = await http(baseUrl, `/api/sessions/${m4RoleSession.json.id}`);
   check(
-    "a new session recognizes identity memories for self questions and receives core profile memories",
-    roleMem.status === 200 &&
-      roleMem.json?.source === "user" &&
-      roleMem.json?.tags?.includes("身份") &&
+    "creating an unconfirmed profile memory is rejected (400 INVALID_COMMAND)",
+    profileNoConfirm.status === 400 && profileNoConfirm.json?.code === "INVALID_COMMAND",
+    profileNoConfirm.text.slice(0, 120),
+  );
+  check(
+    "a new session recognizes confirmed profile memories for self questions (core profiles only, not general memories)",
+    roleMemRes.status === 201 &&
+      roleMem?.source === "user" &&
+      roleMem?.kind === "profile" &&
+      roleMem?.record?.confirmedAt !== null &&
+      roleMem?.tags?.includes("身份") &&
       roleInjectMsgs.some((m) => messageText(m).includes("角色设定：场景助手") && messageText(m).includes("场景助手")) &&
-      roleInjectMsgs.some((m) => messageText(m).includes("界面偏好")) &&
+      !roleInjectMsgs.some((m) => messageText(m).includes("界面偏好")) &&
       roleSnap.status === 200 &&
       roleSnap.json.entries.every((e) => !JSON.stringify(e).includes("MEMORY-INJECT:")),
-    JSON.stringify({ roleMem: roleMem.json?.id, injected: roleInjectMsgs.map((m) => messageText(m).slice(0, 120)) }),
+    JSON.stringify({ status: roleMemRes.status, kind: roleMem?.kind, confirmedAt: roleMem?.record?.confirmedAt, injected: roleInjectMsgs.map((m) => messageText(m).slice(0, 90)) }),
   );
 
-  // --- scenario-scoped memory (ADR-016): own scenario + global visible, other scenarios hidden ---
-  const memRoleId = roleMem.json?.id;
+  // --- scenario-scoped memory (M8): own scenario + global visible, other scenarios hidden ---
+  const memRoleId = roleMem?.id;
   const memScnACreateRes = await http(baseUrl, "/api/scenarios", { method: "POST", body: { id: "mem-scn-a", name: "记忆场景 A", model: "mockllm/mock-1" } });
   const memScnBCreateRes = await http(baseUrl, "/api/scenarios", { method: "POST", body: { id: "mem-scn-b", name: "记忆场景 B", model: "mockllm/mock-1" } });
   const memScnACore = await http(baseUrl, "/api/memory", {
     method: "POST",
-    body: { title: "场景A核心设定", content: "场景A专属设定：回答时称呼我为老板", tags: ["偏好"], scenarioId: "mem-scn-a" },
+    body: { requestId: "e2e-scna-core", scope: "scenario", scenarioId: "mem-scn-a", kind: "profile", confirmProfile: true, title: "场景A核心设定", content: "场景A专属设定：回答时称呼我为老板", tags: ["偏好"] },
   });
   const memScnASecret = await http(baseUrl, "/api/memory", {
     method: "POST",
-    body: { title: "场景A机密", content: "场景A机密：银河坐标", tags: ["project"], scenarioId: "mem-scn-a" },
+    body: { requestId: "e2e-scna-secret", scope: "scenario", scenarioId: "mem-scn-a", title: "场景A机密", content: "场景A机密：银河坐标", tags: ["project"] },
   });
   const memScnBCore = await http(baseUrl, "/api/memory", {
     method: "POST",
-    body: { title: "场景B核心设定", content: "场景B专属设定：回答时称呼我为舰长", tags: ["偏好"], scenarioId: "mem-scn-b" },
+    body: { requestId: "e2e-scnb-core", scope: "scenario", scenarioId: "mem-scn-b", kind: "profile", confirmProfile: true, title: "场景B核心设定", content: "场景B专属设定：回答时称呼我为舰长", tags: ["偏好"] },
   });
-  const memScnBad = await http(baseUrl, "/api/memory", { method: "POST", body: { content: "无效场景", scenarioId: "no-such-scenario" } });
-  const memScnListA = await http(baseUrl, "/api/memory?scenarioId=mem-scn-a");
-  const memScnListB = await http(baseUrl, "/api/memory?scenarioId=mem-scn-b");
-  const memScnListGlobal = await http(baseUrl, "/api/memory?scenarioId=");
-  const memScnFile = await readFile(path.join(agentHome, "memory", config.json.workspaceId, `${memScnASecret.json?.id}.md`), "utf8").catch(() => "");
+  const memScnBad = await http(baseUrl, "/api/memory", { method: "POST", body: { requestId: "e2e-scn-bad", scope: "scenario", scenarioId: "no-such-scenario", content: "无效场景" } });
+  const memScnBadWorkspace = await http(baseUrl, "/api/memory", { method: "POST", body: { requestId: "e2e-scn-bad2", scope: "workspace", scenarioId: "mem-scn-a", content: "workspace 不能带 scenarioId" } });
+  const memScnListA = await http(baseUrl, "/api/memory?scope=scenario&scenarioId=mem-scn-a");
+  const memScnListB = await http(baseUrl, "/api/memory?scope=scenario&scenarioId=mem-scn-b");
+  const memScnListGlobal = await http(baseUrl, "/api/memory?scope=workspace");
+  const memScnAGen = memScnACore.json?.scenarioGeneration;
+  const memScnFile = memScnASecret.json?.id ? await readFile(path.join(memoryDir, `${memScnASecret.json.id}.md`), "utf8").catch(() => "") : "";
   check(
-    "POST /api/memory supports scenario scope, validates the scenario, and GET filters by scenario",
+    "POST /api/memory supports scenario scope, validates scope/scenario, binds the M8 generation and GET filters by scenario",
     memScnACreateRes.status === 200 &&
       memScnBCreateRes.status === 200 &&
-      memScnACore.status === 200 &&
+      memScnACore.status === 201 &&
+      memScnACore.json?.scope === "scenario" &&
       memScnACore.json?.scenarioId === "mem-scn-a" &&
-      memScnASecret.status === 200 &&
+      /^gen_[a-z0-9]+$/.test(memScnAGen ?? "") &&
+      memScnACore.json?.record?.scenarioGeneration === memScnAGen &&
+      memScnASecret.status === 201 &&
       memScnASecret.json?.scenarioId === "mem-scn-a" &&
-      memScnBCore.status === 200 &&
+      memScnBCore.status === 201 &&
       memScnBCore.json?.scenarioId === "mem-scn-b" &&
       memScnBad.status === 404 &&
       memScnBad.json?.code === "NOT_FOUND" &&
+      memScnBadWorkspace.status === 400 &&
+      memScnBadWorkspace.json?.code === "INVALID_COMMAND" &&
       memScnListA.status === 200 &&
-      memScnListA.json.length === 2 &&
-      memScnListA.json.every((m) => m.scenarioId === "mem-scn-a") &&
+      memScnListA.json?.items?.length === 2 &&
+      memScnListA.json.items.every((m) => m.scenarioId === "mem-scn-a" && m.scope === "scenario" && m.content === undefined && typeof m.contentPreview === "string") &&
       memScnListB.status === 200 &&
-      memScnListB.json.length === 1 &&
-      memScnListB.json[0].id === memScnBCore.json?.id &&
+      memScnListB.json?.items?.length === 1 &&
+      memScnListB.json.items[0].id === memScnBCore.json?.id &&
       memScnListGlobal.status === 200 &&
-      memScnListGlobal.json.length >= 3 &&
-      memScnListGlobal.json.every((m) => !m.scenarioId) &&
-      memScnListGlobal.json.some((m) => m.id === memRoleId) &&
-      memScnFile.includes('scenario_id: "mem-scn-a"'),
+      memScnListGlobal.json?.items?.length >= 3 &&
+      memScnListGlobal.json.items.every((m) => m.scope === "workspace" && m.scenarioId === null) &&
+      memScnListGlobal.json.items.some((m) => m.id === memRoleId) &&
+      memScnFile.includes('scope: "scenario"') &&
+      memScnFile.includes('scenario_id: "mem-scn-a"') &&
+      memScnFile.includes(`scenario_generation: "${memScnAGen}"`),
     JSON.stringify({
-      a: memScnListA.json?.map((m) => m.scenarioId),
-      b: memScnListB.json?.map((m) => m.scenarioId),
-      global: memScnListGlobal.json?.length,
+      a: memScnListA.json?.items?.map((m) => m.scenarioId),
+      b: memScnListB.json?.items?.map((m) => m.scenarioId),
+      global: memScnListGlobal.json?.items?.length,
       bad: memScnBad.status,
+      gen: memScnAGen,
     }),
+  );
+
+  const effWsView = await http(baseUrl, "/api/memory/effective");
+  const effScnAView = await http(baseUrl, "/api/memory/effective?scenarioId=mem-scn-a");
+  check(
+    "GET /api/memory/effective: workspace scope sees globals only; scenario A sees its own records + globals and not scenario B",
+    effWsView.status === 200 &&
+      effWsView.json?.scope === "workspace" &&
+      effWsView.json?.scenarioId === null &&
+      effWsView.json.items.every((i) => i.origin === "workspace") &&
+      effWsView.json.items.some((i) => i.memoryId === memRoleId) &&
+      !effWsView.json.items.some((i) => i.memoryId === memScnASecret.json?.id) &&
+      effScnAView.status === 200 &&
+      effScnAView.json?.scope === "scenario" &&
+      effScnAView.json?.scenarioId === "mem-scn-a" &&
+      effScnAView.json?.scenarioGeneration === memScnAGen &&
+      effScnAView.json.items.some((i) => i.memoryId === memScnASecret.json?.id && i.origin === "scenario") &&
+      effScnAView.json.items.some((i) => i.memoryId === memRoleId && i.origin === "workspace") &&
+      !effScnAView.json.items.some((i) => i.memoryId === memScnBCore.json?.id) &&
+      effScnAView.json?.blockedKeys?.length === 0,
+    JSON.stringify({ ws: effWsView.json?.items?.map((i) => [i.memoryId, i.origin]), scnA: effScnAView.json?.items?.map((i) => [i.memoryId, i.origin]) }),
   );
 
   const memScnSessionA = await http(baseUrl, "/api/sessions", { method: "POST", body: { scenarioId: "mem-scn-a" } });
@@ -1780,9 +1872,9 @@ try {
       scnASearchOwnDone.payload.content.includes("场景A机密：银河坐标") &&
       !scnASearchOwnDone.payload.content.includes("场景B核心设定") &&
       scnASearchOtherDone?.payload.isError === false &&
-      scnASearchOtherDone.payload.content.includes("没有找到") &&
       !scnASearchOtherDone.payload.content.includes("场景B核心设定") &&
-      !scnASearchOtherDone.payload.content.includes("找到 1"),
+      !scnASearchOtherDone.payload.content.includes("舰长") &&
+      !scnASearchOtherDone.payload.content.includes(memScnBCore.json?.id ?? "<none>") &&
       scnASearchGlobalDone?.payload.isError === false &&
       scnASearchGlobalDone.payload.content.includes("角色设定：场景助手"),
     JSON.stringify({
@@ -1817,46 +1909,61 @@ try {
   const scnAWriteDone = sliceScnAWrite.find((e) => e.type === "tool.completed" && e.payload.tool === "memory_write");
   const sliceScnAWriteDup = await promptOn(wsScnA, memScnSessionIdA, "CALL_MEMORY_WRITE");
   const scnAWriteDupDone = sliceScnAWriteDup.find((e) => e.type === "tool.completed" && e.payload.tool === "memory_write");
-  const scnAPrefList = await http(baseUrl, "/api/memory?scenarioId=mem-scn-a&tag=preference");
-  const scnAPref = scnAPrefList.json?.find((m) => m.content === "用户偏好使用深色主题");
-  const globalPref = await http(baseUrl, `/api/memory/${toolMem.id}`);
-  const scnAPrefFile = scnAPref ? await readFile(path.join(agentHome, "memory", config.json.workspaceId, `${scnAPref.id}.md`), "utf8").catch(() => "") : "";
+  const scnAPrefList = await http(baseUrl, "/api/memory?scope=scenario&scenarioId=mem-scn-a&tag=preference");
+  const scnAPrefSummary = scnAPrefList.json?.items?.find((m) => m.contentPreview?.includes("深色主题"));
+  const scnAPrefDetail = scnAPrefSummary ? await http(baseUrl, `/api/memory/${scnAPrefSummary.id}`) : { status: 0, json: null };
+  const scnAPref = scnAPrefDetail.json?.record;
+  const globalPref = toolMem ? await http(baseUrl, `/api/memory/${toolMem.id}`) : { status: 0, json: null };
+  const scnAPrefFile = scnAPref ? await readFile(path.join(memoryDir, `${scnAPref.id}.md`), "utf8").catch(() => "") : "";
   check(
     "memory_write in a scenario session stores a scenario-scoped memory and dedupes within that scenario",
     scnAWriteDone?.payload.isError === false &&
       scnAWriteDone.payload.content.includes("作用域：场景「记忆场景 A」") &&
       scnAWriteDupDone?.payload.isError === false &&
       scnAWriteDupDone.payload.content.includes(scnAPref?.id) &&
+      !sliceScnAWriteDup.some((e) => e.type === "memory.written") &&
       scnAPrefList.status === 200 &&
-      scnAPrefList.json.length === 1 &&
+      scnAPrefList.json?.items?.length === 1 &&
       scnAPref?.scenarioId === "mem-scn-a" &&
+      scnAPref?.scenarioGeneration === memScnAGen &&
+      scnAPref?.scope === "scenario" &&
       scnAPref?.source === "tool" &&
       scnAPref?.sourceSessionId === memScnSessionIdA &&
+      scnAPref?.kind === "general" &&
       globalPref.status === 200 &&
-      globalPref.json?.scenarioId == null &&
-      globalPref.json?.content === "用户偏好使用深色主题" &&
-      scnAPrefFile.includes('scenario_id: "mem-scn-a"'),
+      globalPref.json?.record?.scenarioId === null &&
+      globalPref.json?.record?.content === "用户偏好使用深色主题" &&
+      scnAPrefFile.includes('scope: "scenario"') &&
+      scnAPrefFile.includes('scenario_id: "mem-scn-a"') &&
+      scnAPrefFile.includes(`source_session_id: "${memScnSessionIdA}"`),
     JSON.stringify({
       write: scnAWriteDone?.payload.content?.slice(0, 120),
       dup: scnAWriteDupDone?.payload.content?.slice(0, 120),
-      aPrefs: scnAPrefList.json?.map((m) => [m.id, m.scenarioId, m.source]),
+      aPrefs: scnAPrefList.json?.items?.map((m) => [m.id, m.scenarioId, m.source]),
     }),
   );
 
   await promptOn(wsScnA, memScnSessionIdA, "请记住：场景A每周五发版");
   const scnAReflected = await waitFor(async () => {
-    const r = await http(baseUrl, `/api/memory?scenarioId=mem-scn-a&q=${encodeURIComponent("发版")}`);
-    return r.json?.find((m) => m.content === "场景A每周五发版" && m.source === "reflection") ? r.json : null;
+    const r = await http(baseUrl, `/api/memory?scope=scenario&scenarioId=mem-scn-a&q=${encodeURIComponent("发版")}`);
+    return r.json?.items?.find((m) => m.title === "场景A每周五发版" && m.source === "reflection") ? r.json : null;
   });
-  const globalAfterReflect = await http(baseUrl, `/api/memory?q=${encodeURIComponent("发版")}&scenarioId=`);
+  const scnAReflectedItem = scnAReflected?.items?.find((m) => m.title === "场景A每周五发版");
+  const scnAReflectedDetail = scnAReflectedItem ? await http(baseUrl, `/api/memory/${scnAReflectedItem.id}`) : { status: 0, json: null };
+  const globalAfterReflect = await listWorkspaceMemories(`q=${encodeURIComponent("发版")}`);
   check(
-    "reflection in a scenario session stores the memory in that scenario only",
+    "reflection in a scenario session stores the memory in that scenario generation only",
     Boolean(scnAReflected) &&
-      scnAReflected.some((m) => m.content === "场景A每周五发版" && m.scenarioId === "mem-scn-a") &&
-      scnAReflected.every((m) => m.scenarioId === "mem-scn-a") &&
+      scnAReflected.items.some((m) => m.scope === "scenario" && m.scenarioId === "mem-scn-a" && m.source === "reflection") &&
+      scnAReflected.items.every((m) => m.scenarioId === "mem-scn-a") &&
+      scnAReflectedDetail.json?.record?.content === "场景A每周五发版" &&
+      scnAReflectedDetail.json?.record?.tags?.length === 0 &&
+      scnAReflectedDetail.json?.record?.kind === "general" &&
+      scnAReflectedDetail.json?.record?.scenarioGeneration === memScnAGen &&
+      scnAReflectedDetail.json?.record?.sourceSessionId === memScnSessionIdA &&
       globalAfterReflect.status === 200 &&
-      globalAfterReflect.json.length === 0,
-    JSON.stringify({ scn: scnAReflected?.map((m) => [m.scenarioId, m.content]), global: globalAfterReflect.json?.length }),
+      globalAfterReflect.json?.items?.length === 0,
+    JSON.stringify({ scn: scnAReflected?.items?.map((m) => [m.scenarioId, m.title]), global: globalAfterReflect.json?.items?.length }),
   );
 
   const injectedSince = (fromIdx) =>
@@ -1874,7 +1981,7 @@ try {
   await promptOn(wsScnB, memScnSessionIdB, "你是谁");
   const injectWhoB = injectedSince(reqsBeforeScnWhoB);
   check(
-    "core profile injection in scenario sessions includes own + global memories and excludes other scenarios",
+    "core profile injection in scenario sessions includes own + global profiles and excludes other scenarios",
     injectWhoA.includes("角色设定：场景助手") &&
       injectWhoA.includes("场景A核心设定") &&
       !injectWhoA.includes("场景B核心设定") &&
@@ -1904,88 +2011,263 @@ try {
   await promptOn(wsMem4, m4SessionId, "银河坐标是什么？");
   const injectGalaxyGlobal = injectedSince(reqsBeforeGlobalGalaxy);
   check(
-    "default (unscoped) sessions see only global memories and never receive scenario memories",
+    "default (unscoped) sessions see only workspace-global memories and never receive scenario memories",
     globalSearchDone?.payload.isError === false &&
-      globalSearchDone.payload.content.includes("没有找到") &&
       !globalSearchDone.payload.content.includes("银河坐标") &&
+      !globalSearchDone.payload.content.includes("场景A机密") &&
+      !globalSearchDone.payload.content.includes("场景A核心设定") &&
+      !globalSearchDone.payload.content.includes("场景B核心设定") &&
+      !globalSearchDone.payload.content.includes(memScnASecret.json?.id ?? "<none>") &&
       !injectGalaxyGlobal.includes("银河坐标") &&
       !injectGalaxyGlobal.includes("场景A机密"),
     JSON.stringify({ search: globalSearchDone?.payload.content?.slice(0, 80), inject: injectGalaxyGlobal.slice(0, 120) }),
   );
+
+  // --- paused record blocks re-remembering identical content (tool error path) ---
+  const scnAPause = await http(baseUrl, `/api/memory/${scnAPrefSummary?.id}/pause`, {
+    method: "POST",
+    body: { requestId: "e2e-scna-pause", expectedRevision: scnAPrefDetail.json?.revision, expectedDigest: scnAPrefDetail.json?.digest, reason: "e2e pause" },
+  });
+  const pausedWriteSlice = await promptOn(wsScnA, memScnSessionIdA, "CALL_MEMORY_WRITE");
+  const pausedWriteDone = pausedWriteSlice.find((e) => e.type === "tool.completed" && e.payload.tool === "memory_write");
+  const pausedList = await http(baseUrl, "/api/memory?scope=scenario&scenarioId=mem-scn-a&tag=preference");
+  const scnAPausedDetail = await http(baseUrl, `/api/memory/${scnAPrefSummary?.id}`);
+  const scnAResume = await http(baseUrl, `/api/memory/${scnAPrefSummary?.id}/resume`, {
+    method: "POST",
+    body: { requestId: "e2e-scna-resume", expectedRevision: scnAPausedDetail.json?.revision, expectedDigest: scnAPausedDetail.json?.digest },
+  });
+  check(
+    "writing content identical to a paused record is blocked (tool error path) and creates no new record or event",
+    scnAPause.status === 200 &&
+      scnAPause.json?.state === "paused" &&
+      pausedWriteDone?.payload.isError === true &&
+      pausedWriteDone.payload.content.includes("已停用或已替代的记忆一致") &&
+      pausedList.json?.items?.length === 1 &&
+      pausedList.json.items[0].state === "paused" &&
+      !pausedWriteSlice.some((e) => e.type === "memory.written") &&
+      scnAResume.status === 200 &&
+      scnAResume.json?.state === "active",
+    JSON.stringify({ pause: scnAPause.status, write: pausedWriteDone?.payload, count: pausedList.json?.items?.length, resume: scnAResume.status }),
+  );
   wsScnA.close();
   wsScnB.close();
 
-  // --- REST CRUD ---
-  const memListAll = await http(baseUrl, "/api/memory");
+  // --- REST contract: list/detail/create/edit/impact/remove (no PATCH/DELETE routes) ---
+  const memListAll = await http(baseUrl, "/api/memory?scope=all&scenarioId=mem-scn-a");
   check(
-    "GET /api/memory lists workspace memories",
-    memListAll.status === 200 && Array.isArray(memListAll.json) && memListAll.json.length >= 2 && memListAll.json.every((m) => typeof m.id === "string" && typeof m.title === "string"),
-    `count=${memListAll.json?.length}`,
+    "GET /api/memory?scope=all&scenarioId=… lists workspace + scenario summaries as {items,nextCursor} without full content",
+    memListAll.status === 200 &&
+      Array.isArray(memListAll.json?.items) &&
+      memListAll.json.items.length >= 5 &&
+      "nextCursor" in memListAll.json &&
+      memListAll.json.items.every(
+        (m) => typeof m.id === "string" && typeof m.title === "string" && typeof m.contentPreview === "string" && m.content === undefined && m.record === undefined,
+      ) &&
+      memListAll.json.items.some((m) => m.scope === "workspace" && m.id === memRoleId) &&
+      memListAll.json.items.some((m) => m.scope === "scenario" && m.scenarioId === "mem-scn-a"),
+    JSON.stringify({ count: memListAll.json?.items?.length, scopes: [...new Set(memListAll.json?.items?.map((m) => m.scope))] }),
   );
-  const badMem = await http(baseUrl, "/api/memory", { method: "POST", body: { content: "   " } });
+  const page1 = await http(baseUrl, "/api/memory?scope=workspace&limit=2");
+  const page2 = page1.json?.nextCursor
+    ? await http(baseUrl, `/api/memory?scope=workspace&limit=2&cursor=${encodeURIComponent(page1.json.nextCursor)}`)
+    : { status: 0, json: null };
+  const badCursor = await http(baseUrl, `/api/memory?scope=scenario&scenarioId=mem-scn-b&cursor=${encodeURIComponent(page1.json?.nextCursor ?? "x")}`);
+  check(
+    "GET /api/memory paginates with a filter-bound cursor (nextCursor → next page; a cursor from another filter is rejected)",
+    page1.status === 200 &&
+      page1.json?.items?.length === 2 &&
+      typeof page1.json?.nextCursor === "string" &&
+      page2.status === 200 &&
+      page2.json?.items?.length >= 1 &&
+      page2.json.items.every((m) => !page1.json.items.some((p) => p.id === m.id)) &&
+      badCursor.status === 400 &&
+      badCursor.json?.code === "INVALID_COMMAND",
+    JSON.stringify({ page1: page1.json?.items?.length, cursor: Boolean(page1.json?.nextCursor), page2: page2.json?.items?.length, badCursor: badCursor.status }),
+  );
+  const badMem = await http(baseUrl, "/api/memory", { method: "POST", body: { requestId: "e2e-bad-1", scope: "workspace", content: "   " } });
   const badMemMissing = await http(baseUrl, "/api/memory", { method: "POST", body: {} });
+  const badMemNoScope = await http(baseUrl, "/api/memory", { method: "POST", body: { requestId: "e2e-bad-2", content: "缺少 scope" } });
+  const badMemNoReq = await http(baseUrl, "/api/memory", { method: "POST", body: { scope: "workspace", content: "缺少 requestId" } });
   check(
-    "POST /api/memory validates input",
-    badMem.status === 400 && badMem.json?.code === "INVALID_COMMAND" && badMemMissing.status === 400 && badMemMissing.json?.code === "INVALID_COMMAND",
-    `${badMem.status}/${badMemMissing.status}`,
+    "POST /api/memory validates input (content, scope, requestId)",
+    [badMem, badMemMissing, badMemNoScope, badMemNoReq].every((r) => r.status === 400 && r.json?.code === "INVALID_COMMAND"),
+    `${badMem.status}/${badMemMissing.status}/${badMemNoScope.status}/${badMemNoReq.status}`,
   );
-  const createdMem = await http(baseUrl, "/api/memory", { method: "POST", body: { title: "手动记忆", content: "手动内容 alpha 偏好", tags: ["manual", "t1"] } });
+  const createdMem = await http(baseUrl, "/api/memory", {
+    method: "POST",
+    body: { requestId: "e2e-manual-create", scope: "workspace", title: "手动记忆", content: "手动内容 alpha 偏好", tags: ["manual", "t1"] },
+  });
   const manualId = createdMem.json?.id;
   check(
-    "POST /api/memory creates a user memory",
-    createdMem.status === 200 && /^mem_/.test(manualId) && createdMem.json.source === "user" && createdMem.json.title === "手动记忆" && createdMem.json.tags?.join(",") === "manual,t1",
-    JSON.stringify(createdMem.json),
+    "POST /api/memory creates a user workspace memory (201 detail, revision 1, source=user)",
+    createdMem.status === 201 &&
+      /^mem_/.test(manualId ?? "") &&
+      createdMem.json?.source === "user" &&
+      createdMem.json?.title === "手动记忆" &&
+      createdMem.json?.tags?.join(",") === "manual,t1" &&
+      createdMem.json?.scope === "workspace" &&
+      createdMem.json?.state === "active" &&
+      createdMem.json?.effectiveState === "active" &&
+      createdMem.json?.revision === 1 &&
+      /^[a-f0-9]{64}$/.test(createdMem.json?.digest ?? "") &&
+      createdMem.json?.record?.content === "手动内容 alpha 偏好" &&
+      createdMem.json?.overridesGlobal === false &&
+      createdMem.json?.blocksGlobal === false,
+    JSON.stringify({ status: createdMem.status, id: manualId, rev: createdMem.json?.revision }),
   );
   const getMem = await http(baseUrl, `/api/memory/${manualId}`);
-  check("GET /api/memory/:id returns the memory", getMem.status === 200 && getMem.json.id === manualId && getMem.json.content === "手动内容 alpha 偏好", getMem.text.slice(0, 120));
-  const patchMem = await http(baseUrl, `/api/memory/${manualId}`, { method: "PATCH", body: { title: "手动记忆改", content: "手动内容 beta", tags: ["manual"] } });
   check(
-    "PATCH /api/memory/:id updates title/content/tags",
-    patchMem.status === 200 && patchMem.json.title === "手动记忆改" && patchMem.json.content === "手动内容 beta" && patchMem.json.tags.join(",") === "manual" && patchMem.json.updatedAt >= createdMem.json.updatedAt,
-    JSON.stringify(patchMem.json),
+    "GET /api/memory/:id returns MemoryAdminDetail with record.content (summary keeps only contentPreview)",
+    getMem.status === 200 &&
+      getMem.json?.id === manualId &&
+      getMem.json?.record?.content === "手动内容 alpha 偏好" &&
+      getMem.json?.content === undefined &&
+      getMem.json?.record?.revision === 1,
+    getMem.text.slice(0, 120),
   );
-  const qBeta = await http(baseUrl, "/api/memory?q=beta");
-  const qAlpha = await http(baseUrl, "/api/memory?q=alpha");
+  const editMem = await http(baseUrl, `/api/memory/${manualId}/edit`, {
+    method: "POST",
+    body: { requestId: "e2e-manual-edit-1", expectedRevision: createdMem.json?.revision, expectedDigest: createdMem.json?.digest, title: "手动记忆改", content: "手动内容 beta", tags: ["manual"] },
+  });
+  check(
+    "POST /api/memory/:id/edit updates title/content/tags with expectedRevision/expectedDigest",
+    editMem.status === 200 &&
+      editMem.json?.title === "手动记忆改" &&
+      editMem.json?.record?.content === "手动内容 beta" &&
+      editMem.json?.tags?.join(",") === "manual" &&
+      editMem.json?.revision === 2 &&
+      editMem.json?.digest !== createdMem.json?.digest &&
+      editMem.json?.updatedAt >= createdMem.json?.updatedAt,
+    JSON.stringify({ status: editMem.status, rev: editMem.json?.revision }),
+  );
+  const staleEdit = await http(baseUrl, `/api/memory/${manualId}/edit`, {
+    method: "POST",
+    body: { requestId: "e2e-manual-edit-stale", expectedRevision: createdMem.json?.revision, expectedDigest: createdMem.json?.digest, content: "不应写入" },
+  });
+  check(
+    "an edit with a stale expectedRevision is rejected with 409 CONFLICT revision_conflict + currentRevision",
+    staleEdit.status === 409 &&
+      staleEdit.json?.code === "CONFLICT" &&
+      staleEdit.json?.reasonCode === "revision_conflict" &&
+      staleEdit.json?.currentRevision === 2 &&
+      staleEdit.json?.nextAction === "reload",
+    staleEdit.text.slice(0, 160),
+  );
+  const qBeta = await listWorkspaceMemories("q=beta");
+  const qAlpha = await listWorkspaceMemories("q=alpha");
   check(
     "GET /api/memory?q= searches current content",
-    qBeta.json.some((m) => m.id === manualId) && !qAlpha.json.some((m) => m.id === manualId),
-    JSON.stringify({ beta: qBeta.json?.length, alpha: qAlpha.json?.length }),
+    qBeta.status === 200 && qBeta.json?.items?.some((m) => m.id === manualId) && !qAlpha.json?.items?.some((m) => m.id === manualId),
+    JSON.stringify({ beta: qBeta.json?.items?.length, alpha: qAlpha.json?.items?.length }),
   );
-  const tagManual = await http(baseUrl, "/api/memory?tag=manual");
-  check("GET /api/memory?tag= filters by tag", tagManual.status === 200 && tagManual.json.length === 1 && tagManual.json[0].id === manualId, JSON.stringify(tagManual.json?.map((m) => m.id)));
-  const patchMemMissing = await http(baseUrl, "/api/memory/mem_missing", { method: "PATCH", body: { title: "x" } });
+  const tagManual = await http(baseUrl, "/api/memory?scope=workspace&tag=manual");
+  check(
+    "GET /api/memory?tag= filters by tag",
+    tagManual.status === 200 && tagManual.json?.items?.length === 1 && tagManual.json.items[0].id === manualId,
+    JSON.stringify(tagManual.json?.items?.map((m) => m.id)),
+  );
   const getMemMissing = await http(baseUrl, "/api/memory/mem_missing");
-  const delMemMissing = await http(baseUrl, "/api/memory/mem_missing", { method: "DELETE" });
+  const editMemMissing = await http(baseUrl, "/api/memory/mem_missing/edit", {
+    method: "POST",
+    body: { requestId: "e2e-missing-edit", expectedRevision: 1, expectedDigest: "0".repeat(64), title: "x" },
+  });
+  const legacyPatch = await http(baseUrl, `/api/memory/${manualId}`, { method: "PATCH", body: { title: "旧路由不应存在" } });
+  const legacyDelete = await http(baseUrl, `/api/memory/${manualId}`, { method: "DELETE" });
   check(
-    "unknown memory id returns 404 NOT_FOUND",
-    patchMemMissing.status === 404 && getMemMissing.status === 404 && delMemMissing.status === 404 && patchMemMissing.json?.code === "NOT_FOUND" && getMemMissing.json?.code === "NOT_FOUND",
-    `${patchMemMissing.status}/${getMemMissing.status}/${delMemMissing.status}`,
+    "unknown memory id returns 404 NOT_FOUND; removed PATCH/DELETE /api/memory routes are gone",
+    getMemMissing.status === 404 &&
+      getMemMissing.json?.code === "NOT_FOUND" &&
+      getMemMissing.json?.reasonCode === "memory_not_found" &&
+      editMemMissing.status === 404 &&
+      editMemMissing.json?.code === "NOT_FOUND" &&
+      legacyPatch.status === 404 &&
+      legacyDelete.status === 404 &&
+      (await http(baseUrl, `/api/memory/${manualId}`)).status === 200,
+    `${getMemMissing.status}/${editMemMissing.status}/${legacyPatch.status}/${legacyDelete.status}`,
   );
-  const patchBadMem = await http(baseUrl, `/api/memory/${manualId}`, { method: "PATCH", body: { title: "" } });
-  check("PATCH /api/memory/:id validates input", patchBadMem.status === 400 && patchBadMem.json?.code === "INVALID_COMMAND", patchBadMem.text);
-  const delMem = await http(baseUrl, `/api/memory/${manualId}`, { method: "DELETE" });
-  const getAfterDel = await http(baseUrl, `/api/memory/${manualId}`);
-  const qAfterDel = await http(baseUrl, "/api/memory?q=beta");
+  const editBadMem = await http(baseUrl, `/api/memory/${manualId}/edit`, {
+    method: "POST",
+    body: { requestId: "e2e-manual-edit-bad", expectedRevision: 2, expectedDigest: editMem.json?.digest, title: "" },
+  });
+  check("POST /api/memory/:id/edit validates input", editBadMem.status === 400 && editBadMem.json?.code === "INVALID_COMMAND", editBadMem.text);
+  const replayCreate = await http(baseUrl, "/api/memory", {
+    method: "POST",
+    body: { requestId: "e2e-manual-create", scope: "workspace", title: "手动记忆", content: "手动内容 alpha 偏好", tags: ["manual", "t1"] },
+  });
+  const conflictCreate = await http(baseUrl, "/api/memory", {
+    method: "POST",
+    body: { requestId: "e2e-manual-create", scope: "workspace", title: "手动记忆", content: "不同的内容", tags: ["manual", "t1"] },
+  });
   check(
-    "DELETE /api/memory/:id removes the memory from store + search",
-    delMem.status === 200 && delMem.json?.ok === true && getAfterDel.status === 404 && !qAfterDel.json.some((m) => m.id === manualId),
-    JSON.stringify({ del: delMem.status, get: getAfterDel.status }),
+    "duplicate requestId: same payload returns the same memory; different payload → 409 request_id_conflict",
+    replayCreate.status === 201 &&
+      replayCreate.json?.id === manualId &&
+      conflictCreate.status === 409 &&
+      conflictCreate.json?.code === "CONFLICT" &&
+      conflictCreate.json?.reasonCode === "request_id_conflict",
+    JSON.stringify({ replay: replayCreate.status, conflict: conflictCreate.status, reason: conflictCreate.json?.reasonCode }),
+  );
+  const impactRes = await http(baseUrl, `/api/memory/${manualId}/impact`, { method: "POST", body: { action: "remove" } });
+  const removeNoImpact = await http(baseUrl, `/api/memory/${manualId}/remove`, {
+    method: "POST",
+    body: { requestId: "e2e-manual-remove-noimpact", expectedRevision: 2, expectedDigest: editMem.json?.digest },
+  });
+  const removeMem = await http(baseUrl, `/api/memory/${manualId}/remove`, {
+    method: "POST",
+    body: { requestId: "e2e-manual-remove", expectedRevision: 2, expectedDigest: editMem.json?.digest, impactRef: impactRes.json?.previewRef },
+  });
+  const getAfterDel = await http(baseUrl, `/api/memory/${manualId}`);
+  const qAfterDel = await listWorkspaceMemories("q=beta");
+  check(
+    "remove needs a confirmed impact preview (409 preview_required) and with impactRef removes the memory from store + search",
+    impactRes.status === 200 &&
+      impactRes.json?.requiresConfirmation === true &&
+      impactRes.json?.action === "remove" &&
+      removeNoImpact.status === 409 &&
+      removeNoImpact.json?.code === "CONFLICT" &&
+      removeNoImpact.json?.reasonCode === "preview_required" &&
+      removeMem.status === 200 &&
+      removeMem.json?.ok === true &&
+      getAfterDel.status === 404 &&
+      !qAfterDel.json?.items?.some((m) => m.id === manualId),
+    JSON.stringify({ impact: impactRes.json?.requiresConfirmation, noImpact: removeNoImpact.json?.reasonCode, remove: removeMem.status, get: getAfterDel.status }),
   );
 
-  // --- Markdown storage + sidecar ---
+  // --- strict Markdown fact source + derived index under $AGENT_HOME/m8/<workspaceId>/ ---
   const workspaceId = config.json.workspaceId;
-  const memDir = path.join(agentHome, "memory", workspaceId);
-  const memFiles = await readdir(memDir).catch(() => []);
-  const phoenixFile = await readFile(path.join(memDir, `${phoenixMem.id}.md`), "utf8").catch(() => "");
-  const themeFile = await readFile(path.join(memDir, `${toolMem.id}.md`), "utf8").catch(() => "");
+  const m8Dir = path.join(agentHome, "m8", workspaceId);
+  const memFiles = await readdir(memoryDir).catch(() => []);
+  const phoenixFile = phoenixMem ? await readFile(path.join(memoryDir, `${phoenixMem.id}.md`), "utf8").catch(() => "") : "";
+  const themeFile = toolMem ? await readFile(path.join(memoryDir, `${toolMem.id}.md`), "utf8").catch(() => "") : "";
   check(
-    "memories are stored as Markdown files under $AGENT_HOME/memory/<workspaceId>/ with frontmatter",
+    "memories are strict M8 Markdown files under $AGENT_HOME/m8/<workspaceId>/memory/ with snake_case front matter",
     memFiles.includes(`${phoenixMem.id}.md`) &&
       memFiles.includes(`${toolMem.id}.md`) &&
-      phoenixFile.includes('source: "reflection"') &&
-      phoenixFile.includes("项目代号是凤凰") &&
-      themeFile.includes('source: "tool"') &&
-      (await exists(path.join(agentHome, "index.sqlite"))),
+      phoenixFile.startsWith("---\n") &&
+      phoenixFile.includes("memory_schema: 1\n") &&
+      phoenixFile.includes(`id: "${phoenixMem.id}"\n`) &&
+      phoenixFile.includes(`workspace_id: "${workspaceId}"\n`) &&
+      phoenixFile.includes('scope: "workspace"\n') &&
+      phoenixFile.includes("scenario_id: null\n") &&
+      phoenixFile.includes("scenario_generation: null\n") &&
+      phoenixFile.includes("revision: 1\n") &&
+      phoenixFile.includes("tags: []\n") &&
+      phoenixFile.includes('source: "reflection"\n') &&
+      phoenixFile.includes(`source_session_id: "${sessionId}"\n`) &&
+      phoenixFile.includes('kind: "general"\n') &&
+      phoenixFile.includes("fact_key: null\n") &&
+      phoenixFile.includes('state: "active"\n') &&
+      phoenixFile.includes("expires_at: null\n") &&
+      phoenixFile.includes("confirmed_at: null\n") &&
+      phoenixFile.includes("supersedes: null\n") &&
+      /---\n项目代号是凤凰\n$/.test(phoenixFile) &&
+      themeFile.includes('source: "tool"\n') &&
+      themeFile.includes(`source_session_id: "${sessionId}"\n`) &&
+      themeFile.includes('tags: ["preference"]\n') &&
+      themeFile.includes('scope: "workspace"\n') &&
+      (await exists(path.join(m8Dir, "index.sqlite"))) &&
+      !(await exists(path.join(agentHome, "memory"))) &&
+      !(await exists(path.join(agentHome, "index.sqlite"))),
     `files=${memFiles.join(",")}`,
   );
   const sidecarOk = await waitFor(async () => {
@@ -2002,29 +2284,37 @@ try {
   const isoProc = await spawnServer(isoPort, { AGENT_WORKSPACE: workspace2 });
   await waitForHealth(isoBase);
   const isoConfig = await http(isoBase, "/api/config");
-  const isoList = await http(isoBase, "/api/memory");
-  const isoSearch = await http(isoBase, `/api/memory?q=${encodeURIComponent("凤凰")}`);
+  const isoList = await http(isoBase, "/api/memory?scope=workspace");
+  const isoSearch = await http(isoBase, `/api/memory?scope=workspace&q=${encodeURIComponent("凤凰")}`);
   check(
     "memories are isolated per workspace (second workspace sharing AGENT_HOME sees none)",
     isoConfig.json?.workspaceId !== config.json.workspaceId &&
       isoList.status === 200 &&
-      Array.isArray(isoList.json) &&
-      isoList.json.length === 0 &&
-      isoSearch.json.length === 0,
-    JSON.stringify({ isoWs: isoConfig.json?.workspaceId, count: isoList.json?.length }),
+      Array.isArray(isoList.json?.items) &&
+      isoList.json.items.length === 0 &&
+      isoSearch.json?.items?.length === 0,
+    JSON.stringify({ isoWs: isoConfig.json?.workspaceId, count: isoList.json?.items?.length }),
   );
-  const isoCreate = await http(isoBase, "/api/memory", { method: "POST", body: { content: "B 工作区私有记忆：青龙" } });
-  const mainAfterIso = await http(baseUrl, `/api/memory?q=${encodeURIComponent("青龙")}`);
-  const isoAfter = await http(isoBase, "/api/memory");
+  const isoCreate = await http(isoBase, "/api/memory", {
+    method: "POST",
+    body: { requestId: "e2e-iso-create", scope: "workspace", content: "B 工作区私有记忆：青龙" },
+  });
+  const mainAfterIso = await http(baseUrl, `/api/memory?scope=workspace&q=${encodeURIComponent("青龙")}`);
+  const isoAfter = await http(isoBase, "/api/memory?scope=workspace");
+  const isoDetail = isoCreate.json?.id ? await http(isoBase, `/api/memory/${isoCreate.json.id}`) : { status: 0, json: null };
   check(
-    "a memory created in another workspace never leaks into this workspace (and vice versa)",
-    isoCreate.status === 200 &&
-      mainAfterIso.json.length === 0 &&
-      isoAfter.json.length === 1 &&
-      isoAfter.json[0].content === "B 工作区私有记忆：青龙",
-    JSON.stringify({ main: mainAfterIso.json?.length, iso: isoAfter.json?.length }),
+    "a memory created in another workspace never leaks into this workspace (and vice versa); files live under its own m8/<workspaceId>/memory/",
+    isoCreate.status === 201 &&
+      mainAfterIso.json?.items?.length === 0 &&
+      isoAfter.json?.items?.length === 1 &&
+      isoAfter.json.items[0].title === "B 工作区私有记忆：青龙" &&
+      isoDetail.json?.record?.content === "B 工作区私有记忆：青龙" &&
+      isoDetail.json?.record?.workspaceId === isoConfig.json?.workspaceId &&
+      (await exists(path.join(agentHome, "m8", isoConfig.json?.workspaceId, "memory", `${isoCreate.json?.id}.md`))),
+    JSON.stringify({ main: mainAfterIso.json?.items?.length, iso: isoAfter.json?.items?.length }),
   );
   await stopServer(isoProc.proc);
+
   // ======================================================================
   // M5 checks: evals & self-evolution
   // ======================================================================

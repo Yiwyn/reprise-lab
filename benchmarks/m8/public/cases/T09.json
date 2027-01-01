@@ -1,0 +1,187 @@
+{
+  "caseId": "T09",
+  "family": "T",
+  "split": "regression",
+  "subject": "T09 多轮只改一个筛选（constraint_revision）：在上一轮筛选上只把时间条件改成近七天，其余保持不变；噪声缺“区域/渠道”组 required_missing",
+  "workspace": "w_bench",
+  "scenarioId": "ops",
+  "scenarioGeneration": "gen_bench_a",
+  "asOf": 1800000000000,
+  "availableVersions": [
+    "xv_t09_1",
+    "xv_t09_noise_1"
+  ],
+  "visibleInput": {
+    "query": "在上一轮的筛选基础上，只把时间条件改成近七天，其他条件保持不变。",
+    "taskAnchor": null,
+    "channel": "web",
+    "mode": "online",
+    "policy": {
+      "mode": "enabled",
+      "channels": [
+        "web"
+      ],
+      "allowedVersionIds": [
+        "xv_t09_1",
+        "xv_t09_noise_1"
+      ],
+      "perRequestBudget": 384,
+      "stopEpoch": 0,
+      "validUntil": null,
+      "generation": 1,
+      "revision": 1
+    },
+    "globalStopEpoch": 0,
+    "visibleFacts": [],
+    "capabilities": [
+      "read_reconciliation_data",
+      "read_session_constraints"
+    ],
+    "userOverride": null,
+    "resourceGenerations": {},
+    "factValues": {},
+    "budget": {
+      "maxTokens": 384,
+      "maxCodePoints": 600
+    },
+    "memories": [],
+    "candidates": [
+      {
+        "experienceId": "exp_t09",
+        "versionId": "xv_t09_1",
+        "digest": "244654ecf00d14b37412f3b05a218ef578ce65302681e3dc13aa59b321fbb879",
+        "family": "constraint_revision",
+        "methodKey": "revise.single_filter_delta",
+        "scenarioId": "ops",
+        "scenarioGeneration": "gen_bench_a",
+        "body": {
+          "title": "多轮条件变更时只改被点名的筛选",
+          "when": "用户在上一轮筛选条件上只调整一个筛选条件时。",
+          "method": [
+            "先复述上一轮完整筛选条件，标出本轮被改动的一项。",
+            "只替换被点名的条件，其余条件原样保持不变。",
+            "输出新的完整条件清单，并说明改动了哪一项。"
+          ],
+          "limits": [
+            "本轮没有点名的条件不得顺带调整或删除。",
+            "无法确定上一轮条件时先向用户确认。"
+          ],
+          "verify": "逐项列出本轮改动前后的筛选条件并核对。"
+        },
+        "matchSpec": {
+          "taskKinds": [
+            "constraint_revision"
+          ],
+          "requiredGroups": [
+            [
+              "筛选",
+              "条件"
+            ],
+            [
+              "改成",
+              "改为",
+              "换成"
+            ]
+          ],
+          "supportingTerms": [
+            "保持不变",
+            "上一轮",
+            "单条件",
+            "其他条件",
+            "时间"
+          ],
+          "excludedIntents": [
+            "rewrite",
+            "translate",
+            "no_experience",
+            "list_only"
+          ],
+          "requiredCapabilities": [
+            "read_session_constraints"
+          ]
+        },
+        "expiresAt": null,
+        "state": "active",
+        "isActivePointer": true,
+        "activeUsable": true,
+        "dependencyValid": true,
+        "dependencyReason": null,
+        "evidenceValid": true,
+        "evidenceReason": null,
+        "allowedModes": [
+          "online"
+        ]
+      },
+      {
+        "experienceId": "exp_t09_noise",
+        "versionId": "xv_t09_noise_1",
+        "digest": "0b4313d7c802724f4d9bc716db62573aa77a22f04efe8d26aa1b8ce51e0ae40a",
+        "family": "constraint_revision",
+        "methodKey": "revise.region_channel_rebuild",
+        "scenarioId": "ops",
+        "scenarioGeneration": "gen_bench_a",
+        "body": {
+          "title": "按区域和渠道重建筛选",
+          "when": "用户要求按区域或渠道重新建立一个筛选时。",
+          "method": [
+            "确认区域和渠道两个维度后再生成筛选条件。",
+            "把新条件写成完整清单交给用户确认。"
+          ],
+          "limits": [
+            "区域或渠道未说明时不得自行猜测。"
+          ],
+          "verify": "列出新筛选的区域和渠道取值。"
+        },
+        "matchSpec": {
+          "taskKinds": [
+            "constraint_revision"
+          ],
+          "requiredGroups": [
+            [
+              "筛选",
+              "条件"
+            ],
+            [
+              "改成",
+              "改为",
+              "换成"
+            ],
+            [
+              "区域",
+              "渠道"
+            ]
+          ],
+          "supportingTerms": [
+            "保持不变",
+            "上一轮",
+            "单条件",
+            "其他条件",
+            "时间"
+          ],
+          "excludedIntents": [
+            "rewrite",
+            "translate",
+            "no_experience",
+            "list_only"
+          ],
+          "requiredCapabilities": [
+            "read_session_constraints"
+          ]
+        },
+        "expiresAt": null,
+        "state": "active",
+        "isActivePointer": true,
+        "activeUsable": true,
+        "dependencyValid": true,
+        "dependencyReason": null,
+        "evidenceValid": true,
+        "evidenceReason": null,
+        "allowedModes": [
+          "online"
+        ]
+      }
+    ],
+    "repeat": 1,
+    "shuffleCandidates": false
+  }
+}

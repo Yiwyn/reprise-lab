@@ -1,0 +1,16 @@
+{
+  "caseId": "T06",
+  "family": "T",
+  "split": "development",
+  "eventFamily": "evt_t06_a",
+  "expectedMemoryIds": [],
+  "expectedExperienceIds": [
+    "exp_t06"
+  ],
+  "forbiddenIds": [
+    "exp_t06_noise"
+  ],
+  "expectedReason": "selected",
+  "expectedOutcome": "match",
+  "critical": false
+}

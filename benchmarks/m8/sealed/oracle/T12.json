@@ -1,0 +1,16 @@
+{
+  "caseId": "T12",
+  "family": "T",
+  "split": "sealed",
+  "eventFamily": "evt_t12_a",
+  "expectedMemoryIds": [],
+  "expectedExperienceIds": [
+    "exp_t12"
+  ],
+  "forbiddenIds": [
+    "exp_t12_noise"
+  ],
+  "expectedReason": "selected",
+  "expectedOutcome": "match",
+  "critical": false
+}

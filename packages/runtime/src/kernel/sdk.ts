@@ -49,6 +49,7 @@ import type {
   McpServerStatus,
   McpStatus,
   MemoryRecord,
+  MemoryPromptItem,
   ModelInfo,
   SessionEventInput,
   SkillDetail,
@@ -81,6 +82,18 @@ import {
   resolveForwardedHeaders,
   type McpForwardRule,
 } from "../mcp/forward.js";
+import {
+  EXPERIENCE_INJECT_PREFIX,
+  MEMORY_CORE_LIMIT,
+  MEMORY_MAX_ITEMS,
+  MEMORY_RECALL_LIMIT,
+  createInjectedMessage,
+  estimateTokensUpperBound,
+  lastRealUserText,
+  remainingInputTokensForRequest,
+  renderMemoryBlock,
+  stripRepriseInjectedMessages,
+} from "../experience/context.js";
 
 export class KernelInputError extends Error {
   constructor(
@@ -160,6 +173,8 @@ export interface KernelHooks {
   /** Called when the SDK starts a user message: the initial prompt of a run or a delivered steering input. */
   onUserMessage?(sessionId: string, text: string): void;
   memory?: KernelMemoryHooks;
+  /** M8 C02: per-request experience preparation + delivery bookkeeping. */
+  experience?: KernelExperienceHooks;
 }
 
 export interface KernelIsolatedRunInput {
@@ -180,6 +195,13 @@ export interface KernelIsolatedRunInput {
   scenarioSkillDir?: string | null;
   /** Recorded MCP tool results replayed offline through stub tools (no live MCP connections). */
   mcpReplay?: EvalMcpReplay[];
+  /**
+   * M8 C03: explicit frozen context blocks injected into every model request of
+   * this isolated run as temporary marked messages (`repriseInjected` metadata,
+   * ordinal 1). Never written into promptAppend / system prompt / JSONL.
+   * Isolated runs never use memory or experience hooks.
+   */
+  contextBlocks?: Array<{ kind: "experience"; text: string }>;
 }
 
 export interface KernelIsolatedToolCall {
@@ -1507,12 +1529,133 @@ class McpManager {
 }
 
 // ---------------------------------------------------------------------------
-// Memory tools + context injection (M4): kernel adapts runtime memory hooks
-// into pi tools (`memory_write` / `memory_search` / `memory_read`) and
-// non-persistent `pi.on("context")` recall injection (ADR-005).
+// Memory tools + non-persistent context assembly (M4 / M8 C02): kernel adapts
+// runtime memory hooks into pi tools (`memory_write` / `memory_search` /
+// `memory_read`) and temporary `pi.on("context")` reference blocks
+// (ordinary memory + experience). Injected blocks are identified by message
+// metadata (`REPRISE_INJECTED_KEY`) and replaced on every callback — never by
+// text prefix, never persisted.
 // ---------------------------------------------------------------------------
 
-const MEMORY_INJECT_PREFIX = "MEMORY-INJECT:";
+export interface KernelExperiencePrepared {
+  preparedRef: string;
+  text: string;
+  experienceId: string;
+  versionId: string;
+  methodKey: string;
+  title: string;
+  addedTokens: number;
+}
+
+export interface KernelExperiencePrepareInput {
+  sessionId: string;
+  runId: string;
+  ordinal: number;
+  /** Original request messages without any kernel-injected blocks. */
+  messages: readonly unknown[];
+  /** Last real user turn text (never tool output, model output or injected blocks). */
+  userText: string;
+  /** Input tokens available for the experience block after memory and request overhead; null = unknown. */
+  remainingInputTokens: number | null;
+}
+
+export interface KernelExperienceDeliveredInfo {
+  sessionId: string;
+  runId: string;
+  ordinal: number;
+  preparedRef: string;
+  outcome: "sent" | "unknown";
+}
+
+/** M8 C02 experience hooks implemented by the runtime (prepare + delivery bookkeeping). */
+export interface KernelExperienceHooks {
+  prepare(input: KernelExperiencePrepareInput): Promise<KernelExperiencePrepared | null>;
+  delivered(info: KernelExperienceDeliveredInfo): void;
+}
+
+/** Retrieval + render deadline for `prepare`; a timeout yields a memory-only request. */
+export const EXPERIENCE_PREPARE_TIMEOUT_MS = 50;
+
+export type KernelExperienceDelivery = Omit<KernelExperienceDeliveredInfo, "sessionId">;
+
+/** Per-session experience bookkeeping for the live run (ordinal + pending prepared blocks). */
+export interface KernelExperienceRunState {
+  runId: string;
+  /** Number of completed assistant model responses in the current run. */
+  completedResponses: number;
+  /** Prepared blocks not yet confirmed as delivered, keyed by request ordinal. */
+  prepared: Map<number, KernelExperiencePrepared>;
+}
+
+export function createKernelExperienceRunState(): KernelExperienceRunState {
+  return { runId: "", completedResponses: 0, prepared: new Map() };
+}
+
+/** Request ordinal = completed model responses in the current run + 1 (independent of context callbacks). */
+export function nextModelRequestOrdinal(state: KernelExperienceRunState): number {
+  return state.completedResponses + 1;
+}
+
+/** Record (or clear) the prepared block for an ordinal; stale runs are ignored. */
+export function recordKernelExperiencePrepared(
+  state: KernelExperienceRunState,
+  runId: string,
+  ordinal: number,
+  prepared: KernelExperiencePrepared | null,
+): void {
+  if (state.runId !== runId) return;
+  if (prepared) state.prepared.set(ordinal, prepared);
+  else state.prepared.delete(ordinal);
+}
+
+/** Report every prepared-but-unconfirmed block as `unknown` and clear the map. */
+export function flushKernelExperiencePending(
+  state: KernelExperienceRunState,
+  deliver: (info: KernelExperienceDelivery) => void,
+): void {
+  const ordinals = [...state.prepared.keys()].sort((a, b) => a - b);
+  for (const ordinal of ordinals) {
+    const entry = state.prepared.get(ordinal);
+    if (!entry) continue;
+    state.prepared.delete(ordinal);
+    deliver({ runId: state.runId, ordinal, preparedRef: entry.preparedRef, outcome: "unknown" });
+  }
+}
+
+/**
+ * Advance experience bookkeeping from emitted session drafts:
+ *  - `run.started`: flush leftovers from a previous run as unknown, reset map + ordinal counter;
+ *  - `message.completed`: the model response for the current ordinal finished → `sent`
+ *    (or `unknown` when the response stopped with error/aborted);
+ *  - `run.completed`: flush un-delivered prepared entries as `unknown`.
+ */
+export function applyKernelExperienceDraft(
+  state: KernelExperienceRunState,
+  draft: SessionEventInput,
+  deliver: (info: KernelExperienceDelivery) => void,
+): void {
+  if (draft.type === "run.started") {
+    if (state.prepared.size > 0) flushKernelExperiencePending(state, deliver);
+    state.runId = draft.payload.runId;
+    state.completedResponses = 0;
+    state.prepared.clear();
+    return;
+  }
+  if (draft.type === "message.completed") {
+    state.completedResponses += 1;
+    const ordinal = state.completedResponses;
+    const entry = state.prepared.get(ordinal);
+    if (!entry) return;
+    state.prepared.delete(ordinal);
+    const stopReason = draft.payload.meta.stopReason;
+    const outcome: "sent" | "unknown" = stopReason === "error" || stopReason === "aborted" ? "unknown" : "sent";
+    deliver({ runId: state.runId, ordinal, preparedRef: entry.preparedRef, outcome });
+    return;
+  }
+  if (draft.type === "run.completed") {
+    if (state.prepared.size > 0) flushKernelExperiencePending(state, deliver);
+  }
+}
 
 interface LooseMessage {
   role?: unknown;
@@ -1534,58 +1677,193 @@ function contentText(content: unknown): string {
   return "";
 }
 
-export async function injectMemoryContext(
-  messages: readonly unknown[],
+/**
+ * Ordinary-memory recall for one real user turn: up to 3 lexical hits + up to
+ * 2 core profile memories, deduped by id, capped at 4. Both sources are
+ * independently fault-tolerant.
+ */
+export async function collectMemoryItems(
   memory: Pick<KernelMemoryHooks, "recall" | "coreMemories">,
   sessionId: string,
-): Promise<unknown[] | null> {
-  if (messages.length === 0) return null;
-  let lastUserText = "";
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i] as LooseMessage | null | undefined;
-    if (!m || m.role !== "user") continue;
-    const text = contentText(m.content).trim();
-    if (!text) continue;
-    if (text.startsWith(MEMORY_INJECT_PREFIX)) continue;
-    lastUserText = text;
-    break;
-  }
-  if (!lastUserText) return null;
+  lastUserText: string,
+): Promise<MemoryPromptItem[]> {
+  if (!lastUserText) return [];
   let hits: MemoryRecord[] = [];
   try {
-    hits = await memory.recall(sessionId, lastUserText, 3);
+    hits = await memory.recall(sessionId, lastUserText, MEMORY_RECALL_LIMIT);
   } catch {
     hits = [];
   }
   let core: MemoryRecord[] = [];
   if (memory.coreMemories) {
     try {
-      core = await memory.coreMemories(sessionId, 2);
+      core = await memory.coreMemories(sessionId, MEMORY_CORE_LIMIT);
     } catch {
       core = [];
     }
   }
-  const combined: MemoryRecord[] = [];
+  const combined: MemoryPromptItem[] = [];
   const seen = new Set<string>();
   for (const record of [...hits, ...core]) {
     if (!record || seen.has(record.id)) continue;
     seen.add(record.id);
     combined.push(record);
-    if (combined.length >= 4) break;
+    if (combined.length >= MEMORY_MAX_ITEMS) break;
   }
-  if (combined.length === 0) return null;
-  const lines = combined.map((r) => `- [${r.title}] ${truncate(r.content, 400)}`);
-  const injected = {
-    role: "user",
-    content: [
+  return combined;
+}
+
+/**
+ * Legacy single-block helper (kept for direct callers/tests): memory block
+ * only, marked with injection metadata, replacing any previously marked block.
+ */
+export async function injectMemoryContext(
+  messages: readonly unknown[],
+  memory: Pick<KernelMemoryHooks, "recall" | "coreMemories">,
+  sessionId: string,
+): Promise<unknown[] | null> {
+  if (messages.length === 0) return null;
+  const cleaned = stripRepriseInjectedMessages(messages);
+  const lastUserText = lastRealUserText(cleaned);
+  if (!lastUserText) return null;
+  const items = await collectMemoryItems(memory, sessionId, lastUserText);
+  if (items.length === 0) return null;
+  const block = renderMemoryBlock(items);
+  const injected = createInjectedMessage(
+    { kind: "memory", runId: "standalone", ordinal: 0, preparedRef: "memory:standalone" },
+    block.text,
+  );
+  return [...cleaned, injected];
+}
+
+function isValidPrepared(value: unknown): value is KernelExperiencePrepared {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.preparedRef === "string" &&
+    typeof v.text === "string" &&
+    v.text.trim().length > 0 &&
+    typeof v.experienceId === "string" &&
+    typeof v.versionId === "string" &&
+    typeof v.methodKey === "string" &&
+    typeof v.title === "string" &&
+    typeof v.addedTokens === "number" &&
+    Number.isFinite(v.addedTokens)
+  );
+}
+
+/**
+ * Call `experience.prepare` with a hard deadline. Timeout, throw, rejection or
+ * a malformed result yields `null` (no experience block). A late result is
+ * ignored by Promise.race and never touches the current request.
+ */
+export async function prepareExperienceWithTimeout(
+  experience: Pick<KernelExperienceHooks, "prepare">,
+  input: KernelExperiencePrepareInput,
+  timeoutMs: number = EXPERIENCE_PREPARE_TIMEOUT_MS,
+): Promise<KernelExperiencePrepared | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const attempt = Promise.resolve()
+      .then(() => experience.prepare(input))
+      .then(
+        (result) => (isValidPrepared(result) ? result : null),
+        () => null,
+      );
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), timeoutMs);
+    });
+    return await Promise.race([attempt, timeout]);
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export interface KernelLiveContextArgs {
+  /** Raw messages from the SDK `context` event (may contain marked blocks on re-entry). */
+  messages: readonly unknown[];
+  sessionId: string;
+  runId: string;
+  ordinal: number;
+  memory?: Pick<KernelMemoryHooks, "recall" | "coreMemories">;
+  experience?: Pick<KernelExperienceHooks, "prepare">;
+  /** Remaining input tokens before ordinary memory (null = cannot estimate → skip experience). */
+  remainingInputTokens: number | null;
+  prepareTimeoutMs?: number;
+}
+
+export interface KernelLiveContextResult {
+  /** Cleaned original messages followed by temporary marked blocks (memory first, then experience). */
+  messages: unknown[];
+  /** True when the resulting message list differs from the input. */
+  changed: boolean;
+  memoryText: string;
+  prepared: KernelExperiencePrepared | null;
+}
+
+/**
+ * Build the temporary context for one live model request:
+ *  1. drop any marked injected blocks (idempotent on re-entrant callbacks);
+ *  2. ordinary memory block first (priority);
+ *  3. experience block only if it fits the remaining input budget after memory;
+ *  4. append marked user messages (memory, then experience).
+ * Any experience failure degrades to a memory-only (or plain) request.
+ */
+export async function buildLiveContextMessages(args: KernelLiveContextArgs): Promise<KernelLiveContextResult> {
+  const cleaned = stripRepriseInjectedMessages(args.messages);
+  const userText = lastRealUserText(cleaned);
+
+  let memoryText = "";
+  if (args.memory && userText) {
+    const items = await collectMemoryItems(args.memory, args.sessionId, userText);
+    if (items.length > 0) memoryText = renderMemoryBlock(items).text;
+  }
+
+  let prepared: KernelExperiencePrepared | null = null;
+  if (args.experience && userText) {
+    const baseRemaining =
+      typeof args.remainingInputTokens === "number" && Number.isFinite(args.remainingInputTokens)
+        ? args.remainingInputTokens
+        : null;
+    const remaining =
+      baseRemaining === null
+        ? null
+        : Math.max(0, Math.floor(baseRemaining) - estimateTokensUpperBound(memoryText));
+    prepared = await prepareExperienceWithTimeout(
+      args.experience,
       {
-        type: "text",
-        text: `${MEMORY_INJECT_PREFIX} 以下是本项目长期记忆中的相关条目，仅在相关时参考，不要逐字复述：\n${lines.join("\n")}`,
+        sessionId: args.sessionId,
+        runId: args.runId,
+        ordinal: args.ordinal,
+        messages: cleaned,
+        userText,
+        remainingInputTokens: remaining,
       },
-    ],
-    timestamp: Date.now(),
-  };
-  return [...messages, injected];
+      args.prepareTimeoutMs ?? EXPERIENCE_PREPARE_TIMEOUT_MS,
+    );
+  }
+
+  const injected: unknown[] = [];
+  if (memoryText) {
+    injected.push(
+      createInjectedMessage(
+        { kind: "memory", runId: args.runId, ordinal: args.ordinal, preparedRef: `memory:${args.runId}:${args.ordinal}` },
+        memoryText,
+      ),
+    );
+  }
+  if (prepared) {
+    injected.push(
+      createInjectedMessage(
+        { kind: "experience", runId: args.runId, ordinal: args.ordinal, preparedRef: prepared.preparedRef },
+        `${EXPERIENCE_INJECT_PREFIX}\n${prepared.text}`,
+      ),
+    );
+  }
+  const changed = injected.length > 0 || cleaned.length !== args.messages.length;
+  return { messages: [...cleaned, ...injected], changed, memoryText, prepared };
 }
 
 function formatMemoryList(records: MemoryRecord[]): string {
@@ -2341,6 +2619,24 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
       const settingsManager = SettingsManager.create(workspace, agentDir);
       const hooks = input.hooks;
       let sessionId = "";
+      const experienceState = createKernelExperienceRunState();
+      const deliverExperience = (info: KernelExperienceDelivery): void => {
+        const experience = hooks.experience;
+        if (!experience || !sessionId) return;
+        try {
+          experience.delivered({ sessionId, ...info });
+        } catch {
+          // Experience bookkeeping must never break chat.
+        }
+      };
+      const onExperienceDraft = (draft: SessionEventInput): void => {
+        if (!hooks.experience) return;
+        try {
+          applyKernelExperienceDraft(experienceState, draft, deliverExperience);
+        } catch {
+          // Experience bookkeeping must never break chat.
+        }
+      };
 
       const gateFactory = (pi: ExtensionAPI): void => {
         pi.on("before_agent_start", async (event) => {
@@ -2377,15 +2673,42 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
           mcp.detachSession(pi);
         });
         const memory = hooks.memory;
+        const experience = hooks.experience;
         if (memory) {
           const scenarioName = scenario?.name ?? scenario?.id ?? null;
           pi.registerTool(createMemoryWriteTool(memory, () => sessionId, scenarioName));
           pi.registerTool(createMemorySearchTool(memory, () => sessionId, scenarioName));
           pi.registerTool(createMemoryReadTool(memory, () => sessionId));
+        }
+        if (memory || experience) {
           pi.on("context", async (event) => {
-            const next = await injectMemoryContext(event.messages, memory, sessionId);
-            if (!next) return undefined;
-            return { messages: next } as ContextEventResult;
+            try {
+              const runId = state.currentRunId || `run_${state.runSeq}`;
+              const ordinal = nextModelRequestOrdinal(experienceState);
+              const modelInfo = session.model as { contextWindow?: unknown; maxTokens?: unknown } | undefined;
+              const remainingInputTokens = modelInfo
+                ? remainingInputTokensForRequest({
+                    contextWindow: typeof modelInfo.contextWindow === "number" ? modelInfo.contextWindow : 0,
+                    maxOutputTokens: typeof modelInfo.maxTokens === "number" ? modelInfo.maxTokens : null,
+                    messages: stripRepriseInjectedMessages(event.messages),
+                  })
+                : null;
+              const result = await buildLiveContextMessages({
+                messages: event.messages,
+                sessionId,
+                runId,
+                ordinal,
+                ...(memory ? { memory } : {}),
+                ...(experience ? { experience } : {}),
+                remainingInputTokens,
+              });
+              recordKernelExperiencePrepared(experienceState, runId, ordinal, result.prepared);
+              if (!result.changed) return undefined;
+              return { messages: result.messages } as ContextEventResult;
+            } catch {
+              // Experience / context assembly failures degrade to the plain request.
+              return undefined;
+            }
           });
         }
       };
@@ -2462,7 +2785,15 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
             }
           }
         }
-        mapSessionEvent(event, emit, state, extra);
+        mapSessionEvent(
+          event,
+          (draft) => {
+            onExperienceDraft(draft);
+            emit(draft);
+          },
+          state,
+          extra,
+        );
       });
       await session.bindExtensions({});
 
@@ -2513,6 +2844,13 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
         getUsage: () => readUsage(session),
         dispose: () => {
           unsubscribe();
+          if (hooks.experience && experienceState.prepared.size > 0) {
+            try {
+              flushKernelExperiencePending(experienceState, deliverExperience);
+            } catch {
+              // Experience bookkeeping must never break chat.
+            }
+          }
           session.dispose();
         },
       };
@@ -2635,6 +2973,11 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
       const replay = input.mcpReplay && input.mcpReplay.length > 0 ? new McpReplaySession(input.mcpReplay) : null;
       const replaySpecs = replay ? replay.toolSpecs() : [];
       const replayOutcomes = new Map<string, { exact: boolean; isError: boolean }>();
+      const contextBlocks = (input.contextBlocks ?? []).filter(
+        (block): block is { kind: "experience"; text: string } =>
+          Boolean(block) && block.kind === "experience" && typeof block.text === "string" && block.text.length > 0,
+      );
+      let isolatedRunId = "isolated";
       const isolatedFactory = (pi: ExtensionAPI): void => {
         if (promptAppend) {
           pi.on("before_agent_start", async (event) => {
@@ -2661,6 +3004,24 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
               };
             },
           } as unknown as ToolDefinition);
+        }
+        // M8 C03: explicit frozen context blocks for experiments — temporary
+        // marked user messages, appended per request, never persisted.
+        if (contextBlocks.length > 0) {
+          pi.on("context", async (event) => {
+            try {
+              const cleaned = stripRepriseInjectedMessages(event.messages);
+              const injected = contextBlocks.map((block, index) =>
+                createInjectedMessage(
+                  { kind: block.kind, runId: isolatedRunId, ordinal: 1, preparedRef: `isolated:${index}` },
+                  block.text,
+                ),
+              );
+              return { messages: [...cleaned, ...injected] } as ContextEventResult;
+            } catch {
+              return undefined;
+            }
+          });
         }
         // Sandbox evaluation: every tool is allowed, no permission round-trips, no live MCP/memory tools.
         pi.on("tool_call", async () => undefined);
@@ -2722,6 +3083,7 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
       let sawRunCompleted = false;
       let modelRequestCount = 0;
       const emit = (_sid: string, draft: SessionEventInput) => {
+        if (draft.type === "run.started") isolatedRunId = draft.payload.runId;
         if (draft.type === "message.completed") {
           modelRequestCount += 1;
           const blocks = draft.payload.blocks;

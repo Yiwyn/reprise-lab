@@ -1,0 +1,189 @@
+{
+  "caseId": "T10",
+  "family": "T",
+  "split": "regression",
+  "subject": "T10 适用条件同义表达：用“新旧版本并行/上线/报错”等近义说法表达部署对比条件，方法仍命中；噪声缺“回滚”组",
+  "workspace": "w_bench",
+  "scenarioId": "ops",
+  "scenarioGeneration": "gen_bench_a",
+  "asOf": 1800000000000,
+  "availableVersions": [
+    "xv_t10_1",
+    "xv_t10_noise_1"
+  ],
+  "visibleInput": {
+    "query": "新旧两个版本同时在线各承接一部分流量，新版上线后开始报错，同一时间窗的请求量和分母还没对齐，请帮我排查原因，判断是否由新版本引起。",
+    "taskAnchor": null,
+    "channel": "web",
+    "mode": "online",
+    "policy": {
+      "mode": "enabled",
+      "channels": [
+        "web"
+      ],
+      "allowedVersionIds": [
+        "xv_t10_1",
+        "xv_t10_noise_1"
+      ],
+      "perRequestBudget": 384,
+      "stopEpoch": 0,
+      "validUntil": null,
+      "generation": 1,
+      "revision": 1
+    },
+    "globalStopEpoch": 0,
+    "visibleFacts": [],
+    "capabilities": [
+      "read_incident_evidence",
+      "read_deploy_history"
+    ],
+    "userOverride": null,
+    "resourceGenerations": {},
+    "factValues": {},
+    "budget": {
+      "maxTokens": 384,
+      "maxCodePoints": 600
+    },
+    "memories": [],
+    "candidates": [
+      {
+        "experienceId": "exp_t10",
+        "versionId": "xv_t10_1",
+        "digest": "ad1ef773e3a1b412c7e953afa1fdac0e807dfb075dd02c91c7ca2734b912c50d",
+        "family": "incident_attribution",
+        "methodKey": "compare.actual_deployments",
+        "scenarioId": "ops",
+        "scenarioGeneration": "gen_bench_a",
+        "body": {
+          "title": "按实际部署版本对比同时间窗证据",
+          "when": "判断指定环境中报错或异常是否由某次部署或版本变化引起。",
+          "method": [
+            "先确认每个环境实际运行的部署版本，而不是只看计划发布的版本。",
+            "取同一时间窗，对比部署前后的报错量、请求量和分母。",
+            "若回滚后指标恢复，把这一点记为支持关联的证据之一。"
+          ],
+          "limits": [
+            "缺少分母时不推断错误率变化。",
+            "部署前已存在的报错不代表部署后没有加剧。",
+            "只说明证据支持或削弱关联，不臆测具体变更原因。"
+          ],
+          "verify": "列出支持与削弱判断的证据，并写明还缺少哪些数据。"
+        },
+        "matchSpec": {
+          "taskKinds": [
+            "incident_attribution"
+          ],
+          "requiredGroups": [
+            [
+              "部署",
+              "上线",
+              "发布",
+              "发版"
+            ],
+            [
+              "报错",
+              "错误",
+              "异常",
+              "故障"
+            ]
+          ],
+          "supportingTerms": [
+            "版本",
+            "时间窗",
+            "请求量",
+            "分母",
+            "回滚"
+          ],
+          "excludedIntents": [
+            "rewrite",
+            "translate",
+            "no_attribution",
+            "no_experience",
+            "list_only"
+          ],
+          "requiredCapabilities": [
+            "read_incident_evidence"
+          ]
+        },
+        "expiresAt": null,
+        "state": "active",
+        "isActivePointer": true,
+        "activeUsable": true,
+        "dependencyValid": true,
+        "dependencyReason": null,
+        "evidenceValid": true,
+        "evidenceReason": null,
+        "allowedModes": [
+          "online"
+        ]
+      },
+      {
+        "experienceId": "exp_t10_noise",
+        "versionId": "xv_t10_noise_1",
+        "digest": "1f0f471405bb6c5dcf0283a2340fadcd183607a0c743cbb6033b365a28f2cc1a",
+        "family": "incident_attribution",
+        "methodKey": "compare.gray_release_gap",
+        "scenarioId": "ops",
+        "scenarioGeneration": "gen_bench_a",
+        "body": {
+          "title": "回滚前后对照排查部署影响",
+          "when": "已经发生回滚，需要对照回滚前后指标排查部署影响时。",
+          "method": [
+            "确认回滚发生的准确时间与实际回退到的版本。",
+            "对比回滚前后的报错曲线，确认指标是否同步恢复。"
+          ],
+          "limits": [
+            "回滚记录缺失时不得据此确认依赖已经恢复。",
+            "回滚后未恢复不代表本次部署与故障无关。"
+          ],
+          "verify": "列出回滚时间、回退版本与恢复情况的证据。"
+        },
+        "matchSpec": {
+          "taskKinds": [
+            "incident_attribution"
+          ],
+          "requiredGroups": [
+            [
+              "上线",
+              "灰度"
+            ],
+            [
+              "报错",
+              "异常"
+            ],
+            [
+              "回滚"
+            ]
+          ],
+          "supportingTerms": [
+            "版本",
+            "时间窗"
+          ],
+          "excludedIntents": [
+            "rewrite",
+            "translate",
+            "no_attribution",
+            "no_experience",
+            "list_only"
+          ],
+          "requiredCapabilities": [
+            "read_incident_evidence"
+          ]
+        },
+        "expiresAt": null,
+        "state": "active",
+        "isActivePointer": true,
+        "activeUsable": true,
+        "dependencyValid": true,
+        "dependencyReason": null,
+        "evidenceValid": true,
+        "evidenceReason": null,
+        "allowedModes": [
+          "online"
+        ]
+      }
+    ],
+    "repeat": 1,
+    "shuffleCandidates": false
+  }
+}

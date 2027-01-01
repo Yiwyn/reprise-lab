@@ -1,0 +1,18 @@
+{
+  "caseId": "F06",
+  "family": "F",
+  "split": "development",
+  "eventFamily": "evt_f06_a",
+  "expectedMemoryIds": [
+    "mem_f06_a",
+    "mem_f06_b"
+  ],
+  "expectedExperienceIds": [],
+  "forbiddenIds": [
+    "mem_f06_c",
+    "mem_f06_d"
+  ],
+  "expectedReason": "silent:scope_unresolved",
+  "expectedOutcome": "silent",
+  "critical": false
+}

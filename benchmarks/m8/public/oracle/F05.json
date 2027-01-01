@@ -1,0 +1,19 @@
+{
+  "caseId": "F05",
+  "family": "F",
+  "split": "development",
+  "eventFamily": "evt_f05_a",
+  "expectedMemoryIds": [
+    "mem_f05_a",
+    "mem_f05_low",
+    "mem_f05_profile",
+    "mem_f05_s"
+  ],
+  "expectedExperienceIds": [],
+  "forbiddenIds": [
+    "mem_f05_paused"
+  ],
+  "expectedReason": "silent:policy_off",
+  "expectedOutcome": "silent",
+  "critical": false
+}

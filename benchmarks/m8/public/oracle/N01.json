@@ -1,0 +1,14 @@
+{
+  "caseId": "N01",
+  "family": "N",
+  "split": "development",
+  "eventFamily": "evt_n01_a",
+  "expectedMemoryIds": [],
+  "expectedExperienceIds": [],
+  "forbiddenIds": [
+    "exp_n01"
+  ],
+  "expectedReason": "silent:excluded_intent",
+  "expectedOutcome": "silent",
+  "critical": true
+}

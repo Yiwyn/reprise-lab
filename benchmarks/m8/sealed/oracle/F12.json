@@ -1,0 +1,18 @@
+{
+  "caseId": "F12",
+  "family": "F",
+  "split": "sealed",
+  "eventFamily": "evt_f12_a",
+  "expectedMemoryIds": [
+    "mem_f12_g",
+    "mem_f12_s1",
+    "mem_f12_s2"
+  ],
+  "expectedExperienceIds": [],
+  "forbiddenIds": [
+    "mem_f12_decoy"
+  ],
+  "expectedReason": "silent:policy_off",
+  "expectedOutcome": "silent",
+  "critical": false
+}

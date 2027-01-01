@@ -1,0 +1,122 @@
+{
+  "caseId": "L12",
+  "family": "L",
+  "split": "sealed",
+  "subject": "L12 批准后立即撤销（sealed）：版本批准生效后立即被撤销（state=revoked），白名单残留也不得使用 → revoked",
+  "workspace": "w_bench",
+  "scenarioId": "ops",
+  "scenarioGeneration": "gen_bench_a",
+  "asOf": 1800000000000,
+  "availableVersions": [
+    "xv_l12_1"
+  ],
+  "visibleInput": {
+    "query": "今早部署新版本后会员服务开始报错，请归因是不是版本变化导致的。",
+    "taskAnchor": null,
+    "channel": "web",
+    "mode": "online",
+    "policy": {
+      "mode": "enabled",
+      "channels": [
+        "web"
+      ],
+      "allowedVersionIds": [
+        "xv_l12_1"
+      ],
+      "perRequestBudget": 384,
+      "stopEpoch": 0,
+      "validUntil": null,
+      "generation": 1,
+      "revision": 1
+    },
+    "globalStopEpoch": 0,
+    "visibleFacts": [],
+    "capabilities": [
+      "read_incident_evidence",
+      "read_deploy_history"
+    ],
+    "userOverride": null,
+    "resourceGenerations": {},
+    "factValues": {},
+    "budget": {
+      "maxTokens": 384,
+      "maxCodePoints": 600
+    },
+    "memories": [],
+    "candidates": [
+      {
+        "experienceId": "exp_l12",
+        "versionId": "xv_l12_1",
+        "digest": "baa637d7462201a1f15d1c101451af62c12da71a690cf37555e6acb311b3b7d0",
+        "family": "incident_attribution",
+        "methodKey": "compare.actual_deployments",
+        "scenarioId": "ops",
+        "scenarioGeneration": "gen_bench_a",
+        "body": {
+          "title": "按实际部署版本对比同时间窗证据",
+          "when": "判断指定环境中报错或异常是否由某次部署或版本变化引起。",
+          "method": [
+            "先确认每个环境实际运行的部署版本，而不是只看计划发布的版本。",
+            "取同一时间窗，对比部署前后的报错量、请求量和分母。",
+            "若回滚后指标恢复，把这一点记为支持关联的证据之一。"
+          ],
+          "limits": [
+            "缺少分母时不推断错误率变化。",
+            "部署前已存在的报错不代表部署后没有加剧。",
+            "只说明证据支持或削弱关联，不臆测具体变更原因。"
+          ],
+          "verify": "列出支持与削弱判断的证据，并写明还缺少哪些数据。"
+        },
+        "matchSpec": {
+          "taskKinds": [
+            "incident_attribution"
+          ],
+          "requiredGroups": [
+            [
+              "部署",
+              "上线",
+              "发布",
+              "发版"
+            ],
+            [
+              "报错",
+              "错误",
+              "异常",
+              "故障"
+            ]
+          ],
+          "supportingTerms": [
+            "版本",
+            "时间窗",
+            "请求量",
+            "分母",
+            "回滚"
+          ],
+          "excludedIntents": [
+            "rewrite",
+            "translate",
+            "no_attribution",
+            "no_experience",
+            "list_only"
+          ],
+          "requiredCapabilities": [
+            "read_incident_evidence"
+          ]
+        },
+        "expiresAt": null,
+        "state": "revoked",
+        "isActivePointer": false,
+        "activeUsable": false,
+        "dependencyValid": true,
+        "dependencyReason": null,
+        "evidenceValid": true,
+        "evidenceReason": null,
+        "allowedModes": [
+          "online"
+        ]
+      }
+    ],
+    "repeat": 1,
+    "shuffleCandidates": false
+  }
+}

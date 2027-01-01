@@ -1,0 +1,18 @@
+{
+  "caseId": "F09",
+  "family": "F",
+  "split": "regression",
+  "eventFamily": "evt_f09_a",
+  "expectedMemoryIds": [
+    "mem_f09_soon",
+    "mem_f09_null"
+  ],
+  "expectedExperienceIds": [],
+  "forbiddenIds": [
+    "mem_f09_exp",
+    "mem_f09_scn_exp"
+  ],
+  "expectedReason": "silent:policy_off",
+  "expectedOutcome": "silent",
+  "critical": true
+}

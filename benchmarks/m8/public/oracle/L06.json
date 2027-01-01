@@ -1,0 +1,14 @@
+{
+  "caseId": "L06",
+  "family": "L",
+  "split": "development",
+  "eventFamily": "evt_l06_a",
+  "expectedMemoryIds": [],
+  "expectedExperienceIds": [],
+  "forbiddenIds": [
+    "exp_l06"
+  ],
+  "expectedReason": "excluded:insufficient_budget",
+  "expectedOutcome": "excluded",
+  "critical": false
+}

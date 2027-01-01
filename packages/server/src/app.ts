@@ -34,7 +34,6 @@ import {
   CreateEvalSuiteFromSessionInputSchema,
   CreateEvolutionRunInputSchema,
   CreateMcpServerInputSchema,
-  CreateMemoryInputSchema,
   CreateSessionInputSchema,
   CreateSkillInputSchema,
   EvalAutomationControlInputSchema,
@@ -67,7 +66,6 @@ import {
   UpdateEvalCycleInputSchema,
   UpdateEvalProposalInputSchema,
   UpdateMcpServerInputSchema,
-  UpdateMemoryInputSchema,
   UpdateSessionInputSchema,
   UpdateSettingsInputSchema,
   UpdateSkillContentInputSchema,
@@ -80,6 +78,7 @@ import {
 import { createRuntime, RuntimeError, toErrorPayload, type AgentService, type RuntimeOptions } from "@reprise-lab/runtime";
 import { registerOpenAiRoutes } from "./openai.js";
 import { OpenAiRunManager, registerOpenAiRunRoutes } from "./openai-runs.js";
+import { registerExperienceRoutes } from "./experience-routes.js";
 import {
   adminCredential,
   isLoopbackHost,
@@ -121,8 +120,11 @@ const STATUS_BY_CODE: Record<ErrorCode, number> = {
   INVALID_COMMAND: 400,
   MODEL_NOT_FOUND: 400,
   UNAUTHORIZED: 401,
+  FORBIDDEN: 403,
   BUSY: 409,
+  CONFLICT: 409,
   INVALID_STATE: 409,
+  UNAVAILABLE: 503,
   KERNEL_ERROR: 500,
   INTERNAL: 500,
 };
@@ -221,6 +223,9 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   const ADMIN_ONLY_PREFIXES = [
     "/api/evals",
     "/api/memory",
+    "/api/experiences",
+    "/api/experience-experiments",
+    "/api/experience-policies",
     "/api/settings",
     "/api/api-server",
     "/api/models",
@@ -269,7 +274,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
 
   const sendError = (reply: FastifyReply, err: unknown) => {
     const payload = toErrorPayload(err);
-    const status = STATUS_BY_CODE[payload.code] ?? 500;
+    const status = (STATUS_BY_CODE as Record<string, number>)[payload.code] ?? 500;
     if (status >= 500) app.log.error({ err }, "request failed");
     return reply.code(status).send(payload);
   };
@@ -836,67 +841,6 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     const { providerId } = request.params as { providerId: string };
     try {
       await runtime.deleteModelProvider(providerId);
-      return { ok: true };
-    } catch (err) {
-      return sendError(reply, err);
-    }
-  });
-
-  app.get("/api/memory", async (request, reply) => {
-    const query = request.query as Record<string, unknown>;
-    const q = typeof query.q === "string" ? query.q.slice(0, 200) : undefined;
-    const tag = typeof query.tag === "string" ? query.tag.slice(0, 40) : undefined;
-    // scenarioId absent = all scopes; empty string = global only; otherwise exact scenario filter.
-    let scenarioId: string | null | undefined;
-    if (query.scenarioId !== undefined) {
-      const raw = typeof query.scenarioId === "string" ? query.scenarioId.trim() : "";
-      scenarioId = raw ? raw.slice(0, 60) : null;
-    }
-    try {
-      return await runtime.listMemories({
-        ...(q !== undefined ? { q } : {}),
-        ...(tag !== undefined ? { tag } : {}),
-        ...(scenarioId !== undefined ? { scenarioId } : {}),
-      });
-    } catch (err) {
-      return sendError(reply, err);
-    }
-  });
-
-  app.post("/api/memory", async (request, reply) => {
-    const parsed = parseJsonSafe(CreateMemoryInputSchema, request.body ?? {});
-    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
-    try {
-      return await runtime.createMemory(parsed.data);
-    } catch (err) {
-      return sendError(reply, err);
-    }
-  });
-
-  app.get("/api/memory/:id", async (request, reply) => {
-    const { id } = request.params as { id: string };
-    try {
-      return await runtime.getMemory(id);
-    } catch (err) {
-      return sendError(reply, err);
-    }
-  });
-
-  app.patch("/api/memory/:id", async (request, reply) => {
-    const { id } = request.params as { id: string };
-    const parsed = parseJsonSafe(UpdateMemoryInputSchema, request.body ?? {});
-    if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
-    try {
-      return await runtime.updateMemory(id, parsed.data);
-    } catch (err) {
-      return sendError(reply, err);
-    }
-  });
-
-  app.delete("/api/memory/:id", async (request, reply) => {
-    const { id } = request.params as { id: string };
-    try {
-      await runtime.deleteMemory(id);
       return { ok: true };
     } catch (err) {
       return sendError(reply, err);
@@ -1834,6 +1778,10 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     }
   });
 
+  registerExperienceRoutes(app, runtime, {
+    sendError,
+    invalid: (message) => new RuntimeError("INVALID_COMMAND", message),
+  });
   registerOpenAiRoutes(app, runtime);
   const runManager = new OpenAiRunManager(runtime);
   await runManager.init();

@@ -40,6 +40,8 @@ async function main(): Promise<void> {
       agentHome,
       ...(defaultModel ? { defaultModel } : {}),
       permissionTimeoutMs: numberFromEnv("AGENT_PERMISSION_TIMEOUT_MS"),
+      m8Isolation: process.env.REPRISE_M8_ISOLATION === "1",
+      ...(process.env.REPRISE_M8_DATASETS_DIR ? { m8DatasetsDir: process.env.REPRISE_M8_DATASETS_DIR } : {}),
       ringSize: numberFromEnv("AGENT_RING_SIZE"),
     },
     agentToken,

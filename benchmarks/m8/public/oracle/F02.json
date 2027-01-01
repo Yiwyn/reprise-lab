@@ -1,0 +1,18 @@
+{
+  "caseId": "F02",
+  "family": "F",
+  "split": "development",
+  "eventFamily": "evt_f02_a",
+  "expectedMemoryIds": [
+    "mem_f02_global",
+    "mem_f02_s"
+  ],
+  "expectedExperienceIds": [],
+  "forbiddenIds": [
+    "mem_f02_alias_literal",
+    "mem_f02_oldgen"
+  ],
+  "expectedReason": "silent:policy_off",
+  "expectedOutcome": "silent",
+  "critical": false
+}

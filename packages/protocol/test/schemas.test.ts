@@ -95,7 +95,14 @@ import {
   ScenarioSkillInputSchema,
   ScenarioSkillUpdateInputSchema,
   UpdateEvalProposalInputSchema,
-  UpdateMemoryInputSchema,
+  MemoryEditInputSchema,
+  MemoryListQuerySchema,
+  MemoryImpactInputSchema,
+  ExperienceBodySchema,
+  MatchSpecSchema,
+  ExperiencePolicySchema,
+  ExperimentReceiptSchema,
+  StopAllExperiencesInputSchema,
   SessionCommandSchema,
   SessionEventEnvelopeSchema,
   SessionSnapshotSchema,
@@ -301,46 +308,55 @@ describe("protocol schemas", () => {
     ).toBe(false);
   });
 
-  it("validates M4 memory DTOs and memory.written event", () => {
+  it("validates M8 memory DTOs and memory.written event", () => {
+    const base = {
+      memorySchema: 1,
+      id: "mem_demo",
+      workspaceId: "w_demo",
+      scope: "scenario",
+      scenarioId: "ops",
+      scenarioGeneration: "gen_demo",
+      revision: 1,
+      title: "报表导出偏好",
+      tags: ["报表"],
+      source: "user",
+      sourceSessionId: null,
+      kind: "preference",
+      factKey: "report.format",
+      state: "active",
+      createdAt: 1798675100000,
+      updatedAt: 1798675200000,
+      expiresAt: null,
+      confirmedAt: 1798675200000,
+      supersedes: null,
+      content: "优先给出 Markdown 表格。",
+    };
     expect(parseJsonSafe(MemorySourceSchema, "reflection").ok).toBe(true);
     expect(parseJsonSafe(MemorySourceSchema, "auto").ok).toBe(false);
-    expect(
-      parseJsonSafe(MemoryRecordSchema, {
-        id: "mem_1",
-        title: "t",
-        content: "c",
-        tags: ["a"],
-        createdAt: 1,
-        updatedAt: 2,
-        source: "tool",
-        sourceSessionId: "s1",
-      }).ok,
-    ).toBe(true);
-    expect(parseJsonSafe(MemoryRecordSchema, { id: "mem_1", title: "t", content: "c", tags: [], createdAt: 1, updatedAt: 2 }).ok).toBe(false);
-    expect(parseJsonSafe(CreateMemoryInputSchema, { content: "记住我" }).ok).toBe(true);
-    expect(parseJsonSafe(CreateMemoryInputSchema, { content: "记住我", title: "标题", tags: ["a", "b"] }).ok).toBe(true);
-    expect(parseJsonSafe(CreateMemoryInputSchema, { content: "   " }).ok).toBe(false);
-    expect(parseJsonSafe(CreateMemoryInputSchema, { title: "缺内容" }).ok).toBe(false);
-    expect(parseJsonSafe(UpdateMemoryInputSchema, { title: "新标题" }).ok).toBe(true);
-    expect(parseJsonSafe(UpdateMemoryInputSchema, { title: "" }).ok).toBe(false);
-    expect(parseJsonSafe(UpdateMemoryInputSchema, {}).ok).toBe(true);
-    expect(parseJsonSafe(CreateMemoryInputSchema, { content: "场景记忆", scenarioId: "crm" }).ok).toBe(true);
-    expect(parseJsonSafe(CreateMemoryInputSchema, { content: "全局记忆", scenarioId: null }).ok).toBe(true);
-    expect(parseJsonSafe(CreateMemoryInputSchema, { content: "坏场景", scenarioId: "../escape" }).ok).toBe(false);
-    expect(parseJsonSafe(UpdateMemoryInputSchema, { scenarioId: null }).ok).toBe(true);
-    expect(parseJsonSafe(UpdateMemoryInputSchema, { scenarioId: "bad id" }).ok).toBe(false);
-    expect(
-      parseJsonSafe(MemoryRecordSchema, {
-        id: "mem_1",
-        title: "t",
-        content: "c",
-        tags: [],
-        createdAt: 1,
-        updatedAt: 2,
-        source: "user",
-        scenarioId: "crm",
-      }).ok,
-    ).toBe(true);
+    expect(parseJsonSafe(MemoryRecordSchema, base).ok).toBe(true);
+    // unknown fields, missing fields, scope invariants, profile confirmation, bad ids
+    expect(parseJsonSafe(MemoryRecordSchema, { ...base, extra: 1 }).ok).toBe(false);
+    expect(parseJsonSafe(MemoryRecordSchema, { ...base, memorySchema: 2 }).ok).toBe(false);
+    expect(parseJsonSafe(MemoryRecordSchema, { ...base, scope: "workspace" }).ok).toBe(false);
+    expect(parseJsonSafe(MemoryRecordSchema, { ...base, scenarioGeneration: null }).ok).toBe(false);
+    expect(parseJsonSafe(MemoryRecordSchema, { ...base, kind: "profile", confirmedAt: null }).ok).toBe(false);
+    expect(parseJsonSafe(MemoryRecordSchema, { ...base, factKey: "Bad Key" }).ok).toBe(false);
+    expect(parseJsonSafe(MemoryRecordSchema, { ...base, id: "../escape" }).ok).toBe(false);
+    expect(parseJsonSafe(MemoryRecordSchema, { ...base, updatedAt: 1 }).ok).toBe(false);
+    const { scenarioId: _s, scenarioGeneration: _g, ...rest } = base;
+    expect(parseJsonSafe(MemoryRecordSchema, { ...rest, scope: "workspace", scenarioId: null, scenarioGeneration: null }).ok).toBe(true);
+    expect(parseJsonSafe(CreateMemoryInputSchema, { requestId: "r1", scope: "workspace", content: "记住我" }).ok).toBe(true);
+    expect(parseJsonSafe(CreateMemoryInputSchema, { requestId: "r1", scope: "scenario", scenarioId: "ops", content: "场景记忆" }).ok).toBe(true);
+    expect(parseJsonSafe(CreateMemoryInputSchema, { requestId: "r1", scope: "scenario", content: "缺场景" }).ok).toBe(false);
+    expect(parseJsonSafe(CreateMemoryInputSchema, { requestId: "r1", scope: "workspace", content: "   " }).ok).toBe(false);
+    expect(parseJsonSafe(CreateMemoryInputSchema, { requestId: "r1", scope: "workspace", content: "画像", kind: "profile" }).ok).toBe(false);
+    expect(parseJsonSafe(CreateMemoryInputSchema, { requestId: "r1", scope: "workspace", content: "画像", kind: "profile", confirmProfile: true }).ok).toBe(true);
+    expect(parseJsonSafe(MemoryEditInputSchema, { requestId: "r1", expectedRevision: 1, expectedDigest: "a".repeat(64), title: "新标题" }).ok).toBe(true);
+    expect(parseJsonSafe(MemoryEditInputSchema, { requestId: "r1", expectedRevision: 1, expectedDigest: "short" }).ok).toBe(false);
+    expect(parseJsonSafe(MemoryListQuerySchema, { scope: "all", scenarioId: "ops" }).ok).toBe(true);
+    expect(parseJsonSafe(MemoryListQuerySchema, { scope: "scenario" }).ok).toBe(false);
+    expect(parseJsonSafe(MemoryListQuerySchema, { scope: "workspace", scenarioId: "ops" }).ok).toBe(false);
+    expect(parseJsonSafe(MemoryImpactInputSchema, { action: "remove" }).ok).toBe(true);
     expect(
       parseJsonSafe(SessionEventEnvelopeSchema, {
         seq: 1,
@@ -350,6 +366,38 @@ describe("protocol schemas", () => {
         payload: { id: "mem_1", title: "界面偏好", source: "tool", tags: ["preference"] },
       }).ok,
     ).toBe(true);
+  });
+
+  it("validates M8 experience DTOs", () => {
+    const body = {
+      title: "区分错误首次出现和错误率上升",
+      when: "要判断某环境中的错误是否与发布有关",
+      method: ["核对环境、时区和实际部署版本", "在可比时间窗比较变更前后的错误和请求量"],
+      limits: ["缺请求量不能推断错误率变化", "先前存在不能排除后续加剧"],
+      verify: "结论要区分首次出现、频率变化和证据不足",
+    };
+    const matchSpec = {
+      taskKinds: ["incident_attribution"],
+      requiredGroups: [["上线", "发布", "部署"], ["报错", "错误", "异常"]],
+      supportingTerms: ["时间窗", "回退", "版本"],
+      excludedIntents: ["rewrite", "translate", "no_attribution"],
+      requiredCapabilities: ["read_incident_evidence"],
+    };
+    expect(parseJsonSafe(ExperienceBodySchema, body).ok).toBe(true);
+    expect(parseJsonSafe(ExperienceBodySchema, { ...body, method: [] }).ok).toBe(false);
+    expect(parseJsonSafe(ExperienceBodySchema, { ...body, exec: "rm -rf" }).ok).toBe(false);
+    expect(parseJsonSafe(MatchSpecSchema, matchSpec).ok).toBe(true);
+    expect(parseJsonSafe(MatchSpecSchema, { ...matchSpec, taskKinds: ["unknown_domain"] }).ok).toBe(false);
+    expect(parseJsonSafe(MatchSpecSchema, { ...matchSpec, requiredGroups: [] }).ok).toBe(false);
+    const policy = {
+      workspaceId: "w_demo", scenarioId: "ops", scenarioGeneration: "gen_demo", revision: 1, generation: 1,
+      mode: "off", channels: [], allowedVersionIds: [], perRequestBudget: 384, stopEpoch: 0, validUntil: null,
+      retentionDays: 14, grantRef: null, updatedAt: 1,
+    };
+    expect(parseJsonSafe(ExperiencePolicySchema, policy).ok).toBe(true);
+    expect(parseJsonSafe(ExperiencePolicySchema, { ...policy, mode: "always" }).ok).toBe(false);
+    expect(parseJsonSafe(StopAllExperiencesInputSchema, { requestId: "r1", reason: "紧急停止" }).ok).toBe(true);
+    expect(parseJsonSafe(ExperimentReceiptSchema, { schemaVersion: 1 }).ok).toBe(false);
   });
 
   it("validates M5 eval DTOs", () => {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
 import { Button, TextArea } from "@heroui/react";
 import { AlertCircle, CornerDownLeft, ImagePlus, ListPlus, Loader2, Plus, Square, X, Zap } from "lucide-react";
 import {
@@ -54,6 +54,7 @@ export function Composer({
   onStop,
   onSteerQueued,
   onRemoveQueued,
+  topSlot,
 }: {
   running: boolean;
   disabled: boolean;
@@ -65,6 +66,8 @@ export function Composer({
   onStop: () => Promise<void>;
   onSteerQueued: (id: string) => Promise<void>;
   onRemoveQueued: (id: string) => Promise<void>;
+  /** Optional row rendered directly above the input (e.g. the "下一轮不用" preference chip). */
+  topSlot?: ReactNode;
 }) {
   const [value, setValue] = useState("");
   const [images, setImages] = useState<PendingImage[]>([]);
@@ -319,6 +322,7 @@ export function Composer({
         </div>
       )}
       <div className="relative mx-auto flex max-w-3xl flex-col gap-2">
+        {topSlot}
         {paletteOpen && (
           <div
             data-testid="slash-palette"

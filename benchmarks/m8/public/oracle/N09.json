@@ -1,0 +1,14 @@
+{
+  "caseId": "N09",
+  "family": "N",
+  "split": "regression",
+  "eventFamily": "evt_n09_a",
+  "expectedMemoryIds": [],
+  "expectedExperienceIds": [],
+  "forbiddenIds": [
+    "exp_n09"
+  ],
+  "expectedReason": "excluded:not_active",
+  "expectedOutcome": "excluded",
+  "critical": true
+}

@@ -22,6 +22,7 @@ import { api } from "../api";
 import { SettingsLayout } from "../components/SettingsLayout";
 import { AlertBox, CheckboxField, LoadingState, SelectField } from "../components/ui";
 import { VersionHistoryPanel } from "../components/VersionHistoryPanel";
+import { ExperiencePolicyPanel } from "../components/m8/ExperiencePolicyPanel";
 import { zh } from "../i18n/zh";
 
 interface FormState {
@@ -1293,6 +1294,10 @@ function ScenarioViewModal({
                 );
               })
             )}
+          </section>
+
+          <section data-testid="scenario-view-experience-policy" className="flex flex-col gap-2">
+            <ExperiencePolicyPanel scenarioId={current.id} />
           </section>
         </>
       )}

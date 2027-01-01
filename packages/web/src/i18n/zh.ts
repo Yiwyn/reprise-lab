@@ -1,3 +1,5 @@
+import { m8Zh } from "./m8";
+
 export const zh = {
   appName: "回响 · Reprise Lab",
   newSession: "新会话",
@@ -1581,6 +1583,7 @@ export const zh = {
   versionEmpty: "暂无版本记录",
   versionApprovalNote: "回滚后的新版本不会复活旧审批凭证；受影响基线与审批依据将重新校验。",
   versionStatFooter: "统计为观察性信息，不作为因果结论；无反馈不等于好评。",
+  ...m8Zh,
 } as const;
 
 export type ZhKey = keyof typeof zh;

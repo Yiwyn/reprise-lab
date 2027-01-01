@@ -12,6 +12,7 @@ import type {
 import { api } from "../api";
 import { zh } from "../i18n/zh";
 import { AlertBox, SelectField } from "./ui";
+import { ReleaseToExperienceForm } from "./m8/ReleaseToExperienceForm";
 
 function newRequestId(prefix: string): string {
   try {
@@ -105,6 +106,7 @@ export function VersionHistoryPanel({
   const [compareChoice, setCompareChoice] = useState<Record<string, string>>({});
   const [diff, setDiff] = useState<{ releaseId: string; diff: ReleaseDiff } | null>(null);
   const [preview, setPreview] = useState<{ releaseId: string; preview: RollbackPreview } | null>(null);
+  const [extractReleaseId, setExtractReleaseId] = useState<string | null>(null);
 
   const effectiveTarget = fixedTarget ?? (targetFilter || undefined);
 
@@ -135,6 +137,7 @@ export function VersionHistoryPanel({
     setLoading(true);
     setDiff(null);
     setPreview(null);
+    setExtractReleaseId(null);
     void load();
   }, [load]);
 
@@ -399,6 +402,19 @@ export function VersionHistoryPanel({
                         {zh.versionPostCheckManual}
                       </Button>
                     )}
+                    {(release.status === "committed" || release.status === "refresh_pending") && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        data-testid={`version-to-experience-${release.id}`}
+                        aria-expanded={extractReleaseId === release.id}
+                        isDisabled={busy !== null}
+                        onPress={() => setExtractReleaseId((prev) => (prev === release.id ? null : release.id))}
+                      >
+                        {zh.m8ReleaseExtract}
+                      </Button>
+                    )}
                   </div>
                 </div>
                 {preview && preview.releaseId === release.id && (
@@ -455,6 +471,13 @@ export function VersionHistoryPanel({
                       </Button>
                     </div>
                   </div>
+                )}
+                {extractReleaseId === release.id && (
+                  <ReleaseToExperienceForm
+                    key={release.id}
+                    release={release}
+                    onClose={() => setExtractReleaseId(null)}
+                  />
                 )}
                 {diff && diff.releaseId === release.id && (
                   <div data-testid={`version-diff-${release.id}`} className="flex flex-col gap-1.5 rounded-lg border border-separator bg-surface-secondary/40 px-2.5 py-2 text-[11px]">

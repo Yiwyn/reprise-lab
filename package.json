@@ -14,9 +14,10 @@
     "test": "pnpm -r --if-present test",
     "typecheck": "pnpm -r --if-present typecheck",
     "spike": "pnpm --dir spikes/m0 spike",
-    "e2e": "node e2e/smoke.mjs",
+    "e2e": "node e2e/smoke.mjs && node e2e/m8.mjs",
     "verify:offline": "node scripts/verify-offline.mjs",
-    "bench:m7:offline": "tsx scripts/bench-m7-offline.ts"
+    "bench:m7:offline": "tsx scripts/bench-m7-offline.ts",
+    "bench:m8:offline": "tsx scripts/bench-m8.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

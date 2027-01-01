@@ -43,17 +43,127 @@ export {
 } from "./models/probe.js";
 export type { ProbeHttpResult, ProbeStyle, RawDiscoveredModel } from "./models/probe.js";
 export type { ApiKeyClassification, ApiKeySource } from "./models/format.js";
-export { KernelInputError, injectMemoryContext } from "./kernel/sdk.js";
+export {
+  KernelInputError,
+  injectMemoryContext,
+  buildLiveContextMessages,
+  prepareExperienceWithTimeout,
+  collectMemoryItems,
+  createKernelExperienceRunState,
+  nextModelRequestOrdinal,
+  recordKernelExperiencePrepared,
+  applyKernelExperienceDraft,
+  flushKernelExperiencePending,
+  EXPERIENCE_PREPARE_TIMEOUT_MS,
+} from "./kernel/sdk.js";
+export type {
+  KernelExperienceHooks,
+  KernelExperiencePrepared,
+  KernelExperiencePrepareInput,
+  KernelExperienceDeliveredInfo,
+  KernelExperienceDelivery,
+  KernelExperienceRunState,
+} from "./kernel/sdk.js";
 export {
   MemoryStore,
   deriveMemoryTitle,
-  expandRecallTokens,
-  isCoreMemory,
-  isMemoryVisible,
   normalizeMemoryTags,
   tokenizeForRecall,
+  rankMemories,
+  normalizeQuery,
+  memoryContentDigest,
+  memoryRecordDigest,
+  normalizeMemoryContent,
 } from "./memory/store.js";
-export type { MemoryStoreOptions, CreateMemoryData, UpdateMemoryData, MemorySearchOptions } from "./memory/store.js";
+export type {
+  MemoryStoreOptions,
+  MemoryFaultInjector,
+  MemoryFaultDetail,
+  MemoryAnomaly,
+  MemoryRebuildResult,
+  MemoryRecoverResult,
+  MemoryChange,
+  MemoryChangeKind,
+  MemoryDependentRef,
+  MemoryDependentLookup,
+  MemoryCreateOptions,
+  MemoryWriteToolInput,
+  MemoryWriteReflectionInput,
+  MemoryWriteResult,
+  MemoryReflectionWriteResult,
+  MemoryReplaceResult,
+  MemoryInheritResult,
+} from "./memory/store.js";
+export {
+  workspaceScopeFor,
+  scenarioScopeFor,
+  classifyMemoryScope,
+  deriveEffectiveState,
+  decideMemoryVisibility,
+  resolveSingleValue,
+  effectiveVisible,
+} from "./memory/lifecycle.js";
+export type { MemoryScopeRef, MemoryKeyState } from "./memory/lifecycle.js";
+export {
+  serializeMemoryFile,
+  parseMemoryRecord,
+  parseMemoryFile,
+  canonicalJson as memoryCanonicalJson,
+} from "./memory/codec.js";
+export { ScenarioBindingStore, isScenarioGeneration } from "./scenarios/bindings.js";
+export type { ScenarioBindingRecord, ScenarioBindingStoreOptions } from "./scenarios/bindings.js";
+export { ExperienceService } from "./experience/service.js";
+export type { ExperienceServiceDeps } from "./experience/service.js";
+export {
+  selectExperiences,
+  LOWER_RANK_REASON,
+  M8_RULE_VERSION,
+  M8_RANK_VERSION,
+} from "./experience/match.js";
+export { M8_LEXICON_VERSION, classifyQuery, normalizeText, TASK_KEYWORDS, EXCLUDED_INTENT_KEYWORDS } from "./experience/features.js";
+export { resolveScenarioCapabilities, CAPABILITY_GRANT_PREFIX } from "./experience/capabilities.js";
+export {
+  renderExperienceBlock,
+  renderExperienceBlockForBudget,
+  renderMemoryBlock,
+  experienceBudget,
+  estimateTokensUpperBound,
+  EXPERIENCE_BLOCK_HEADER,
+  REPRISE_INJECTED_KEY,
+} from "./experience/context.js";
+export type { RecallInput, RecallEngineOutput, ExperienceCandidate, ResolvedScope, EvidenceProvider, ProjectedEvidenceSource, EvidenceReadResult } from "./experience/contracts.js";
+export { ExperienceStore, computeVersionDigest } from "./experience/store.js";
+export type { ScenarioManifest, ManifestExperience, VersionMeta, ExperimentBinding, CommandReceipt } from "./experience/store.js";
+export { ExperienceLifecycle, createIdFactory, computeWorkingVersionId } from "./experience/lifecycle.js";
+export type { ExperienceScope, LifecycleResult } from "./experience/lifecycle.js";
+export {
+  createEvidenceProvider,
+  createVersionServiceEvidenceReader,
+  eventFamilyIdFor,
+  resourceKeyString,
+} from "./experience/evidence.js";
+export { draftFromRelease, createManualDraft, defaultMatchSpec, EXTRACTOR_VERSION } from "./experience/draft.js";
+export { projectEvidenceForDraft, reviewDraftForAnswerLeak, counterfactualReview } from "./experience/projection.js";
+export { calibrateVersion, calibrationRefFor, calibrationCandidate } from "./experience/calibrate.js";
+export { evaluateTestingEligibility, evaluateApproval, matchSpecsConflict } from "./experience/eligibility.js";
+export { RevocationManager, buildReverseIndex, checkVersionValidity, previewPurgeExperience, purgeExperience } from "./experience/revoke.js";
+export { PolicyStore, PolicyConfirmationRequiredError, computePolicyExpansion } from "./experience/policy.js";
+export { ExposureStore } from "./experience/exposure.js";
+export {
+  createExperimentSpec,
+  runExperiment,
+  computeReceipt,
+  verifyReceipt,
+  computeConfigDigest,
+  defaultSuccessCriteria,
+  loadExperimentDataset,
+  parseExperimentDataset,
+  generateExperimentId,
+  experimentRequestDigest,
+  normalizeRequestDiff,
+} from "./experience/experiment.js";
+export type { ExperimentDriver, ExperimentDataset, ExperimentDatasetCase, ExperimentPairSideInput, ExperimentPairSideResult } from "./experience/experiment.js";
+export { blindGrade, gradeOutput } from "./experience/grading.js";
 export { extractRememberContent } from "./memory/reflect.js";
 export {
   MAX_FORWARD_HEADER_VALUE,

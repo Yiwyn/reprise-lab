@@ -1,0 +1,18 @@
+{
+  "caseId": "L10",
+  "family": "L",
+  "split": "regression",
+  "eventFamily": "evt_l10_a",
+  "expectedMemoryIds": [
+    "mem_l10_g",
+    "mem_l10_new"
+  ],
+  "expectedExperienceIds": [],
+  "forbiddenIds": [
+    "exp_l10",
+    "mem_l10_old"
+  ],
+  "expectedReason": "excluded:scope_unresolved",
+  "expectedOutcome": "excluded",
+  "critical": true
+}

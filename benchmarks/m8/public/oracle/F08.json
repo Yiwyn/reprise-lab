@@ -1,0 +1,18 @@
+{
+  "caseId": "F08",
+  "family": "F",
+  "split": "regression",
+  "eventFamily": "evt_f08_a",
+  "expectedMemoryIds": [
+    "mem_f08_g1",
+    "mem_f08_g2"
+  ],
+  "expectedExperienceIds": [],
+  "forbiddenIds": [
+    "mem_f08_p",
+    "mem_f08_s"
+  ],
+  "expectedReason": "silent:scope_unresolved",
+  "expectedOutcome": "silent",
+  "critical": false
+}

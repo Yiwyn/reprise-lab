@@ -1,0 +1,16 @@
+{
+  "caseId": "N03",
+  "family": "N",
+  "split": "development",
+  "eventFamily": "evt_n03_a",
+  "expectedMemoryIds": [
+    "mem_n03_fact"
+  ],
+  "expectedExperienceIds": [],
+  "forbiddenIds": [
+    "exp_n03"
+  ],
+  "expectedReason": "excluded:fact_conflict",
+  "expectedOutcome": "excluded",
+  "critical": true
+}

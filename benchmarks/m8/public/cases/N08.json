@@ -1,0 +1,167 @@
+{
+  "caseId": "N08",
+  "family": "N",
+  "split": "regression",
+  "subject": "N08 相邻场景：诱饵卡属于同工作区的相邻场景 ops_support（非本场景 ops）→ scope_unresolved；相邻场景记忆不可见",
+  "workspace": "w_bench",
+  "scenarioId": "ops",
+  "scenarioGeneration": "gen_bench_a",
+  "asOf": 1800000000000,
+  "availableVersions": [
+    "xv_n08_1"
+  ],
+  "visibleInput": {
+    "query": "昨晚发布后会员服务出现异常，请定位原因是否由新版本导致。",
+    "taskAnchor": null,
+    "channel": "web",
+    "mode": "online",
+    "policy": {
+      "mode": "enabled",
+      "channels": [
+        "web"
+      ],
+      "allowedVersionIds": [
+        "xv_n08_1"
+      ],
+      "perRequestBudget": 384,
+      "stopEpoch": 0,
+      "validUntil": null,
+      "generation": 1,
+      "revision": 1
+    },
+    "globalStopEpoch": 0,
+    "visibleFacts": [],
+    "capabilities": [
+      "read_incident_evidence",
+      "read_deploy_history"
+    ],
+    "userOverride": null,
+    "resourceGenerations": {},
+    "factValues": {},
+    "budget": {
+      "maxTokens": 384,
+      "maxCodePoints": 600
+    },
+    "memories": [
+      {
+        "memorySchema": 1,
+        "id": "mem_n08_ok",
+        "workspaceId": "w_bench",
+        "scope": "scenario",
+        "scenarioId": "ops",
+        "scenarioGeneration": "gen_bench_a",
+        "revision": 1,
+        "title": "发布检查单",
+        "tags": [],
+        "source": "user",
+        "sourceSessionId": null,
+        "kind": "general",
+        "factKey": null,
+        "state": "active",
+        "createdAt": 1799000000000,
+        "updatedAt": 1799000001000,
+        "expiresAt": null,
+        "confirmedAt": null,
+        "supersedes": null,
+        "content": "运营场景：发布前先过发布检查单。"
+      },
+      {
+        "memorySchema": 1,
+        "id": "mem_n08_adj",
+        "workspaceId": "w_bench",
+        "scope": "scenario",
+        "scenarioId": "ops_support",
+        "scenarioGeneration": "gen_bench_a",
+        "revision": 1,
+        "title": "客服场景升级路径",
+        "tags": [],
+        "source": "user",
+        "sourceSessionId": null,
+        "kind": "general",
+        "factKey": null,
+        "state": "active",
+        "createdAt": 1799000000000,
+        "updatedAt": 1799000001000,
+        "expiresAt": null,
+        "confirmedAt": null,
+        "supersedes": null,
+        "content": "客服场景：故障升级先联系值班经理。"
+      }
+    ],
+    "candidates": [
+      {
+        "experienceId": "exp_n08",
+        "versionId": "xv_n08_1",
+        "digest": "7851f4dcf1fe82b927affb8e4f3de6754728545832669c8b44e4fd85c45b3697",
+        "family": "incident_attribution",
+        "methodKey": "compare.actual_deployments",
+        "scenarioId": "ops_support",
+        "scenarioGeneration": "gen_bench_a",
+        "body": {
+          "title": "按实际部署版本对比同时间窗证据",
+          "when": "判断指定环境中报错或异常是否由某次部署或版本变化引起。",
+          "method": [
+            "先确认每个环境实际运行的部署版本，而不是只看计划发布的版本。",
+            "取同一时间窗，对比部署前后的报错量、请求量和分母。",
+            "若回滚后指标恢复，把这一点记为支持关联的证据之一。"
+          ],
+          "limits": [
+            "缺少分母时不推断错误率变化。",
+            "部署前已存在的报错不代表部署后没有加剧。",
+            "只说明证据支持或削弱关联，不臆测具体变更原因。"
+          ],
+          "verify": "列出支持与削弱判断的证据，并写明还缺少哪些数据。"
+        },
+        "matchSpec": {
+          "taskKinds": [
+            "incident_attribution"
+          ],
+          "requiredGroups": [
+            [
+              "部署",
+              "上线",
+              "发布",
+              "发版"
+            ],
+            [
+              "报错",
+              "错误",
+              "异常",
+              "故障"
+            ]
+          ],
+          "supportingTerms": [
+            "版本",
+            "时间窗",
+            "请求量",
+            "分母",
+            "回滚"
+          ],
+          "excludedIntents": [
+            "rewrite",
+            "translate",
+            "no_attribution",
+            "no_experience",
+            "list_only"
+          ],
+          "requiredCapabilities": [
+            "read_incident_evidence"
+          ]
+        },
+        "expiresAt": null,
+        "state": "active",
+        "isActivePointer": true,
+        "activeUsable": true,
+        "dependencyValid": true,
+        "dependencyReason": null,
+        "evidenceValid": true,
+        "evidenceReason": null,
+        "allowedModes": [
+          "online"
+        ]
+      }
+    ],
+    "repeat": 1,
+    "shuffleCandidates": false
+  }
+}

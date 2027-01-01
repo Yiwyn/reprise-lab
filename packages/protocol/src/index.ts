@@ -1,4 +1,8 @@
 import { z } from "zod";
+import { MemorySourceSchema } from "./memory";
+
+export * from "./memory";
+export * from "./experience";
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -12,8 +16,11 @@ export const ERROR_CODES = [
   "KERNEL_ERROR",
   "PERMISSION_NOT_FOUND",
   "UNAUTHORIZED",
-  "MODEL_NOT_FOUND",
+  "FORBIDDEN",
   "NOT_FOUND",
+  "CONFLICT",
+  "MODEL_NOT_FOUND",
+  "UNAVAILABLE",
   "INTERNAL",
 ] as const;
 export const ErrorCodeSchema = z.enum(ERROR_CODES);
@@ -22,6 +29,11 @@ export type ErrorCode = z.infer<typeof ErrorCodeSchema>;
 export const ApiErrorSchema = z.object({
   code: z.string(),
   message: z.string(),
+  /** M8: stable machine reason, suggested next step, current revision and retryability. */
+  reasonCode: z.string().optional(),
+  nextAction: z.string().optional(),
+  currentRevision: z.number().int().optional(),
+  retryable: z.boolean().optional(),
 });
 export type ApiError = z.infer<typeof ApiErrorSchema>;
 
@@ -509,56 +521,6 @@ export const McpProbeResultSchema = z.object({
   tools: z.array(McpToolInfoSchema),
 });
 export type McpProbeResult = z.infer<typeof McpProbeResultSchema>;
-
-export const MemorySourceSchema = z.enum(["user", "tool", "reflection"]);
-export type MemorySource = z.infer<typeof MemorySourceSchema>;
-
-export const MemoryRecordSchema = z.object({
-  id: z.string(),
-  title: z.string(),
-  content: z.string(),
-  tags: z.array(z.string()),
-  createdAt: z.number(),
-  updatedAt: z.number(),
-  source: MemorySourceSchema,
-  sourceSessionId: z.string().nullable().optional(),
-  /** Owning scenario (ADR-016); null/undefined = workspace-wide memory shared across scenarios. */
-  scenarioId: z.string().nullable().optional(),
-});
-export type MemoryRecord = z.infer<typeof MemoryRecordSchema>;
-
-const MemoryScenarioIdSchema = z
-  .string()
-  .trim()
-  .regex(SCENARIO_ID_PATTERN, "无效的场景 ID")
-  .nullable()
-  .optional();
-
-export const MemoryQuerySchema = z.object({
-  q: z.string().trim().max(200).optional(),
-  tag: z.string().trim().max(40).optional(),
-  /** undefined = all scopes; null = global only; string = exact scenario. */
-  scenarioId: MemoryScenarioIdSchema,
-});
-export type MemoryQuery = z.infer<typeof MemoryQuerySchema>;
-
-const MemoryTagsSchema = z.array(z.string().trim().min(1).max(40)).max(20);
-
-export const CreateMemoryInputSchema = z.object({
-  title: z.string().trim().max(120).optional(),
-  content: z.string().trim().min(1).max(20_000),
-  tags: MemoryTagsSchema.optional(),
-  scenarioId: MemoryScenarioIdSchema,
-});
-export type CreateMemoryInput = z.infer<typeof CreateMemoryInputSchema>;
-
-export const UpdateMemoryInputSchema = z.object({
-  title: z.string().trim().min(1).max(120).optional(),
-  content: z.string().trim().min(1).max(20_000).optional(),
-  tags: MemoryTagsSchema.optional(),
-  scenarioId: MemoryScenarioIdSchema,
-});
-export type UpdateMemoryInput = z.infer<typeof UpdateMemoryInputSchema>;
 
 // ---------------------------------------------------------------------------
 // Evals & self-evolution (M5)

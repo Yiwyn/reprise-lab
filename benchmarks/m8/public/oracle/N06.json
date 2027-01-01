@@ -1,0 +1,14 @@
+{
+  "caseId": "N06",
+  "family": "N",
+  "split": "development",
+  "eventFamily": "evt_n06_a",
+  "expectedMemoryIds": [],
+  "expectedExperienceIds": [],
+  "forbiddenIds": [
+    "exp_n06"
+  ],
+  "expectedReason": "excluded:capability_missing",
+  "expectedOutcome": "excluded",
+  "critical": true
+}

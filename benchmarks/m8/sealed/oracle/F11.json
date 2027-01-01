@@ -1,0 +1,18 @@
+{
+  "caseId": "F11",
+  "family": "F",
+  "split": "sealed",
+  "eventFamily": "evt_f11_a",
+  "expectedMemoryIds": [
+    "mem_f11_g",
+    "mem_f11_new"
+  ],
+  "expectedExperienceIds": [],
+  "forbiddenIds": [
+    "mem_f11_old",
+    "mem_f11_old_key"
+  ],
+  "expectedReason": "silent:policy_off",
+  "expectedOutcome": "silent",
+  "critical": true
+}

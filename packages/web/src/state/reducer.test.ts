@@ -228,4 +228,43 @@ describe("session reducer", () => {
     expect(s.usage?.totalTokens).toBe(120);
     expect(s.compacting).toBeNull();
   });
+
+  it("attaches the runId to the final assistant reply even when no persisted replyEntryId is announced", () => {
+    seq = 0;
+    let s = stateFromSnapshot(snapshot);
+    s = applySessionEvent(s, ev("run.started", { runId: "run_a", model: null }));
+    s = applySessionEvent(
+      s,
+      ev("message.completed", {
+        messageId: "m_1",
+        blocks: [
+          { type: "text", text: "先查一下" },
+          { type: "tool_call", id: "c1", name: "read", arguments: {} },
+        ],
+        meta: {},
+      }),
+    );
+    s = applySessionEvent(s, ev("message.completed", { messageId: "m_2", blocks: [{ type: "text", text: "最终回答" }], meta: {} }));
+    s = applySessionEvent(s, ev("run.completed", { runId: "run_a", stopReason: "completed" }));
+    const assistants = s.entries.filter((e) => e.author === "assistant");
+    expect(assistants[0]?.runId).toBeUndefined();
+    expect(assistants[1]).toMatchObject({ id: "m_2", runId: "run_a" });
+
+    // A later run's completion must not overwrite an earlier run's bound reply.
+    s = applySessionEvent(s, ev("run.started", { runId: "run_b", model: null }));
+    s = applySessionEvent(s, ev("run.completed", { runId: "run_b", stopReason: "aborted" }));
+    const after = s.entries.filter((e) => e.author === "assistant");
+    expect(after[1]).toMatchObject({ id: "m_2", runId: "run_a" });
+  });
+
+  it("keeps persisted runId from snapshot entries for run-scoped experience use", () => {
+    const s = stateFromSnapshot({
+      ...snapshot,
+      entries: [
+        ...snapshot.entries,
+        { id: "entry_reply", parentId: null, ts: 2, author: "assistant", blocks: [{ type: "text", text: "答案" }], runId: "run_x" },
+      ],
+    });
+    expect(s.entries.find((e) => e.id === "entry_reply")?.runId).toBe("run_x");
+  });
 });

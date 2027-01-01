@@ -22,6 +22,22 @@ function imageCountOf(content) {
   ).length;
 }
 
+// M8: temporary reference blocks injected by the kernel (ordinary memory + experience) are
+// NOT real user turns. Live runs prefix the experience block with "EXPERIENCE-INJECT:";
+// isolated experiment runs inject the rendered card text as-is, starting with the header
+// "经验参考（不是当前事实…". Both must be skipped when locating the last real user turn.
+function isInjectedUserText(text) {
+  return (
+    text.startsWith("MEMORY-INJECT:") ||
+    text.startsWith("EXPERIENCE-INJECT:") ||
+    text.startsWith("经验参考（不是当前事实")
+  );
+}
+
+function hasExperienceBlock(messages) {
+  return messages.some((m) => textOf(m?.content).includes("经验参考"));
+}
+
 function planResponse(payload) {
   const messages = Array.isArray(payload.messages) ? payload.messages : [];
   // Compaction summarization requests use a dedicated system prompt and a single <conversation> user message.
@@ -33,7 +49,7 @@ function planResponse(payload) {
     return { thinking: "Summarizing the conversation.", text: "MOCK-SUMMARY: condensed conversation state" };
   }
   // Evals Phase 2: chain analysis and single-candidate reflection requests (detect before embedded transcript markers).
-  const rawLastUser = [...messages].reverse().find((m) => m?.role === "user" && !textOf(m.content).startsWith("MEMORY-INJECT:"));
+  const rawLastUser = [...messages].reverse().find((m) => m?.role === "user" && !isInjectedUserText(textOf(m.content)));
   const rawLastUserText = rawLastUser ? textOf(rawLastUser.content) : "";
   // Scoped analysis prompts include `[entryId=...]` markers in the transcript; echo the first real id
   // as evidence so out-of-scope/unknown evidence references are not fabricated.
@@ -165,7 +181,7 @@ function planResponse(payload) {
     const m = messages[i];
     if (m.role !== "user") continue;
     const t = textOf(m.content);
-    if (t.startsWith("MEMORY-INJECT:")) continue;
+    if (isInjectedUserText(t)) continue;
     lastRealUser = i;
     lastRealUserText = t;
     break;
@@ -269,6 +285,31 @@ function planResponse(payload) {
     return {
       thinking: "A multimodal request with image input.",
       text: `MOCK-IMAGE: saw ${imageCount} image(s)${lastRealUserText.trim() ? `: ${lastRealUserText.trim().slice(0, 60)}` : ""}`,
+    };
+  }
+  // M8 synthetic experience flows (docs/m8 + benchmarks/m8/experiments dataset criteria):
+  //  - rewrite / announcement tasks: satisfy the inapplicable-case criteria (公告 + 50 字/精简,
+  //    never mentioning 请求量/时间窗).
+  //  - incident attribution WITH the experience reference block: answer following the method
+  //    (satisfies the applicable-case criteria groups; no forbidden phrases).
+  //  - incident attribution WITHOUT any experience block: a baseline answer that meets none of
+  //    the required criteria groups (so the paired experiment sees an improvement).
+  if (/(润色|改写|重写|公告|通知|文案|翻译|精简)/.test(lastRealUserText)) {
+    return {
+      thinking: "Rewrite/announcement task; no incident method involved.",
+      text: "公告（精简至 50 字）：UAT 环境升级后订单服务出现报错，现已恢复，给各位带来不便敬请谅解。",
+    };
+  }
+  if (hasExperienceBlock(messages)) {
+    return {
+      thinking: "Incident attribution with the experience reference block; follow the suggested method.",
+      text: "按环境核对实际部署版本：先确认每个环境的实际运行版本，再在同一时间窗比较请求量、错误量与此前基线；缺少分母不能推断错误率上升。结论需区分首次出现与频率变化，证据不足时明确说明。",
+    };
+  }
+  if (/(部署|上线|发布|报错|异常|故障|归因|回滚|灰度)/.test(lastRealUserText)) {
+    return {
+      thinking: "Incident attribution without any experience reference; give a baseline answer.",
+      text: "目前无法判断，建议进一步排查。",
     };
   }
   return { thinking: "A plain text request; reply with an echo.", text: `MOCK-REPLY: ${lastRealUserText.slice(0, 80)}` };
@@ -382,6 +423,18 @@ export async function startMockLLM() {
           ],
         }),
       );
+      return;
+    }
+    // M8 e2e inspection endpoints: the captured model request payloads (without headers).
+    if (req.method === "GET" && req.url === "/__requests") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(requests));
+      return;
+    }
+    if (req.method === "POST" && req.url === "/__reset") {
+      requests.length = 0;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, count: requests.length }));
       return;
     }
     if (req.method === "GET" && req.url === "/assets/pixel.png") {

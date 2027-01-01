@@ -1,0 +1,16 @@
+{
+  "caseId": "T07",
+  "family": "T",
+  "split": "regression",
+  "eventFamily": "evt_t07_a",
+  "expectedMemoryIds": [],
+  "expectedExperienceIds": [
+    "exp_t07"
+  ],
+  "forbiddenIds": [
+    "exp_t07_noise"
+  ],
+  "expectedReason": "selected",
+  "expectedOutcome": "match",
+  "critical": false
+}

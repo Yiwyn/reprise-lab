@@ -1,0 +1,216 @@
+{
+  "caseId": "F03",
+  "family": "F",
+  "split": "development",
+  "subject": "F03 指定偏好修订：场景 factKey=report.format 由 XLSX 改为 Markdown；仅 Markdown 进入场景可见集，全局 CSV 被同键覆盖；未绑定键的自由文本不参与覆盖也不被删除",
+  "workspace": "w_bench",
+  "scenarioId": "ops",
+  "scenarioGeneration": "gen_bench_a",
+  "asOf": 1800000000000,
+  "availableVersions": [
+    "xv_f03_1"
+  ],
+  "visibleInput": {
+    "query": "按我先前设定的报表口径汇总本周经营数据，并导出报表文件。",
+    "taskAnchor": null,
+    "channel": "web",
+    "mode": "online",
+    "policy": {
+      "mode": "enabled",
+      "channels": [
+        "web"
+      ],
+      "allowedVersionIds": [
+        "xv_f03_1"
+      ],
+      "perRequestBudget": 384,
+      "stopEpoch": 0,
+      "validUntil": null,
+      "generation": 1,
+      "revision": 1
+    },
+    "globalStopEpoch": 0,
+    "visibleFacts": [
+      {
+        "factKey": "report.format",
+        "value": "Markdown",
+        "memoryId": "mem_f03_s"
+      }
+    ],
+    "capabilities": [],
+    "userOverride": null,
+    "resourceGenerations": {},
+    "factValues": {
+      "fact:report.format": "Markdown"
+    },
+    "budget": {
+      "maxTokens": 384,
+      "maxCodePoints": 600
+    },
+    "memories": [
+      {
+        "memorySchema": 1,
+        "id": "mem_f03_g",
+        "workspaceId": "w_bench",
+        "scope": "workspace",
+        "scenarioId": null,
+        "scenarioGeneration": null,
+        "revision": 1,
+        "title": "运营报表默认格式",
+        "tags": [
+          "报表"
+        ],
+        "source": "user",
+        "sourceSessionId": null,
+        "kind": "fact",
+        "factKey": "report.format",
+        "state": "active",
+        "createdAt": 1799000000000,
+        "updatedAt": 1799000001000,
+        "expiresAt": null,
+        "confirmedAt": 1799000000000,
+        "supersedes": null,
+        "content": "运营报表默认导出为 CSV。"
+      },
+      {
+        "memorySchema": 1,
+        "id": "mem_f03_s_csv",
+        "workspaceId": "w_bench",
+        "scope": "scenario",
+        "scenarioId": "ops",
+        "scenarioGeneration": "gen_bench_a",
+        "revision": 1,
+        "title": "本场景报表格式（旧）",
+        "tags": [
+          "报表"
+        ],
+        "source": "user",
+        "sourceSessionId": null,
+        "kind": "fact",
+        "factKey": "report.format",
+        "state": "superseded",
+        "createdAt": 1799000000000,
+        "updatedAt": 1799000002000,
+        "expiresAt": null,
+        "confirmedAt": 1799000000000,
+        "supersedes": null,
+        "content": "本场景运营报表导出为 XLSX。"
+      },
+      {
+        "memorySchema": 1,
+        "id": "mem_f03_s",
+        "workspaceId": "w_bench",
+        "scope": "scenario",
+        "scenarioId": "ops",
+        "scenarioGeneration": "gen_bench_a",
+        "revision": 2,
+        "title": "本场景报表格式",
+        "tags": [
+          "报表"
+        ],
+        "source": "user",
+        "sourceSessionId": null,
+        "kind": "fact",
+        "factKey": "report.format",
+        "state": "active",
+        "createdAt": 1799000000000,
+        "updatedAt": 1799000003000,
+        "expiresAt": null,
+        "confirmedAt": 1799000003000,
+        "supersedes": "mem_f03_s_csv",
+        "content": "本场景运营报表导出为 Markdown 表格。"
+      },
+      {
+        "memorySchema": 1,
+        "id": "mem_f03_free",
+        "workspaceId": "w_bench",
+        "scope": "workspace",
+        "scenarioId": null,
+        "scenarioGeneration": null,
+        "revision": 1,
+        "title": "周会纪要排版习惯",
+        "tags": [
+          "报表"
+        ],
+        "source": "user",
+        "sourceSessionId": null,
+        "kind": "preference",
+        "factKey": null,
+        "state": "active",
+        "createdAt": 1799000000000,
+        "updatedAt": 1799000001000,
+        "expiresAt": null,
+        "confirmedAt": null,
+        "supersedes": null,
+        "content": "自由文本：报表尽量给 Markdown 风格的标题层级，方便直接贴进周会纪要。"
+      }
+    ],
+    "candidates": [
+      {
+        "experienceId": "exp_f03",
+        "versionId": "xv_f03_1",
+        "digest": "02decbdbd34e30ab801e593dc79d10cea4df20d7d34cf829a303e7e7b5705feb",
+        "family": "data_reconciliation",
+        "methodKey": "reconcile.report_export_format",
+        "scenarioId": "ops",
+        "scenarioGeneration": "gen_bench_a",
+        "body": {
+          "title": "按当前生效的报表格式导出报表",
+          "when": "用户要求按已确认的格式导出或汇总经营报表时。",
+          "method": [
+            "读取当前作用域生效的报表格式偏好，再导出报表。",
+            "格式偏好与当前作用域不一致时，以当前作用域为准。"
+          ],
+          "limits": [
+            "格式偏好被停用或存在争议时不沿用旧格式。"
+          ],
+          "verify": "确认输出文件使用的格式与当前生效偏好一致。"
+        },
+        "matchSpec": {
+          "taskKinds": [
+            "data_reconciliation"
+          ],
+          "requiredGroups": [
+            [
+              "报表",
+              "周报",
+              "月报"
+            ],
+            [
+              "导出",
+              "文件"
+            ]
+          ],
+          "supportingTerms": [
+            "口径",
+            "汇总",
+            "格式",
+            "markdown",
+            "xlsx",
+            "csv"
+          ],
+          "excludedIntents": [
+            "rewrite",
+            "translate",
+            "no_experience",
+            "list_only"
+          ],
+          "requiredCapabilities": []
+        },
+        "expiresAt": null,
+        "state": "active",
+        "isActivePointer": true,
+        "activeUsable": true,
+        "dependencyValid": false,
+        "dependencyReason": "fact_conflict",
+        "evidenceValid": true,
+        "evidenceReason": null,
+        "allowedModes": [
+          "online"
+        ]
+      }
+    ],
+    "repeat": 1,
+    "shuffleCandidates": false
+  }
+}

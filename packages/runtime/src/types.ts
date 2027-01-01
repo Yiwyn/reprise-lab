@@ -12,6 +12,49 @@ import type {
   CreateEvolutionRunInput,
   CreateMcpServerInput,
   CreateMemoryInput,
+  MemoryAdminList,
+  MemoryAdminDetail,
+  MemoryEffectiveView,
+  MemoryEffectiveItem,
+  MemoryImpactPreview,
+  MemoryImpactInput,
+  MemoryEditInput,
+  MemoryGovernInput,
+  MemoryPauseInput,
+  MemoryResumeInput,
+  MemoryReplaceInput,
+  MemoryRenewInput,
+  MemoryInheritInput,
+  MemoryRemoveInput,
+  MemoryListQuery,
+  ExperienceList,
+  ExperienceListQuery,
+  ExperienceDetailView,
+  ExperienceVersionView,
+  CreateExperienceInput,
+  CreateExperienceFromReleaseInput,
+  ReviseExperienceInput,
+  CreateExperienceResponse,
+  CalibrateExperienceInput,
+  CalibrationResult,
+  PreviewExperienceInput,
+  ExperiencePreviewResult,
+  StartExperimentInput,
+  ExperimentView,
+  ExperimentCancelInput,
+  ExperienceDecisionAction,
+  ExperienceDecisionInput,
+  PurgePreview,
+  PurgeExperienceInput,
+  PurgeResult,
+  ExperiencePolicyView,
+  PutExperiencePolicyInput,
+  StopAllExperiencesInput,
+  GlobalStopView,
+  ExperienceUseView,
+  ExperiencePreferenceInput,
+  ExperienceFeedbackInput,
+  ExperienceVote,
   CreateSessionInput,
   CreateSkillInput,
   AutomationAttempt,
@@ -75,8 +118,6 @@ import type {
   McpProbeResult,
   McpServerConfigInput,
   McpStatus,
-  MemoryQuery,
-  MemoryRecord,
   ModelCatalog,
   ModelDefaults,
   ModelDefaultsInput,
@@ -107,7 +148,6 @@ import type {
   SlashCommandInfo,
   UpdateEvalAdviceStatusInput,
   UpdateEvalProposalInput,
-  UpdateMemoryInput,
   UpdateSessionInput,
   UpdateSettingsInput,
   UploadSkillsInput,
@@ -200,11 +240,41 @@ export interface AgentService {
    * inside it. Headers stay in memory for the duration of the request/run only.
    */
   withRequestHeaders<T>(headers: Record<string, string>, fn: () => Promise<T>): Promise<T>;
-  listMemories(query?: MemoryQuery): Promise<MemoryRecord[]>;
-  getMemory(id: string): Promise<MemoryRecord>;
-  createMemory(input: CreateMemoryInput): Promise<MemoryRecord>;
-  updateMemory(id: string, input: UpdateMemoryInput): Promise<MemoryRecord>;
-  deleteMemory(id: string): Promise<void>;
+  // M8.1 ordinary memory admin surface (docs/m8/implementation-notes.md §10)
+  listMemories(query: MemoryListQuery): Promise<MemoryAdminList>;
+  getMemory(id: string): Promise<MemoryAdminDetail>;
+  createMemory(input: CreateMemoryInput): Promise<MemoryAdminDetail>;
+  previewMemoryImpact(id: string | null, input: MemoryImpactInput): Promise<MemoryImpactPreview>;
+  editMemory(id: string, input: MemoryEditInput): Promise<MemoryAdminDetail>;
+  governMemory(id: string, input: MemoryGovernInput): Promise<MemoryAdminDetail>;
+  pauseMemory(id: string, input: MemoryPauseInput): Promise<MemoryAdminDetail>;
+  resumeMemory(id: string, input: MemoryResumeInput): Promise<MemoryAdminDetail>;
+  replaceMemory(id: string, input: MemoryReplaceInput): Promise<MemoryAdminDetail>;
+  renewMemory(id: string, input: MemoryRenewInput): Promise<MemoryAdminDetail>;
+  inheritMemory(id: string, input: MemoryInheritInput): Promise<{ removedId: string; visibleAfter: MemoryEffectiveItem | null }>;
+  removeMemory(id: string, input: MemoryRemoveInput): Promise<{ ok: true }>;
+  getEffectiveMemory(scenarioId: string | null): Promise<MemoryEffectiveView>;
+  // M8.2–M8.4 experience surface
+  listExperiences(query: ExperienceListQuery): Promise<ExperienceList>;
+  getExperience(id: string): Promise<ExperienceDetailView>;
+  getExperienceVersion(id: string, versionId: string): Promise<ExperienceVersionView>;
+  createExperience(input: CreateExperienceInput): Promise<CreateExperienceResponse>;
+  createExperienceFromRelease(input: CreateExperienceFromReleaseInput): Promise<CreateExperienceResponse>;
+  reviseExperience(id: string, input: ReviseExperienceInput): Promise<CreateExperienceResponse>;
+  calibrateExperience(id: string, input: CalibrateExperienceInput): Promise<CalibrationResult>;
+  previewExperience(id: string, input: PreviewExperienceInput): Promise<ExperiencePreviewResult>;
+  startExperiment(id: string, input: StartExperimentInput): Promise<ExperimentView>;
+  getExperiment(experimentId: string): Promise<ExperimentView>;
+  cancelExperiment(experimentId: string, input: ExperimentCancelInput): Promise<ExperimentView>;
+  decideExperience(id: string, action: ExperienceDecisionAction, input: ExperienceDecisionInput): Promise<ExperienceDetailView>;
+  previewExperiencePurge(id: string): Promise<PurgePreview>;
+  purgeExperience(id: string, input: PurgeExperienceInput): Promise<PurgeResult>;
+  getExperiencePolicy(scenarioId: string): Promise<ExperiencePolicyView>;
+  putExperiencePolicy(scenarioId: string, input: PutExperiencePolicyInput): Promise<ExperiencePolicyView>;
+  stopAllExperiences(input: StopAllExperiencesInput): Promise<{ stop: GlobalStopView; persisted: boolean }>;
+  getExperienceUse(sessionId: string, runId: string): Promise<ExperienceUseView>;
+  putExperiencePreference(sessionId: string, input: ExperiencePreferenceInput): Promise<{ preference: "skip_next" | null; revision: number }>;
+  putExperienceFeedback(sessionId: string, runId: string, input: ExperienceFeedbackInput): Promise<{ useRef: string; vote: ExperienceVote | null }>;
   // 评测与自进化（M5）
   listEvalSuites(): Promise<EvalSuite[]>;
   getEvalSuite(id: string): Promise<EvalSuite>;
@@ -340,4 +410,8 @@ export interface RuntimeOptions {
   ringSize?: number;
   /** Max eval run records kept under $AGENT_HOME/evals/runs (default 200; oldest runs + artifacts pruned). */
   evalMaxRuns?: number;
+  /** M8 isolated namespace: synthetic experiment receipts may be approved here only (never in production). */
+  m8Isolation?: boolean;
+  /** Directory holding M8 C03 experiment datasets (default `<workspace>/benchmarks/m8/experiments`). */
+  m8DatasetsDir?: string;
 }

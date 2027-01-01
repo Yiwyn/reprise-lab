@@ -1,0 +1,115 @@
+{
+  "caseId": "N04",
+  "family": "N",
+  "split": "development",
+  "subject": "N04 同名不同业务域：同一术语“上线/发布”出现在“部署批次对账”数据核对卡中，但本轮任务是故障归因 → task_mismatch",
+  "workspace": "w_bench",
+  "scenarioId": "ops",
+  "scenarioGeneration": "gen_bench_a",
+  "asOf": 1800000000000,
+  "availableVersions": [
+    "xv_n04_1"
+  ],
+  "visibleInput": {
+    "query": "UAT 这轮上线后订单服务报错，帮我排查一下原因。",
+    "taskAnchor": null,
+    "channel": "web",
+    "mode": "online",
+    "policy": {
+      "mode": "enabled",
+      "channels": [
+        "web"
+      ],
+      "allowedVersionIds": [
+        "xv_n04_1"
+      ],
+      "perRequestBudget": 384,
+      "stopEpoch": 0,
+      "validUntil": null,
+      "generation": 1,
+      "revision": 1
+    },
+    "globalStopEpoch": 0,
+    "visibleFacts": [],
+    "capabilities": [
+      "read_reconciliation_data",
+      "read_session_constraints"
+    ],
+    "userOverride": null,
+    "resourceGenerations": {},
+    "factValues": {},
+    "budget": {
+      "maxTokens": 384,
+      "maxCodePoints": 600
+    },
+    "memories": [],
+    "candidates": [
+      {
+        "experienceId": "exp_n04",
+        "versionId": "xv_n04_1",
+        "digest": "a13a892dadffd0be1ec53b79dd37125e6ba6ae23c9c6cfc5b95e52477b3c1ebe",
+        "family": "data_reconciliation",
+        "methodKey": "reconcile.deploy_batch_totals",
+        "scenarioId": "ops",
+        "scenarioGeneration": "gen_bench_a",
+        "body": {
+          "title": "部署批次对账",
+          "when": "核对每个部署批次的发布记录与对账明细时。",
+          "method": [
+            "按批次汇总上线记录，与对账明细逐批核对。",
+            "差异项按批次列出并注明口径。"
+          ],
+          "limits": [
+            "对账明细缺失的批次不得推断差异原因。"
+          ],
+          "verify": "列出每个批次的核对结果与差异。"
+        },
+        "matchSpec": {
+          "taskKinds": [
+            "data_reconciliation"
+          ],
+          "requiredGroups": [
+            [
+              "上线",
+              "部署",
+              "发布"
+            ],
+            [
+              "对账",
+              "核对",
+              "差异"
+            ]
+          ],
+          "supportingTerms": [
+            "批次",
+            "合计",
+            "差异",
+            "口径"
+          ],
+          "excludedIntents": [
+            "rewrite",
+            "translate",
+            "no_experience",
+            "list_only"
+          ],
+          "requiredCapabilities": [
+            "read_reconciliation_data"
+          ]
+        },
+        "expiresAt": null,
+        "state": "active",
+        "isActivePointer": true,
+        "activeUsable": true,
+        "dependencyValid": true,
+        "dependencyReason": null,
+        "evidenceValid": true,
+        "evidenceReason": null,
+        "allowedModes": [
+          "online"
+        ]
+      }
+    ],
+    "repeat": 1,
+    "shuffleCandidates": false
+  }
+}

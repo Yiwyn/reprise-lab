@@ -5,6 +5,8 @@ import type {
   ContentBlock,
   EvalFeedbackInput,
   EvalFeedbackView,
+  ExperienceUseView,
+  ExperienceVote,
   ImageAttachmentRef,
   PermissionDecision,
   SessionEntryView,
@@ -16,6 +18,12 @@ import type { ToolStatus, ToolView } from "../state/reducer";
 import { AttachmentImage } from "./AttachmentImage";
 import { FeedbackControls, type FeedbackSubmitPayload } from "./FeedbackControls";
 import { Markdown } from "./Markdown";
+import {
+  ExperienceUseFooter,
+  type ExperienceUseBinding,
+  type ExperienceUseEntry,
+} from "./m8/ExperienceUseFooter";
+import { describeError } from "./m8/helpers";
 import { PermissionCard } from "./PermissionCard";
 import { ThinkingBlock } from "./ThinkingBlock";
 import { ToolCallCard, formatDuration, type ToolCardData } from "./ToolCallCard";
@@ -298,11 +306,14 @@ export function EntriesView({
   tools = EMPTY_TOOLS,
   onFork,
   feedback,
+  experienceUse,
 }: {
   entries: SessionEntryView[];
   tools?: Record<string, ToolView>;
   onFork?: (entryId: string) => void;
   feedback?: FeedbackViewBinding;
+  /** Live-only experience-use explanation / feedback. Omitted on replay (never recompute old policy). */
+  experienceUse?: ExperienceUseBinding;
 }) {
   const toolResults = useMemo(() => {
     const map = new Map<string, ToolResultBlock>();
@@ -366,26 +377,36 @@ export function EntriesView({
       } else {
         const eligibleFeedback =
           feedback && entry.runId && !isProcessEntry(entry) && hasFeedbackEligibleText(entry);
+        const eligibleExperienceUse = Boolean(
+          experienceUse && entry.runId && !isProcessEntry(entry) && hasFeedbackEligibleText(entry),
+        );
+        const footer =
+          eligibleFeedback || eligibleExperienceUse ? (
+            <>
+              {eligibleFeedback && entry.runId && (
+                <FeedbackControls
+                  entryId={entry.id}
+                  view={feedback!.items[entry.id]}
+                  busy={feedback!.busyEntryId === entry.id}
+                  error={feedback!.errors[entry.id] ?? null}
+                  onSubmit={(payload) => feedback!.onSubmit(entry.id, payload)}
+                  onClear={() => feedback!.onClear(entry.id)}
+                  onRetry={() => feedback!.onRetry(entry.id)}
+                />
+              )}
+              {eligibleExperienceUse && entry.runId && (
+                <ExperienceUseFooter runId={entry.runId} binding={experienceUse!} />
+              )}
+            </>
+          ) : undefined;
         items.push(
           <div key={entry.id} id={`entry-${entry.id}`} data-entry-id={entry.id} className="scroll-mt-24">
             <AssistantBubble
               entry={entry}
-            tools={tools}
-            toolResults={toolResults}
-            onFork={onFork ? () => onFork(entry.id) : undefined}
-            footer={
-              eligibleFeedback ? (
-                <FeedbackControls
-                  entryId={entry.id}
-                  view={feedback.items[entry.id]}
-                  busy={feedback.busyEntryId === entry.id}
-                  error={feedback.errors[entry.id] ?? null}
-                  onSubmit={(payload) => feedback.onSubmit(entry.id, payload)}
-                  onClear={() => feedback.onClear(entry.id)}
-                  onRetry={() => feedback.onRetry(entry.id)}
-                />
-              ) : undefined
-            }
+              tools={tools}
+              toolResults={toolResults}
+              onFork={onFork ? () => onFork(entry.id) : undefined}
+              footer={footer}
             />
           </div>,
         );
@@ -424,6 +445,14 @@ export function Timeline({
   const [feedbackErrors, setFeedbackErrors] = useState<Record<string, string>>({});
   const lastAttemptRef = useRef<Map<string, EvalFeedbackInput>>(new Map());
 
+  // ---- experience use explanation + feedback (per run, live only) ----------
+  const [expViews, setExpViews] = useState<Record<string, ExperienceUseEntry>>({});
+  const expViewsRef = useRef<Record<string, ExperienceUseEntry>>({});
+  const expTokenRef = useRef(0);
+  const [expBusy, setExpBusy] = useState<string | null>(null);
+  const expBusyRef = useRef<string | null>(null);
+  const [expErrors, setExpErrors] = useState<Record<string, string>>({});
+
   const setItems = (updater: (prev: Record<string, EvalFeedbackView>) => Record<string, EvalFeedbackView>) => {
     setFeedbackItems((prev) => {
       const next = updater(prev);
@@ -438,6 +467,13 @@ export function Timeline({
     lastAttemptRef.current.clear();
     feedbackBusyRef.current = null;
     setFeedbackBusy(null);
+    // Session switch invalidates any in-flight experience-use lookups.
+    expTokenRef.current += 1;
+    expViewsRef.current = {};
+    setExpViews({});
+    setExpErrors({});
+    expBusyRef.current = null;
+    setExpBusy(null);
     if (!feedbackEnabled || !sessionId) return;
     let cancelled = false;
     api
@@ -515,6 +551,88 @@ export function Timeline({
     if (input) void sendFeedbackInput(entryId, input);
   };
 
+  // Lazily fetch per-run experience use for final assistant replies that carry a runId.
+  // Run-scoped data only: no source ids, other cards, scores or old sessions are shown.
+  useEffect(() => {
+    if (!sessionId) return;
+    const runIds = new Set<string>();
+    for (const e of state.entries) {
+      if (
+        e.author === "assistant" &&
+        e.runId &&
+        !e.blocks.some((b) => b.type === "tool_call") &&
+        e.blocks.some((b) => b.type === "text" && b.text.trim().length > 0)
+      ) {
+        runIds.add(e.runId);
+      }
+    }
+    for (const runId of runIds) {
+      if (expViewsRef.current[runId]) continue;
+      const loadingMap: Record<string, ExperienceUseEntry> = { ...expViewsRef.current, [runId]: "loading" };
+      expViewsRef.current = loadingMap;
+      setExpViews(loadingMap);
+      const token = expTokenRef.current;
+      api
+        .getExperienceUse(sessionId, runId)
+        .then((view) => {
+          if (expTokenRef.current !== token) return;
+          const updated: Record<string, ExperienceUseEntry> = { ...expViewsRef.current, [runId]: view };
+          expViewsRef.current = updated;
+          setExpViews(updated);
+        })
+        .catch(() => {
+          if (expTokenRef.current !== token) return;
+          const updated: Record<string, ExperienceUseEntry> = { ...expViewsRef.current, [runId]: "error" };
+          expViewsRef.current = updated;
+          setExpViews(updated);
+        });
+    }
+  }, [state.entries, sessionId]);
+
+  const voteExperience = async (runId: string, useRef: string, vote: ExperienceVote): Promise<boolean> => {
+    if (!sessionId) return false;
+    if (expBusyRef.current === useRef) return false;
+    expBusyRef.current = useRef;
+    setExpBusy(useRef);
+    setExpErrors((prev) => {
+      const next = { ...prev };
+      delete next[useRef];
+      return next;
+    });
+    try {
+      const res = await api.putExperienceFeedback(sessionId, runId, {
+        useRef,
+        vote,
+        requestId: newFeedbackRequestId(),
+      });
+      const cur = expViewsRef.current[runId];
+      if (cur && cur !== "loading" && cur !== "error") {
+        const updatedView: ExperienceUseView = {
+          ...cur,
+          items: cur.items.map((item) => (item.useRef === res.useRef ? { ...item, vote: res.vote } : item)),
+        };
+        const updated: Record<string, ExperienceUseEntry> = { ...expViewsRef.current, [runId]: updatedView };
+        expViewsRef.current = updated;
+        setExpViews(updated);
+      }
+      return true;
+    } catch (err) {
+      const d = describeError(err);
+      setExpErrors((prev) => ({ ...prev, [useRef]: d.headline ?? d.message }));
+      return false;
+    } finally {
+      expBusyRef.current = null;
+      setExpBusy(null);
+    }
+  };
+
+  const experienceUseBinding: ExperienceUseBinding = {
+    views: expViews,
+    busyUseRef: expBusy,
+    errors: expErrors,
+    onVote: voteExperience,
+  };
+
   const empty =
     state.entries.length === 0 && !state.streaming && state.pendingPermissions.length === 0 && !state.lastError;
 
@@ -524,6 +642,7 @@ export function Timeline({
       <EntriesView
         entries={state.entries}
         tools={state.tools}
+        experienceUse={experienceUseBinding}
         feedback={
           feedbackEnabled
             ? {

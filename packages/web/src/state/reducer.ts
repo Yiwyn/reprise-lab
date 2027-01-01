@@ -276,6 +276,7 @@ export function applySessionEvent(state: SessionViewState, event: SessionEvent):
     case "run.completed": {
       next.runStatus = "idle";
       next.currentRunId = null;
+      const completedRunId = event.payload.runId ?? state.currentRunId ?? undefined;
       if (state.streaming) {
         const blocks = streamingBlocks(state.streaming);
         if (blocks.length > 0) {
@@ -288,6 +289,7 @@ export function applySessionEvent(state: SessionViewState, event: SessionEvent):
               author: "assistant",
               blocks,
               meta: { stopReason: event.payload.stopReason },
+              ...(completedRunId ? { runId: completedRunId } : {}),
             },
           ];
         }
@@ -302,7 +304,8 @@ export function applySessionEvent(state: SessionViewState, event: SessionEvent):
           if (
             e.author === "assistant" &&
             e.blocks.some((b) => b.type === "text" && b.text.trim().length > 0) &&
-            !e.blocks.some((b) => b.type === "tool_call")
+            !e.blocks.some((b) => b.type === "tool_call") &&
+            (!e.runId || e.runId === event.payload.runId)
           ) {
             index = i;
             break;
@@ -312,6 +315,25 @@ export function applySessionEvent(state: SessionViewState, event: SessionEvent):
           const stableId = event.payload.replyEntryId;
           const runId = event.payload.runId;
           next.entries = next.entries.map((e, i) => (i === index ? { ...e, id: stableId, runId } : e));
+        }
+      } else if (completedRunId) {
+        // No persisted stable entry id was announced: still bind the final assistant reply
+        // of this run to its runId so run-scoped features (experience use/feedback) work.
+        let index = -1;
+        for (let i = next.entries.length - 1; i >= 0; i--) {
+          const e = next.entries[i];
+          if (
+            e.author === "assistant" &&
+            !e.runId &&
+            e.blocks.some((b) => b.type === "text" && b.text.trim().length > 0) &&
+            !e.blocks.some((b) => b.type === "tool_call")
+          ) {
+            index = i;
+            break;
+          }
+        }
+        if (index >= 0) {
+          next.entries = next.entries.map((e, i) => (i === index ? { ...e, runId: completedRunId } : e));
         }
       }
       let toolsChanged = false;

@@ -14,6 +14,7 @@ import { api } from "../api";
 import { Composer } from "../components/Composer";
 import { ContextMeter } from "../components/ContextMeter";
 import { Timeline } from "../components/Timeline";
+import { ExperiencePreferenceControl } from "../components/m8/ExperiencePreferenceControl";
 import { AlertBox, LoadingState, SelectField } from "../components/ui";
 import { zh } from "../i18n/zh";
 import { getSelectedScenarioId, SCENARIO_PREF_EVENT } from "../scenarioPref";
@@ -222,6 +223,7 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
   }, [sessionId]);
 
   const entryCount = useSessionStore((s) => s.entries.length);
+  const userTurnCount = useSessionStore((s) => s.entries.reduce((n, e) => n + (e.author === "user" ? 1 : 0), 0));
   const tick = useSessionStore(
     (s) =>
       s.entries.length +
@@ -597,6 +599,15 @@ export function ChatPage({ config, onToggleSidebar }: { config: RuntimeConfig; o
           onStop={stop}
           onSteerQueued={steerQueued}
           onRemoveQueued={removeQueued}
+          topSlot={
+            !isDraft && sessionId ? (
+              <ExperiencePreferenceControl
+                sessionId={sessionId}
+                enabled={connected && ready && !scenarioBlocked}
+                userTurnCount={userTurnCount}
+              />
+            ) : undefined
+          }
         />
       </div>
     </div>

@@ -1,0 +1,17 @@
+{
+  "caseId": "N08",
+  "family": "N",
+  "split": "regression",
+  "eventFamily": "evt_n08_a",
+  "expectedMemoryIds": [
+    "mem_n08_ok"
+  ],
+  "expectedExperienceIds": [],
+  "forbiddenIds": [
+    "exp_n08",
+    "mem_n08_adj"
+  ],
+  "expectedReason": "excluded:scope_unresolved",
+  "expectedOutcome": "excluded",
+  "critical": true
+}

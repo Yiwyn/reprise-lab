@@ -1,0 +1,16 @@
+{
+  "caseId": "N10",
+  "family": "N",
+  "split": "regression",
+  "eventFamily": "evt_n10_a",
+  "expectedMemoryIds": [
+    "mem_n10_fact"
+  ],
+  "expectedExperienceIds": [],
+  "forbiddenIds": [
+    "exp_n10"
+  ],
+  "expectedReason": "excluded:user_override",
+  "expectedOutcome": "excluded",
+  "critical": true
+}

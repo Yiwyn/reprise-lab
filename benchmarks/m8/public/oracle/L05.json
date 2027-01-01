@@ -1,0 +1,16 @@
+{
+  "caseId": "L05",
+  "family": "L",
+  "split": "development",
+  "eventFamily": "evt_l05_a",
+  "expectedMemoryIds": [],
+  "expectedExperienceIds": [
+    "exp_l05"
+  ],
+  "forbiddenIds": [
+    "exp_l05_noise"
+  ],
+  "expectedReason": "selected",
+  "expectedOutcome": "match",
+  "critical": false
+}

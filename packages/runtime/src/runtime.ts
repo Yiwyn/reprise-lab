@@ -78,8 +78,50 @@ import type {
   McpProbeResult,
   McpServerConfigInput,
   McpStatus,
-  MemoryQuery,
   MemoryRecord,
+  MemoryAdminList,
+  MemoryAdminDetail,
+  MemoryEffectiveItem,
+  MemoryEffectiveView,
+  MemoryImpactInput,
+  MemoryImpactPreview,
+  MemoryEditInput,
+  MemoryGovernInput,
+  MemoryPauseInput,
+  MemoryResumeInput,
+  MemoryReplaceInput,
+  MemoryRenewInput,
+  MemoryInheritInput,
+  MemoryRemoveInput,
+  MemoryListQuery,
+  ExperienceList,
+  ExperienceListQuery,
+  ExperienceDetailView,
+  ExperienceVersionView,
+  CreateExperienceInput,
+  CreateExperienceFromReleaseInput,
+  ReviseExperienceInput,
+  CreateExperienceResponse,
+  CalibrateExperienceInput,
+  CalibrationResult,
+  PreviewExperienceInput,
+  ExperiencePreviewResult,
+  StartExperimentInput,
+  ExperimentView,
+  ExperimentCancelInput,
+  ExperienceDecisionAction,
+  ExperienceDecisionInput,
+  PurgePreview,
+  PurgeExperienceInput,
+  PurgeResult,
+  ExperiencePolicyView,
+  PutExperiencePolicyInput,
+  StopAllExperiencesInput,
+  GlobalStopView,
+  ExperienceUseView,
+  ExperiencePreferenceInput,
+  ExperienceFeedbackInput,
+  ExperienceVote,
   ModelCatalog,
   ModelDefaults,
   ModelDefaultsInput,
@@ -117,13 +159,12 @@ import type {
   UpdateEvalAdviceStatusInput,
   UpdateEvalCycleInput,
   UpdateEvalProposalInput,
-  UpdateMemoryInput,
   UpdateSessionInput,
   UpdateSettingsInput,
   UploadSkillsInput,
   UploadSkillsResult,
 } from "@reprise-lab/protocol";
-import { ModelProviderIdSchema } from "@reprise-lab/protocol";
+import { MEMORY_WRITE_BLOCKED_NOTE, ModelProviderIdSchema } from "@reprise-lab/protocol";
 import type {
   AutomationAttempt,
   AutomationStep,
@@ -185,6 +226,11 @@ import {
 } from "./kernel/sdk.js";
 import { extractRememberContent } from "./memory/reflect.js";
 import { MemoryStore } from "./memory/store.js";
+import { scenarioScopeFor, workspaceScopeFor, type MemoryScopeRef } from "./memory/lifecycle.js";
+import { ScenarioBindingStore } from "./scenarios/bindings.js";
+import { ExperienceService } from "./experience/service.js";
+import { resourceKeyString as m8ResourceKeyString } from "./experience/evidence.js";
+import type { ResolvedScope } from "./experience/contracts.js";
 import { normalizeIncomingHeaders, runWithRequestHeaders } from "./mcp/forward.js";
 import { classifyApiKey, maskHeaders, MASKED_SECRET } from "./models/format.js";
 import { DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, probeModels, resolveConfigValue } from "./models/probe.js";
@@ -236,6 +282,8 @@ interface LiveSession {
   queue: QueuedInput[];
   /** Monotonic counter assigning steer delivery order. */
   steerSeq: number;
+  /** M8: runId for which the "下一轮不用" preference was consumed (skip experience injection once). */
+  skipExperienceRunId?: string | null;
 }
 
 interface RuntimeSettings {
@@ -316,6 +364,8 @@ export class Runtime implements AgentService {
     private readonly automationStore: AutomationStore,
     private readonly automationCoordinator: AutomationCoordinator,
     private readonly feedbackStore: FeedbackStore,
+    private readonly bindings: ScenarioBindingStore,
+    private readonly m8: ExperienceService,
   ) {
     this.rawConfig = rawConfig;
     this.settings = settings;
@@ -350,6 +400,14 @@ export class Runtime implements AgentService {
     evalStore.init();
     const scenarios = new ScenarioStore({ agentHome: kernel.agentHome });
     scenarios.init();
+    const bindings = new ScenarioBindingStore({ agentHome: kernel.agentHome, workspaceId: kernel.workspaceId });
+    bindings.reconcile(scenarios.list().map((scenario) => ({ id: scenario.id, createdAt: scenario.createdAt })));
+    memory.setScenarioGenerationResolver((scenarioId) => {
+      const existing = bindings.current(scenarioId);
+      if (existing) return existing;
+      const scenario = scenarios.get(scenarioId);
+      return scenario ? bindings.ensure(scenarioId, scenario.createdAt).generation : null;
+    });
     const modelStore = new ModelConfigStore({
       agentDir: kernel.agentDir,
       validate: (content) => kernel.validateModelsJson(content),
@@ -465,10 +523,53 @@ export class Runtime implements AgentService {
     });
     automationCoordinatorRef = automationCoordinator;
     const feedbackStore = new FeedbackStore({ agentHome: kernel.agentHome });
+    let runtimeRef: Runtime | null = null;
+    const m8 = new ExperienceService({
+      agentHome: kernel.agentHome,
+      workspaceId: kernel.workspaceId,
+      workspace: kernel.workspace,
+      isolation: options.m8Isolation === true,
+      datasetsDir: options.m8DatasetsDir ?? path.join(kernel.workspace, "benchmarks", "m8", "experiments"),
+      memory,
+      bindings,
+      scenarios,
+      versions: evals.versions,
+      evalStore,
+      kernel: { runIsolated: (input) => kernel.runIsolated(input) },
+      resolveSessionScope: (sessionId) => runtimeRef ? runtimeRef.resolveSessionScopeForM8(sessionId) : { status: "unresolved", workspaceId: kernel.workspaceId, scenarioId: null, scenarioGeneration: null, channel: "web" },
+      sessionExists: async (sessionId) => {
+        if (!runtimeRef) return false;
+        if (runtimeRef.live.has(sessionId)) return true;
+        try {
+          return Boolean(await kernel.findSessionFile(sessionId));
+        } catch {
+          return false;
+        }
+      },
+      shouldSkipExperience: (sessionId, runId) => Boolean(runtimeRef && runtimeRef.shouldSkipExperienceForRun(sessionId, runId)),
+      currentMcpServerNames: () => {
+        try {
+          return (kernel.getMcpStatus().servers ?? []).map((server) => server.name);
+        } catch {
+          return [];
+        }
+      },
+      ...(process.env.REPRISE_M8_REVIEWERS && process.env.REPRISE_M8_REVIEWERS.split(",").map((x) => x.trim()).filter(Boolean).length > 0
+        ? { authorizedReviewers: process.env.REPRISE_M8_REVIEWERS.split(",").map((x) => x.trim()).filter(Boolean) }
+        : {}),
+      defaultModelRef: () => runtimeRef?.settings.defaultModel ?? kernel.defaultModel ?? null,
+      modelParamsDigest: (modelRef) => crypto.createHash("sha256").update(JSON.stringify({ modelRef, models: kernel.models ?? [] })).digest("hex"),
+    });
+    await m8.init();
+    memory.setDependentLookup((ref) => m8.dependentsForMemory(ref));
+    memory.onChange((change) => {
+      void m8.onMemoryChange(change).catch(() => undefined);
+    });
     runtime = new Runtime(
       kernel, hub, broker, sidecar, memory, evals, scenarios, modelStore, attachments,
-      new Map(), configPath, rawConfig, settings, automationLedger, automationStore, automationCoordinator, feedbackStore,
+      new Map(), configPath, rawConfig, settings, automationLedger, automationStore, automationCoordinator, feedbackStore, bindings, m8,
     );
+    runtimeRef = runtime;
     // D03: assist/improve policies own the automation budget ledger policy; sync idempotently.
     for (const scenario of scenarios.list()) {
       if (scenario.policy.mode === "assist" || scenario.policy.mode === "improve") {
@@ -1326,6 +1427,16 @@ export class Runtime implements AgentService {
     if (!parsed.success) throw new RuntimeError("INVALID_COMMAND", `回滚请求无效：${parsed.error.issues[0]?.message ?? "invalid"}`);
     const result = await this.evals.versions.rollbackRelease(id, parsed.data);
     if (result.release.action === "rollback") {
+      // M8 E04: rollback durably invalidates cards that depend on the rolled-back resource generation.
+      try {
+        await this.m8.onResourceChange(
+          result.release.resourceKey.scenarioId ?? null,
+          m8ResourceKeyString(result.release.resourceKey),
+          "resource_rolled_back",
+        );
+      } catch {
+        // authoritative per-request dependency checks still exclude the stale cards
+      }
       await this.scheduleReleasePostCheck(result.release.id, "rollback", false);
       const latest = this.evals.versions.store.getRelease(result.release.id);
       if (latest) return { release: latest, revision: result.revision };
@@ -1834,29 +1945,54 @@ export class Runtime implements AgentService {
       onUserMessage: (sessionId, text) => this.handleKernelUserMessage(sessionId, text),
       memory: {
         write: async (sessionId, input) => this.writeMemoryFromTool(sessionId, input),
-        search: async (sessionId, query, limit) =>
-          this.memory.search(query, limit ?? 5, { scenarioId: this.scenarioIdForSession(sessionId) }),
-        read: async (sessionId, id) => this.memory.getVisible(id, this.scenarioIdForSession(sessionId)),
-        recall: async (sessionId, text, limit) =>
-          this.memory.recall(text, limit ?? 3, { scenarioId: this.scenarioIdForSession(sessionId) }),
-        coreMemories: async (sessionId, limit) =>
-          this.memory.coreMemories(limit ?? 2, { scenarioId: this.scenarioIdForSession(sessionId) }),
+        search: async (sessionId, query, limit) => {
+          const scope = this.memoryScopeForSession(sessionId);
+          return scope ? this.memory.search(scope, query, limit ?? 5) : [];
+        },
+        read: async (sessionId, id) => {
+          const scope = this.memoryScopeForSession(sessionId);
+          return scope ? this.memory.readVisible(scope, id) : null;
+        },
+        recall: async (sessionId, text, limit) => {
+          const scope = this.memoryScopeForSession(sessionId);
+          return scope ? this.memory.recall(scope, text, limit ?? 3) : [];
+        },
+        coreMemories: async (sessionId, limit) => {
+          const scope = this.memoryScopeForSession(sessionId);
+          return scope ? this.memory.coreMemories(scope, limit ?? 2) : [];
+        },
+      },
+      experience: {
+        prepare: (input) => this.m8.prepareExperience(input),
+        delivered: (info) => this.m8.onExperienceDelivered(info),
       },
     };
   }
 
-  /** Memory scope of a live session: its bound scenario id, or null for default (global-only) sessions. */
-  private scenarioIdForSession(sessionId: string): string | null {
+  /** M8: resolve the server-side scope of a session (workspace / scenario+generation / unresolved). */
+  resolveSessionScopeForM8(sessionId: string): ResolvedScope {
     const live = this.live.get(sessionId);
-    return live ? live.scenarioId : null;
+    const channel: "web" | "api" = live && live.source === "api" ? "api" : "web";
+    const workspaceId = this.bindings.workspaceId;
+    if (!live) return { status: "unresolved", workspaceId, scenarioId: null, scenarioGeneration: null, channel };
+    if (live.scenarioId === null) return { status: "workspace", workspaceId, scenarioId: null, scenarioGeneration: null, channel };
+    const scenario = this.scenarios.get(live.scenarioId);
+    if (!scenario) return { status: "unresolved", workspaceId, scenarioId: live.scenarioId, scenarioGeneration: null, channel };
+    const generation = this.bindings.current(scenario.id) ?? this.bindings.ensure(scenario.id, scenario.createdAt).generation;
+    return { status: "scenario", workspaceId, scenarioId: scenario.id, scenarioGeneration: generation, channel };
   }
 
-  private resolveMemoryScenario(scenarioId: string | null | undefined): string | null {
-    if (scenarioId === undefined || scenarioId === null) return null;
-    const id = scenarioId.trim();
-    if (!id) return null;
-    if (!this.scenarios.get(id)) throw new RuntimeError("NOT_FOUND", `场景不存在：${id}`);
-    return id;
+  shouldSkipExperienceForRun(sessionId: string, runId: string): boolean {
+    const live = this.live.get(sessionId);
+    return Boolean(live && live.skipExperienceRunId && live.skipExperienceRunId === runId);
+  }
+
+  /** M8 scope for memory reads/writes: null = unresolved (no memory access), workspace = global-only. */
+  private memoryScopeForSession(sessionId: string): MemoryScopeRef | null {
+    const scope = this.resolveSessionScopeForM8(sessionId);
+    if (scope.status === "workspace") return workspaceScopeFor(scope.workspaceId);
+    if (scope.status === "scenario") return scenarioScopeFor(scope.workspaceId, scope.scenarioId, scope.scenarioGeneration);
+    return null;
   }
 
   private async handleGate(sessionId: string, req: KernelGateRequest): Promise<KernelGateDecision> {
@@ -1877,6 +2013,12 @@ export class Runtime implements AgentService {
       active.runStartedAt = Date.now();
       active.runUsageBaseline = active.kernel.getUsage();
       this.evals.versions.recordLiveRun(draft.payload.runId, refs, active.scenarioId);
+      active.skipExperienceRunId = null;
+      try {
+        if (this.m8.exposure.consumeSkipNext(sessionId)) active.skipExperienceRunId = draft.payload.runId;
+      } catch {
+        // preference consumption must never break a run
+      }
       const scenario = active.scenarioId ? this.scenarios.get(active.scenarioId) : null;
       if (scenario && scenario.policy.mode !== "off") {
         active.discoveryRun = new DiscoveryRun(draft.payload.runId);
@@ -1892,6 +2034,12 @@ export class Runtime implements AgentService {
       const live = this.live.get(sessionId);
       if (live) {
         live.running = false;
+        try {
+          this.m8.endRun(sessionId, draft.payload.runId);
+        } catch {
+          // best-effort run cleanup
+        }
+        live.skipExperienceRunId = null;
         {
           const finishedAt = Date.now();
           const durationMs =
@@ -2116,20 +2264,18 @@ export class Runtime implements AgentService {
   }
 
   private writeMemoryFromTool(sessionId: string, input: KernelMemoryWriteInput): MemoryRecord {
-    const content = input.content.trim();
-    const scenarioId = this.scenarioIdForSession(sessionId);
-    const existing = this.memory.findByContent(content, scenarioId);
-    if (existing) return existing;
-    const record = this.memory.create({
-      content,
-      title: input.title,
-      tags: input.tags,
-      source: "tool",
+    const scope = this.memoryScopeForSession(sessionId);
+    if (!scope) throw new Error("会话作用域未解析，无法写入记忆");
+    const result = this.memory.writeFromTool(scope, {
+      content: input.content,
+      ...(input.title ? { title: input.title } : {}),
+      ...(input.tags ? { tags: input.tags } : {}),
       sourceSessionId: sessionId,
-      scenarioId,
     });
-    this.emitMemoryWritten(sessionId, record);
-    return record;
+    if (result.outcome === "blocked") throw new Error(result.note ?? MEMORY_WRITE_BLOCKED_NOTE);
+    if (!result.record) throw new Error(result.note ?? "写入记忆失败");
+    if (result.outcome === "created") this.emitMemoryWritten(sessionId, result.record);
+    return result.record;
   }
 
   /**
@@ -2144,17 +2290,31 @@ export class Runtime implements AgentService {
     }
     if (items.length === 0) return;
     setTimeout(() => {
+      // Re-resolve the scope at execution time: the session may have been closed, the scenario
+      // deleted/rebuilt, or the content removed in between (never write back after deletion).
+      const live = this.live.get(sessionId);
+      let scope: MemoryScopeRef | null = null;
+      if (live) {
+        scope = this.memoryScopeForSession(sessionId);
+      } else if (scenarioId === null) {
+        scope = workspaceScopeFor(this.bindings.workspaceId);
+      } else {
+        const scenario = this.scenarios.get(scenarioId);
+        const generation = scenario ? this.bindings.current(scenario.id) : null;
+        if (scenario && generation) scope = scenarioScopeFor(this.bindings.workspaceId, scenario.id, generation);
+      }
+      if (!scope) return;
       for (const content of items) {
         try {
-          if (this.memory.findByContent(content, scenarioId)) continue;
-          const record = this.memory.create({
+          const result = this.memory.writeFromReflection(scope, {
             content,
-            source: "reflection",
             sourceSessionId: sessionId,
-            tags: ["reflection"],
-            scenarioId,
+            verify: () => {
+              const current = this.live.get(sessionId);
+              return current ? current.scenarioId === scenarioId : true;
+            },
           });
-          this.emitMemoryWritten(sessionId, record);
+          if (result.outcome === "created" && result.record) this.emitMemoryWritten(sessionId, result.record);
         } catch {
           // reflection must never break a session
         }
@@ -3877,6 +4037,7 @@ export class Runtime implements AgentService {
   async createScenario(input: ScenarioInput): Promise<Scenario> {
     this.validateScenarioModel(input);
     const scenario = this.scenarios.create(input);
+    this.bindings.ensure(scenario.id, scenario.createdAt);
     if (input.policy !== undefined) this.syncScenarioPolicyLedger(scenario);
     return scenario;
   }
@@ -3937,8 +4098,17 @@ export class Runtime implements AgentService {
   async deleteScenario(id: string): Promise<void> {
     if (!this.scenarios.get(id)) throw new RuntimeError("NOT_FOUND", `场景不存在：${id}`);
     await this.stopAllAutomation({ scenarioId: id, requestId: `delete-scenario-${id}` });
+    // M8: disable the old scenario-generation binding BEFORE releasing scenario resources so a
+    // same-id re-creation always gets a fresh generation and never inherits previous content.
+    const oldGeneration = this.bindings.current(id);
+    this.bindings.retire(id);
     const existed = this.scenarios.delete(id);
     if (!existed) throw new RuntimeError("NOT_FOUND", `场景不存在：${id}`);
+    try {
+      await this.m8.onScenarioRetired(id, oldGeneration);
+    } catch {
+      // non-fatal: the retired generation is never reused
+    }
     await this.refreshScenarioSessions(id);
   }
 
@@ -4028,53 +4198,140 @@ export class Runtime implements AgentService {
     return { total: active.length, stopped, failed, stoppedPostChecks };
   }
 
-  async listMemories(query: MemoryQuery = {}): Promise<MemoryRecord[]> {
-    return this.memory.list(query);
+  // ---- M8.1 ordinary memory admin surface (delegated to ExperienceService) ----
+
+  async listMemories(query: MemoryListQuery): Promise<MemoryAdminList> {
+    return this.m8.listMemories(query);
   }
 
-  async getMemory(id: string): Promise<MemoryRecord> {
-    const record = this.memory.get(id);
-    if (!record) throw new RuntimeError("NOT_FOUND", `记忆不存在：${id}`);
-    return record;
+  async getMemory(id: string): Promise<MemoryAdminDetail> {
+    return this.m8.getMemory(id);
   }
 
-  async createMemory(input: CreateMemoryInput): Promise<MemoryRecord> {
-    const content = input.content.trim();
-    if (!content) throw new RuntimeError("INVALID_COMMAND", "记忆内容不能为空");
-    const scenarioId = this.resolveMemoryScenario(input.scenarioId);
-    try {
-      return this.memory.create({
-        content,
-        ...(input.title?.trim() ? { title: input.title.trim() } : {}),
-        ...(input.tags ? { tags: input.tags } : {}),
-        source: "user",
-        scenarioId,
-      });
-    } catch (err) {
-      throw new RuntimeError("INTERNAL", `写入记忆失败：${err instanceof Error ? err.message : String(err)}`);
-    }
+  async createMemory(input: CreateMemoryInput): Promise<MemoryAdminDetail> {
+    return this.m8.createMemory(input);
   }
 
-  async updateMemory(id: string, input: UpdateMemoryInput): Promise<MemoryRecord> {
-    const scenarioId =
-      input.scenarioId !== undefined ? this.resolveMemoryScenario(input.scenarioId) : undefined;
-    let record: MemoryRecord | null;
-    try {
-      record = this.memory.update(id, {
-        ...(input.title !== undefined ? { title: input.title } : {}),
-        ...(input.content !== undefined ? { content: input.content } : {}),
-        ...(input.tags !== undefined ? { tags: input.tags } : {}),
-        ...(scenarioId !== undefined ? { scenarioId } : {}),
-      });
-    } catch (err) {
-      throw new RuntimeError("INTERNAL", `更新记忆失败：${err instanceof Error ? err.message : String(err)}`);
-    }
-    if (!record) throw new RuntimeError("NOT_FOUND", `记忆不存在：${id}`);
-    return record;
+  async previewMemoryImpact(id: string | null, input: MemoryImpactInput): Promise<MemoryImpactPreview> {
+    return this.m8.previewMemoryImpact(id, input);
   }
 
-  async deleteMemory(id: string): Promise<void> {
-    if (!this.memory.delete(id)) throw new RuntimeError("NOT_FOUND", `记忆不存在：${id}`);
+  async editMemory(id: string, input: MemoryEditInput): Promise<MemoryAdminDetail> {
+    return this.m8.editMemory(id, input);
+  }
+
+  async governMemory(id: string, input: MemoryGovernInput): Promise<MemoryAdminDetail> {
+    return this.m8.governMemory(id, input);
+  }
+
+  async pauseMemory(id: string, input: MemoryPauseInput): Promise<MemoryAdminDetail> {
+    return this.m8.pauseMemory(id, input);
+  }
+
+  async resumeMemory(id: string, input: MemoryResumeInput): Promise<MemoryAdminDetail> {
+    return this.m8.resumeMemory(id, input);
+  }
+
+  async replaceMemory(id: string, input: MemoryReplaceInput): Promise<MemoryAdminDetail> {
+    return this.m8.replaceMemory(id, input);
+  }
+
+  async renewMemory(id: string, input: MemoryRenewInput): Promise<MemoryAdminDetail> {
+    return this.m8.renewMemory(id, input);
+  }
+
+  async inheritMemory(id: string, input: MemoryInheritInput): Promise<{ removedId: string; visibleAfter: MemoryEffectiveItem | null }> {
+    return this.m8.inheritMemory(id, input);
+  }
+
+  async removeMemory(id: string, input: MemoryRemoveInput): Promise<{ ok: true }> {
+    return this.m8.removeMemory(id, input);
+  }
+
+  async getEffectiveMemory(scenarioId: string | null): Promise<MemoryEffectiveView> {
+    return this.m8.getEffectiveMemory(scenarioId);
+  }
+
+  // ---- M8.2–M8.4 experience surface ----
+
+  async listExperiences(query: ExperienceListQuery): Promise<ExperienceList> {
+    return this.m8.listExperiences(query);
+  }
+
+  async getExperience(id: string): Promise<ExperienceDetailView> {
+    return this.m8.getExperience(id);
+  }
+
+  async getExperienceVersion(id: string, versionId: string): Promise<ExperienceVersionView> {
+    return this.m8.getExperienceVersion(id, versionId);
+  }
+
+  async createExperience(input: CreateExperienceInput): Promise<CreateExperienceResponse> {
+    return this.m8.createExperience(input);
+  }
+
+  async createExperienceFromRelease(input: CreateExperienceFromReleaseInput): Promise<CreateExperienceResponse> {
+    return this.m8.createExperienceFromRelease(input);
+  }
+
+  async reviseExperience(id: string, input: ReviseExperienceInput): Promise<CreateExperienceResponse> {
+    return this.m8.reviseExperience(id, input);
+  }
+
+  async calibrateExperience(id: string, input: CalibrateExperienceInput): Promise<CalibrationResult> {
+    return this.m8.calibrateExperience(id, input);
+  }
+
+  async previewExperience(id: string, input: PreviewExperienceInput): Promise<ExperiencePreviewResult> {
+    return this.m8.previewExperience(id, input);
+  }
+
+  async startExperiment(id: string, input: StartExperimentInput): Promise<ExperimentView> {
+    return this.m8.startExperiment(id, input);
+  }
+
+  getExperiment(experimentId: string): Promise<ExperimentView> {
+    return Promise.resolve().then(() => this.m8.getExperiment(experimentId));
+  }
+
+  async cancelExperiment(experimentId: string, input: ExperimentCancelInput): Promise<ExperimentView> {
+    return this.m8.cancelExperiment(experimentId, input);
+  }
+
+  async decideExperience(id: string, action: ExperienceDecisionAction, input: ExperienceDecisionInput): Promise<ExperienceDetailView> {
+    return this.m8.decideExperience(id, action, input);
+  }
+
+  async previewExperiencePurge(id: string): Promise<PurgePreview> {
+    return this.m8.previewExperiencePurge(id);
+  }
+
+  async purgeExperience(id: string, input: PurgeExperienceInput): Promise<PurgeResult> {
+    return this.m8.purgeExperience(id, input);
+  }
+
+  async getExperiencePolicy(scenarioId: string): Promise<ExperiencePolicyView> {
+    return this.m8.getExperiencePolicy(scenarioId);
+  }
+
+  async putExperiencePolicy(scenarioId: string, input: PutExperiencePolicyInput): Promise<ExperiencePolicyView> {
+    return this.m8.putExperiencePolicy(scenarioId, input);
+  }
+
+  async stopAllExperiences(input: StopAllExperiencesInput): Promise<{ stop: GlobalStopView; persisted: boolean }> {
+    return this.m8.stopAllExperiences(input);
+  }
+
+  async getExperienceUse(sessionId: string, runId: string): Promise<ExperienceUseView> {
+    return this.m8.getExperienceUse(sessionId, runId);
+  }
+
+  async putExperiencePreference(sessionId: string, input: ExperiencePreferenceInput): Promise<{ preference: "skip_next" | null; revision: number }> {
+    return this.m8.putExperiencePreference(sessionId, input);
+  }
+
+  async putExperienceFeedback(sessionId: string, runId: string, input: ExperienceFeedbackInput): Promise<{ useRef: string; vote: ExperienceVote | null }> {
+    return this.m8.putExperienceFeedback(sessionId, runId, input);
   }
 
   async listEvalSuites(): Promise<EvalSuite[]> {

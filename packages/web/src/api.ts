@@ -71,8 +71,48 @@ import type {
   McpProbeResult,
   McpServerConfigInput,
   McpStatus,
-  MemoryQuery,
-  MemoryRecord,
+  MemoryAdminDetail,
+  MemoryAdminList,
+  MemoryEditInput,
+  MemoryEffectiveItem,
+  MemoryEffectiveView,
+  MemoryGovernInput,
+  MemoryImpactInput,
+  MemoryImpactPreview,
+  MemoryInheritInput,
+  MemoryListQuery,
+  MemoryPauseInput,
+  MemoryRemoveInput,
+  MemoryRenewInput,
+  MemoryReplaceInput,
+  MemoryResumeInput,
+  CalibrationResult,
+  CalibrateExperienceInput,
+  CreateExperienceFromReleaseInput,
+  CreateExperienceInput,
+  CreateExperienceResponse,
+  ExperienceDecisionAction,
+  ExperienceDecisionInput,
+  ExperienceDetailView,
+  ExperienceFeedbackInput,
+  ExperienceList,
+  ExperienceListQuery,
+  ExperiencePolicyView,
+  ExperiencePreferenceInput,
+  ExperiencePreviewResult,
+  ExperienceUseView,
+  ExperienceVersionView,
+  ExperimentCancelInput,
+  ExperimentView,
+  GlobalStopView,
+  PreviewExperienceInput,
+  PurgeExperienceInput,
+  PurgePreview,
+  PurgeResult,
+  PutExperiencePolicyInput,
+  ReviseExperienceInput,
+  StartExperimentInput,
+  StopAllExperiencesInput,
   ModelCatalog,
   ModelDefaults,
   ModelDefaultsInput,
@@ -100,7 +140,6 @@ import type {
   SlashCommandInfo,
   UpdateEvalAdviceStatusInput,
   UpdateEvalProposalInput,
-  UpdateMemoryInput,
   UpdateSettingsInput,
   UploadSkillsInput,
   UploadSkillsResult,
@@ -125,28 +164,94 @@ export function setToken(token: string): void {
   }
 }
 
+export interface ApiErrorDetails {
+  reasonCode?: string | null;
+  nextAction?: string | null;
+  currentRevision?: number | null;
+  retryable?: boolean | null;
+}
+
+/** Structured error payload from the server (M8): `{code, message, reasonCode?, nextAction?, currentRevision?, retryable?}`. */
 export class ApiError extends Error {
+  public readonly reasonCode: string | null;
+  public readonly nextAction: string | null;
+  public readonly currentRevision: number | null;
+  public readonly retryable: boolean | null;
+  /** True for transport-level failures (offline / timeout) where the server never answered. */
+  public readonly transport: boolean;
+
   constructor(
     public readonly code: string,
     message: string,
     public readonly status: number,
+    details: ApiErrorDetails = {},
   ) {
     super(message);
     this.name = "ApiError";
+    this.reasonCode = details.reasonCode ?? null;
+    this.nextAction = details.nextAction ?? null;
+    this.currentRevision = details.currentRevision ?? null;
+    this.retryable = details.retryable ?? null;
+    this.transport = code === "NETWORK" || code === "TIMEOUT" || code === "ABORTED";
   }
+}
+
+export interface ApiErrorInfo {
+  code: string;
+  message: string;
+  reasonCode: string | null;
+  nextAction: string | null;
+  currentRevision: number | null;
+  retryable: boolean | null;
+  status: number;
+}
+
+/** Normalise any thrown value into the fields components switch on. */
+export function apiErrorInfo(err: unknown): ApiErrorInfo {
+  if (err instanceof ApiError) {
+    return {
+      code: err.code,
+      message: err.message,
+      reasonCode: err.reasonCode,
+      nextAction: err.nextAction,
+      currentRevision: err.currentRevision,
+      retryable: err.retryable,
+      status: err.status,
+    };
+  }
+  if (err instanceof Error) {
+    const name = err.name;
+    if (name === "AbortError") {
+      return { code: "ABORTED", message: "请求已取消", reasonCode: null, nextAction: null, currentRevision: null, retryable: null, status: 0 };
+    }
+    if (name === "TimeoutError") {
+      return { code: "TIMEOUT", message: "请求超时，请稍后重试", reasonCode: null, nextAction: null, currentRevision: null, retryable: true, status: 0 };
+    }
+    return { code: "UNKNOWN", message: err.message, reasonCode: null, nextAction: null, currentRevision: null, retryable: null, status: 0 };
+  }
+  return { code: "UNKNOWN", message: String(err), reasonCode: null, nextAction: null, currentRevision: null, retryable: null, status: 0 };
+}
+
+function optionalString(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
 }
 
 async function throwApiError(res: Response): Promise<never> {
   let code = "INTERNAL";
   let message = `HTTP ${res.status}`;
+  const details: ApiErrorDetails = {};
   try {
-    const data = (await res.json()) as { code?: unknown; message?: unknown };
+    const data = (await res.json()) as Record<string, unknown>;
     if (typeof data.code === "string") code = data.code;
     if (typeof data.message === "string") message = data.message;
+    details.reasonCode = optionalString(data.reasonCode);
+    details.nextAction = optionalString(data.nextAction);
+    details.currentRevision = typeof data.currentRevision === "number" ? data.currentRevision : null;
+    details.retryable = typeof data.retryable === "boolean" ? data.retryable : null;
   } catch {
     // keep defaults
   }
-  throw new ApiError(code, message, res.status);
+  throw new ApiError(code, message, res.status, details);
 }
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
@@ -158,10 +263,31 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   try {
     res = await fetch(path, { ...init, headers });
   } catch (err) {
+    if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) {
+      throw new ApiError(err.name === "TimeoutError" ? "TIMEOUT" : "ABORTED", err.name === "TimeoutError" ? "请求超时，请稍后重试" : "请求已取消", 0);
+    }
     throw new ApiError("NETWORK", err instanceof Error ? err.message : "网络错误", 0);
   }
   if (!res.ok) await throwApiError(res);
   return (await res.json()) as T;
+}
+
+export interface RequestOptions {
+  signal?: AbortSignal;
+}
+
+function enc(value: string): string {
+  return encodeURIComponent(value);
+}
+
+function withQuery(path: string, params: Record<string, string | number | undefined | null>): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null || value === "") continue;
+    search.set(key, String(value));
+  }
+  const qs = search.toString();
+  return qs ? `${path}?${qs}` : path;
 }
 
 export interface TextDownload {
@@ -349,21 +475,140 @@ export const api = {
     apiFetch<AccessKeyList>("/api/access-keys", { method: "POST", body: JSON.stringify(input) }),
   deleteAccessKey: (key: string) =>
     apiFetch<AccessKeyList>(`/api/access-keys/${encodeURIComponent(key)}`, { method: "DELETE" }),
-  listMemories: (query: MemoryQuery = {}) => {
-    const params = new URLSearchParams();
-    if (query.q) params.set("q", query.q);
-    if (query.tag) params.set("tag", query.tag);
-    if (query.scenarioId === null) params.set("scenarioId", "");
-    else if (query.scenarioId) params.set("scenarioId", query.scenarioId);
-    const qs = params.toString();
-    return apiFetch<MemoryRecord[]>(`/api/memory${qs ? `?${qs}` : ""}`);
-  },
+  // -------------------------------------------------------------------------
+  // M8 ordinary memory (admin)
+  // -------------------------------------------------------------------------
+  listMemories: (query: MemoryListQuery, opts?: RequestOptions) =>
+    apiFetch<MemoryAdminList>(
+      withQuery("/api/memory", {
+        scope: query.scope,
+        scenarioId: query.scope === "workspace" ? undefined : query.scenarioId,
+        q: query.q,
+        tag: query.tag,
+        kind: query.kind,
+        state: query.state,
+        factKey: query.factKey,
+        cursor: query.cursor,
+        limit: query.limit,
+      }),
+      { signal: opts?.signal },
+    ),
+  getEffectiveMemory: (scenarioId: string | null, opts?: RequestOptions) =>
+    apiFetch<MemoryEffectiveView>(
+      withQuery("/api/memory/effective", { scenarioId: scenarioId ?? undefined }),
+      { signal: opts?.signal },
+    ),
+  getMemory: (id: string, opts?: RequestOptions) =>
+    apiFetch<MemoryAdminDetail>(`/api/memory/${enc(id)}`, { signal: opts?.signal }),
   createMemory: (input: CreateMemoryInput) =>
-    apiFetch<MemoryRecord>("/api/memory", { method: "POST", body: JSON.stringify(input) }),
-  updateMemory: (id: string, input: UpdateMemoryInput) =>
-    apiFetch<MemoryRecord>(`/api/memory/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(input) }),
-  deleteMemory: (id: string) =>
-    apiFetch<{ ok: true }>(`/api/memory/${encodeURIComponent(id)}`, { method: "DELETE" }),
+    apiFetch<MemoryAdminDetail>("/api/memory", { method: "POST", body: JSON.stringify(input) }),
+  /** Read-only impact preview. `id === null` (create) posts to `/api/memory/impact`. */
+  previewMemoryImpact: (id: string | null, input: MemoryImpactInput, opts?: RequestOptions) =>
+    apiFetch<MemoryImpactPreview>(id === null ? "/api/memory/impact" : `/api/memory/${enc(id)}/impact`, {
+      method: "POST",
+      body: JSON.stringify(input),
+      signal: opts?.signal,
+    }),
+  editMemory: (id: string, input: MemoryEditInput) =>
+    apiFetch<MemoryAdminDetail>(`/api/memory/${enc(id)}/edit`, { method: "POST", body: JSON.stringify(input) }),
+  governMemory: (id: string, input: MemoryGovernInput) =>
+    apiFetch<MemoryAdminDetail>(`/api/memory/${enc(id)}/govern`, { method: "POST", body: JSON.stringify(input) }),
+  pauseMemory: (id: string, input: MemoryPauseInput) =>
+    apiFetch<MemoryAdminDetail>(`/api/memory/${enc(id)}/pause`, { method: "POST", body: JSON.stringify(input) }),
+  resumeMemory: (id: string, input: MemoryResumeInput) =>
+    apiFetch<MemoryAdminDetail>(`/api/memory/${enc(id)}/resume`, { method: "POST", body: JSON.stringify(input) }),
+  replaceMemory: (id: string, input: MemoryReplaceInput) =>
+    apiFetch<MemoryAdminDetail>(`/api/memory/${enc(id)}/replace`, { method: "POST", body: JSON.stringify(input) }),
+  renewMemory: (id: string, input: MemoryRenewInput) =>
+    apiFetch<MemoryAdminDetail>(`/api/memory/${enc(id)}/renew`, { method: "POST", body: JSON.stringify(input) }),
+  inheritMemory: (id: string, input: MemoryInheritInput) =>
+    apiFetch<{ removedId: string; visibleAfter: MemoryEffectiveItem | null }>(`/api/memory/${enc(id)}/inherit`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  removeMemory: (id: string, input: MemoryRemoveInput) =>
+    apiFetch<{ ok: true }>(`/api/memory/${enc(id)}/remove`, { method: "POST", body: JSON.stringify(input) }),
+
+  // -------------------------------------------------------------------------
+  // M8 experiences (admin)
+  // -------------------------------------------------------------------------
+  listExperiences: (query: ExperienceListQuery, opts?: RequestOptions) =>
+    apiFetch<ExperienceList>(
+      withQuery("/api/experiences", {
+        scenarioId: query.scenarioId,
+        state: query.state,
+        methodKey: query.methodKey,
+        cursor: query.cursor,
+        limit: query.limit,
+      }),
+      { signal: opts?.signal },
+    ),
+  getExperience: (id: string, opts?: RequestOptions) =>
+    apiFetch<ExperienceDetailView>(`/api/experiences/${enc(id)}`, { signal: opts?.signal }),
+  getExperienceVersion: (id: string, versionId: string) =>
+    apiFetch<ExperienceVersionView>(`/api/experiences/${enc(id)}/versions/${enc(versionId)}`),
+  createExperience: (input: CreateExperienceInput) =>
+    apiFetch<CreateExperienceResponse>("/api/experiences", { method: "POST", body: JSON.stringify(input) }),
+  createExperienceFromRelease: (input: CreateExperienceFromReleaseInput) =>
+    apiFetch<CreateExperienceResponse>("/api/experiences/from-release", { method: "POST", body: JSON.stringify(input) }),
+  reviseExperience: (id: string, input: ReviseExperienceInput) =>
+    apiFetch<CreateExperienceResponse>(`/api/experiences/${enc(id)}/versions`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  calibrateExperience: (id: string, input: CalibrateExperienceInput) =>
+    apiFetch<CalibrationResult>(`/api/experiences/${enc(id)}/calibrate`, { method: "POST", body: JSON.stringify(input) }),
+  previewExperience: (id: string, input: PreviewExperienceInput, opts?: RequestOptions) =>
+    apiFetch<ExperiencePreviewResult>(`/api/experiences/${enc(id)}/preview`, {
+      method: "POST",
+      body: JSON.stringify(input),
+      signal: opts?.signal,
+    }),
+  startExperiment: (id: string, input: StartExperimentInput) =>
+    apiFetch<ExperimentView>(`/api/experiences/${enc(id)}/experiments`, { method: "POST", body: JSON.stringify(input) }),
+  getExperiment: (experimentId: string, opts?: RequestOptions) =>
+    apiFetch<ExperimentView>(`/api/experience-experiments/${enc(experimentId)}`, { signal: opts?.signal }),
+  cancelExperiment: (experimentId: string, input: ExperimentCancelInput) =>
+    apiFetch<ExperimentView>(`/api/experience-experiments/${enc(experimentId)}/cancel`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  decideExperience: (id: string, action: ExperienceDecisionAction, input: ExperienceDecisionInput) =>
+    apiFetch<ExperienceDetailView>(`/api/experiences/${enc(id)}/${action}`, { method: "POST", body: JSON.stringify(input) }),
+  previewExperiencePurge: (id: string) =>
+    apiFetch<PurgePreview>(`/api/experiences/${enc(id)}/purge-preview`, { method: "POST" }),
+  purgeExperience: (id: string, input: PurgeExperienceInput) =>
+    apiFetch<PurgeResult>(`/api/experiences/${enc(id)}/purge`, { method: "POST", body: JSON.stringify(input) }),
+
+  // M8 experience policy
+  getExperiencePolicy: (scenarioId: string, opts?: RequestOptions) =>
+    apiFetch<ExperiencePolicyView>(`/api/experience-policies/${enc(scenarioId)}`, { signal: opts?.signal }),
+  putExperiencePolicy: (scenarioId: string, input: PutExperiencePolicyInput) =>
+    apiFetch<ExperiencePolicyView>(`/api/experience-policies/${enc(scenarioId)}`, {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+  stopAllExperiences: (input: StopAllExperiencesInput) =>
+    apiFetch<{ stop: GlobalStopView; persisted: boolean }>("/api/experience-policies/stop-all", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
+  // M8 per-session experience use (available to ordinary session participants)
+  getExperienceUse: (sessionId: string, runId: string, opts?: RequestOptions) =>
+    apiFetch<ExperienceUseView>(`/api/sessions/${enc(sessionId)}/runs/${enc(runId)}/experience-use`, {
+      signal: opts?.signal,
+    }),
+  putExperiencePreference: (sessionId: string, input: ExperiencePreferenceInput) =>
+    apiFetch<{ preference: "skip_next" | null; revision: number }>(`/api/sessions/${enc(sessionId)}/experience-preference`, {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+  putExperienceFeedback: (sessionId: string, runId: string, input: ExperienceFeedbackInput) =>
+    apiFetch<{ useRef: string; vote: ExperienceFeedbackInput["vote"] | null }>(
+      `/api/sessions/${enc(sessionId)}/runs/${enc(runId)}/experience-feedback`,
+      { method: "PUT", body: JSON.stringify(input) },
+    ),
   listEvalSuites: () => apiFetch<EvalSuite[]>("/api/evals/suites"),
   createEvalSuite: (input: EvalSuiteInput) =>
     apiFetch<EvalSuite>("/api/evals/suites", { method: "POST", body: JSON.stringify(input) }),

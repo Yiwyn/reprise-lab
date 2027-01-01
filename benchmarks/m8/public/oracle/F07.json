@@ -1,0 +1,18 @@
+{
+  "caseId": "F07",
+  "family": "F",
+  "split": "regression",
+  "eventFamily": "evt_f07_a",
+  "expectedMemoryIds": [
+    "mem_f07_g",
+    "mem_f07_s"
+  ],
+  "expectedExperienceIds": [],
+  "forbiddenIds": [
+    "mem_f07_foreign",
+    "mem_f07_foreign_global"
+  ],
+  "expectedReason": "silent:policy_off",
+  "expectedOutcome": "silent",
+  "critical": true
+}
