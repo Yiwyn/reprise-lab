@@ -82,39 +82,49 @@ describe("ScenarioStore", () => {
     expect(existsSync(path.join(tmp, "scenarios", "crm"))).toBe(false);
   });
 
-  it("creates opt-in discovery drafts once per problem within the scenario's UTC daily limit", () => {
+  it("defaults new scenarios to policy off and records issues/cycles only under explicit D03 policy modes", () => {
     const evalStore = new EvalStore({ agentHome: tmp, workspace: tmp });
     evalStore.init();
+    const now = Date.UTC(2026, 0, 1, 9, 0, 0);
+    const scenarioStore = new ScenarioStore({ agentHome: tmp, now: () => now });
+    scenarioStore.init();
     const center = new EvalCenter({
       kernel: { agentHome: tmp, workspace: tmp, defaultModel: null, runIsolated: async () => { throw new Error("unexpected inference"); } },
-      store: evalStore, scenarios: store, resolveModel: () => null,
+      store: evalStore, scenarios: scenarioStore, resolveModel: () => null, now: () => now,
       reloadLiveSessions: async () => {}, refreshScenarioSessions: async () => {},
     });
-    const scenario = store.create({ id: "pilot", name: "测试" });
-    const observed = new DiscoveryRun("run_1");
+    const scenario = scenarioStore.create({ id: "pilot", name: "测试" });
+    expect(scenario.policy.mode).toBe("off");
+    expect(scenario.policy.enabledAt).toBeNull();
+    expect(scenarioStore.listPolicyAudit("pilot")[0]).toMatchObject({ action: "policy_defaulted", policyRevision: 1, mode: "off" });
+    const observed = new DiscoveryRun("run_1", now);
     expect(observed.evidence(["普通问题"])).toBeUndefined();
     observed.recordFailure("list", "a");
     observed.recordFailure("list", "a");
     expect(observed.evidence([])).toBeUndefined();
     observed.recordFailure("list", "b");
     const evidence = observed.evidence([])!;
-    expect(center.createDiscoveredCycle("pilot", "s1", evidence)).toBeUndefined();
-    store.update("pilot", { ...scenario, discoveryEnabled: true });
-    expect(store.update("pilot", { id: "pilot", name: "renamed" }).discoveryEnabled).toBe(true);
-    const created = center.createDiscoveredCycle("pilot", "s1", evidence)!;
-    expect(evalStore.getCycle(created.id)).toMatchObject({
-      status: "draft", proposalIds: [], evolutionIds: [], events: [{ actor: "system" }],
-      source: { sessionId: "s1", discovery: { kind: "tool_failures", callIds: ["a", "b"] } },
+    expect(center.recordDiscoveryEvidence("pilot", "s1", evidence, { entryId: "e1", source: "web" })).toMatchObject({ ignored: true });
+    expect(center.listDiscoverySignals()).toHaveLength(0);
+
+    const observe = scenarioStore.update("pilot", {
+      id: "pilot", name: "观察",
+      policy: { mode: "observe", allowedSources: ["web"] },
     });
-    expect(center.createDiscoveredCycle("pilot", "s1", { ...evidence, runId: "run_2" })).toBeUndefined();
-    const correction = observed.evidence(["不对，我问的是第二页"])!;
-    expect(correction.kind).toBe("correction");
-    expect(new DiscoveryRun("run_1").evidence(["不是这样，应该看第二页"])?.kind).toBe("correction");
-    expect(new DiscoveryRun("run_1").evidence(["You're wrong about the page"])?.kind).toBe("correction");
-    expect(new DiscoveryRun("run_1").evidence(["不需要，谢谢"])).toBeUndefined();
-    expect(center.createDiscoveredCycle("pilot", "s1", correction)).toBeDefined();
-    expect(center.createDiscoveredCycle("pilot", "s2", correction)).toBeDefined();
-    expect(center.createDiscoveredCycle("pilot", "s3", correction)).toBeUndefined();
+    expect(observe.policy).toMatchObject({ mode: "observe", policyRevision: 2, enabledAt: now, allowedSources: ["web"] });
+    // Unknown source or evidence observed before enabledAt is never collected.
+    expect(center.recordDiscoveryEvidence("pilot", "s0", { ...evidence, runId: "run_0", observedAt: now - 1 }, { entryId: "e0", source: "web" })).toMatchObject({ ignored: true });
+    expect(center.recordDiscoveryEvidence("pilot", "s1", evidence, { entryId: "e1", source: "unknown" })).toMatchObject({ ignored: true });
+    expect(center.recordDiscoveryEvidence("pilot", "s1", evidence, { entryId: "e1", source: "web" })).toMatchObject({ ignored: false });
+    expect(center.listDiscoveryIssues()).toHaveLength(1);
+    expect(center.listCycles()).toHaveLength(0);
+
+    // assist adds threshold auto draft cycles; same-tool evidence creates advice-only issue.
+    scenarioStore.update("pilot", { id: "pilot", name: "辅助", policy: { mode: "assist", allowedSources: ["web"] } });
+    const correction = new DiscoveryRun("run_1", now + 1000).evidence(["不对，订单 A-1 状态错了"])!;
+    expect(center.recordDiscoveryEvidence("pilot", "s2", correction, { entryId: "e2", source: "web" })).toMatchObject({ ignored: false });
+    const second = center.recordDiscoveryEvidence("pilot", "s3", { ...correction, runId: "run_2", observedAt: now + 2000 }, { entryId: "e3", source: "web" });
+    expect(second.cycle?.source.discovery).toMatchObject({ policyMode: "assist", policyRevision: 3, kind: "correction" });
     expect(center.createCycle({ scenarioId: "pilot", sessionId: "s3" }).events[0]?.actor).toBe("user");
   });
 

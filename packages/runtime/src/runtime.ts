@@ -68,6 +68,7 @@ import type {
   RuntimeConfig,
   Scenario,
   ScenarioInput,
+  ScenarioPolicy,
   ScenarioPromptInput,
   ScenarioPromptUpdateInput,
   ScenarioResources,
@@ -77,6 +78,7 @@ import type {
   SessionEvent,
   SessionEntryView,
   SessionInfo,
+  SessionSource,
   SessionSnapshot,
   SessionSummary,
   SkillDetail,
@@ -148,6 +150,7 @@ import { classifyApiKey, maskHeaders, MASKED_SECRET } from "./models/format.js";
 import { DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, probeModels, resolveConfigValue } from "./models/probe.js";
 import { ModelConfigStore, type JsonObject } from "./models/store.js";
 import { ScenarioStore } from "./scenarios/store.js";
+import { scenarioPolicyToBudgetPolicy } from "./scenarios/policy.js";
 import { buildSkillMarkdown, parseSkillMarkdown } from "./skills/manage.js";
 import { DEFAULT_PERMISSION_POLICY, evaluatePolicy, PermissionBroker, type PermissionPolicyConfig } from "./permissions/broker.js";
 import { SidecarWriter } from "./sidecar/writer.js";
@@ -173,6 +176,8 @@ interface QueuedInput {
 interface LiveSession {
   discoveryRun?: DiscoveryRun;
   kernel: KernelSession;
+  /** Trusted request origin recorded at session creation (unknown never feeds policy collection). */
+  source: SessionSource | "unknown";
   running: boolean;
   compacting: boolean;
   /** User texts that belong to the current/next run, used for session-end reflection. */
@@ -294,6 +299,7 @@ export class Runtime implements AgentService {
       validate: (content) => kernel.validateModelsJson(content),
     });
     let runtime!: Runtime;
+    let automationCoordinatorRef: AutomationCoordinator | null = null;
     const evals = new EvalCenter({
       kernel,
       store: evalStore,
@@ -301,6 +307,21 @@ export class Runtime implements AgentService {
       reloadLiveSessions: () => runtime.reloadLiveSessions(),
       refreshScenarioSessions: (scenarioId) => runtime.refreshScenarioSessions(scenarioId),
       resolveModel: (scenario) => scenario?.model ?? runtime.settings.defaultModel ?? kernel.defaultModel,
+      onDiscoveryAutoCycleCreated: (cycle, info) => {
+        const coordinator = automationCoordinatorRef;
+        if (!coordinator) return;
+        void coordinator.startAsync({
+          cycleId: cycle.id,
+          requestId: `policy-auto-${cycle.id}`,
+          expectedRevision: 0,
+          mode: info.mode,
+          replayMode: "recorded",
+          actor: { role: "policy", id: "scenario_policy" },
+          authorized: true,
+          replayAuthorized: true,
+          nextRoundAuthorized: false,
+        }).catch(() => undefined);
+      },
     });
     const hub = new EventHub({
       ringSize: options.ringSize,
@@ -386,11 +407,26 @@ export class Runtime implements AgentService {
       actions: automationActions,
       now: () => Date.now(),
     });
+    automationCoordinatorRef = automationCoordinator;
     const feedbackStore = new FeedbackStore({ agentHome: kernel.agentHome });
     runtime = new Runtime(
       kernel, hub, broker, sidecar, memory, evals, scenarios, modelStore, attachments,
       new Map(), configPath, rawConfig, settings, automationLedger, automationStore, automationCoordinator, feedbackStore,
     );
+    // D03: assist/improve policies own the automation budget ledger policy; sync idempotently.
+    for (const scenario of scenarios.list()) {
+      if (scenario.policy.mode === "assist" || scenario.policy.mode === "improve") {
+        try {
+          const derived = scenarioPolicyToBudgetPolicy(scenario);
+          const current = automationLedger.getPolicy(scenario.id);
+          if (!current || JSON.stringify(current) !== JSON.stringify(derived)) {
+            automationLedger.savePolicy(derived);
+          }
+        } catch {
+          // Corrupt ledger policy fails closed later at coordinator start; never crash startup.
+        }
+      }
+    }
     // Startup order: EvalCenter constructed first (old jobs/cycles cleaned above), then
     // automation receipts/budget/evidence reconciliation; recovery never sends paid calls.
     automationCoordinator.recoverOnStartup();
@@ -701,6 +737,7 @@ export class Runtime implements AgentService {
     exists: boolean;
     entries: Map<string, SessionEntryView>;
     scenarioId: string | null;
+    source: SessionSource | "unknown";
   }> {
     let file: string | null = null;
     try {
@@ -711,7 +748,7 @@ export class Runtime implements AgentService {
     const live = this.live.get(sessionId);
     if (!file && live?.kernel.file) file = live.kernel.file;
     if (!file) {
-      return { exists: Boolean(live), entries: new Map(), scenarioId: null };
+      return { exists: Boolean(live), entries: new Map(), scenarioId: null, source: live?.source ?? "unknown" };
     }
     let entries: SessionEntryView[] = [];
     try {
@@ -726,7 +763,18 @@ export class Runtime implements AgentService {
       marker = null;
     }
     const scenarioId = marker && this.scenarios.get(marker) ? marker : null;
-    return { exists: true, entries: new Map(entries.map((entry) => [entry.id, entry])), scenarioId };
+    let fileSource: SessionSource | "unknown" = "unknown";
+    try {
+      fileSource = await this.kernel.readSessionSource(file);
+    } catch {
+      fileSource = "unknown";
+    }
+    return {
+      exists: true,
+      entries: new Map(entries.map((entry) => [entry.id, entry])),
+      scenarioId,
+      source: live?.source ?? fileSource,
+    };
   }
 
   private feedbackSourceAvailable(
@@ -842,7 +890,7 @@ export class Runtime implements AgentService {
       }
       try {
         // Deterministic D02 ingestion; feedback persistence already succeeded and chat is unaffected on failure.
-        this.evals.ingestFeedbackDiscovery(record, { sourceAvailable: true });
+        this.evals.ingestFeedbackDiscovery(record, { sourceAvailable: true, source: source.source });
       } catch {
         try {
           this.evals.recordDiscoveryError("ingest_feedback");
@@ -959,7 +1007,8 @@ export class Runtime implements AgentService {
     const active = this.live.get(sessionId);
     if (active && draft.type === "run.started") {
       delete active.discoveryRun;
-      if (active.scenarioId && this.scenarios.get(active.scenarioId)?.discoveryEnabled) {
+      const scenario = active.scenarioId ? this.scenarios.get(active.scenarioId) : null;
+      if (scenario && scenario.policy.mode !== "off") {
         active.discoveryRun = new DiscoveryRun(draft.payload.runId);
       }
     } else if (draft.type === "tool.started") {
@@ -977,19 +1026,18 @@ export class Runtime implements AgentService {
         live.userTexts = [];
         const observation = live.discoveryRun;
         delete live.discoveryRun;
-        const authorizedScenario = live.scenarioId ? this.scenarios.get(live.scenarioId) : null;
         if (
           live.scenarioId &&
-          authorizedScenario?.discoveryEnabled === true &&
           observation?.runId === draft.payload.runId &&
           draft.payload.stopReason !== "aborted"
         ) {
           try {
-            // Single D02 pipeline: signals -> issues -> (threshold/adopted) intent-protected draft cycle.
+            // Single pipeline: policy authorization is rechecked at completion; source comes from the session marker.
             const evidences = observation.evidences(texts);
             for (const evidence of evidences) {
               this.evals.recordDiscoveryEvidence(live.scenarioId, sessionId, evidence, {
                 entryId: draft.payload.replyEntryId ?? evidence.entryId ?? null,
+                source: live.source,
               });
             }
           } catch {
@@ -1240,6 +1288,7 @@ export class Runtime implements AgentService {
       if (!file) throw new RuntimeError("SESSION_NOT_FOUND", `会话不存在：${sessionId}`);
       const markerScenarioId = await this.kernel.readSessionScenarioId(file);
       const scenario = markerScenarioId ? this.scenarios.get(markerScenarioId) : null;
+      const sessionSource = await this.kernel.readSessionSource(file);
       let ks: KernelSession;
       try {
         ks = await this.kernel.createSession({
@@ -1256,6 +1305,7 @@ export class Runtime implements AgentService {
       }
       const live: LiveSession = {
         kernel: ks,
+        source: sessionSource,
         running: false,
         compacting: false,
         userTexts: [],
@@ -1275,7 +1325,7 @@ export class Runtime implements AgentService {
     }
   }
 
-  async createSession(input: CreateSessionInput): Promise<SessionInfo> {
+  async createSession(input: CreateSessionInput, options: { source?: SessionSource } = {}): Promise<SessionInfo> {
     if (input.workspaceId && input.workspaceId !== this.kernel.workspaceId) {
       throw new RuntimeError("INVALID_COMMAND", `workspaceId 不匹配（当前实例工作区：${this.kernel.workspaceId}）`);
     }
@@ -1294,12 +1344,14 @@ export class Runtime implements AgentService {
         model: ref ?? null,
         hooks: this.kernelHooks,
         scenario: scenario ? this.scenarioKernelConfig(scenario) : null,
+        ...(options.source ? { source: options.source } : {}),
       });
     } catch (err) {
       throw new RuntimeError("KERNEL_ERROR", err instanceof Error ? err.message : String(err));
     }
     this.live.set(ks.id, {
       kernel: ks,
+      source: options.source ?? "unknown",
       running: false,
       compacting: false,
       userTexts: [],
@@ -2706,21 +2758,105 @@ export class Runtime implements AgentService {
 
   async createScenario(input: ScenarioInput): Promise<Scenario> {
     this.validateScenarioModel(input);
-    return this.scenarios.create(input);
+    const scenario = this.scenarios.create(input);
+    if (input.policy !== undefined) this.syncScenarioPolicyLedger(scenario);
+    return scenario;
   }
 
   async updateScenario(id: string, input: ScenarioInput): Promise<Scenario> {
     if (input.id !== id) throw new RuntimeError("INVALID_COMMAND", "请求体 id 与路径不一致");
     this.validateScenarioModel(input);
     const scenario = this.scenarios.update(id, input);
+    if (input.policy !== undefined) {
+      this.syncScenarioPolicyLedger(scenario);
+      await this.revokePolicyAutomation(id, scenario.policy.policyRevision);
+    }
     await this.refreshScenarioSessions(id);
     return scenario;
   }
 
   async deleteScenario(id: string): Promise<void> {
+    if (!this.scenarios.get(id)) throw new RuntimeError("NOT_FOUND", `场景不存在：${id}`);
+    await this.stopAllAutomation({ scenarioId: id, requestId: `delete-scenario-${id}` });
     const existed = this.scenarios.delete(id);
     if (!existed) throw new RuntimeError("NOT_FOUND", `场景不存在：${id}`);
     await this.refreshScenarioSessions(id);
+  }
+
+  /** D03: assist/improve policies own the automation budget ledger policy; off/observe only
+   * seed a ledger policy when none exists so manual cycles can still be started independently. */
+  private syncScenarioPolicyLedger(scenario: Scenario): void {
+    const mode = scenario.policy.mode;
+    try {
+      if (mode === "assist" || mode === "improve") {
+        this.automationLedger.savePolicy(scenarioPolicyToBudgetPolicy(scenario));
+        return;
+      }
+      if (!this.automationLedger.getPolicy(scenario.id)) {
+        this.automationLedger.savePolicy(scenarioPolicyToBudgetPolicy(scenario));
+      }
+    } catch {
+      // Corrupt ledger records fail closed at automation start; policy save itself still succeeds.
+    }
+  }
+
+  /** D03: policy revision changes immediately revoke policy-initiated automation; manual attempts
+   * started by the user are independent authorization and are not cancelled by passive discovery changes. */
+  private async revokePolicyAutomation(scenarioId: string, policyRevision: number): Promise<void> {
+    const active = this.automationStore
+      .listAttempts()
+      .filter(
+        (attempt) =>
+          attempt.scenarioId === scenarioId &&
+          attempt.initiatedBy.role === "policy" &&
+          !isTerminalAutomationState(attempt.state),
+      );
+    for (const attempt of active) {
+      try {
+        await this.automationCoordinator.cancel({
+          attemptId: attempt.id,
+          requestId: `policy-revoke-${attempt.id}-r${policyRevision}`,
+          actor: { role: "policy", id: "scenario_policy" },
+        });
+      } catch {
+        // Best-effort immediate revocation; coordinator recovery/decision guards still enforce revision.
+      }
+    }
+  }
+
+  /** D03 emergency action: stop all active automatic advancement attempts (policy or manual),
+   * cancelling queued/running child jobs and waiting for exit; manual chat is untouched. */
+  async stopAllAutomation(
+    input: { scenarioId?: string; requestId?: string } = {},
+  ): Promise<{
+    total: number;
+    stopped: AutomationAttempt[];
+    failed: Array<{ attemptId: string; error: string }>;
+  }> {
+    const scenarioId = typeof input.scenarioId === "string" && input.scenarioId.trim() ? input.scenarioId.trim() : undefined;
+    if (scenarioId && !this.scenarios.get(scenarioId)) {
+      throw new RuntimeError("NOT_FOUND", `场景不存在：${scenarioId}`);
+    }
+    const baseRequestId =
+      input.requestId?.trim().replace(/[^A-Za-z0-9._-]/g, "-") || `stop-all-${Date.now()}`;
+    const active = this.automationStore
+      .listAttempts()
+      .filter((attempt) => !isTerminalAutomationState(attempt.state) && (!scenarioId || attempt.scenarioId === scenarioId));
+    const stopped: AutomationAttempt[] = [];
+    const failed: Array<{ attemptId: string; error: string }> = [];
+    for (const attempt of active) {
+      try {
+        const ended = await this.automationCoordinator.cancel({
+          attemptId: attempt.id,
+          requestId: `${baseRequestId}-${attempt.id}`,
+          actor: { role: "user", id: "platform" },
+        });
+        stopped.push(ended);
+      } catch (err) {
+        failed.push({ attemptId: attempt.id, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    return { total: active.length, stopped, failed };
   }
 
   async listMemories(query: MemoryQuery = {}): Promise<MemoryRecord[]> {

@@ -140,8 +140,14 @@ export const ScenarioPermissionsSchema = z.object({
 });
 export type ScenarioPermissions = z.infer<typeof ScenarioPermissionsSchema>;
 
+export const SESSION_SOURCES = ["web", "api"] as const;
+export const SESSION_SOURCE_CUSTOM_TYPE = "reprise-lab.session_source";
+export const SessionSourceSchema = z.enum(SESSION_SOURCES);
+export type SessionSource = z.infer<typeof SessionSourceSchema>;
+
 export const ScenarioInputSchema = z.object({
-  discoveryEnabled: z.boolean().optional(),
+  /** D03 scenario discovery/automation policy. Omitted on update = keep the existing policy untouched. */
+  policy: z.lazy(() => ScenarioPolicyInputSchema).optional(),
   id: z.string().trim().regex(SCENARIO_ID_PATTERN, "场景 id 只能包含字母、数字、._-，且以字母或数字开头（最长 60）"),
   name: z.string().trim().min(1).max(80),
   description: z.string().max(500).optional(),
@@ -157,7 +163,7 @@ export const ScenarioInputSchema = z.object({
 export type ScenarioInput = z.infer<typeof ScenarioInputSchema>;
 
 export const ScenarioSchema = z.object({
-  discoveryEnabled: z.boolean().optional(),
+  policy: z.lazy(() => ScenarioPolicySchema),
   id: z.string().regex(SCENARIO_ID_PATTERN),
   name: z.string(),
   description: z.string(),
@@ -2070,6 +2076,9 @@ export const EvalDiscoveryEvidenceSchema = z.object({
   generation: z.number().int().positive().optional(),
   intentId: z.string().optional(),
   signalIds: z.array(z.string()).max(100).optional(),
+  /** D03 policy authorization snapshot used when an auto cycle was created. */
+  policyRevision: z.number().int().positive().optional(),
+  policyMode: z.enum(["off", "observe", "assist", "improve"]).optional(),
 });
 export type EvalDiscoveryEvidence = z.infer<typeof EvalDiscoveryEvidenceSchema>;
 
@@ -3289,6 +3298,109 @@ export const BudgetActiveAttemptsRecordSchema = z.object({
   updatedAt: z.number(),
 });
 export type BudgetActiveAttemptsRecord = z.infer<typeof BudgetActiveAttemptsRecordSchema>;
+
+// ---------------------------------------------------------------------------
+// M7.3 D03 — scenario discovery/automation policy (latest design; default off).
+// ---------------------------------------------------------------------------
+
+export const SCENARIO_POLICY_MODES = ["off", "observe", "assist", "improve"] as const;
+export const ScenarioPolicyModeSchema = z.enum(SCENARIO_POLICY_MODES);
+export type ScenarioPolicyMode = z.infer<typeof ScenarioPolicyModeSchema>;
+export const ScenarioPolicySourceSchema = SessionSourceSchema;
+export type ScenarioPolicySource = z.infer<typeof ScenarioPolicySourceSchema>;
+
+export const DEFAULT_SCENARIO_POLICY_DAILY_BUDGET: AutomationDailyBudget = {
+  maxAttempts: 3,
+  maxDiagnoses: 3,
+  maxReflections: 3,
+  maxCandidates: 3,
+  maxSuiteRuns: 6,
+  maxQuickRuns: 3,
+  maxQuickBaselineRuns: 3,
+  maxIsolatedTasks: 72,
+  maxModelRequests: 144,
+  maxTokens: 100_000,
+  maxDurationMs: 3_600_000,
+};
+export const DEFAULT_SCENARIO_POLICY_PER_ATTEMPT_BUDGET: BudgetAttemptBudget = {
+  maxDurationMs: 900_000,
+  maxDiagnoses: 1,
+  maxReflections: 1,
+  maxCandidates: 1,
+  maxSuiteRuns: 2,
+  maxQuickRuns: 1,
+  maxQuickBaselineRuns: 1,
+  maxIsolatedTasks: 24,
+  maxModelRequests: 48,
+  maxTokens: 100_000,
+  maxModelRequestsPerIsolatedTask: 4,
+};
+export const DEFAULT_SCENARIO_POLICY_ALLOWED_SOURCES: ScenarioPolicySource[] = ["web", "api"];
+
+/** Client-editable policy input. Revision/enabledAt/timestamps are server-derived. */
+export const ScenarioPolicyInputSchema = z
+  .strictObject({
+    mode: ScenarioPolicyModeSchema,
+    allowedSources: z.array(ScenarioPolicySourceSchema).max(2).optional(),
+    maxStartsPerUtcDay: z.number().int().min(0).max(100).optional(),
+    dailyBudget: AutomationDailyBudgetSchema.optional(),
+    perAttemptBudget: BudgetAttemptBudgetSchema.optional(),
+    approvedEvaluationPackRef: z.string().trim().min(1).max(120).nullable().optional(),
+    retentionDays: z.number().int().min(1).max(3650).optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.allowedSources && new Set(value.allowedSources).size !== value.allowedSources.length) {
+      ctx.addIssue({ code: "custom", path: ["allowedSources"], message: "allowedSources 不能重复" });
+    }
+  });
+export type ScenarioPolicyInput = z.infer<typeof ScenarioPolicyInputSchema>;
+
+export const ScenarioPolicySchema = z
+  .strictObject({
+    schemaVersion: z.literal(1),
+    mode: ScenarioPolicyModeSchema,
+    /** Effective authorization time; null while mode is off. Only observations at/after this time are eligible. */
+    enabledAt: z.number().int().nonnegative().nullable(),
+    policyRevision: z.number().int().positive(),
+    allowedSources: z.array(ScenarioPolicySourceSchema).max(2),
+    maxStartsPerUtcDay: z.number().int().min(0).max(100),
+    dailyBudget: AutomationDailyBudgetSchema,
+    perAttemptBudget: BudgetAttemptBudgetSchema,
+    approvedEvaluationPackRef: z.string().trim().min(1).max(120).optional(),
+    retentionDays: z.number().int().min(1).max(3650),
+    updatedAt: z.number(),
+  })
+  .superRefine((value, ctx) => {
+    if (new Set(value.allowedSources).size !== value.allowedSources.length) {
+      ctx.addIssue({ code: "custom", path: ["allowedSources"], message: "allowedSources 不能重复" });
+    }
+    if (value.mode === "off" && value.enabledAt !== null) {
+      ctx.addIssue({ code: "custom", path: ["enabledAt"], message: "off 模式 enabledAt 必须为 null" });
+    }
+    if (value.mode !== "off" && value.enabledAt === null) {
+      ctx.addIssue({ code: "custom", path: ["enabledAt"], message: "启用模式必须记录生效时间 enabledAt" });
+    }
+  });
+export type ScenarioPolicy = z.infer<typeof ScenarioPolicySchema>;
+
+export const ScenarioPolicyAuditEntrySchema = z.strictObject({
+  at: z.number(),
+  actor: z.enum(["user", "system"]),
+  action: z.string().trim().min(1).max(80),
+  policyRevision: z.number().int().positive(),
+  mode: ScenarioPolicyModeSchema,
+  allowedSources: z.array(ScenarioPolicySourceSchema).max(2),
+  maxStartsPerUtcDay: z.number().int().nonnegative(),
+  retentionDays: z.number().int().positive(),
+});
+export type ScenarioPolicyAuditEntry = z.infer<typeof ScenarioPolicyAuditEntrySchema>;
+
+export const ScenarioPolicyAuditRecordSchema = z.object({
+  schemaVersion: z.literal(1),
+  scenarioId: z.string().trim().regex(SCENARIO_ID_PATTERN),
+  entries: z.array(ScenarioPolicyAuditEntrySchema).max(500),
+});
+export type ScenarioPolicyAuditRecord = z.infer<typeof ScenarioPolicyAuditRecordSchema>;
 
 // ---------------------------------------------------------------------------
 // M7.2 A04 — platform automation HTTP contract (read view + start/control inputs).

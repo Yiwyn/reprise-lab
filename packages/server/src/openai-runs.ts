@@ -327,7 +327,7 @@ export class OpenAiRunManager {
           snapshot = await this.runtime.getSession(conversationId);
         }
       } else {
-        const info = await this.runtime.createSession({ model: model.ref, ...(scenario ? { scenarioId: scenario.id } : {}) });
+        const info = await this.runtime.createSession({ model: model.ref, ...(scenario ? { scenarioId: scenario.id } : {}) }, { source: "api" });
         conversationId = info.id;
         snapshot = await this.runtime.getSession(conversationId);
       }

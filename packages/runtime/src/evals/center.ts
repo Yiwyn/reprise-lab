@@ -140,9 +140,11 @@ import { DiscoveryStore } from "./discovery-store.js";
 import {
   DiscoveryEngine,
   type DiscoveryAcceptResult,
+  type DiscoveryAutoCycleInfo,
   type DiscoveryIngestResult,
   type DiscoveryReviewInput,
 } from "./discovery-engine.js";
+import { authorizeScenarioDiscovery } from "../scenarios/policy.js";
 import { workspaceIdFor } from "../skills/dirs.js";
 
 export interface EvalJobAutomationContext {
@@ -208,9 +210,10 @@ export interface EvalCenterOptions {
   resolveAnalysisModel?: (scenario: Scenario | null) => string | null;
   /** Clock hook (tests). */
   now?: () => number;
-  /** D02 discovery tuning (defaults: 7-day rolling window, 3 auto starts per UTC day until D03 policy). */
+  /** D02 discovery tuning (defaults: 7-day rolling window; quota comes from scenario policy). */
   discoveryWindowMs?: number;
-  discoveryMaxAutoStartsPerUtcDay?: number;
+  /** D03 hook invoked after an authorized auto cycle is link-committed (runtime starts A03 policy attempt). */
+  onDiscoveryAutoCycleCreated?: (cycle: EvalCycle, info: DiscoveryAutoCycleInfo) => void;
 }
 
 function genId(prefix: string): string {
@@ -444,14 +447,17 @@ export class EvalCenter {
       store: new DiscoveryStore({ rootDir: path.join(this.store.root, "discovery") }),
       workspaceId: workspaceIdFor(this.kernel.workspace),
       now: () => this.now(),
-      scenarioAllowsDiscovery: (scenarioId) => this.scenarios?.get(scenarioId)?.discoveryEnabled === true,
+      authorizeDiscovery: (scenarioId, request) =>
+        authorizeScenarioDiscovery(this.scenarios?.get(scenarioId), request),
+      scenarioPolicyMeta: (scenarioId) => {
+        const scenario = this.scenarios?.get(scenarioId);
+        return scenario ? { mode: scenario.policy.mode, policyRevision: scenario.policy.policyRevision } : null;
+      },
+      ...(options.onDiscoveryAutoCycleCreated ? { onAutoCycleCreated: options.onDiscoveryAutoCycleCreated } : {}),
       scenarioExists: (scenarioId) => Boolean(this.scenarios?.get(scenarioId)),
       createCycle: (input, evidence, plannedCycleId) => this.createCycle(input, evidence, { id: plannedCycleId }),
       getCycle: (cycleId) => this.store.getCycle(cycleId),
       ...(options.discoveryWindowMs !== undefined ? { windowMs: options.discoveryWindowMs } : {}),
-      ...(options.discoveryMaxAutoStartsPerUtcDay !== undefined
-        ? { maxAutoStartsPerUtcDay: options.discoveryMaxAutoStartsPerUtcDay }
-        : {}),
     });
     this.reconcileInterruptedState();
     try {
@@ -3930,14 +3936,14 @@ export class EvalCenter {
     scenarioId: string,
     sessionId: string,
     evidence: EvalDiscoveryEvidence,
-    options: { entryId?: string | null; sourceAvailable?: boolean } = {},
+    options: { entryId?: string | null; sourceAvailable?: boolean; source?: string | null } = {},
   ): DiscoveryIngestResult {
     return this.discovery.ingestRunEvidence(scenarioId, sessionId, evidence, options);
   }
 
   ingestFeedbackDiscovery(
     record: EvalFeedbackRecord,
-    options: { sourceAvailable?: boolean } = {},
+    options: { sourceAvailable?: boolean; source?: string | null } = {},
   ): DiscoveryIngestResult {
     return this.discovery.ingestFeedback(record, options);
   }
@@ -4003,18 +4009,6 @@ export class EvalCenter {
 
   setDiscoverySourceAvailability(sessionId: string, available: boolean): number {
     return this.discovery.setSourceAvailability(sessionId, available);
-  }
-
-  createDiscoveredCycle(scenarioId: string, sessionId: string, evidence: EvalDiscoveryEvidence): EvalCycle | undefined {
-    if (!this.requireScenario(scenarioId).discoveryEnabled) return undefined;
-    const prior = this.store.listCycles().filter(c => c.scenarioId === scenarioId && c.source.discovery);
-    if (prior.some(c => c.source.sessionId === sessionId &&
-      c.source.discovery?.fingerprint === evidence.fingerprint)) return undefined;
-    const day = Math.floor(this.now() / 86_400_000);
-    if (prior.filter(c => Math.floor(c.createdAt / 86_400_000) === day).length >= 3) return undefined;
-    const issue = evidence.kind === "correction" ? "用户明确纠正了回答" : `工具 ${evidence.tool} 重复报错`;
-    return this.createCycle({ scenarioId, sessionId, title: `自动发现 · ${issue}`,
-      goal: `核查运行 ${evidence.runId} 中的线索：${issue}。请先确认问题能否复现。` }, evidence);
   }
 
   createCycle(

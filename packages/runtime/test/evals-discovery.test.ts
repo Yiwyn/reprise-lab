@@ -18,7 +18,7 @@ import { createM7Harness, hashTree, type M7Harness } from "./helpers/m7-harness.
 function correction(h: M7Harness, scenarioId: string, sessionId: string, runId: string, entryId: string, text: string): DiscoveryIngestResult {
   const run = new DiscoveryRun(runId, h.clock.now());
   const evidence = run.evidences([text])[0]!;
-  return h.center.recordDiscoveryEvidence(scenarioId, sessionId, evidence, { entryId });
+  return h.center.recordDiscoveryEvidence(scenarioId, sessionId, evidence, { entryId, source: "web" });
 }
 
 function toolFailure(
@@ -37,7 +37,7 @@ function toolFailure(
   run.recordFailure(tool, `${runId}-c1`, { errorClass });
   run.recordFailure(tool, `${runId}-c2`, { errorClass });
   const evidence = run.evidences([]).find((item) => item.kind === "tool_failures")!;
-  return h.center.recordDiscoveryEvidence(scenarioId, sessionId, evidence, { entryId });
+  return h.center.recordDiscoveryEvidence(scenarioId, sessionId, evidence, { entryId, source: "web" });
 }
 
 function feedbackRecord(
@@ -109,8 +109,16 @@ describe("D02 synthetic dataset: signals -> issues -> link protected cycles", ()
 
   beforeEach(() => {
     h = createM7Harness({ prefix: "m7-d02-dataset" });
-    h.scenarios.create({ id: "pilot", name: "试点场景", discoveryEnabled: true });
-    h.scenarios.create({ id: "other", name: "另一场景", discoveryEnabled: true });
+    h.scenarios.create({
+      id: "pilot",
+      name: "试点场景",
+      policy: { mode: "assist", allowedSources: ["web", "api"], maxStartsPerUtcDay: 3 },
+    });
+    h.scenarios.create({
+      id: "other",
+      name: "另一场景",
+      policy: { mode: "observe", allowedSources: ["web", "api"] },
+    });
   });
 
   afterEach(() => {
@@ -156,7 +164,7 @@ describe("D02 synthetic dataset: signals -> issues -> link protected cycles", ()
 
     // 3. Same run negative feedback merges into the same issue; uniqueRuns stays 1.
     const fb1 = feedbackRecord(h, { feedbackId: "fb_s1_e1", sessionId: "s1", entryId: "e1", runId: "run_1" });
-    const fbIngest1 = center().ingestFeedbackDiscovery(fb1);
+    const fbIngest1 = center().ingestFeedbackDiscovery(fb1, { sourceAvailable: true, source: "web" });
     expect(fbIngest1.duplicate).toBe(false);
     expect(fbIngest1.issue?.id).toBe(e1.issue?.id);
     expect(fbIngest1.issue?.uniqueRuns).toBe(1);
@@ -165,7 +173,7 @@ describe("D02 synthetic dataset: signals -> issues -> link protected cycles", ()
 
     // 4. Vote/reason change updates the same feedback signal by revision (no new signal/issue).
     const fb2 = { ...fb1, reasonCode: "fact_wrong" as const, revision: 2, updatedAt: h.clock.now() };
-    const fbIngest2 = center().ingestFeedbackDiscovery(fb2);
+    const fbIngest2 = center().ingestFeedbackDiscovery(fb2, { sourceAvailable: true, source: "web" });
     expect(fbIngest2.signal?.revision).toBe(2);
     expect(fbIngest2.signal?.category).toBe("feedback:missing_evidence"); // existing issue association kept
     expect(counts().signals).toBe(2);
@@ -400,7 +408,7 @@ describe("D02 synthetic dataset: signals -> issues -> link protected cycles", ()
     const toolEvidences = run.evidences([]);
     expect(toolEvidences).toHaveLength(2);
     const results = toolEvidences.map((evidence) =>
-      h.center.recordDiscoveryEvidence("pilot", "s_tool", evidence, { entryId: "e_tool" }),
+      h.center.recordDiscoveryEvidence("pilot", "s_tool", evidence, { entryId: "e_tool", source: "web" }),
     );
     expect(results[0]?.issue?.id).not.toBe(results[1]?.issue?.id);
     expect(results[0]?.issue?.category).toBe("tool_failure:fetch_order:timeout");
@@ -449,7 +457,11 @@ describe("D02 synthetic dataset: signals -> issues -> link protected cycles", ()
   it("recovers prepared links after interruption without duplicate cycles, and fails missing cycles safely", () => {
     const h2 = createM7Harness({ prefix: "m7-d02-recovery" });
     try {
-      h2.scenarios.create({ id: "pilot", name: "试点场景", discoveryEnabled: true });
+      h2.scenarios.create({
+        id: "pilot",
+        name: "试点场景",
+        policy: { mode: "observe", allowedSources: ["web", "api"] },
+      });
       const ws = workspaceIdFor(h2.workspace);
       const store = new DiscoveryStore({ rootDir: path.join(h2.agentHome, "evals", "discovery") });
       const first = correction(h2, "pilot", "s1", "run_1", "e1", "不对，订单 X-1 状态错了");

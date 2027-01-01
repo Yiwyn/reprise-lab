@@ -1,14 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button, Card, Chip, Input, Label, TextArea } from "@heroui/react";
 import { Eye, EyeOff, Pencil, Plus, Trash2, X } from "lucide-react";
-import type {
-  RuntimeConfig,
-  Scenario,
-  ScenarioInput,
-  ScenarioPromptSnippet,
-  ScenarioResources,
-  SkillDetail,
-  SkillInfo,
+import {
+  DEFAULT_SCENARIO_POLICY_DAILY_BUDGET,
+  DEFAULT_SCENARIO_POLICY_PER_ATTEMPT_BUDGET,
+  type AutomationDailyBudget,
+  type BudgetAttemptBudget,
+  type RuntimeConfig,
+  type Scenario,
+  type ScenarioInput,
+  type ScenarioPolicy,
+  type ScenarioPolicyInput,
+  type ScenarioPolicyMode,
+  type ScenarioPolicySource,
+  type ScenarioPromptSnippet,
+  type ScenarioResources,
+  type SkillDetail,
+  type SkillInfo,
 } from "@reprise-lab/protocol";
 import { api } from "../api";
 import { SettingsLayout } from "../components/SettingsLayout";
@@ -16,7 +24,17 @@ import { AlertBox, CheckboxField, LoadingState, SelectField } from "../component
 import { zh } from "../i18n/zh";
 
 interface FormState {
-  discoveryEnabled: boolean;
+  policyMode: ScenarioPolicyMode;
+  policyAllowedSources: ScenarioPolicySource[];
+  policyMaxStarts: string;
+  policyDailyMaxTokens: string;
+  policyDailyMaxAttempts: string;
+  policyAttemptMaxTokens: string;
+  policyAttemptReflections: string;
+  policyRetentionDays: string;
+  policyApprovedPackRef: string;
+  policyDailyBudget: AutomationDailyBudget;
+  policyAttemptBudget: BudgetAttemptBudget;
   id: string;
   name: string;
   description: string;
@@ -31,7 +49,17 @@ interface FormState {
 }
 
 const EMPTY_FORM: FormState = {
-  discoveryEnabled: false,
+  policyMode: "off",
+  policyAllowedSources: ["web", "api"],
+  policyMaxStarts: "3",
+  policyDailyMaxTokens: String(DEFAULT_SCENARIO_POLICY_DAILY_BUDGET.maxTokens),
+  policyDailyMaxAttempts: String(DEFAULT_SCENARIO_POLICY_DAILY_BUDGET.maxAttempts),
+  policyAttemptMaxTokens: String(DEFAULT_SCENARIO_POLICY_PER_ATTEMPT_BUDGET.maxTokens),
+  policyAttemptReflections: String(DEFAULT_SCENARIO_POLICY_PER_ATTEMPT_BUDGET.maxReflections),
+  policyRetentionDays: "30",
+  policyApprovedPackRef: "",
+  policyDailyBudget: { ...DEFAULT_SCENARIO_POLICY_DAILY_BUDGET },
+  policyAttemptBudget: { ...DEFAULT_SCENARIO_POLICY_PER_ATTEMPT_BUDGET },
   id: "",
   name: "",
   description: "",
@@ -45,9 +73,28 @@ const EMPTY_FORM: FormState = {
   systemPrompt: "",
 };
 
+const POLICY_MODE_RANK: Record<ScenarioPolicyMode, number> = { off: 0, observe: 1, assist: 2, improve: 3 };
+
+function toInt(value: string, fallback: number, min = 0): number {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.floor(parsed));
+}
+
 function toForm(s: Scenario): FormState {
+  const policy = s.policy;
   return {
-    discoveryEnabled: s.discoveryEnabled === true,
+    policyMode: policy.mode,
+    policyAllowedSources: [...policy.allowedSources],
+    policyMaxStarts: String(policy.maxStartsPerUtcDay),
+    policyDailyMaxTokens: String(policy.dailyBudget.maxTokens),
+    policyDailyMaxAttempts: String(policy.dailyBudget.maxAttempts),
+    policyAttemptMaxTokens: String(policy.perAttemptBudget.maxTokens),
+    policyAttemptReflections: String(policy.perAttemptBudget.maxReflections),
+    policyRetentionDays: String(policy.retentionDays),
+    policyApprovedPackRef: policy.approvedEvaluationPackRef ?? "",
+    policyDailyBudget: { ...policy.dailyBudget },
+    policyAttemptBudget: { ...policy.perAttemptBudget },
     id: s.id,
     name: s.name,
     description: s.description,
@@ -60,6 +107,67 @@ function toForm(s: Scenario): FormState {
     denyText: (s.permissions?.deny ?? []).join("\n"),
     systemPrompt: s.systemPrompt,
   };
+}
+
+function policyInputFromForm(form: FormState): ScenarioPolicyInput {
+  const pack = form.policyApprovedPackRef.trim();
+  return {
+    mode: form.policyMode,
+    allowedSources: [...new Set(form.policyAllowedSources)],
+    maxStartsPerUtcDay: toInt(form.policyMaxStarts, 3),
+    dailyBudget: {
+      ...form.policyDailyBudget,
+      maxTokens: toInt(form.policyDailyMaxTokens, DEFAULT_SCENARIO_POLICY_DAILY_BUDGET.maxTokens),
+      maxAttempts: toInt(form.policyDailyMaxAttempts, DEFAULT_SCENARIO_POLICY_DAILY_BUDGET.maxAttempts),
+    },
+    perAttemptBudget: {
+      ...form.policyAttemptBudget,
+      maxTokens: toInt(form.policyAttemptMaxTokens, DEFAULT_SCENARIO_POLICY_PER_ATTEMPT_BUDGET.maxTokens),
+      maxReflections: toInt(form.policyAttemptReflections, DEFAULT_SCENARIO_POLICY_PER_ATTEMPT_BUDGET.maxReflections),
+    },
+    approvedEvaluationPackRef: pack ? pack : null,
+    retentionDays: toInt(form.policyRetentionDays, 30, 1),
+  };
+}
+
+function policyInputFromPolicy(policy: ScenarioPolicy): ScenarioPolicyInput {
+  return {
+    mode: policy.mode,
+    allowedSources: [...policy.allowedSources],
+    maxStartsPerUtcDay: policy.maxStartsPerUtcDay,
+    dailyBudget: { ...policy.dailyBudget },
+    perAttemptBudget: { ...policy.perAttemptBudget },
+    approvedEvaluationPackRef: policy.approvedEvaluationPackRef ?? null,
+    retentionDays: policy.retentionDays,
+  };
+}
+
+function policyModeLabel(mode: ScenarioPolicyMode): string {
+  if (mode === "observe") return zh.scenarioPolicyModeObserve;
+  if (mode === "assist") return zh.scenarioPolicyModeAssist;
+  if (mode === "improve") return zh.scenarioPolicyModeImprove;
+  return zh.scenarioPolicyModeOff;
+}
+
+function policyStopPoint(mode: ScenarioPolicyMode): string {
+  if (mode === "observe") return "问题列表（人工采纳才建草稿）";
+  if (mode === "assist") return "证据不足或基线就绪";
+  if (mode === "improve") return "人工审批或明确理由停止";
+  return "未授权自动工作";
+}
+
+function policySummaryText(form: FormState): string {
+  const sources = form.policyAllowedSources.length > 0 ? form.policyAllowedSources.join("/") : "无";
+  const mode = form.policyMode;
+  const actions =
+    mode === "off"
+      ? "人工反馈、手动循环"
+      : mode === "observe"
+        ? "自动记录、人工采纳建草稿"
+        : mode === "assist"
+          ? "诊断、准备任务、校准、基线"
+          : "assist + 单候选快验及完整评测";
+  return `数据范围：${sources} 来源的后续授权场景会话；每日自动发起≤${toInt(form.policyMaxStarts, 3)}；每日预算 ${toInt(form.policyDailyMaxTokens, DEFAULT_SCENARIO_POLICY_DAILY_BUDGET.maxTokens)} tokens / ${toInt(form.policyDailyMaxAttempts, DEFAULT_SCENARIO_POLICY_DAILY_BUDGET.maxAttempts)} 次；单次预算 ${toInt(form.policyAttemptMaxTokens, DEFAULT_SCENARIO_POLICY_PER_ATTEMPT_BUDGET.maxTokens)} tokens / ${toInt(form.policyAttemptReflections, DEFAULT_SCENARIO_POLICY_PER_ATTEMPT_BUDGET.maxReflections)} 反思；动作：${actions}；停止方式：停止点「${policyStopPoint(mode)}」/ 策略降级可立即撤销，紧急动作可停止所有自动推进。`;
 }
 
 function splitLines(text: string): string[] {
@@ -245,13 +353,151 @@ function ScenarioFormModal({
         />
       </div>
 
-      <CheckboxField
-        testId="scenario-discovery"
-        isSelected={form.discoveryEnabled}
-        onChange={(selected) => onChange({ discoveryEnabled: selected })}
-      >
-        {zh.scenarioDiscoveryLabel}
-      </CheckboxField>
+      <div data-testid="scenario-policy-section" className="flex flex-col gap-3 rounded-xl border border-separator bg-surface-secondary p-3">
+        <div className="text-sm font-semibold text-foreground">{zh.scenarioPolicyTitle}</div>
+        <div className="flex flex-col gap-1.5">
+          <Label className="text-xs text-muted">{zh.scenarioPolicyModeLabel}</Label>
+          <SelectField
+            testId="scenario-policy-mode"
+            ariaLabel={zh.scenarioPolicyModeLabel}
+            value={form.policyMode}
+            onChange={(value) => onChange({ policyMode: value as ScenarioPolicyMode })}
+            options={[
+              { value: "off", label: zh.scenarioPolicyModeOff },
+              { value: "observe", label: zh.scenarioPolicyModeObserve },
+              { value: "assist", label: zh.scenarioPolicyModeAssist },
+              { value: "improve", label: zh.scenarioPolicyModeImprove },
+            ]}
+          />
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <Label className="text-xs text-muted">{zh.scenarioPolicySourcesLabel}</Label>
+          <div className="flex flex-wrap gap-3">
+            {(["web", "api"] as const).map((source) => (
+              <CheckboxField
+                key={source}
+                testId={`scenario-policy-source-${source}`}
+                isSelected={form.policyAllowedSources.includes(source)}
+                onChange={() =>
+                  onChange({
+                    policyAllowedSources: form.policyAllowedSources.includes(source)
+                      ? form.policyAllowedSources.filter((item) => item !== source)
+                      : [...form.policyAllowedSources, source],
+                  })
+                }
+              >
+                <span className="text-xs text-foreground">
+                  {source === "web" ? zh.scenarioPolicySourceWeb : zh.scenarioPolicySourceApi}
+                </span>
+              </CheckboxField>
+            ))}
+          </div>
+          <div className="text-[11px] text-muted">{zh.scenarioPolicyUnknownSource}</div>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="scenario-policy-max-starts" className="text-xs text-muted">
+              {zh.scenarioPolicyMaxStartsLabel}
+            </Label>
+            <Input
+              id="scenario-policy-max-starts"
+              data-testid="scenario-policy-max-starts"
+              type="number"
+              min={0}
+              fullWidth
+              value={form.policyMaxStarts}
+              onChange={(e) => onChange({ policyMaxStarts: e.target.value })}
+            />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="scenario-policy-retention" className="text-xs text-muted">
+              {zh.scenarioPolicyRetentionDaysLabel}
+            </Label>
+            <Input
+              id="scenario-policy-retention"
+              data-testid="scenario-policy-retention-days"
+              type="number"
+              min={1}
+              fullWidth
+              value={form.policyRetentionDays}
+              onChange={(e) => onChange({ policyRetentionDays: e.target.value })}
+            />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="scenario-policy-daily-tokens" className="text-xs text-muted">
+              {zh.scenarioPolicyDailyTokensLabel}
+            </Label>
+            <Input
+              id="scenario-policy-daily-tokens"
+              data-testid="scenario-policy-daily-tokens"
+              type="number"
+              min={0}
+              fullWidth
+              value={form.policyDailyMaxTokens}
+              onChange={(e) => onChange({ policyDailyMaxTokens: e.target.value })}
+            />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="scenario-policy-daily-attempts" className="text-xs text-muted">
+              {zh.scenarioPolicyDailyAttemptsLabel}
+            </Label>
+            <Input
+              id="scenario-policy-daily-attempts"
+              data-testid="scenario-policy-daily-attempts"
+              type="number"
+              min={0}
+              fullWidth
+              value={form.policyDailyMaxAttempts}
+              onChange={(e) => onChange({ policyDailyMaxAttempts: e.target.value })}
+            />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="scenario-policy-attempt-tokens" className="text-xs text-muted">
+              {zh.scenarioPolicyAttemptTokensLabel}
+            </Label>
+            <Input
+              id="scenario-policy-attempt-tokens"
+              data-testid="scenario-policy-attempt-tokens"
+              type="number"
+              min={0}
+              fullWidth
+              value={form.policyAttemptMaxTokens}
+              onChange={(e) => onChange({ policyAttemptMaxTokens: e.target.value })}
+            />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="scenario-policy-attempt-reflections" className="text-xs text-muted">
+              {zh.scenarioPolicyAttemptReflectionsLabel}
+            </Label>
+            <Input
+              id="scenario-policy-attempt-reflections"
+              data-testid="scenario-policy-attempt-reflections"
+              type="number"
+              min={0}
+              fullWidth
+              value={form.policyAttemptReflections}
+              onChange={(e) => onChange({ policyAttemptReflections: e.target.value })}
+            />
+          </div>
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="scenario-policy-approved-pack" className="text-xs text-muted">
+            {zh.scenarioPolicyApprovedPackLabel}
+          </Label>
+          <Input
+            id="scenario-policy-approved-pack"
+            data-testid="scenario-policy-approved-pack"
+            fullWidth
+            value={form.policyApprovedPackRef}
+            onChange={(e) => onChange({ policyApprovedPackRef: e.target.value })}
+          />
+        </div>
+        <div data-testid="scenario-policy-summary" className="rounded-lg bg-surface px-3 py-2 text-[11px] leading-relaxed text-muted">
+          <div className="mb-1 font-semibold text-foreground">{zh.scenarioPolicySummaryTitle}</div>
+          <div>{`当前模式：${policyModeLabel(form.policyMode)}`}</div>
+          <div>{policySummaryText(form)}</div>
+        </div>
+      </div>
 
       <div className="flex flex-col gap-2">
         <CheckboxField
@@ -1083,6 +1329,9 @@ export function ScenariosPage({ onToggleSidebar }: { onToggleSidebar: () => void
   const [viewError, setViewError] = useState<string | null>(null);
   const viewRequestRef = useRef(0);
   const viewScenarioIdRef = useRef<string | null>(null);
+  const policyBaselineRef = useRef<string | null>(null);
+  const initialPolicyModeRef = useRef<ScenarioPolicyMode>("off");
+  const [stoppingId, setStoppingId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -1153,7 +1402,16 @@ export function ScenariosPage({ onToggleSidebar }: { onToggleSidebar: () => void
   const startNew = () => {
     setEditingId(null);
     setFormError(null);
-    setForm({ ...EMPTY_FORM, mcpServers: [], skills: [] });
+    policyBaselineRef.current = null;
+    initialPolicyModeRef.current = "off";
+    setForm({
+      ...EMPTY_FORM,
+      policyAllowedSources: [...EMPTY_FORM.policyAllowedSources],
+      policyDailyBudget: { ...EMPTY_FORM.policyDailyBudget },
+      policyAttemptBudget: { ...EMPTY_FORM.policyAttemptBudget },
+      mcpServers: [],
+      skills: [],
+    });
   };
 
   const startEdit = (s: Scenario) => {
@@ -1161,6 +1419,8 @@ export function ScenariosPage({ onToggleSidebar }: { onToggleSidebar: () => void
     viewRequestRef.current += 1;
     setEditingId(s.id);
     setFormError(null);
+    policyBaselineRef.current = JSON.stringify(policyInputFromPolicy(s.policy));
+    initialPolicyModeRef.current = s.policy.mode;
     setForm(toForm(s));
   };
 
@@ -1224,16 +1484,30 @@ export function ScenariosPage({ onToggleSidebar }: { onToggleSidebar: () => void
     }
     const allow = splitLines(form.allowText);
     const deny = splitLines(form.denyText);
+    const policyInput = policyInputFromForm(form);
+    const policySnapshot = JSON.stringify(policyInput);
+    const defaultPolicySnapshot = JSON.stringify({ ...policyInputFromForm(EMPTY_FORM), approvedEvaluationPackRef: policyInput.approvedEvaluationPackRef });
+    const policyChanged = editingId
+      ? policySnapshot !== policyBaselineRef.current
+      : form.policyMode !== "off" || policySnapshot !== defaultPolicySnapshot;
+    if (
+      policyChanged &&
+      (form.policyMode === "assist" || form.policyMode === "improve") &&
+      (!editingId || POLICY_MODE_RANK[form.policyMode] > POLICY_MODE_RANK[initialPolicyModeRef.current])
+    ) {
+      const summary = policySummaryText(form);
+      if (!window.confirm(`${zh.scenarioPolicyUpgradeConfirm}\n\n${summary}`)) return;
+    }
     const input: ScenarioInput = {
       id,
       name,
       description: form.description.trim(),
-      discoveryEnabled: form.discoveryEnabled,
       model: form.model ? form.model : null,
       mcpServers: form.mcpAll ? null : form.mcpServers,
       skills: form.skillsAll ? null : form.skills,
       permissions: allow.length > 0 || deny.length > 0 ? { ...(allow.length ? { allow } : {}), ...(deny.length ? { deny } : {}) } : null,
       systemPrompt: form.systemPrompt,
+      ...(policyChanged ? { policy: policyInput } : {}),
     };
     setSaving(true);
     setFormError(null);
@@ -1263,6 +1537,27 @@ export function ScenariosPage({ onToggleSidebar }: { onToggleSidebar: () => void
       setError(errorText(err));
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const stopAutomation = async (s: Scenario) => {
+    if (stoppingId) return;
+    if (!window.confirm(zh.scenarioStopAutomationConfirm)) return;
+    setStoppingId(s.id);
+    setError(null);
+    try {
+      const result = await api.stopAllAutomation({
+        scenarioId: s.id,
+        requestId: `ui-stop:${s.id}:${Date.now()}`,
+      });
+      if (result.failed.length > 0) setError(zh.scenarioStopAutomationFailed);
+      else if (result.total === 0) setError(zh.scenarioStopAutomationNone);
+      else await load();
+      if (result.total > 0 && result.failed.length === 0) setError(null);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setStoppingId(null);
     }
   };
 
@@ -1353,9 +1648,26 @@ export function ScenariosPage({ onToggleSidebar }: { onToggleSidebar: () => void
                 <Trash2 size={13} />
                 {zh.scenariosDelete}
               </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                data-testid="scenario-stop-automation"
+                isDisabled={stoppingId === s.id}
+                onPress={() => void stopAutomation(s)}
+                className="gap-1"
+              >
+                {stoppingId === s.id ? zh.scenarioSaving : zh.scenarioStopAutomation}
+              </Button>
             </div>
           </div>
           <div className="flex flex-wrap gap-1.5">
+            <Chip color={s.policy.mode === "off" ? "default" : "accent"} variant="soft" size="sm">
+              {`策略：${policyModeLabel(s.policy.mode)} · r${s.policy.policyRevision}`}
+            </Chip>
+            <Chip color="default" variant="soft" size="sm">
+              {`来源：${s.policy.allowedSources.join("/") || "无"} · 自动发起≤${s.policy.maxStartsPerUtcDay}/日 · 保留${s.policy.retentionDays}天`}
+            </Chip>
             <Chip color="default" variant="soft" size="sm">
               {`模型：${s.model ?? zh.scenarioModelDefault}`}
             </Chip>

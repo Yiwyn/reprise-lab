@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import type { EvolutionRun } from "@reprise-lab/protocol";
+import { DiscoveryRun } from "../src/index.js";
 import {
   canonicalizeIds,
   createM7Harness,
@@ -359,33 +360,42 @@ describe("M7 shared test harness (F03)", () => {
     const result = await expectDeterministic(async () => {
       const h = createM7Harness({ startMs: Date.UTC(2026, 0, 15, 23, 59, 0) });
       try {
-        h.scenarios.create({ id: "disc-on", name: "发现开启", model: "mock/mock-1", discoveryEnabled: true });
-        h.scenarios.create({ id: "disc-off", name: "发现关闭", model: "mock/mock-1", discoveryEnabled: false });
-        const evidence = (n: number) => ({
-          observedAt: h.clock.now(),
-          runId: `run_${n}`,
-          kind: "correction" as const,
-          fingerprint: `fp_${n}`,
+        h.scenarios.create({
+          id: "disc-on",
+          name: "发现开启",
+          model: "mock/mock-1",
+          policy: { mode: "assist", allowedSources: ["web"], maxStartsPerUtcDay: 3 },
         });
+        h.scenarios.create({ id: "disc-off", name: "发现关闭", model: "mock/mock-1" });
+        const observe = (scenarioId: string, objectKey: string, sessionId: string, runId: string) => {
+          h.clock.advance(100);
+          const evidence = new DiscoveryRun(runId, h.clock.now()).evidence([`不对，订单 ${objectKey} 状态错了`])!;
+          return h.center.recordDiscoveryEvidence(scenarioId, sessionId, evidence, {
+            entryId: `e_${runId}`,
+            source: "web",
+          });
+        };
         const firstDay: Array<boolean> = [];
         for (let i = 1; i <= 4; i++) {
-          h.clock.advance(1000);
-          firstDay.push(Boolean(h.center.createDiscoveredCycle("disc-on", `sess_${i}`, evidence(i))));
+          observe("disc-on", `K-${i}`, `sess_${i}_a`, `run_${i}_a`);
+          firstDay.push(Boolean(observe("disc-on", `K-${i}`, `sess_${i}_b`, `run_${i}_b`).cycle));
         }
         expect(firstDay).toEqual([true, true, true, false]); // daily quota of 3
-        expect(h.center.createDiscoveredCycle("disc-off", "sess_off", evidence(9))).toBeUndefined();
+        expect(observe("disc-off", "K-9", "sess_off", "run_off").ignored).toBe(true);
 
         const dayBefore = h.clock.day();
         const midnight = h.clock.advanceToNextUtcDay();
         expect(new Date(midnight).toISOString()).toBe("2026-01-16T00:00:00.000Z");
         expect(h.clock.day()).toBe(dayBefore + 1);
 
-        const nextDay = h.center.createDiscoveredCycle("disc-on", "sess_5", evidence(5));
+        observe("disc-on", "K-5", "sess_5a", "run_5a");
+        const nextDay = observe("disc-on", "K-5", "sess_5b", "run_5b").cycle;
         expect(nextDay).toBeDefined();
-        expect(nextDay?.createdAt).toBe(midnight);
+        expect(nextDay?.createdAt).toBe(midnight + 200);
         expect(nextDay?.status).toBe("draft");
-        // Same session + fingerprint is still deduplicated on the new UTC day.
-        expect(h.center.createDiscoveredCycle("disc-on", "sess_5", evidence(5))).toBeUndefined();
+        // Exact same session+run+event is still deduplicated on the new UTC day.
+        const duplicate = observe("disc-on", "K-5", "sess_5b", "run_5b");
+        expect(duplicate.duplicate).toBe(true);
 
         const beforeRestart = h.center.listCycles();
         expect(beforeRestart).toHaveLength(4);
@@ -397,7 +407,6 @@ describe("M7 shared test harness (F03)", () => {
           firstDay,
           midnight,
           nextDayCreated: Boolean(nextDay),
-          deduped: h.center.createDiscoveredCycle("disc-on", "sess_5", evidence(5)) === undefined,
           cycles: rebuilt.listCycles().map((cycle) => ({
             title: cycle.title,
             status: cycle.status,

@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { EvalCenter, EvalStore, ScenarioStore } from "../../src/index.js";
+import { EvalCenter, EvalStore, ScenarioStore, type EvalCenterOptions } from "../../src/index.js";
 import type { KernelIsolatedRunInput, KernelIsolatedRunResult } from "../../src/kernel/sdk.js";
 
 // ---------------------------------------------------------------------------
@@ -455,6 +455,8 @@ export interface M7HarnessOptions {
   handler?: FakeKernelOptions["handler"];
   /** Skip EvalStore.init()/ScenarioStore.init() to observe read-only loading of existing fixtures. */
   skipInit?: boolean;
+  /** Extra EvalCenter options (e.g. D03 auto-cycle hook) applied on initial build and restart. */
+  centerOptions?: Partial<EvalCenterOptions>;
 }
 
 export interface M7Harness {
@@ -510,6 +512,7 @@ export function createM7Harness(options: M7HarnessOptions = {}): M7Harness {
       refreshScenarioSessions: async () => {},
       resolveModel: (scenario) => scenario?.model ?? defaultModel,
       now: clock.now,
+      ...(options.centerOptions ?? {}),
     });
     return { store, scenarios, center };
   };

@@ -14,6 +14,7 @@ import type {
   CreateMemoryInput,
   CreateSessionInput,
   CreateSkillInput,
+  AutomationAttempt,
   EvalAdvice,
   CreateEvalCycleInput,
   CreateEvalCycleProposalInput,
@@ -73,6 +74,7 @@ import type {
   SessionCommand,
   SessionEvent,
   SessionInfo,
+  SessionSource,
   SessionSnapshot,
   SessionSummary,
   SkillDetail,
@@ -105,7 +107,7 @@ export interface SessionExport {
 }
 
 export interface AgentService {
-  createSession(input: CreateSessionInput): Promise<SessionInfo>;
+  createSession(input: CreateSessionInput, options?: { source?: SessionSource }): Promise<SessionInfo>;
   listSessions(): Promise<SessionSummary[]>;
   getSession(sessionId: string): Promise<SessionSnapshot>;
   updateSession(sessionId: string, input: UpdateSessionInput): Promise<SessionInfo>;
@@ -224,6 +226,12 @@ export interface AgentService {
   resumeEvalCycleAutomation(cycleId: string, input: EvalAutomationControlInput): Promise<EvalAutomationControlResult>;
   cancelEvalCycleAutomation(cycleId: string, input: EvalAutomationControlInput): Promise<EvalAutomationControlResult>;
   takeoverEvalCycleAutomation(cycleId: string, input: EvalAutomationControlInput): Promise<EvalAutomationControlResult>;
+  /** D03 emergency stop: cancel all active automation attempts (optionally limited to one scenario). */
+  stopAllAutomation(input?: { scenarioId?: string; requestId?: string }): Promise<{
+    total: number;
+    stopped: AutomationAttempt[];
+    failed: Array<{ attemptId: string; error: string }>;
+  }>;
   // D01 feedback / evidence lifecycle
   getEvalFeedback(sessionId: string): Promise<EvalFeedbackSessionView>;
   putEvalFeedback(entryId: string, input: EvalFeedbackInput): Promise<EvalFeedbackView>;

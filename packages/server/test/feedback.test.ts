@@ -184,7 +184,7 @@ function wsClient(url: string) {
 describe("D01 feedback HTTP routes", () => {
   it("enforces auth/ownership/validation and supports idempotent vote/change/withdraw, isolation and source invalidation", async () => {
     const env = await startEnv(async ({ runtime, agentHome, workspace }) => {
-      await runtime.createScenario({ id: "crm", name: "CRM 助手", discoveryEnabled: false });
+      await runtime.createScenario({ id: "crm", name: "CRM 助手" });
       writeSessionFixture(agentHome, workspace, "s1");
       writeSessionFixture(agentHome, workspace, "s2");
       writeSessionFixture(agentHome, workspace, "s3", { mapped: false });
@@ -364,7 +364,7 @@ describe("D01 feedback HTTP routes", () => {
       id: "fb-live",
       name: "反馈实时场景",
       model: "mockllm/mock-1",
-      discoveryEnabled: true,
+      policy: { mode: "assist", allowedSources: ["web"] },
     });
     expect(scenario.status).toBe(200);
     const session = await http("POST", "/api/sessions", { scenarioId: "fb-live" });
@@ -381,7 +381,7 @@ describe("D01 feedback HTTP routes", () => {
       id: "fb-live",
       name: "反馈实时场景",
       model: "mockllm/mock-1",
-      discoveryEnabled: false,
+      policy: { mode: "off" },
     });
     expect(scenarioUpdate.status).toBe(200);
     seq = ws.nextSeq();
@@ -502,7 +502,7 @@ describe("D01 feedback HTTP routes", () => {
     };
 
     const first = await buildAndListen();
-    expect((await first.http("POST", "/api/scenarios", { id: "fb-restart", name: "重启场景", model: "mockllm/mock-1", discoveryEnabled: false })).status).toBe(200);
+    expect((await first.http("POST", "/api/scenarios", { id: "fb-restart", name: "重启场景", model: "mockllm/mock-1" })).status).toBe(200);
     const sessionId = (await first.http("POST", "/api/sessions", { scenarioId: "fb-restart" })).json.id as string;
     const ws1 = wsClient(`ws://127.0.0.1:${first.port}/ws?token=${ADMIN}`);
     await ws1.opened;

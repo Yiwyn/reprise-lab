@@ -78,9 +78,9 @@ describe("M7 legacy compatibility fixtures (F03)", () => {
     const before = hashTree(copy.tmp);
     const { kernel, store, scenarios, center } = openLegacy(copy.agentHome, copy.workspace);
 
-    // Old scenarios: discovery on/off readable; minimal old record keeps defaults in memory only.
-    expect(scenarios.get("legacy-scn-on")?.discoveryEnabled).toBe(true);
-    expect(scenarios.get("legacy-scn-off")?.discoveryEnabled).toBe(false);
+    // Latest design: records without a policy normalize to the default off policy in memory only.
+    expect(scenarios.get("legacy-scn-on")?.policy).toMatchObject({ mode: "off", enabledAt: null, policyRevision: 1 });
+    expect(scenarios.get("legacy-scn-off")?.policy).toMatchObject({ mode: "off", enabledAt: null, policyRevision: 1 });
     expect(scenarios.get("legacy-scn-off")?.systemPrompt).toBe("");
     expect(scenarios.get("legacy-scn-off")?.model).toBeNull();
     expect(scenarios.list().map((scenario) => scenario.id).sort()).toEqual([
@@ -229,14 +229,9 @@ describe("M7 legacy compatibility fixtures (F03)", () => {
     expect(syncError(() => center.updateProposal("prop_legacy_promoted", { content: "LEGACY_OTHER_PROMPT" }))?.code).toBe("INVALID_STATE");
     expect(syncError(() => center.rejectProposal("prop_legacy_promoted"))?.code).toBe("INVALID_STATE");
 
-    // Legacy auto draft still dedupes discovery; disabled scenario does not create anything.
-    const autoRaw = JSON.parse(readFileSync(path.join(copy.agentHome, "evals", "cycles", "cyc_legacy_auto_draft.json"), "utf8")) as {
-      source: { sessionId: string; discovery: { observedAt: number; runId: string; kind: "correction"; fingerprint: string } };
-    };
-    expect(center.createDiscoveredCycle("legacy-scn-on", autoRaw.source.sessionId, autoRaw.source.discovery)).toBeUndefined();
-    expect(
-      center.createDiscoveredCycle("legacy-scn-off", "sess_legacy_other", { ...autoRaw.source.discovery, fingerprint: "fp-other" }),
-    ).toBeUndefined();
+    // Old fixtures stay readable as history; no signals/issues are backfilled from historical discovery evidence.
+    expect(center.listDiscoverySignals()).toHaveLength(0);
+    expect(center.listDiscoveryIssues()).toHaveLength(0);
 
     expect(kernel.callCount).toBe(0);
     expect(hashTree(copy.tmp)).toEqual(before);

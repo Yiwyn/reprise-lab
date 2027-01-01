@@ -23,6 +23,13 @@ export {
 export type { PermissionPolicyConfig, PermissionPolicyOverlay, PolicyDecision } from "./permissions/broker.js";
 export { ScenarioStore } from "./scenarios/store.js";
 export type { ScenarioStoreOptions } from "./scenarios/store.js";
+export {
+  authorizeScenarioDiscovery,
+  buildScenarioPolicy,
+  defaultScenarioPolicy,
+  scenarioPolicyToBudgetPolicy,
+} from "./scenarios/policy.js";
+export type { DiscoveryAuthorization } from "./scenarios/policy.js";
 export { ModelConfigStore, isChatModelEntry } from "./models/store.js";
 export type { ModelBaseEntry, ModelConfigStoreOptions, ModelsFileSnapshot } from "./models/store.js";
 export { MASKED_SECRET, classifyApiKey, isSensitiveHeader, maskHeaders, mergeMaskedHeaders } from "./models/format.js";
@@ -98,6 +105,7 @@ export {
 } from "./evals/discovery-engine.js";
 export type {
   DiscoveryAcceptResult,
+  DiscoveryAutoCycleInfo,
   DiscoveryEngineOptions,
   DiscoveryIngestResult,
   DiscoveryRecoveryResult,

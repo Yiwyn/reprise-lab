@@ -369,7 +369,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     const parsed = parseJsonSafe(CreateSessionInputSchema, request.body ?? {});
     if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
     try {
-      return await runtime.createSession(parsed.data);
+      return await runtime.createSession(parsed.data, { source: "web" });
     } catch (err) {
       return sendError(reply, err);
     }
@@ -1417,6 +1417,27 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
       if (!parsed.ok) return sendError(reply, new RuntimeError("INVALID_COMMAND", parsed.error));
       const result = await runtime.takeoverEvalCycleAutomation(id, parsed.data);
       return reply.code(202).send(result);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  // D03 emergency stop: cancel every active automation attempt (policy or manual) without touching manual chat.
+  app.post("/api/evals/automation/stop-all", async (request, reply) => {
+    const body = (request.body ?? {}) as { scenarioId?: unknown; requestId?: unknown };
+    const scenarioId = typeof body.scenarioId === "string" && body.scenarioId.trim() ? body.scenarioId.trim() : undefined;
+    const requestId = typeof body.requestId === "string" && body.requestId.trim() ? body.requestId.trim() : undefined;
+    if (scenarioId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$/.test(scenarioId)) {
+      return sendError(reply, new RuntimeError("INVALID_COMMAND", "场景 ID 无效"));
+    }
+    if (requestId !== undefined && requestId.length > 120) {
+      return sendError(reply, new RuntimeError("INVALID_COMMAND", "requestId 过长"));
+    }
+    try {
+      return await runtime.stopAllAutomation({
+        ...(scenarioId !== undefined ? { scenarioId } : {}),
+        ...(requestId !== undefined ? { requestId } : {}),
+      });
     } catch (err) {
       return sendError(reply, err);
     }

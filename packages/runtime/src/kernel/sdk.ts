@@ -35,7 +35,7 @@ import {
   type Tool as PiMcpTool,
 } from "@earendil-works/pi-mcp";
 import { projectSkillsDirFor, workspaceIdFor } from "../skills/dirs.js";
-import { FEEDBACK_RUN_ENTRY_CUSTOM_TYPE } from "@reprise-lab/protocol";
+import { FEEDBACK_RUN_ENTRY_CUSTOM_TYPE, SESSION_SOURCE_CUSTOM_TYPE, type SessionSource } from "@reprise-lab/protocol";
 import type {
   ContentBlock,
   CreateMcpServerInput,
@@ -265,6 +265,8 @@ export interface KernelCreateSessionInput {
   model?: string | null;
   hooks: KernelHooks;
   scenario?: KernelScenarioConfig | null;
+  /** D03 trusted request origin for new sessions; persisted in JSONL. */
+  source?: SessionSource;
 }
 
 /** Effective chat model data resolved from the SDK ModelRuntime (ADR-011). */
@@ -325,6 +327,8 @@ export interface Kernel {
   disabledSkillNames(): string[];
   /** Scenario id persisted in a session JSONL (custom entry), or null for default sessions. */
   readSessionScenarioId(file: string): Promise<string | null>;
+  /** D03 session origin persisted in JSONL (web/api), or unknown when absent. */
+  readSessionSource(file: string): Promise<SessionSource | "unknown">;
   setSkillEnabled(name: string, enabled: boolean): boolean;
   /** Page-side skill management (ADR-018): create/edit/delete/upload skills in the project or global scope. */
   createSkill(input: CreateSkillInput): SkillDetail;
@@ -2107,6 +2111,29 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
     return scenarioId;
   }
 
+  async function readSessionSource(file: string): Promise<SessionSource | "unknown"> {
+    let raw: string;
+    try {
+      raw = await readFile(file, "utf8");
+    } catch {
+      return "unknown";
+    }
+    let source: SessionSource | "unknown" = "unknown";
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const entry = JSON.parse(line) as Record<string, unknown>;
+        if (entry.type === "custom" && entry.customType === SESSION_SOURCE_CUSTOM_TYPE) {
+          const data = entry.data as Record<string, unknown> | undefined;
+          if (data && (data.source === "web" || data.source === "api")) source = data.source;
+        }
+      } catch {
+        // ignore malformed lines
+      }
+    }
+    return source;
+  }
+
   async function forkFromEntry(sourceFile: string, entryId: string): Promise<{ id: string; file: string }> {
     let raw: string;
     try {
@@ -2300,6 +2327,13 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
           sessionManager.appendCustomEntry(SCENARIO_CUSTOM_TYPE, { scenarioId: scenario.id });
         } catch {
           // best-effort marker: the live session still uses the scenario config
+        }
+      }
+      if (!input.sessionFile && input.source) {
+        try {
+          sessionManager.appendCustomEntry(SESSION_SOURCE_CUSTOM_TYPE, { source: input.source });
+        } catch {
+          // best-effort marker: unknown source means no policy-based collection
         }
       }
       const scenarioSkillDir = scenario?.skillDir && existsSync(scenario.skillDir) ? scenario.skillDir : null;
@@ -2526,6 +2560,7 @@ export async function createSdkKernel(options: SdkKernelOptions): Promise<Kernel
 
     forkFromEntry,
     readSessionScenarioId,
+    readSessionSource,
 
     listSkills,
     listSkillsInDir,

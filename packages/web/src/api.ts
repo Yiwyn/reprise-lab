@@ -292,6 +292,11 @@ export const api = {
     apiFetch<Scenario>(`/api/scenarios/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(input) }),
   deleteScenario: (id: string) =>
     apiFetch<{ ok: boolean }>(`/api/scenarios/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  stopAllAutomation: (input: { scenarioId?: string; requestId?: string } = {}) =>
+    apiFetch<{ total: number; stopped: unknown[]; failed: Array<{ attemptId: string; error: string }> }>(
+      "/api/evals/automation/stop-all",
+      { method: "POST", body: JSON.stringify(input) },
+    ),
   getModelCatalog: () => apiFetch<ModelCatalog>("/api/models"),
   probeModels: (input: ModelProbeInput) =>
     apiFetch<ModelProbeResult>("/api/models/probe", { method: "POST", body: JSON.stringify(input) }),

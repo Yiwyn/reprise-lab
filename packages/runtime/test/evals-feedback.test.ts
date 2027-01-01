@@ -21,6 +21,7 @@ interface FixtureSessionOptions {
   mapped?: boolean;
   runId?: string;
   entryId?: string;
+  source?: "web" | "api";
 }
 
 function timestamp(ms: number): string {
@@ -52,6 +53,16 @@ function writeSessionFile(
       data: { scenarioId },
     });
     parent = "c0";
+  }
+  if (options.source) {
+    lines.push({
+      type: "custom",
+      id: "src1",
+      parentId: parent,
+      timestamp: timestamp(base + 1),
+      customType: "reprise-lab.session_source",
+      data: { source: options.source },
+    });
   }
   lines.push({
     type: "message",
@@ -256,7 +267,7 @@ describe("Runtime feedback API", () => {
     mkdirSync(path.join(home, "agent"), { recursive: true });
     mkdirSync(workspace, { recursive: true });
     runtime = await createRuntime({ workspace, agentHome: home });
-    await runtime.createScenario({ id: "crm", name: "CRM 助手", discoveryEnabled: false });
+    await runtime.createScenario({ id: "crm", name: "CRM 助手" });
     writeSessionFile(home, workspace, "s1");
     writeSessionFile(home, workspace, "s2");
     writeSessionFile(home, workspace, "s3", { mapped: false });
@@ -435,8 +446,12 @@ describe("Runtime feedback API", () => {
 
   it("ingests explicit feedback into D02 discovery signals by revision and never breaks feedback on discovery storage failure", async () => {
     const rt = runtime!;
-    await rt.createScenario({ id: "pilot", name: "试点场景", discoveryEnabled: true });
-    writeSessionFile(home, workspace, "s5", { scenarioId: "pilot", runId: "run_p" });
+    await rt.createScenario({
+      id: "pilot",
+      name: "试点场景",
+      policy: { mode: "observe", allowedSources: ["web"] },
+    });
+    writeSessionFile(home, workspace, "s5", { scenarioId: "pilot", runId: "run_p", source: "web" });
     const root = path.join(home, "evals", "discovery");
     const store = new DiscoveryStore({ rootDir: root });
 

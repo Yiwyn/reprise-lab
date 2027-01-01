@@ -150,11 +150,11 @@
 
 ### 4.2 下游必须遵守的兼容规则
 
-- **D03**：旧 `discoveryEnabled=true` 且无新策略字段 → 保留旧“仅建草稿”受限行为（界面显示“旧版：仅生成草稿”，绝不自动升为可消费模式）；`false`/缺字段视为 `off`；只改名不改授权；有显式新策略时旧客户端缺字段不得抹掉它。新策略默认关闭，四模式 `off/observe/assist/improve`，不得存在自动审批或默认开启的自动消费开关。
+- **D03**：按负责人确认的最新设计执行，**不保留**旧 `discoveryEnabled` 兼容例外、双触发器或“仅生成草稿”旧模式；旧开关字段从协议移除并被忽略。场景默认策略 `off`，四模式 `off/observe/assist/improve`；不得存在自动审批或默认开启的自动消费开关。只改名/调预算不改授权起止；删除重建视为新策略。详见 §14。
 - **A01/A03**：不得回填或改写旧循环的 `status` 到自动化状态；旧循环无 `AutomationAttempt` 时 `GET .../automation` 返回空值；一个 cycle 最多一个未结束 attempt；归档/放弃不可启动。
 - **V01/V02**：旧提案仅 `previousContent` 时可作历史对照，不得伪造完整快照/白名单/附件证据，也不得据此直接回滚；首次纳管已有内容时创建初始快照。
 - **B02/B03**：基准样本在 `benchmarks/m7/`（F03 之外），沿用 F02/F03 的离线约束；不得把真实凭据/会话写入夹具或报告。
-- **试验性自动开关**：当前代码不存在默认开启的自动开关（`discoveryEnabled` 默认 `false`）；后续卡片不得新增默认开启的实验开关，移除任何临时默认值并通过本契约的存储/幂等/脱敏约定。
+- **试验性自动开关**：D03 最新设计已删除旧 `discoveryEnabled` 开关与 `createDiscoveredCycle` 兼容路径；场景默认策略为 `off`；后续卡片不得新增默认开启的实验开关，移除任何临时默认值并通过本契约的存储/幂等/脱敏约定。
 
 ---
 
@@ -488,4 +488,56 @@ baseSHA + schemaVersion
 
 - 单测与全量：protocol **41**（新增 D02 schema 1 项）/ web **45** / runtime **346**（新增 `evals-discovery.test.ts` 8 项、`evals-feedback.test.ts` 增 1 项至 6 项）/ server **16** = **448**；`pnpm verify:offline` 通过（e2e **347/347**，benchmark **1131/1131**）。
 - E2E `e2e/smoke.mjs` 新增 1 项 D02 实时流程：`discoveryEnabled` 合成场景下两条独立真实 mock LLM 运行的纠错 → 2 个确定性 Signal（同一对象/不同条目）、1 个 Issue（`linked`、`uniqueRuns=2`、主来源为第一条会话）、1 个 committed Intent + linked Link + 1 个 draft EvalCycle（`source.discovery.issueId/generation=1`），发现目录不含原文句子。
-- 未做/未验证：D03 场景策略模式（off/observe/assist/improve）、策略授权来源、UTC 配额读取策略值与 `retentionDays` 清理（当前复用旧 `scenario.discoveryEnabled` 与默认 7 天/每日 3 次；Signal 最小去重凭据暂不自动过期，原文从未复制）；D04 线索箱页面与 HTTP `/api/evals/issues` 路由（D02 只提供运行/中心内部方法，不改 `/v1`）；真实中断用持久化 prepared Link/Intent + `m7-harness` 重启模拟，未做进程级 `kill -9` 注入；真实模型/真实业务数据属 B04/R02；未启动新浏览器流程（无前端改动）。
+- 未做/未验证：D03 场景策略模式（off/observe/assist/improve）、策略授权来源、UTC 配额读取策略值与 `retentionDays` 清理（当前复用旧 `scenario.discoveryEnabled` 与默认 7 天/每日 3 次；Signal 最小去重凭据暂不自动过期，原文从未复制）；D04 线索箱页面与 HTTP `/api/evals/issues` 路由（D02 只提供运行/中心内部方法，不改 `/v1`）；真实中断用持久化 prepared Link/Intent + `m7-harness` 重启模拟，未做进程级 `kill -9` 注入；真实模型/真实业务数据属 B04/R02；未启动新浏览器流程（无前端改动）（注：D03 已按“无兼容/最新设计”移除旧 `discoveryEnabled` 通道与 `createDiscoveredCycle` 并接场景策略，授权、配额与审计见 §14。）
+
+---
+
+## 14. D03 落地回补（场景策略与授权，`schemaVersion: 1`）
+
+基线：`main` 已合入 D02（`24917d8`）。负责人明确要求**不考虑兼容，一律按最新设计实现**，因此本卡移除了 D02 的旧授权与兼容路径；全部为合成数据与离线 mock LLM。
+
+### 14.1 协议（`packages/protocol/src/index.ts`）
+
+- 删除 `ScenarioInputSchema`/`ScenarioSchema` 的 `discoveryEnabled`；`ScenarioSchema.policy` 为必填。
+- 新增导出：`SESSION_SOURCES`（`web/api`）、`SESSION_SOURCE_CUSTOM_TYPE = "reprise-lab.session_source"`、`SessionSourceSchema`；`SCENARIO_POLICY_MODES`（`off/observe/assist/improve`）、`ScenarioPolicyModeSchema`、`ScenarioPolicySourceSchema`、`DEFAULT_SCENARIO_POLICY_ALLOWED_SOURCES/DEFAULT_SCENARIO_POLICY_DAILY_BUDGET/DEFAULT_SCENARIO_POLICY_PER_ATTEMPT_BUDGET`、`ScenarioPolicyInputSchema`、`ScenarioPolicySchema`、`ScenarioPolicyAuditEntrySchema`、`ScenarioPolicyAuditRecordSchema`。
+- `ScenarioPolicyInputSchema`（strict；最小输入只需 `mode`，其余可选）：`mode`、`allowedSources?`、`maxStartsPerUtcDay?`、`dailyBudget?`、`perAttemptBudget?`、`approvedEvaluationPackRef?`（可空）、`retentionDays?`；拒绝 `autoApprove` 与任何服务端派生字段；重复来源无效。缺省预算：每日 3 次自动发起 / 100000 tokens / 3 attempts / 3 diagnoses / 3 reflections / 3 candidates / 6 suite runs / 3 quick runs / 3 quick baseline runs / 72 isolated tasks / 144 model requests / 3600000ms；单次 100000 tokens / 900000ms / 1 diagnose / 1 reflection / 1 candidate / 2 suite runs / 1 quick run / 1 quick baseline run / 24 isolated tasks / 48 model requests / 每隔离任务 4 model requests。默认来源 `web/api`，默认 `retentionDays=30`。
+- `ScenarioPolicySchema`（strict）必填：`schemaVersion:1`、`mode`、`enabledAt`（`off` 必须为 `null`；其余模式必须为数字）、`policyRevision`（正整数）、`allowedSources`（去重且规范顺序）、`maxStartsPerUtcDay`、`dailyBudget`、`perAttemptBudget`、`approvedEvaluationPackRef?`、`retentionDays`、`updatedAt`。
+- `EvalDiscoveryEvidenceSchema` 增补可选 `policyRevision`/`policyMode`。
+
+### 14.2 策略存储与审计（`scenarios/policy.ts` / `scenarios/store.ts`）
+
+- `defaultScenarioPolicy`（`off`）、`buildScenarioPolicy`（创建/更新）、`authorizeScenarioDiscovery`、`scenarioPolicyToBudgetPolicy`。
+- 新场景未传 `policy` 时写入默认 `off` 策略并记审计 `policy_defaulted`；显式传策略记 `policy_created`。更新时未传 `policy` 原样保留已有策略（只改名/改配置不递增修订、不改 `enabledAt`、不写审计）；传 `policy` 则 `policyRevision+1` 并记 `policy_updated`。同模式且同来源时保留原 `enabledAt`（仅调预算）；模式或来源变化时 `enabledAt=now`；`off` 时 `enabledAt=null`；重新开启/切换回非 `off` 重置为 `now`，使关闭期间事件不满足 `observedAt >= enabledAt`。
+- 读取旧记录缺少 `policy` 字段时只读视为默认 `off`（不采集、无自动循环，不重写原件、不消费旧 `discoveryEnabled`）。
+- 最小审计：`$AGENT_HOME/scenarios/<id>/policy-audit.json`（`schemaVersion:1`、`scenarioId`、`entries`，每条 `at/actor/action/policyRevision/mode/allowedSources/maxStartsPerUtcDay/retentionDays`），原子写、最多保留 500 条；`ScenarioStore.listPolicyAudit(id)` 读取并校验，损坏抛 `INVALID_STATE`。`retentionDays` 当前已保存/展示但未接自动清理任务。
+- 策略写入与改名/归档/重启兼容：`scenario.json` 与审计独立落盘；技能/提示词创建不改策略；重启从盘重载策略与审计。`POST /api/scenarios` 显式传 `policy` 时同步账本政策；`PUT /api/scenarios/:id` 传 `policy` 时同步账本政策并立即撤销策略发起的活动 attempt；`DELETE /api/scenarios/:id` 先执行该场景紧急停止再删除目录。
+
+### 14.3 可信来源、授权顺序与自动接续（`kernel/sdk.ts` / `evals/discovery-engine.ts` / `runtime.ts` / `center.ts`）
+
+- 来源由服务端可信写入：会话创建时写入 custom entry `reprise-lab.session_source`（`{source:"web"|"api"}`）；`/api/sessions` 传 `web`，OpenAI `/v1/*` 传 `api`；`Kernel.readSessionSource` 读取，缺失/损坏为 `unknown`，`unknown` 来源不被任何策略采集。来源不来自模型输出、候选、会话正文或请求体。
+- `authorizeScenarioDiscovery(scenario, {source, observedAt})` 拒绝原因：`scenario_missing / policy_off / before_enabled_at / unknown_source / source_not_allowed`；仅 `assist/improve` 且 `maxStartsPerUtcDay>0` 允许自动建循环。
+- `DiscoveryEngine` 所有被动证据（运行纠错/工具故障与反馈）写前先授权；`observe/assist/improve` 自动记录，`off` 不记录；反馈改票只能更新已存在 Signal；关闭期间积压事件在重开后因 `before_enabled_at` 不重放。`off` 下人工反馈仍可保存到反馈存储但不会生成新的被动 Signal；`observe` 起由人工采纳既有人工/自动记录问题建草稿（手动采纳接口本身不因自动授权关闭而被拦截）。
+- 自动发起检查顺序：策略关闭 → 来源/时间范围 → 有效证据（active/available/entryId）→ D02 归并/唯一 open issue → 尚无活动循环/无同 issue 并发创建 → UTC 当日该场景非失败自动 Link 数 < `maxStartsPerUtcDay` → A03/A02 可执行预算与并发 → 唯一创建路径 `createCycleForIssue` 调用既有 `createCycle`；Link/Intent 持久化与并发手动采纳同一 issue 复用 D02 链接保护，只落同一循环；删除循环保留 Link（不恢复配额），失败 Link 不占额度；启动恢复幂等按实际已建循环核销。
+- 自动建循环后：`EvalCenter` 通过 `onDiscoveryAutoCycleCreated` 回调运行时，运行时以 actor `{role:"policy", id:"scenario_policy"}`、`requestId=policy-auto-<cycleId>`、`replayMode:"recorded"`、`authorized/replayAuthorized=true`、`nextRoundAuthorized=false` 调用 A03 `startAsync`；不自动审批、不自动晋升。
+- 四模式停止语义：`off` 无自动记录/无自动循环（人工反馈+手动循环）；`observe` 自动记录，仅人工采纳建草稿；`assist` 自动记录+自动建循环并推进诊断/准备套件/校准/基线，止于证据不足或 `assist_complete`（基线就绪）；`improve` 在 assist 基础上执行单候选快验与完整评测，止于 `awaiting_approval`（`ready_for_approval`）或明确停止原因，自动审批数恒为 0。
+- 自动消费逐项对回 A02：`syncScenarioPolicyLedger` 把策略映射为 `AutomationBudgetPolicy`（`revision=policyRevision`、`maxConcurrentAttempts=1`、per-attempt/daily 预算、quick 上限、`post_metered`、`providerTokenLimitVerified=false`）；`assist/improve` 直接写入账本政策，`off/observe` 仅在账本尚无政策时写入种子以保留人工启动能力；所有自动诊断/反思/候选/快验/套件消费经 A03 的 `withAutomationBudgetContext` 记入 A02 账本，测试中逐项核对 `usage` 计数。
+
+### 14.4 降级、关闭与紧急停止
+
+- 策略更新（传 `policy`）后运行时 `revokePolicyAutomation` 取消该场景所有非终态且 `initiatedBy.role === "policy"` 的 attempt（requestId `policy-revoke-<attemptId>-r<revision>`），走 A03 取消：排队作业取消、运行中传播取消并等待子作业退出（`stopping`→终态，`isInFlight=false`），已完成产物保持可读。降级仅撤策略发起的自动工作，**不取消**手动启动的独立授权 attempt。
+- 场景删除先调用 `stopAllAutomation({scenarioId})`。
+- 新增紧急动作 `Runtime.stopAllAutomation({scenarioId?, requestId?})` 与 `POST /api/evals/automation/stop-all`（管理员鉴权；可选 `scenarioId`/`requestId`，非法 id/长度 400，未知场景 404）：取消所有非终态 attempt（含手动发起），等待清理，返回 `{total, stopped, failed}`；不影响手动聊天与手动反馈。web 场景卡片提供「停止所有自动推进」按钮（二次确认，`scenario-stop-automation`）。
+
+### 14.5 内部 HTTP 与 Web（`packages/server/src/{app,openai,openai-runs}.ts` / `packages/web`）
+
+- `/api/sessions` 以 `{source:"web"}` 建会话；OpenAI `/v1/*` 以 `{source:"api"}` 建会话；`POST /api/evals/automation/stop-all` 接紧急停止。未变更任何公开 `/v1` 请求/响应协议。
+- `ScenariosPage.tsx`：场景表单新增「发现与自动推进策略」区（`scenario-policy-mode`、来源勾选 `scenario-policy-source-web/api`、每日自动发起次数、保留天数、每日/单次 token 与尝试次数、反思次数、`approvedEvaluationPackRef`、策略摘要 `scenario-policy-summary`）；仅策略相对初始值有变化时提交 `policy`（改名不增修订）；升级到 `assist/improve` 需二次确认；卡片展示策略模式/修订/来源/每日配额/保留天数与「停止所有自动推进」按钮；`api.ts` 增加 `stopAllAutomation`，`i18n/zh.ts` 补齐策略文案。
+
+### 14.6 验证与未做项
+
+- 单测与全量：`pnpm verify:offline` 通过 —— protocol **42**（`schemas.test.ts` 新增 D03 strict/模式/审计/重复来源等校验）/ web **45** / runtime **352**（新增 `evals-policy.test.ts` 6 项；`evals-discovery.test.ts`、`evals-feedback.test.ts`、`scenarios.test.ts`、`m7-harness.test.ts`、`m7-legacy.test.ts` 迁移到策略语义）/ server **16**（`feedback.test.ts` 播种 assist 策略并在运行中关闭）= **455**；e2e **348/348**；benchmark **1131/1131**。
+- `evals-policy.test.ts` 覆盖：① 默认 `off`、修订/`enabledAt`、只改名保留、预算调整保留 `enabledAt`、降级清空、审计、重启、删除重建重置、strict 拒绝 `autoApprove`/重复来源；② 来源/时间范围授权：未知来源不采、未允许来源不采、`enabledAt` 之前不采、关闭期事件重开不重放、手动反馈仍可用；③ 四模式同一合成序列对照（两个独立运行纠错）：`off` 0 信号/0 问题/0 循环/0 诊断/0 反思/0 晋升；`observe` 2 信号/1 问题/0 循环；`assist` 2 信号/1 问题/1 循环 → `assist_complete`（基线就绪，诊断 1，反思 0，账本 diagnoses 1/suiteRuns 1）；`improve` 2 信号/1 问题/1 循环 → `awaiting_approval`（`ready_for_approval`，诊断 1，反思 1，候选 1，快验 1，完整套件 2，`proposal.status="passed"`，晋升 0，提示词未变，账本逐项一致）；④ 移除的 `discoveryEnabled` 输入被忽略且默认 `off`、不触发草稿；⑤ `maxStartsPerUtcDay=1` UTC 跨日重置、循环删除不恢复配额、重启后保留策略与当前循环；⑥ 降级撤销策略发起 attempt、手动 attempt 保留、紧急 `stopAllAutomation` 取消手动 attempt、已完成循环可读、手动聊天/新会话仍可用、未知场景返回 `NOT_FOUND`。
+- E2E：`e2e/smoke.mjs` 的 D01 场景移除旧 `discoveryEnabled`；D02 流程改为 `policy:{mode:"observe",allowedSources:["web","api"],maxStartsPerUtcDay:3}`，断言两条纠错产生 2 Signal + 1 open Issue（`uniqueRuns=2`）且无 Link/Intent/循环、无原文；新增 D03 HTTP 检查：创建 `observe` 策略（来源 `web`、配额 1、保留 14 天）、仅改名保留修订/`enabledAt`/字段、升级 `assist` 修订递增且 `enabledAt` 重置、`stop-all` 返回 200 且未知场景 404。
+- 浏览器：`e2e/demo.mjs` 场景页卡片展示策略 `off · r1`、来源/配额/保留期与「停止所有自动推进」，编辑弹层显示「发现与自动推进策略」区块与策略摘要（含数据范围、每日/单次预算与停止方式）；已截图核对渲染，未做自动化浏览器点按保存/升级确认流程（由 HTTP E2E 与服务端/运行时测试覆盖）。
+- 未做/未验证：`retentionDays` 自动清理任务尚未接入（字段已持久化/展示，Signal/Issue 最小凭据过期清理留待后续）；`approvedEvaluationPackRef` 仅保存与展示，评估包预置审批消费仍由后续卡接入；旧 `docs/m7` 兼容样本保持只读可打开但不再驱动任何自动行为；真实数据/真实模型属 B04/R02。
+

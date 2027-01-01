@@ -6,8 +6,19 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { EVAL_NAME_PATTERN, ScenarioInputSchema, SCENARIO_ID_PATTERN, type Scenario, type ScenarioInput } from "@reprise-lab/protocol";
+import {
+  EVAL_NAME_PATTERN,
+  ScenarioInputSchema,
+  ScenarioPolicyAuditRecordSchema,
+  ScenarioPolicySchema,
+  SCENARIO_ID_PATTERN,
+  type Scenario,
+  type ScenarioInput,
+  type ScenarioPolicy,
+  type ScenarioPolicyAuditEntry,
+} from "@reprise-lab/protocol";
 import { RuntimeError } from "../errors.js";
+import { buildScenarioPolicy, defaultScenarioPolicy } from "./policy.js";
 
 function isSafeScenarioId(id: string): boolean {
   return typeof id === "string" && SCENARIO_ID_PATTERN.test(id) && !id.includes("..");
@@ -17,7 +28,13 @@ function isSafeScenarioResourceName(name: string): boolean {
   return typeof name === "string" && EVAL_NAME_PATTERN.test(name) && !name.includes("..");
 }
 
-function normalizeScenario(id: string, input: ScenarioInput, createdAt: number, updatedAt: number): Scenario {
+function normalizeScenario(
+  id: string,
+  input: ScenarioInput,
+  policy: ScenarioPolicy,
+  createdAt: number,
+  updatedAt: number,
+): Scenario {
   const permissions = input.permissions
     ? {
         ...(input.permissions.allow !== undefined ? { allow: [...new Set(input.permissions.allow)] } : {}),
@@ -25,9 +42,9 @@ function normalizeScenario(id: string, input: ScenarioInput, createdAt: number, 
       }
     : null;
   return {
+    policy,
     id,
     name: input.name.trim(),
-    discoveryEnabled: input.discoveryEnabled ?? false,
     description: (input.description ?? "").trim(),
     model: input.model ?? null,
     mcpServers: input.mcpServers === undefined || input.mcpServers === null ? null : [...new Set(input.mcpServers)],
@@ -179,17 +196,23 @@ export class ScenarioStore {
     const file = this.definitionFile(id);
     if (!existsSync(file)) return null;
     try {
-      const parsed = JSON.parse(readFileSync(file, "utf8")) as unknown;
-      const validated = ScenarioInputSchema.safeParse(parsed);
+      const parsed = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+      const { policy: rawPolicy, ...base } = parsed;
+      const validated = ScenarioInputSchema.safeParse(base);
       if (!validated.success) return null;
-      const raw = parsed as { createdAt?: unknown; updatedAt?: unknown };
       const now = this.now();
-      return normalizeScenario(
-        id,
-        validated.data,
-        typeof raw.createdAt === "number" ? raw.createdAt : now,
-        typeof raw.updatedAt === "number" ? raw.updatedAt : now,
-      );
+      const createdAt = typeof parsed.createdAt === "number" ? parsed.createdAt : now;
+      const updatedAt = typeof parsed.updatedAt === "number" ? parsed.updatedAt : now;
+      let policy: ScenarioPolicy;
+      if (rawPolicy === undefined) {
+        // Records without a policy are treated as the latest default: off.
+        policy = defaultScenarioPolicy(updatedAt);
+      } else {
+        const parsedPolicy = ScenarioPolicySchema.safeParse(rawPolicy);
+        if (!parsedPolicy.success) return null;
+        policy = parsedPolicy.data;
+      }
+      return normalizeScenario(id, validated.data, policy, createdAt, updatedAt);
     } catch {
       return null;
     }
@@ -207,11 +230,22 @@ export class ScenarioStore {
     const id = parsed.data.id;
     if (this.exists(id)) throw new RuntimeError("INVALID_COMMAND", `场景已存在：${id}`);
     const now = this.now();
-    const scenario = normalizeScenario(id, parsed.data, now, now);
+    let policy: ScenarioPolicy;
+    if (parsed.data.policy !== undefined) {
+      try {
+        policy = buildScenarioPolicy(parsed.data.policy, null, now, { created: true });
+      } catch (err) {
+        throw new RuntimeError("INVALID_COMMAND", err instanceof Error ? err.message : "场景策略无效");
+      }
+    } else {
+      policy = defaultScenarioPolicy(now);
+    }
+    const scenario = normalizeScenario(id, parsed.data, policy, now, now);
     this.writeScenario(scenario);
     // Pre-create the scenario directory layout so the skills/prompts dirs are discoverable.
     mkdirSync(path.join(this.dir, id, "skills"), { recursive: true });
     mkdirSync(path.join(this.dir, id, "prompts"), { recursive: true });
+    this.appendPolicyAudit(id, policy, now, parsed.data.policy !== undefined ? "policy_created" : "policy_defaulted");
     return scenario;
   }
 
@@ -219,14 +253,74 @@ export class ScenarioStore {
     if (!isSafeScenarioId(id)) throw new RuntimeError("INVALID_COMMAND", `非法的场景 id：${id}`);
     const existing = this.get(id);
     if (!existing) throw new RuntimeError("NOT_FOUND", `场景不存在：${id}`);
-    const parsed = ScenarioInputSchema.safeParse({ ...input, id, discoveryEnabled: input.discoveryEnabled ?? existing.discoveryEnabled });
+    const parsed = ScenarioInputSchema.safeParse({ ...input, id });
     if (!parsed.success) {
       throw new RuntimeError("INVALID_COMMAND", parsed.error.issues[0]?.message ?? "无效的场景配置");
     }
     const now = Math.max(this.now(), existing.createdAt);
-    const scenario = normalizeScenario(id, parsed.data, existing.createdAt, now);
+    let policy = existing.policy;
+    let policyChanged = false;
+    if (input.policy !== undefined) {
+      try {
+        policy = buildScenarioPolicy(parsed.data.policy!, existing.policy, now, { created: false });
+      } catch (err) {
+        throw new RuntimeError("INVALID_COMMAND", err instanceof Error ? err.message : "场景策略无效");
+      }
+      policyChanged = true;
+    }
+    const scenario = normalizeScenario(id, parsed.data, policy, existing.createdAt, now);
     this.writeScenario(scenario);
+    if (policyChanged) this.appendPolicyAudit(id, policy, now, "policy_updated");
     return scenario;
+  }
+
+  /** Minimal append-only policy audit stored beside scenario.json. */
+  listPolicyAudit(id: string): ScenarioPolicyAuditEntry[] {
+    if (!isSafeScenarioId(id)) return [];
+    const file = path.join(this.dir, id, "policy-audit.json");
+    if (!existsSync(file)) return [];
+    try {
+      const parsed = ScenarioPolicyAuditRecordSchema.safeParse(JSON.parse(readFileSync(file, "utf8")) as unknown);
+      if (!parsed.success || parsed.data.scenarioId !== id) {
+        throw new RuntimeError("INVALID_STATE", `场景策略审计记录损坏：${id}`);
+      }
+      return parsed.data.entries;
+    } catch (err) {
+      if (err instanceof RuntimeError) throw err;
+      throw new RuntimeError("INVALID_STATE", `场景策略审计记录损坏：${id}`);
+    }
+  }
+
+  private appendPolicyAudit(
+    id: string,
+    policy: ScenarioPolicy,
+    at: number,
+    action: "policy_created" | "policy_defaulted" | "policy_updated",
+  ): void {
+    const file = path.join(this.dir, id, "policy-audit.json");
+    let entries: ScenarioPolicyAuditEntry[] = [];
+    if (existsSync(file)) {
+      try {
+        const parsed = ScenarioPolicyAuditRecordSchema.safeParse(JSON.parse(readFileSync(file, "utf8")) as unknown);
+        if (parsed.success && parsed.data.scenarioId === id) entries = parsed.data.entries;
+      } catch {
+        entries = [];
+      }
+    }
+    entries.push({
+      at,
+      actor: "user",
+      action,
+      policyRevision: policy.policyRevision,
+      mode: policy.mode,
+      allowedSources: [...policy.allowedSources],
+      maxStartsPerUtcDay: policy.maxStartsPerUtcDay,
+      retentionDays: policy.retentionDays,
+    });
+    const record = { schemaVersion: 1 as const, scenarioId: id, entries: entries.slice(-500) };
+    const tmp = `${file}.tmp-${process.pid}-${crypto.randomBytes(3).toString("hex")}`;
+    writeFileSync(tmp, `${JSON.stringify(record, null, 2)}\n`, "utf8");
+    renameSync(tmp, file);
   }
 
   /** Remove the scenario directory including its scenario-specific skills. Returns false when absent. */

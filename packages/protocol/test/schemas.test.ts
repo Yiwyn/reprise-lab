@@ -78,6 +78,10 @@ import {
   OpenAiChatCompletionRequestSchema,
   OpenAiRunSchema,
   ScenarioInputSchema,
+  ScenarioPolicyInputSchema,
+  ScenarioPolicySchema,
+  DEFAULT_SCENARIO_POLICY_DAILY_BUDGET,
+  DEFAULT_SCENARIO_POLICY_PER_ATTEMPT_BUDGET,
   ScenarioPromptInputSchema,
   ScenarioPromptUpdateInputSchema,
   ScenarioResourcesSchema,
@@ -671,7 +675,19 @@ describe("protocol schemas", () => {
     expect(parseJsonSafe(ScenarioInputSchema, { id: "crm", name: "   " }).ok).toBe(false);
     expect(parseJsonSafe(ScenarioInputSchema, { id: "crm", name: "x", mcpServers: ["bad server"] }).ok).toBe(false);
     expect(parseJsonSafe(ScenarioInputSchema, { id: "crm", name: "x", permissions: { allow: [""] } }).ok).toBe(false);
-    const record = { ...input, createdAt: 1, updatedAt: 2 };
+    const policy = ScenarioPolicySchema.parse({
+      schemaVersion: 1,
+      mode: "observe",
+      enabledAt: 5,
+      policyRevision: 1,
+      allowedSources: ["web"],
+      maxStartsPerUtcDay: 1,
+      dailyBudget: DEFAULT_SCENARIO_POLICY_DAILY_BUDGET,
+      perAttemptBudget: DEFAULT_SCENARIO_POLICY_PER_ATTEMPT_BUDGET,
+      retentionDays: 30,
+      updatedAt: 5,
+    });
+    const record = { ...input, policy, createdAt: 1, updatedAt: 2 };
     expect(parseJsonSafe(ScenarioSchema, record).ok).toBe(true);
     expect(parseJsonSafe(ScenarioSchema, { ...record, mcpServers: null, skills: null, permissions: null, model: null }).ok).toBe(true);
     expect(parseJsonSafe(ScenarioSchema, { ...record, id: "" }).ok).toBe(false);
@@ -1730,5 +1746,43 @@ describe("discovery protocol schemas (D02)", () => {
     expect(intent.cycleId).toBe("cyc_1");
     expect(DiscoveryIntentSchema.safeParse({ ...intent, schemaVersion: 2 }).success).toBe(false);
     expect(DiscoveryIntentSchema.safeParse({ ...intent, trigger: "system" }).success).toBe(false);
+  });
+});
+
+
+describe("scenario policy protocol schemas (D03)", () => {
+  it("validates policy input/record fields, sources, revisions and rejects auto-approval or forged timestamps", () => {
+    expect(ScenarioPolicyInputSchema.safeParse({ mode: "observe" }).success).toBe(true);
+    expect(ScenarioPolicyInputSchema.safeParse({ mode: "assist", allowedSources: ["web"], maxStartsPerUtcDay: 0, retentionDays: 7 }).success).toBe(true);
+    expect(ScenarioPolicyInputSchema.safeParse({ mode: "observe", allowedSources: ["web", "web"] }).success).toBe(false);
+    expect(ScenarioPolicyInputSchema.safeParse({ mode: "observe", allowedSources: ["desktop"] }).success).toBe(false);
+    expect(ScenarioPolicyInputSchema.safeParse({ mode: "auto" }).success).toBe(false);
+    expect(ScenarioPolicyInputSchema.safeParse({ mode: "observe", maxStartsPerUtcDay: -1 }).success).toBe(false);
+    expect(ScenarioPolicyInputSchema.safeParse({ mode: "observe", autoApprove: true }).success).toBe(false);
+    // Server-derived fields cannot be supplied through policy input.
+    expect(ScenarioPolicyInputSchema.safeParse({ mode: "observe", policyRevision: 9 }).success).toBe(false);
+    expect(ScenarioPolicyInputSchema.safeParse({ mode: "observe", enabledAt: 1 }).success).toBe(false);
+
+    const base = {
+      schemaVersion: 1,
+      mode: "assist",
+      enabledAt: 100,
+      policyRevision: 2,
+      allowedSources: ["web", "api"],
+      maxStartsPerUtcDay: 3,
+      dailyBudget: DEFAULT_SCENARIO_POLICY_DAILY_BUDGET,
+      perAttemptBudget: DEFAULT_SCENARIO_POLICY_PER_ATTEMPT_BUDGET,
+      approvedEvaluationPackRef: "pack-approved-1",
+      retentionDays: 30,
+      updatedAt: 200,
+    };
+    const parsed = ScenarioPolicySchema.parse(base);
+    expect(parsed).toMatchObject({ mode: "assist", enabledAt: 100, policyRevision: 2 });
+    expect(ScenarioPolicySchema.safeParse({ ...base, schemaVersion: 2 }).success).toBe(false);
+    expect(ScenarioPolicySchema.safeParse({ ...base, mode: "off" }).success).toBe(false); // off requires null enabledAt
+    expect(ScenarioPolicySchema.safeParse({ ...base, enabledAt: null }).success).toBe(false);
+    expect(ScenarioPolicySchema.safeParse({ ...base, mode: "off", enabledAt: null }).success).toBe(true);
+    expect(ScenarioPolicySchema.safeParse({ ...base, autoApprove: true }).success).toBe(false);
+    expect(ScenarioPolicySchema.safeParse({ ...base, policyRevision: 0 }).success).toBe(false);
   });
 });

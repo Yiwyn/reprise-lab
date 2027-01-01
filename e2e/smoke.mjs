@@ -5655,7 +5655,6 @@ try {
       model: "mockllm/mock-1",
       mcpServers: [],
       skills: [],
-      discoveryEnabled: false,
       systemPrompt: "FEEDBACK_RULE",
     },
   });
@@ -5763,7 +5762,7 @@ try {
     }),
   );
 
-  // ---------- D02 discovery: live corrections -> signals -> one issue -> one draft cycle ----------
+  // ---------- D02/D03 discovery: live corrections under observe policy -> signals + issue, no auto cycle ----------
   const d02Scenario = await http(baseUrl, "/api/scenarios", {
     method: "POST",
     body: {
@@ -5772,7 +5771,7 @@ try {
       model: "mockllm/mock-1",
       mcpServers: [],
       skills: [],
-      discoveryEnabled: true,
+      policy: { mode: "observe", allowedSources: ["web", "api"], maxStartsPerUtcDay: 3 },
       systemPrompt: "DISCOVERY_RULE",
     },
   });
@@ -5828,28 +5827,23 @@ try {
   }
   const d02RawAll = d02Raw.join("\n");
   check(
-    "D02 discovery: two independent live corrections create two deterministic signals, one issue and one link-protected draft cycle without raw correction copies",
+    "D02 discovery under D03 observe policy: two independent live corrections create two deterministic signals and one issue without auto cycle or raw correction copies",
     d02Scenario.status === 200 &&
+      d02Scenario.json?.policy?.mode === "observe" &&
       d02First.completed?.payload?.stopReason === "completed" &&
       d02Second.completed?.payload?.stopReason === "completed" &&
       d02Signals.length === 2 &&
       d02Signals.every((s) => s.kind === "correction" && s.scenarioId === "discovery-e2e" && s.objectKey === "A-1" && s.entryId) &&
       d02Signals[0].id !== d02Signals[1].id &&
       d02Issues.length === 1 &&
-      d02Issues[0].status === "linked" &&
+      d02Issues[0].status === "open" &&
       d02Issues[0].uniqueRuns === 2 &&
       d02Issues[0].sourceRefs?.length === 2 &&
       d02Issues[0].primarySource?.sessionId === d02First.sid &&
-      d02Links.length === 1 &&
-      d02Links[0].status === "linked" &&
-      d02Intents.length === 1 &&
-      d02Intents[0].status === "committed" &&
-      d02ScenarioCycles.length === 1 &&
-      d02ScenarioCycles[0].id === d02Links[0].cycleId &&
-      d02CycleDetail.status === 200 &&
-      d02CycleDetail.json?.source?.sessionId === d02First.sid &&
-      d02CycleDetail.json?.source?.discovery?.issueId === d02Issues[0].id &&
-      d02CycleDetail.json?.source?.discovery?.generation === 1 &&
+      d02Links.length === 0 &&
+      d02Intents.length === 0 &&
+      d02ScenarioCycles.length === 0 &&
+      d02CycleDetail.status === 0 &&
       !d02RawAll.includes("状态错了") &&
       !d02RawAll.includes("金额不对"),
     JSON.stringify({
@@ -5862,6 +5856,77 @@ try {
       links: d02Links.length,
       intents: d02Intents.length,
       cycles: d02ScenarioCycles.length,
+    }),
+  );
+
+  // ---------- D03 scenario policy HTTP CRUD + emergency stop ----------
+  const d03Create = await http(baseUrl, "/api/scenarios", {
+    method: "POST",
+    body: {
+      id: "policy-e2e",
+      name: "策略场景",
+      model: "mockllm/mock-1",
+      policy: { mode: "observe", allowedSources: ["web"], maxStartsPerUtcDay: 1, retentionDays: 14 },
+    },
+  });
+  const d03Policy0 = d03Create.json?.policy;
+  const d03Rename = await http(baseUrl, "/api/scenarios/policy-e2e", {
+    method: "PUT",
+    body: { id: "policy-e2e", name: "策略场景改名", model: "mockllm/mock-1" },
+  });
+  await sleep(5);
+  const d03Upgrade = await http(baseUrl, "/api/scenarios/policy-e2e", {
+    method: "PUT",
+    body: {
+      id: "policy-e2e",
+      name: "策略场景改名",
+      model: "mockllm/mock-1",
+      policy: { mode: "assist", allowedSources: ["web"], maxStartsPerUtcDay: 0, retentionDays: 14 },
+    },
+  });
+  const d03Stop = await http(baseUrl, "/api/evals/automation/stop-all", {
+    method: "POST",
+    body: { scenarioId: "policy-e2e", requestId: "e2e-d03-stop" },
+  });
+  const d03StopMissing = await http(baseUrl, "/api/evals/automation/stop-all", {
+    method: "POST",
+    body: { scenarioId: "missing-policy" },
+  });
+  check(
+    "D03 scenario policy: create/rename preserve revision+enabledAt, upgrade bumps revision and resets enabledAt, emergency stop route works and rejects unknown scenarios",
+    d03Create.status === 200 &&
+      d03Policy0?.schemaVersion === 1 &&
+      d03Policy0?.mode === "observe" &&
+      d03Policy0?.policyRevision === 1 &&
+      typeof d03Policy0?.enabledAt === "number" &&
+      d03Policy0?.allowedSources?.length === 1 &&
+      d03Policy0.allowedSources[0] === "web" &&
+      d03Policy0?.maxStartsPerUtcDay === 1 &&
+      d03Policy0?.retentionDays === 14 &&
+      d03Rename.status === 200 &&
+      d03Rename.json?.name === "策略场景改名" &&
+      d03Rename.json?.policy?.schemaVersion === 1 &&
+      d03Rename.json?.policy?.mode === "observe" &&
+      d03Rename.json?.policy?.policyRevision === d03Policy0?.policyRevision &&
+      d03Rename.json?.policy?.enabledAt === d03Policy0?.enabledAt &&
+      JSON.stringify(d03Rename.json?.policy?.allowedSources) === JSON.stringify(d03Policy0?.allowedSources) &&
+      d03Rename.json?.policy?.maxStartsPerUtcDay === d03Policy0?.maxStartsPerUtcDay &&
+      d03Rename.json?.policy?.retentionDays === d03Policy0?.retentionDays &&
+      d03Rename.json?.policy?.dailyBudget?.maxAttempts === d03Policy0?.dailyBudget?.maxAttempts &&
+      d03Rename.json?.policy?.perAttemptBudget?.maxModelRequests === d03Policy0?.perAttemptBudget?.maxModelRequests &&
+      d03Upgrade.status === 200 &&
+      d03Upgrade.json?.policy?.mode === "assist" &&
+      d03Upgrade.json?.policy?.policyRevision === 2 &&
+      typeof d03Upgrade.json?.policy?.enabledAt === "number" &&
+      d03Upgrade.json.policy.enabledAt !== d03Policy0.enabledAt &&
+      d03Upgrade.json?.policy?.maxStartsPerUtcDay === 0 &&
+      d03Stop.status === 200 && d03Stop.json?.total === 0 && Array.isArray(d03Stop.json?.failed) && d03Stop.json.failed.length === 0 &&
+      d03StopMissing.status === 404,
+    JSON.stringify({
+      create: [d03Create.status, d03Policy0?.mode, d03Policy0?.policyRevision, d03Policy0?.allowedSources, d03Policy0?.retentionDays],
+      rename: [d03Rename.status, d03Rename.json?.policy?.policyRevision],
+      upgrade: [d03Upgrade.status, d03Upgrade.json?.policy?.mode, d03Upgrade.json?.policy?.policyRevision, d03Upgrade.json?.policy?.maxStartsPerUtcDay],
+      stop: [d03Stop.status, d03Stop.json?.total, d03StopMissing.status],
     }),
   );
 

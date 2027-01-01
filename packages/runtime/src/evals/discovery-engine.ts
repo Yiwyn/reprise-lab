@@ -21,8 +21,10 @@ import type {
   EvalCycle,
   EvalDiscoveryEvidence,
   EvalFeedbackRecord,
+  ScenarioPolicyMode,
 } from "@reprise-lab/protocol";
 import { RuntimeError } from "../errors.js";
+import type { DiscoveryAuthorization } from "../scenarios/policy.js";
 import { DiscoveryStore } from "./discovery-store.js";
 
 export const DISCOVERY_WINDOW_MS = 7 * 86_400_000;
@@ -33,13 +35,21 @@ export interface DiscoveryEngineOptions {
   store: DiscoveryStore;
   workspaceId: string;
   now: () => number;
-  /** Passive discovery authorization (legacy scenario.discoveryEnabled until D03 adds policy modes). */
-  scenarioAllowsDiscovery: (scenarioId: string) => boolean;
+  /** D03 policy authorization: mode, allowed sources, effective time, quota. */
+  authorizeDiscovery: (scenarioId: string, request: { source?: string | null; observedAt: number }) => DiscoveryAuthorization;
+  scenarioPolicyMeta: (scenarioId: string) => { mode: ScenarioPolicyMode; policyRevision: number } | null;
+  onAutoCycleCreated?: (cycle: EvalCycle, info: DiscoveryAutoCycleInfo) => void;
   scenarioExists: (scenarioId: string) => boolean;
   createCycle: (input: CreateEvalCycleInput, discovery: EvalDiscoveryEvidence, plannedCycleId: string) => EvalCycle;
   getCycle: (cycleId: string) => EvalCycle | null;
   windowMs?: number;
-  maxAutoStartsPerUtcDay?: number;
+}
+
+export interface DiscoveryAutoCycleInfo {
+  scenarioId: string;
+  issueId: string;
+  mode: "assist" | "improve";
+  policyRevision: number;
 }
 
 export interface DiscoveryIngestResult {
@@ -166,18 +176,21 @@ export class DiscoveryEngine {
   readonly store: DiscoveryStore;
   private readonly workspaceId: string;
   private readonly now: () => number;
-  private readonly scenarioAllowsDiscovery: (scenarioId: string) => boolean;
+  private readonly authorizeDiscovery: (scenarioId: string, request: { source?: string | null; observedAt: number }) => DiscoveryAuthorization;
+  private readonly scenarioPolicyMeta: (scenarioId: string) => { mode: ScenarioPolicyMode; policyRevision: number } | null;
+  private readonly onAutoCycleCreated?: DiscoveryEngineOptions["onAutoCycleCreated"];
   private readonly scenarioExists: (scenarioId: string) => boolean;
   private readonly createCycle: (input: CreateEvalCycleInput, discovery: EvalDiscoveryEvidence, cycleId: string) => EvalCycle;
   private readonly getCycle: (cycleId: string) => EvalCycle | null;
   private readonly windowMs: number;
-  private readonly maxAutoStartsPerUtcDay: number;
 
   constructor(options: DiscoveryEngineOptions) {
     this.store = options.store;
     this.workspaceId = options.workspaceId;
     this.now = options.now;
-    this.scenarioAllowsDiscovery = options.scenarioAllowsDiscovery;
+    this.authorizeDiscovery = options.authorizeDiscovery;
+    this.scenarioPolicyMeta = options.scenarioPolicyMeta;
+    this.onAutoCycleCreated = options.onAutoCycleCreated;
     this.scenarioExists = options.scenarioExists;
     this.createCycle = options.createCycle;
     this.getCycle = options.getCycle;
@@ -185,10 +198,6 @@ export class DiscoveryEngine {
       typeof options.windowMs === "number" && Number.isFinite(options.windowMs) && options.windowMs > 0
         ? options.windowMs
         : DISCOVERY_WINDOW_MS;
-    this.maxAutoStartsPerUtcDay =
-      typeof options.maxAutoStartsPerUtcDay === "number" && Number.isFinite(options.maxAutoStartsPerUtcDay)
-        ? Math.max(0, Math.floor(options.maxAutoStartsPerUtcDay))
-        : DISCOVERY_MAX_AUTO_STARTS_PER_UTC_DAY;
   }
 
   // -------------------------------------------------------------------------
@@ -239,13 +248,14 @@ export class DiscoveryEngine {
     scenarioId: string,
     sessionId: string,
     evidence: EvalDiscoveryEvidence,
-    options: { entryId?: string | null; sourceAvailable?: boolean } = {},
+    options: { entryId?: string | null; sourceAvailable?: boolean; source?: string | null } = {},
   ): DiscoveryIngestResult {
-    if (!this.scenarioAllowsDiscovery(scenarioId)) return { ignored: true };
     const runId = evidence.runId?.trim();
     if (!runId) return { ignored: true };
     const now = this.now();
     const observedAt = Number.isFinite(evidence.observedAt) ? evidence.observedAt : now;
+    const authorization = this.authorizeDiscovery(scenarioId, { source: options.source, observedAt });
+    if (!authorization.record) return { ignored: true };
     const objectKey = normalizeObjectKey(evidence.objectKey);
     let kind: DiscoverySignalKind;
     let evidenceId: string;
@@ -288,12 +298,12 @@ export class DiscoveryEngine {
       sourceAvailable: options.sourceAvailable !== false,
       observedAt,
       revision: 1,
-    });
+    }, { autoStart: authorization.autoCycle, authorization });
   }
 
   ingestFeedback(
     record: EvalFeedbackRecord,
-    options: { sourceAvailable?: boolean } = {},
+    options: { sourceAvailable?: boolean; source?: string | null } = {},
   ): DiscoveryIngestResult {
     const scenarioId = record.scenarioId;
     if (!scenarioId) return { ignored: true };
@@ -310,9 +320,9 @@ export class DiscoveryEngine {
       evidenceId,
     });
     const existing = this.store.getSignal(signalId);
-    // Explicit withdrawal/change updates an existing feedback signal even while observation is
-    // closed; brand-new passive signals require scenario authorization.
-    if (!existing && !this.scenarioAllowsDiscovery(scenarioId)) return { ignored: true };
+    const observedAt = existing ? record.updatedAt : record.createdAt;
+    const authorization = this.authorizeDiscovery(scenarioId, { source: options.source, observedAt });
+    if (!authorization.record) return { ignored: true };
     const active = record.rating === "unsolved";
     const reason = record.reasonCode;
     const category = existing?.category ?? `feedback:${reason ?? "unsolved"}`;
@@ -334,7 +344,7 @@ export class DiscoveryEngine {
         observedAt: record.updatedAt,
         revision: record.revision,
       },
-      { autoStart: this.scenarioAllowsDiscovery(scenarioId) },
+      { autoStart: authorization.autoCycle, authorization },
     );
   }
 
@@ -343,7 +353,7 @@ export class DiscoveryEngine {
       revision: number;
       observedAt: number;
     },
-    options: { autoStart?: boolean } = {},
+    options: { autoStart?: boolean; authorization?: DiscoveryAuthorization } = {},
   ): DiscoveryIngestResult {
     const now = this.now();
     const id = discoverySignalIdForKey({
@@ -454,8 +464,8 @@ export class DiscoveryEngine {
       }
     }
 
-    if (signal.active && issue && options.autoStart !== false) {
-      const auto = this.maybeAutoStart(issue);
+    if (signal.active && issue && options.autoStart && options.authorization) {
+      const auto = this.maybeAutoStart(issue, options.authorization);
       if (auto) {
         issue = auto.issue;
         return {
@@ -597,15 +607,17 @@ export class DiscoveryEngine {
   // Link / intent protected cycle creation
   // -------------------------------------------------------------------------
 
-  private autoStartsToday(now: number): number {
+  private autoStartsToday(scenarioId: string, now: number): number {
     const start = utcDayStart(now);
     const end = start + 86_400_000;
+    const issueById = new Map(this.store.listIssues().map((issue) => [issue.id, issue]));
     return this.store
       .listLinks()
       .filter(
         (link) =>
           link.trigger === "auto" &&
           link.status !== "failed" &&
+          issueById.get(link.issueId)?.scenarioId === scenarioId &&
           link.createdAt >= start &&
           link.createdAt < end,
       ).length;
@@ -618,18 +630,19 @@ export class DiscoveryEngine {
     return signal;
   }
 
-  private maybeAutoStart(issue: DiscoveryIssue): DiscoveryAcceptResult | null {
+  private maybeAutoStart(issue: DiscoveryIssue, authorization: DiscoveryAuthorization): DiscoveryAcceptResult | null {
     if (issue.status !== "open" || issue.cycleId) return null;
-    if (!this.scenarioAllowsDiscovery(issue.scenarioId)) return null;
+    if (!authorization.record || !authorization.autoCycle) return null;
+    if (authorization.maxStartsPerUtcDay <= 0) return null;
     const active = this.activeSignalsForIssue(issue.id);
     if (uniqueRunCount(active) < 2) return null;
     const hasExplicit = active.some((signal) => signal.kind === "correction" || signal.kind === "feedback");
     if (!hasExplicit) return null; // pure tool failures prefer EvalAdvice, never auto-create
     const primary = this.primaryIsUsable(issue, active);
     if (!primary) return null;
-    if (this.autoStartsToday(this.now()) >= this.maxAutoStartsPerUtcDay) return null;
+    if (this.autoStartsToday(issue.scenarioId, this.now()) >= authorization.maxStartsPerUtcDay) return null;
     try {
-      return this.createCycleForIssue(issue, "auto", primary, active);
+      return this.createCycleForIssue(issue, "auto", primary, active, { authorization });
     } catch {
       // Failure is recorded in link/intent/issue audit; never interrupt the chat run.
       return null;
@@ -654,6 +667,7 @@ export class DiscoveryEngine {
     generation: number,
     intentId: string,
     signals: DiscoverySignal[],
+    policyMeta: { mode: ScenarioPolicyMode; policyRevision: number } | null,
   ): EvalDiscoveryEvidence {
     return {
       observedAt: primary.observedAt,
@@ -669,6 +683,7 @@ export class DiscoveryEngine {
       generation,
       intentId,
       signalIds: signals.slice(0, 100).map((signal) => signal.id),
+      ...(policyMeta ? { policyRevision: policyMeta.policyRevision, policyMode: policyMeta.mode } : {}),
     } as EvalDiscoveryEvidence;
   }
 
@@ -677,8 +692,9 @@ export class DiscoveryEngine {
     trigger: "auto" | "manual",
     primary: DiscoverySignal,
     active: DiscoverySignal[],
-    actorId?: string,
+    options: { actorId?: string; authorization?: DiscoveryAuthorization } = {},
   ): DiscoveryAcceptResult {
+    const actorId = options.actorId;
     if (!this.scenarioExists(issue.scenarioId)) {
       throw new RuntimeError("NOT_FOUND", `场景不存在：${issue.scenarioId}`);
     }
@@ -730,9 +746,12 @@ export class DiscoveryEngine {
     this.store.saveIssue(preIssue);
     let cycle: EvalCycle;
     try {
+      const policyMeta = options.authorization
+        ? { mode: options.authorization.mode, policyRevision: options.authorization.policyRevision }
+        : this.scenarioPolicyMeta(issue.scenarioId);
       cycle = this.createCycle(
         this.buildCycleInput(issue, primary, trigger),
-        this.cycleEvidence(issue, primary, generation, intentId, active),
+        this.cycleEvidence(issue, primary, generation, intentId, active, policyMeta),
         plannedCycleId,
       );
     } catch {
@@ -774,6 +793,18 @@ export class DiscoveryEngine {
       ],
     };
     this.store.saveIssue(linkedIssue);
+    if (trigger === "auto" && options.authorization && (options.authorization.mode === "assist" || options.authorization.mode === "improve")) {
+      try {
+        this.onAutoCycleCreated?.(cycle, {
+          scenarioId: issue.scenarioId,
+          issueId: issue.id,
+          mode: options.authorization.mode,
+          policyRevision: options.authorization.policyRevision,
+        });
+      } catch {
+        // Auto automation launch is best-effort; the draft cycle/link remain durable.
+      }
+    }
     return { issue: linkedIssue, cycle, link, created: true };
   }
 
@@ -825,7 +856,9 @@ export class DiscoveryEngine {
     }
     const active = this.activeSignalsForIssue(issue.id);
     const primary = this.choosePrimaryForAccept(issue, active, options.primarySignalId);
-    return this.createCycleForIssue(issue, "manual", primary, active, options.actorId);
+    return this.createCycleForIssue(issue, "manual", primary, active, {
+      ...(options.actorId ? { actorId: options.actorId } : {}),
+    });
   }
 
   dismissDiscoveryIssue(issueId: string, input: DiscoveryReviewInput = {}): DiscoveryIssue {
