@@ -1,6 +1,6 @@
 # M8.5｜独立验收、业务试点与回退
 
-**状态（2027-01-01）：离线可执行项已执行，结论 `OFFLINE_READY`。** T01–T38 通过或部分通过（T30/T31 无浏览器自动化，T34 附性能建议目标未达注记），逐项证据见 [实施与验收报告](acceptance-report.md) §4 与 `artifacts/m8/local-dev/matrix.md`；T39–T40（Q03 真实盲评与试点）未执行，保持阻塞（未授权）。所有行初始均未执行，下表是对代理交付物的检查标准；G5 分 `OFFLINE_READY`、`PILOT_APPROVED`、`LIMITED_RELEASE` 三种结论。软件离线可用、在有限场景证明有效和批准扩大范围是不同决策。
+**状态（2027-01-01）：离线可执行项已执行，结论 `OFFLINE_READY`。** T01–T38 通过或部分通过（T30/T31 无浏览器自动化；T34/T35 性能建议目标经读路径优化后达标，阈值未改），逐项证据见 [实施与验收报告](acceptance-report.md) §4 与 `artifacts/m8/local-dev/matrix.md`；T39–T40（Q03 真实盲评与试点）未执行，保持阻塞（未授权）。所有行初始均未执行，下表是对代理交付物的检查标准；G5 分 `OFFLINE_READY`、`PILOT_APPROVED`、`LIMITED_RELEASE` 三种结论。软件离线可用、在有限场景证明有效和批准扩大范围是不同决策。
 
 ## Q01 · 固定数据、可复演报告与性能｜离线 QA
 

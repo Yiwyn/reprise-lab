@@ -21,7 +21,7 @@
 |---|---|
 | `pnpm build` | 通过（protocol / runtime / server / web） |
 | `pnpm typecheck` | 通过（4 个包全部 0 错误） |
-| `pnpm test` | **835 tests 全通过**：protocol 44、runtime 658（50 文件）、server 48（6 文件）、web 85（6 文件） |
+| `pnpm test` | **836 tests 全通过**：protocol 44、runtime 659（50 文件）、server 48（6 文件）、web 85（6 文件） |
 | `node e2e/smoke.mjs` | **357/357 checks passed**（M4 记忆段按 M8 契约重写，其余 M1–M7 检查保持通过） |
 | `node e2e/m8.mjs` | **M8 E2E: 51 passed, 0 failed**（见 §3 流程） |
 | `pnpm bench:m8:offline --public` | 退出 0；`PUBLIC_ONLY 40/48`；`OFFLINE_READY` |
@@ -46,12 +46,12 @@
 
 | 场景 | 目标 | 实测 |
 |---|---|---|
-| 经验 1,000 卡（选择 + 渲染，500 次混合） | p95 ≤30ms、p99 ≤50ms、超时跳过 ≤1%，且报召回率 | p95 ≈1.3ms、p99 ≈1.4–1.9ms、跳过 0/500、召回@1 400/400 = 100% → PASS |
-| 普通记忆 1,000 条热检索 | 建议 p95 ≤30ms | **p95 32.8–33.1ms（建议目标未达，已记录剖析，未事后改阈值）**；0/500 超时；workspace 作用域 p95 ≈23ms，scenario 作用域（扫描全部 1,000 条）≈33ms |
-| 普通记忆 10,000 条 | 另报实测 | p50 ≈240ms、p95 ≈358ms、p99 ≈405ms、索引重建 ≈326ms、冷启动 p50 ≈312ms（仅报告） |
+| 经验 1,000 卡（选择 + 渲染，500 次混合） | p95 ≤30ms、p99 ≤50ms、超时跳过 ≤1%，且报召回率 | p95 ≈1.3ms、p99 ≈1.4ms、跳过 0/500、召回@1 400/400 = 100% → PASS |
+| 普通记忆 1,000 条热检索 | 建议 p95 ≤30ms | **p95 14.6–14.9ms → 达标（优化前 32.8–33.1ms，阈值未改）**；0/500 超时；workspace 作用域 p95 ≈10.6ms，scenario 作用域（扫描全部 1,000 条）≈15.6ms |
+| 普通记忆 10,000 条 | 另报实测 | p50 ≈123ms、p95 ≈180ms、p99 ≈187ms、索引重建 ≈319ms、冷启动 p50 ≈317ms（优化前 p95 ≈358–361ms；仅报告） |
 | 经验 100 卡 | — | p95 ≈0.11ms |
 
-建议目标未达的原因：`MemoryStore` 按设计在每次查询前重新读取并校验全部作用域内 Markdown 文件（摘要 + 形态校验）后再排序；1,000 条时约 33ms，与建议目标 30ms 仅差约 3ms。runner 将结果标为 `PASS_WITH_SUGGESTED_TARGET_MISSED` 并在控制台输出 warning，exit 0；是否据此阻塞发布由 Q02 验收人决定。
+性能优化（未改阈值与指标口径）：原实现每次查询对全部作用域内记录重新 `parseMemoryFile` + `memoryRecordDigest`（含重复计算索引行摘要）才能核对磁盘实况。优化后每次查询仍重新读取全部作用域内 Markdown 文件字节并与索引中的 `digest` 列核对；只有当本次读到的字节与上次已解析的字节完全一致时才复用解析结果与摘要（字节不一致即重新解析、摘要不一致即定向重建索引行），外部改动、恢复原字节、损坏覆盖均在下次读取立即生效（`memory-store.test.ts` 新增 T07 缓存安全单测）。索引校验查询只取 `(id, digest)` 两列；索引重建时顺带预热缓存。结果 1,000 条热检索 p95 32.8–33.1ms → 14.6–14.9ms，10,000 条 p95 ≈358–361ms → ≈180ms；runner verdict 由 `PASS_WITH_SUGGESTED_TARGET_MISSED` 变为 `PASS`，exit 0。
 
 ## 3. 端到端演示（Q02，`e2e/m8.mjs`，隔离副本 + 本地 mock 模型）
 
@@ -88,7 +88,7 @@
 | T30 | 服务端审批门禁 `checkApproval` + 409 `dependency_changed`/`review_source` 测试（runtime 单元）；HTTP 审批拒绝路径 `experience.test.ts`；浏览器弹窗回滚场景见 §5 | 部分（无浏览器自动化） |
 | T31 | 前端 `packages/web` 类型检查、构建、`components/m8/helpers.test.ts`（前缀/覆盖/冲突/确认/清除/键盘可读性逻辑）；真实浏览器窄屏/键盘/读屏未自动验证 | 部分（无浏览器自动化） |
 | T32–T33 | `experience-exposure.test.ts`（改票/撤销不重复计数、未知发送拒绝、skip_next 只消费一次）+ `e2e/m8.mjs`（真实对话流程） | 通过 |
-| T34–T35 | `pnpm bench:m8:offline --public` / `--sealed`；`artifacts/m8/local-dev/{matrix.md,performance.md,public-summary.json,sealed-summary.json}` | 通过（性能建议目标一项未达，已记录） |
+| T34–T35 | `pnpm bench:m8:offline --public` / `--sealed`；`artifacts/m8/local-dev/{matrix.md,performance.md,public-summary.json,sealed-summary.json}` | 通过（含性能建议目标 memory 1,000 p95 ≤30ms） |
 | T36 | `e2e/m8.mjs` 流程 A（手工卡等价路径：证据→校准→受控实验→模拟批准→场景授权→新会话命中且只给方法）；真实发布提炼 `from-release` 成功路径由 runtime 单元测试覆盖，未在 e2e HTTP 中打通 | 通过（隔离 demo） |
 | T37 | `e2e/m8.mjs`（润色被拒、撤回后新请求无经验、重启持久化、旧记录保留）；`context-kernel.test.ts`（同轮撤回） | 通过 |
 | T38 | `e2e/smoke.mjs`（普通记忆与隔离评测回归）；`e2e/m8.mjs`（关闭策略后不再注入） | 通过 |
@@ -98,7 +98,7 @@
 
 1. **Q03 未执行**：没有真实授权、真实盲评、灰度或线上流量；本报告不宣称真实业务提升。`PILOT_APPROVED` / `LIMITED_RELEASE` 需业务验收人按 `docs/m8/05-validation.md` Q03 逐卡执行。
 2. **无浏览器自动化证据**：仓库没有 Playwright 等浏览器驱动；W02/W03 前端通过类型检查、构建、单元测试与 HTTP/WS e2e 验证，但 T30/T31 要求的真实浏览器交互（明暗主题、窄屏、200% 缩放、键盘导航、读屏、截图）未自动执行，需人工按 `docs/m8/04-product.md` 验收。
-3. **性能建议目标**：普通记忆 1,000 条热检索 p95 实测 32.8–33.1ms，略高于建议 ≤30ms；策略为记录剖析、不改阈值（本报告与 `performance.md` 均保留原始数值）。
+3. **性能建议目标**：普通记忆 1,000 条热检索初始实测 p95 32.8–33.1ms，略高于建议 ≤30ms，当时按“记录剖析、不改阈值”处理；后续优化 `MemoryStore` 读路径（每次读取仍核对实际文件字节与索引摘要，仅对字节完全一致的记录复用解析/摘要缓存，索引校验只取 `(id, digest)`）后复测 p95 14.6–14.9ms，建议目标已达标，阈值与指标口径未改（本报告与 `performance.md` 均保留优化前后数值）。
 4. **`from-release` 成功路径**：投影/证据分类/去重/答案泄漏检查在 runtime 单元测试中用假 EvidenceProvider 与只读 VersionService 适配器覆盖；HTTP e2e 只覆盖校验/404，未构造真实 M7 发布记录打通到 `POST /api/experiences/from-release` 成功响应。
 5. **使用记录完整性指标**：layer 1 纯选择层记 `N/A`；发送证据由内核捕获测试（`context-kernel.test.ts`）与 `e2e/m8.mjs`（`experience-use` = sent）覆盖。
 6. **会话归属**：本地单用户模型下，普通 AK 可访问会话级 `experience-use` / 偏好 / 反馈路由，但服务端先校验会话真实存在（未知/畸形 id 返回 404 `SESSION_NOT_FOUND`）；不存在多用户租户隔离。

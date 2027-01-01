@@ -1,6 +1,6 @@
 # M8 任务台账与代理交接模板
 
-**阶段状态：离线实施与验收完成（2027-01-01，结论 `OFFLINE_READY`；Q03 阻塞·未授权，未签收）。** 本台账已在实施完成后回填：除 Q03 外 19 张卡均已交付并有可复演证据，W02 记为“部分通过”（无浏览器自动化），Q01 附性能建议目标未达注记。每卡由独立验收人对照 [验收矩阵](05-validation.md) 与 [实施与验收报告](acceptance-report.md) 签收；Q03 需要授权的真实业务复核保持阻塞，`PILOT_APPROVED` / `LIMITED_RELEASE` 未执行。任务依赖以 [派工总册](README.md) 为准；实现约定见 [implementation-notes.md](implementation-notes.md)。
+**阶段状态：离线实施与验收完成（2027-01-01，结论 `OFFLINE_READY`；Q03 阻塞·未授权，未签收）。** 本台账已在实施完成后回填：除 Q03 外 19 张卡均已交付并有可复演证据，W02 记为“部分通过”（无浏览器自动化），Q01 性能建议目标经读路径优化后达标（阈值未改）。每卡由独立验收人对照 [验收矩阵](05-validation.md) 与 [实施与验收报告](acceptance-report.md) 签收；Q03 需要授权的真实业务复核保持阻塞，`PILOT_APPROVED` / `LIMITED_RELEASE` 未执行。任务依赖以 [派工总册](README.md) 为准；实现约定见 [implementation-notes.md](implementation-notes.md)。
 
 状态：待接 → 执行中 → 待验收 → 通过；有问题标阻塞或退回。`—` 表示未填写，不表示已验证。标准工时为实施估算，表中合计 43–68 人日，不含等待授权和观察期。证据一栏指向可复演测试/命令；“通过”仅指该卡的离线软件交付验收，不代表真实流量收益。
 
@@ -23,7 +23,7 @@
 | W01 | 内部服务和并发前提 | T28–T29 | 2–3 | 实施 / 独立复核 | `server/src/experience-routes.ts`、`runtime/src/experience/service.ts` | 通过 | `server/test/experience.test.ts`（19 tests） |
 | W02 | 管理与审核台 | T30–T31 | 3–4 | 实施 / 独立复核 | `web/src/pages/MemoryPage.tsx`、`components/m8/**` | 部分通过 | typecheck/build、`helpers.test.ts`；真实浏览器交互（T30/T31）无自动化驱动，未自动验证 |
 | W03 | 对话解释与使用反馈 | T32–T33 | 2–3 | 实施 / 独立复核 | `web` 聊天/场景策略/发布入口 | 通过 | `e2e/m8.mjs`（解释/反馈/跳过/策略/入口请求）；前端构建通过 |
-| Q01 | 独立验收题和性能报告 | T34–T35 | 2–3 | 实施 / 独立复核 | `scripts/bench-m8.ts`、`scripts/m8-bench/*` | 通过（附注） | `--public` 40/48、`--sealed` 48/48、全部指标 PASS；性能建议目标 memory 1,000 p95 32.8–33.1ms 未达 ≤30ms，已记录未改阈值 |
+| Q01 | 独立验收题和性能报告 | T34–T35 | 2–3 | 实施 / 独立复核 | `scripts/bench-m8.ts`、`scripts/m8-bench/*` | 通过 | `--public` 40/48、`--sealed` 48/48、全部指标 PASS；性能建议目标 memory 1,000 热检索 p95 14.6–14.9ms ≤30ms（优化前 32.8–33.1ms，阈值未改）；`memory-store.test.ts` 新增 T07 缓存安全单测 |
 | Q02 | 集成回归与恢复签收 | T36–T38 | 2–3 | 实施 / 独立复核 | `e2e/{smoke,m8}.mjs`、mock-llm | 通过（离线） | smoke 357/357、M8 E2E 51/51；`artifacts/m8/local-dev/{environment,recovery,matrix}.md` |
 | Q03 | 真实盲评与试点决定 | T39–T40 | 2–3 | — | — | 阻塞（未授权） | 无真实授权/盲评/灰度；空白模板 `artifacts/m8/local-dev/decision.md`，不得标“通过” |
 

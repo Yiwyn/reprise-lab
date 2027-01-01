@@ -671,7 +671,7 @@ export function runPerformance(buildId: string): PerfReport {
     const sc = item.hotRetrievalByScope.scenario;
     const missed = item.targets.some((target) => target.verdict === "FAIL");
     profilingNotes.push(
-      `memory ${item.records}: hot retrieval re-reads and re-verifies every in-scope Markdown record per query (MemoryStore.loadVerifiedRecords: readFileSync + parse + digest verification) and then scores all visible records; workspace-scope queries touch ${item.recordScopeDistribution.workspace} records (p95 ${ws.p95}ms), scenario-scope queries touch all ${item.records} records (p95 ${sc.p95}ms); mixed 70/30 workload p95 ${item.hotRetrievalMs.p95}ms (p99 ${item.hotRetrievalMs.p99}ms).${missed ? " Suggested 30ms target missed; threshold recorded as-is, not altered post hoc." : ""}`,
+      `memory ${item.records}: hot retrieval re-reads every in-scope Markdown record per query and verifies its digest against the index (MemoryStore.loadVerifiedRecords); the parsed record + digest are cached per record and reused only when the freshly read bytes are identical, so external edits still trigger a targeted index repair, and the index lookup reads only (id, digest) columns; visible records are then scored; workspace-scope queries touch ${item.recordScopeDistribution.workspace} records (p95 ${ws.p95}ms), scenario-scope queries touch all ${item.records} records (p95 ${sc.p95}ms); mixed 70/30 workload p95 ${item.hotRetrievalMs.p95}ms (p99 ${item.hotRetrievalMs.p99}ms).${missed ? " Suggested 30ms target missed; threshold recorded as-is, not altered post hoc." : ""}`,
     );
   }
   const exp1000 = experience.find((item) => item.cards === 1000);

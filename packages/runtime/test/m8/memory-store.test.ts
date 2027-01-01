@@ -458,6 +458,47 @@ describe("M8.1 K01 store — empty init, rebuild, external edits and workspace i
     expect(store.list({ scope: "all", scenarioId: "ops" }).items.map((s) => s.id)).toEqual([second.id]);
     store.dispose();
   });
+
+  it("T07 verification cache never hides external changes: same-length edits, reverts and corruption are re-read every time", () => {
+    const store = makeStore();
+    const created = store.create(createInput({ requestId: "r1", content: "缓存前内容" }), ADMIN);
+    // First reads populate the per-record verification cache.
+    expect(store.visibleRecords(wsScope()).map((r) => r.content)).toEqual(["缓存前内容"]);
+    expect(store.recall(wsScope(), "缓存前内容", 3).map((r) => r.id)).toEqual([created.id]);
+
+    // Same-length external edit after a cached read is reflected immediately.
+    const edited: MemoryRecord = {
+      ...created.record,
+      revision: 2,
+      updatedAt: created.record.updatedAt + 5,
+      content: "缓存后内容",
+    };
+    expect(edited.content.length).toBe(created.record.content.length);
+    writeRecordFileExternal(home, "w_test", edited);
+    const afterEdit = store.visibleRecords(wsScope());
+    expect(afterEdit.map((r) => r.content)).toEqual(["缓存后内容"]);
+    expect(afterEdit[0].revision).toBe(2);
+    expect(store.getDetail(created.id).revision).toBe(2);
+
+    // Reverting the file to its original bytes is detected too.
+    writeRecordFileExternal(home, "w_test", created.record);
+    expect(store.visibleRecords(wsScope()).map((r) => r.content)).toEqual(["缓存前内容"]);
+
+    // An unparseable external overwrite must never be served from cache.
+    writeFileSync(path.join(memoryDir(home, "w_test"), `${created.id}.md`), "not a memory file", "utf8");
+    expect(store.visibleRecords(wsScope())).toEqual([]);
+    expect(store.listAnomalies().some((anomaly) => anomaly.id === created.id)).toBe(true);
+
+    // Returned records are fresh instances: caller mutation never poisons later reads.
+    const second = store.create(createInput({ requestId: "r2", content: "第二条" }), ADMIN);
+    const firstRead = store.visibleRecords(wsScope()).find((record) => record.id === second.id)!;
+    firstRead.content = "被调用方改动";
+    firstRead.tags.push("x");
+    const nextRead = store.visibleRecords(wsScope()).find((record) => record.id === second.id)!;
+    expect(nextRead.content).toBe("第二条");
+    expect(nextRead.tags).toEqual([]);
+    store.dispose();
+  });
 });
 
 describe("M8.1 K01 store — fault windows (T07/T10)", () => {

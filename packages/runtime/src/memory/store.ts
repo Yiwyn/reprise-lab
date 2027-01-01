@@ -361,11 +361,26 @@ type DiskRecord =
   | { kind: "invalid"; reason: string }
   | { kind: "unreadable"; error: unknown };
 
-type MongoRow = Record<string, unknown>;
+/**
+ * In-memory verification cache: last verified raw Markdown text, parsed record
+ * and digest for one record file. Pure function of the raw file bytes — a read
+ * only reuses an entry when the freshly read bytes are identical, so external
+ * edits are still detected on every read path.
+ */
+interface VerifiedDiskEntry {
+  raw: string;
+  record: MemoryRecord;
+  digest: string;
+}
 
 // ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
+
+/** Fresh record instance per read so callers can never mutate cached state. */
+function cloneMemoryRecord(record: MemoryRecord): MemoryRecord {
+  return { ...record, tags: [...record.tags] };
+}
 
 /** First non-empty line of the content, collapsed and truncated to 40 code points. */
 export function deriveMemoryTitle(content: string): string {
@@ -461,38 +476,6 @@ function recordParams(record: MemoryRecord, workspaceId: string): unknown[] {
   ];
 }
 
-function rowToRecord(row: MongoRow): MemoryRecord {
-  let tags: string[] = [];
-  try {
-    const parsed = JSON.parse(String(row.tags ?? "[]")) as unknown;
-    if (Array.isArray(parsed)) tags = parsed.filter((tag): tag is string => typeof tag === "string");
-  } catch {
-    tags = [];
-  }
-  return {
-    memorySchema: MEMORY_SCHEMA_VERSION,
-    id: String(row.id),
-    workspaceId: String(row.workspace_id),
-    scope: row.scope as MemoryScopeKind,
-    scenarioId: (row.scenario_id as string | null) ?? null,
-    scenarioGeneration: (row.scenario_generation as string | null) ?? null,
-    revision: Number(row.revision),
-    title: String(row.title),
-    tags,
-    source: row.source as MemorySource,
-    sourceSessionId: (row.source_session_id as string | null) ?? null,
-    kind: row.kind as MemoryKind,
-    factKey: (row.fact_key as string | null) ?? null,
-    state: row.state as MemoryRecord["state"],
-    createdAt: Number(row.created_at),
-    updatedAt: Number(row.updated_at),
-    expiresAt: row.expires_at === null || row.expires_at === undefined ? null : Number(row.expires_at),
-    confirmedAt: row.confirmed_at === null || row.confirmed_at === undefined ? null : Number(row.confirmed_at),
-    supersedes: (row.supersedes as string | null) ?? null,
-    content: String(row.content),
-  };
-}
-
 // ===========================================================================
 // MemoryStore
 // ===========================================================================
@@ -523,6 +506,7 @@ export class MemoryStore {
   private dependentLookup: MemoryDependentLookup | null = null;
   private scenarioGenerationResolver: ((scenarioId: string) => string | null) | null = null;
   private readonly heldLocks = new Set<string>();
+  private diskCache = new Map<string, VerifiedDiskEntry>();
 
   constructor(options: MemoryStoreOptions) {
     this.agentHome = path.resolve(options.agentHome);
@@ -584,6 +568,7 @@ export class MemoryStore {
   dispose(): void {
     this.previews.clear();
     this.listeners.clear();
+    this.diskCache.clear();
     if (!this.db) return;
     try {
       this.db.close();
@@ -748,6 +733,7 @@ export class MemoryStore {
     }
 
     const records: MemoryRecord[] = [];
+    const rawById = new Map<string, string>();
     for (const name of [...names].sort(idCompare)) {
       if (!name.endsWith(".md")) continue;
       const stem = name.slice(0, -3);
@@ -766,6 +752,7 @@ export class MemoryStore {
       }
       if (this.tombstoneIds.has(parsed.record.id)) continue;
       records.push(parsed.record);
+      rawById.set(parsed.record.id, raw);
     }
 
     const placeholders = INDEX_COLUMN_COUNT;
@@ -791,6 +778,15 @@ export class MemoryStore {
       db.prepare("DELETE FROM memory_index WHERE workspace_id = ?").run(this.workspaceId);
       db.exec(`INSERT INTO memory_index (${INDEX_COLUMNS}) SELECT ${INDEX_COLUMNS} FROM temp.memory_index_rebuild`);
       db.exec("COMMIT");
+      // Rebuild already read + parsed every file and computed every digest:
+      // seed the verification cache from it (entries re-verify bytes on read).
+      const nextCache = new Map<string, VerifiedDiskEntry>();
+      for (const record of records) {
+        const raw = rawById.get(record.id);
+        const digest = expected.get(record.id);
+        if (raw !== undefined && digest !== undefined) nextCache.set(record.id, { raw, record, digest });
+      }
+      this.diskCache = nextCache;
     } catch (err) {
       try {
         db.exec("ROLLBACK");
@@ -1185,6 +1181,7 @@ export class MemoryStore {
   private completeTombstones(): void {
     for (const tombstone of this.readAllTombstones()) {
       this.tombstoneIds.add(tombstone.id);
+      this.diskCache.delete(tombstone.id);
       const file = this.recordPath(tombstone.id);
       if (existsSync(file)) {
         try {
@@ -1320,18 +1317,35 @@ export class MemoryStore {
 
   private readDiskRecord(id: string): DiskRecord {
     if (!MEMORY_ID_PATTERN.test(id)) return { kind: "invalid", reason: "invalid_id" };
-    if (this.tombstoneIds.has(id)) return { kind: "missing" };
+    if (this.tombstoneIds.has(id)) {
+      this.diskCache.delete(id);
+      return { kind: "missing" };
+    }
     let raw: string;
     try {
       raw = readFileSync(this.recordPath(id), "utf8");
     } catch (err) {
       const code = (err as NodeJS.ErrnoException | undefined)?.code;
-      if (code === "ENOENT" || code === "ENOTDIR") return { kind: "missing" };
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        this.diskCache.delete(id);
+        return { kind: "missing" };
+      }
       return { kind: "unreadable", error: err };
     }
+    // Bytes are re-read on every call; the cached parse/digest is reused only
+    // when the bytes are identical, so it is exactly the fresh parse result.
+    const cached = this.diskCache.get(id);
+    if (cached !== undefined && cached.raw === raw) {
+      return { kind: "ok", record: cloneMemoryRecord(cached.record), digest: cached.digest };
+    }
     const parsed = parseMemoryFile(raw, id, this.workspaceId);
-    if (!parsed.ok) return { kind: "invalid", reason: parsed.reason };
-    return { kind: "ok", record: parsed.record, digest: memoryRecordDigest(parsed.record) };
+    if (!parsed.ok) {
+      this.diskCache.delete(id);
+      return { kind: "invalid", reason: parsed.reason };
+    }
+    const digest = memoryRecordDigest(parsed.record);
+    this.diskCache.set(id, { raw, record: parsed.record, digest });
+    return { kind: "ok", record: cloneMemoryRecord(parsed.record), digest };
   }
 
   // -------------------------------------------------------------------------
@@ -1353,29 +1367,29 @@ export class MemoryStore {
     this.requireDb().prepare("DELETE FROM memory_index WHERE workspace_id = ? AND id = ?").run(this.workspaceId, id);
   }
 
-  private queryIndexRows(scope?: MemoryScopeRef): MemoryRecord[] {
+  private queryIndexDigests(scope?: MemoryScopeRef): Array<{ id: string; digest: string }> {
     const db = this.requireDb();
-    let rows: MongoRow[];
+    let rows: Array<{ id?: unknown; digest?: unknown }>;
     if (!scope) {
       rows = db
-        .prepare("SELECT * FROM memory_index WHERE workspace_id = ? ORDER BY updated_at DESC, id ASC")
-        .all(this.workspaceId) as MongoRow[];
+        .prepare("SELECT id, digest FROM memory_index WHERE workspace_id = ? ORDER BY updated_at DESC, id ASC")
+        .all(this.workspaceId) as Array<{ id?: unknown; digest?: unknown }>;
     } else if (classifyMemoryScope(scope) === "workspace") {
       rows = db
         .prepare(
-          "SELECT * FROM memory_index WHERE workspace_id = ? AND scope = 'workspace' ORDER BY updated_at DESC, id ASC",
+          "SELECT id, digest FROM memory_index WHERE workspace_id = ? AND scope = 'workspace' ORDER BY updated_at DESC, id ASC",
         )
-        .all(this.workspaceId) as MongoRow[];
+        .all(this.workspaceId) as Array<{ id?: unknown; digest?: unknown }>;
     } else {
       rows = db
         .prepare(
-          `SELECT * FROM memory_index WHERE workspace_id = ?
+          `SELECT id, digest FROM memory_index WHERE workspace_id = ?
              AND (scope = 'workspace' OR (scope = 'scenario' AND scenario_id = ? AND scenario_generation = ?))
            ORDER BY updated_at DESC, id ASC`,
         )
-        .all(this.workspaceId, scope.scenarioId, scope.scenarioGeneration) as MongoRow[];
+        .all(this.workspaceId, scope.scenarioId, scope.scenarioGeneration) as Array<{ id?: unknown; digest?: unknown }>;
     }
-    return rows.map(rowToRecord);
+    return rows.map((row) => ({ id: String(row.id), digest: String(row.digest) }));
   }
 
   /**
@@ -1387,16 +1401,18 @@ export class MemoryStore {
    */
   private loadVerifiedRecords(scope?: MemoryScopeRef): MemoryRecord[] {
     this.ensureIndexHealthy();
-    const rows = this.queryIndexRows(scope);
+    const rows = this.queryIndexDigests(scope);
     const out: MemoryRecord[] = [];
     for (const indexed of rows) {
       if (this.tombstoneIds.has(indexed.id)) {
         this.deleteIndexRow(indexed.id);
+        this.diskCache.delete(indexed.id);
         continue;
       }
       const disk = this.readDiskRecord(indexed.id);
       if (disk.kind === "missing") {
         this.deleteIndexRow(indexed.id);
+        this.diskCache.delete(indexed.id);
         continue;
       }
       if (disk.kind === "unreadable") {
@@ -1414,10 +1430,10 @@ export class MemoryStore {
           at: this.trustedNow(),
         });
         this.deleteIndexRow(indexed.id);
+        this.diskCache.delete(indexed.id);
         continue;
       }
-      const indexedDigest = memoryRecordDigest(indexed);
-      if (indexedDigest !== disk.digest) {
+      if (indexed.digest !== disk.digest) {
         // External edit detected: targeted rebuild of this row.
         this.upsertIndexRow(disk.record);
       }
@@ -1615,6 +1631,7 @@ export class MemoryStore {
     const at = this.trustedNow();
     this.writeTombstone(current, at);
     this.tombstoneIds.add(current.id);
+    this.diskCache.delete(current.id);
     const target = this.recordPath(current.id);
     try {
       unlinkSync(target);
