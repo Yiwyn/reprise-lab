@@ -311,6 +311,7 @@ export const zh = {
   scenarioPolicyAutoPostCheckOn: "已启用",
   scenarioFormBasic: "基本信息",
   scenarioFormRuntime: "运行配置",
+  scenarioFormPolicy: "自动推进策略",
   scenarioFormAccess: "权限与规则",
   scenarioPolicyLimitDaily: "每日限额与保留",
   scenarioPolicyLimitAttempt: "单次尝试限额",

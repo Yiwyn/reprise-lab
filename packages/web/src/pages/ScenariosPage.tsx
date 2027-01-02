@@ -254,13 +254,60 @@ function InfoRow({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-/** Section inside a modal form; sections are separated by a hairline. */
+/** Section inside a modal tab. */
 function FormSection({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <section className="flex flex-col gap-3 border-t border-separator pt-4 first:border-t-0 first:pt-0">
+    <section className="flex flex-col gap-3">
       <h3 className="text-xs font-semibold text-foreground">{title}</h3>
       {children}
     </section>
+  );
+}
+
+/** Tab strip shared by the scenario view and edit modals. */
+function ModalTabBar<K extends string>({
+  tabs,
+  active,
+  onChange,
+  ariaLabel,
+  testIdPrefix,
+}: {
+  tabs: Array<{ key: K; label: string; count?: number }>;
+  active: K;
+  onChange: (key: K) => void;
+  ariaLabel: string;
+  testIdPrefix: string;
+}) {
+  return (
+    <div role="tablist" aria-label={ariaLabel} className="-mt-1 flex flex-wrap items-center gap-1 border-b border-separator">
+      {tabs.map((item) => {
+        const selected = active === item.key;
+        return (
+          <button
+            key={item.key}
+            type="button"
+            role="tab"
+            aria-selected={selected}
+            data-testid={`${testIdPrefix}-${item.key}`}
+            onClick={() => onChange(item.key)}
+            className={`-mb-px flex items-center gap-1.5 border-b-2 px-2.5 pb-2 pt-1 text-xs font-medium transition-colors ${
+              selected ? "border-accent text-foreground" : "border-transparent text-muted hover:text-foreground"
+            }`}
+          >
+            {item.label}
+            {item.count !== undefined && (
+              <span
+                className={`rounded-full px-1.5 py-0.5 text-[10px] leading-none ${
+                  selected ? "bg-accent-soft text-accent-soft-foreground" : "bg-surface-secondary text-muted"
+                }`}
+              >
+                {item.count}
+              </span>
+            )}
+          </button>
+        );
+      })}
+    </div>
   );
 }
 
@@ -536,6 +583,8 @@ function ModalShell({
 
 // ---- Scenario create/edit modal ---------------------------------------------
 
+type ScenarioFormTab = "basic" | "runtime" | "access" | "policy";
+
 function ScenarioFormModal({
   form,
   editingId,
@@ -561,14 +610,22 @@ function ScenarioFormModal({
   onSave: () => void;
   onCancel: () => void;
 }) {
+  const [tab, setTab] = useState<ScenarioFormTab>("basic");
   const close = () => {
     if (!saving) onCancel();
   };
+  const title = editingId ? zh.scenariosEdit : zh.scenariosNew;
+  const tabs: Array<{ key: ScenarioFormTab; label: string }> = [
+    { key: "basic", label: zh.scenarioFormBasic },
+    { key: "runtime", label: zh.scenarioFormRuntime },
+    { key: "access", label: zh.scenarioFormAccess },
+    { key: "policy", label: zh.scenarioFormPolicy },
+  ];
   return (
     <ModalShell
       overlayTestId="scenario-form-overlay"
       testId="scenario-form"
-      title={editingId ? zh.scenariosEdit : zh.scenariosNew}
+      title={title}
       widthClass="max-w-2xl"
       onClose={close}
       closeTestId="scenario-form-close"
@@ -579,360 +636,367 @@ function ScenarioFormModal({
         </AlertBox>
       )}
 
-      <FormSection title={zh.scenarioFormBasic}>
-        <div className="grid gap-3 sm:grid-cols-2">
+      <ModalTabBar tabs={tabs} active={tab} onChange={setTab} ariaLabel={title} testIdPrefix="scenario-form-tab" />
+
+      {tab === "basic" && (
+        <FormSection title={zh.scenarioFormBasic}>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="scenario-id" className="text-xs text-muted">
+                {zh.scenarioIdLabel}
+              </Label>
+              <Input
+                id="scenario-id"
+                data-testid="scenario-id"
+                fullWidth
+                value={form.id}
+                disabled={Boolean(editingId)}
+                placeholder="crm-assistant"
+                onChange={(e) => onChange({ id: e.target.value })}
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="scenario-name" className="text-xs text-muted">
+                {zh.scenarioNameLabel}
+              </Label>
+              <Input
+                id="scenario-name"
+                data-testid="scenario-name"
+                fullWidth
+                value={form.name}
+                placeholder="CRM 助手"
+                onChange={(e) => onChange({ name: e.target.value })}
+              />
+            </div>
+          </div>
           <div className="flex flex-col gap-1.5">
-            <Label htmlFor="scenario-id" className="text-xs text-muted">
-              {zh.scenarioIdLabel}
+            <Label htmlFor="scenario-description" className="text-xs text-muted">
+              {zh.scenarioDescriptionLabel}
             </Label>
             <Input
-              id="scenario-id"
-              data-testid="scenario-id"
+              id="scenario-description"
+              data-testid="scenario-description"
               fullWidth
-              value={form.id}
-              disabled={Boolean(editingId)}
-              placeholder="crm-assistant"
-              onChange={(e) => onChange({ id: e.target.value })}
+              value={form.description}
+              onChange={(e) => onChange({ description: e.target.value })}
             />
           </div>
+        </FormSection>
+      )}
+
+      {tab === "runtime" && (
+        <FormSection title={zh.scenarioFormRuntime}>
           <div className="flex flex-col gap-1.5">
-            <Label htmlFor="scenario-name" className="text-xs text-muted">
-              {zh.scenarioNameLabel}
-            </Label>
-            <Input
-              id="scenario-name"
-              data-testid="scenario-name"
-              fullWidth
-              value={form.name}
-              placeholder="CRM 助手"
-              onChange={(e) => onChange({ name: e.target.value })}
-            />
-          </div>
-        </div>
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor="scenario-description" className="text-xs text-muted">
-            {zh.scenarioDescriptionLabel}
-          </Label>
-          <Input
-            id="scenario-description"
-            data-testid="scenario-description"
-            fullWidth
-            value={form.description}
-            onChange={(e) => onChange({ description: e.target.value })}
-          />
-        </div>
-      </FormSection>
-
-      <FormSection title={zh.scenarioFormRuntime}>
-        <div className="flex flex-col gap-1.5">
-          <Label className="text-xs text-muted">{zh.scenarioModelLabel}</Label>
-          <SelectField
-            testId="scenario-model"
-            ariaLabel={zh.scenarioModelLabel}
-            value={form.model}
-            onChange={(value) => onChange({ model: value })}
-            options={[{ value: "", label: zh.scenarioModelDefault }, ...modelOptions]}
-          />
-        </div>
-
-        <div className="flex flex-col gap-2">
-          <CheckboxField
-            testId="scenario-mcp-all"
-            isSelected={form.mcpAll}
-            onChange={(selected) => onChange({ mcpAll: selected })}
-          >
-            <span className="text-sm text-foreground">{zh.scenarioMcpAll}</span>
-          </CheckboxField>
-          {!form.mcpAll && (
-            <div className="flex flex-wrap gap-2 rounded-xl bg-surface-secondary p-3">
-              {serverNames.length === 0 ? (
-                <span className="text-xs text-muted">{zh.scenarioMcpNone}</span>
-              ) : (
-                serverNames.map((name) => (
-                  <div key={name} className="rounded-lg bg-surface px-2.5 py-1.5">
-                    <CheckboxField
-                      testId={`scenario-mcp-${name}`}
-                      isSelected={form.mcpServers.includes(name)}
-                      onChange={() => onChange({ mcpServers: toggleItem(form.mcpServers, name) })}
-                    >
-                      <span className="font-mono text-xs text-foreground">{name}</span>
-                    </CheckboxField>
-                  </div>
-                ))
-              )}
-            </div>
-          )}
-        </div>
-
-        <div className="flex flex-col gap-2">
-          <CheckboxField
-            testId="scenario-skills-all"
-            isSelected={form.skillsAll}
-            onChange={(selected) => onChange({ skillsAll: selected })}
-          >
-            <span className="text-sm text-foreground">{zh.scenarioSkillsAll}</span>
-          </CheckboxField>
-          {!form.skillsAll && (
-            <div className="flex flex-wrap gap-2 rounded-xl bg-surface-secondary p-3">
-              {skillNames.length === 0 ? (
-                <span className="text-xs text-muted">{zh.scenarioSkillsNone}</span>
-              ) : (
-                skillNames.map((name) => (
-                  <div key={name} className="rounded-lg bg-surface px-2.5 py-1.5">
-                    <CheckboxField
-                      testId={`scenario-skill-${name}`}
-                      isSelected={form.skills.includes(name)}
-                      onChange={() => onChange({ skills: toggleItem(form.skills, name) })}
-                    >
-                      <span className="font-mono text-xs text-foreground">{name}</span>
-                      {unavailableSkillNames.includes(name) && (
-                        <span className="ml-1 text-[11px] text-warning-soft-foreground" data-testid={`scenario-skill-unavailable-${name}`}>
-                          {zh.scenarioSkillUnavailable}
-                        </span>
-                      )}
-                    </CheckboxField>
-                  </div>
-                ))
-              )}
-            </div>
-          )}
-          {form.id.trim() && (
-            <div className="break-all font-mono text-[11px] text-muted">{`$AGENT_HOME/scenarios/${form.id.trim()}/skills/`}</div>
-          )}
-        </div>
-      </FormSection>
-
-      <FormSection title={zh.scenarioFormAccess}>
-        <div className="grid gap-3 sm:grid-cols-2">
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor="scenario-allow" className="text-xs text-muted">
-              {zh.scenarioPermAllow}
-            </Label>
-            <TextArea
-              id="scenario-allow"
-              data-testid="scenario-allow"
-              fullWidth
-              variant="secondary"
-              className="min-h-20 font-mono text-xs"
-              placeholder={zh.scenarioPermPlaceholder}
-              value={form.allowText}
-              onChange={(e) => onChange({ allowText: e.target.value })}
-            />
-          </div>
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor="scenario-deny" className="text-xs text-muted">
-              {zh.scenarioPermDeny}
-            </Label>
-            <TextArea
-              id="scenario-deny"
-              data-testid="scenario-deny"
-              fullWidth
-              variant="secondary"
-              className="min-h-20 font-mono text-xs"
-              placeholder={zh.scenarioPermPlaceholder}
-              value={form.denyText}
-              onChange={(e) => onChange({ denyText: e.target.value })}
-            />
-          </div>
-        </div>
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor="scenario-prompt" className="text-xs text-muted">
-            {zh.scenarioPrompt}
-          </Label>
-          <TextArea
-            id="scenario-prompt"
-            data-testid="scenario-prompt"
-            fullWidth
-            variant="secondary"
-            className="min-h-28"
-            value={form.systemPrompt}
-            onChange={(e) => onChange({ systemPrompt: e.target.value })}
-          />
-        </div>
-      </FormSection>
-
-      <section
-        data-testid="scenario-policy-section"
-        className="flex flex-col gap-3 border-t border-separator pt-4"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-xs font-semibold text-foreground">{zh.scenarioPolicyTitle}</h3>
-          <Chip color={policyModeTone(form.policyMode)} variant="soft" size="sm">
-            {policyShortLabel(form.policyMode)}
-          </Chip>
-        </div>
-
-        <div className="grid gap-3 sm:grid-cols-2">
-          <div className="flex flex-col gap-1.5">
-            <Label className="text-xs text-muted">{zh.scenarioPolicyModeLabel}</Label>
+            <Label className="text-xs text-muted">{zh.scenarioModelLabel}</Label>
             <SelectField
-              testId="scenario-policy-mode"
-              ariaLabel={zh.scenarioPolicyModeLabel}
-              value={form.policyMode}
-              onChange={(value) => onChange({ policyMode: value as ScenarioPolicyMode })}
-              options={[
-                { value: "off", label: zh.scenarioPolicyModeOff },
-                { value: "observe", label: zh.scenarioPolicyModeObserve },
-                { value: "assist", label: zh.scenarioPolicyModeAssist },
-                { value: "improve", label: zh.scenarioPolicyModeImprove },
-              ]}
+              testId="scenario-model"
+              ariaLabel={zh.scenarioModelLabel}
+              value={form.model}
+              onChange={(value) => onChange({ model: value })}
+              options={[{ value: "", label: zh.scenarioModelDefault }, ...modelOptions]}
             />
-            <div className="text-[11px] leading-relaxed text-muted">{policyModeDescription(form.policyMode)}</div>
           </div>
-          <div className="flex flex-col gap-1.5">
-            <Label className="text-xs text-muted">{zh.scenarioPolicySourcesLabel}</Label>
-            <div className="flex flex-wrap gap-3">
-              {(["web", "api"] as const).map((source) => (
-                <CheckboxField
-                  key={source}
-                  testId={`scenario-policy-source-${source}`}
-                  isSelected={form.policyAllowedSources.includes(source)}
-                  onChange={() =>
-                    onChange({
-                      policyAllowedSources: form.policyAllowedSources.includes(source)
-                        ? form.policyAllowedSources.filter((item) => item !== source)
-                        : [...form.policyAllowedSources, source],
-                    })
-                  }
-                >
-                  <span className="text-xs text-foreground">
-                    {source === "web" ? zh.scenarioPolicySourceWeb : zh.scenarioPolicySourceApi}
-                  </span>
-                </CheckboxField>
-              ))}
-            </div>
-            <div className="text-[11px] text-muted">{zh.scenarioPolicyUnknownSource}</div>
-          </div>
-        </div>
 
-        <div className="flex flex-col gap-2.5 rounded-xl border border-separator bg-surface-secondary/50 p-3">
-          <div className="text-[11px] font-medium tracking-wide text-muted">{zh.scenarioPolicyLimitDaily}</div>
+          <div className="flex flex-col gap-2">
+            <CheckboxField
+              testId="scenario-mcp-all"
+              isSelected={form.mcpAll}
+              onChange={(selected) => onChange({ mcpAll: selected })}
+            >
+              <span className="text-sm text-foreground">{zh.scenarioMcpAll}</span>
+            </CheckboxField>
+            {!form.mcpAll && (
+              <div className="flex flex-wrap gap-2 rounded-xl bg-surface-secondary p-3">
+                {serverNames.length === 0 ? (
+                  <span className="text-xs text-muted">{zh.scenarioMcpNone}</span>
+                ) : (
+                  serverNames.map((name) => (
+                    <div key={name} className="rounded-lg bg-surface px-2.5 py-1.5">
+                      <CheckboxField
+                        testId={`scenario-mcp-${name}`}
+                        isSelected={form.mcpServers.includes(name)}
+                        onChange={() => onChange({ mcpServers: toggleItem(form.mcpServers, name) })}
+                      >
+                        <span className="font-mono text-xs text-foreground">{name}</span>
+                      </CheckboxField>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-col gap-2">
+            <CheckboxField
+              testId="scenario-skills-all"
+              isSelected={form.skillsAll}
+              onChange={(selected) => onChange({ skillsAll: selected })}
+            >
+              <span className="text-sm text-foreground">{zh.scenarioSkillsAll}</span>
+            </CheckboxField>
+            {!form.skillsAll && (
+              <div className="flex flex-wrap gap-2 rounded-xl bg-surface-secondary p-3">
+                {skillNames.length === 0 ? (
+                  <span className="text-xs text-muted">{zh.scenarioSkillsNone}</span>
+                ) : (
+                  skillNames.map((name) => (
+                    <div key={name} className="rounded-lg bg-surface px-2.5 py-1.5">
+                      <CheckboxField
+                        testId={`scenario-skill-${name}`}
+                        isSelected={form.skills.includes(name)}
+                        onChange={() => onChange({ skills: toggleItem(form.skills, name) })}
+                      >
+                        <span className="font-mono text-xs text-foreground">{name}</span>
+                        {unavailableSkillNames.includes(name) && (
+                          <span className="ml-1 text-[11px] text-warning-soft-foreground" data-testid={`scenario-skill-unavailable-${name}`}>
+                            {zh.scenarioSkillUnavailable}
+                          </span>
+                        )}
+                      </CheckboxField>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+            {form.id.trim() && (
+              <div className="break-all font-mono text-[11px] text-muted">{`$AGENT_HOME/scenarios/${form.id.trim()}/skills/`}</div>
+            )}
+          </div>
+        </FormSection>
+      )}
+
+      {tab === "access" && (
+        <FormSection title={zh.scenarioFormAccess}>
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="scenario-policy-max-starts" className="text-xs text-muted">
-                {zh.scenarioPolicyMaxStartsLabel}
+              <Label htmlFor="scenario-allow" className="text-xs text-muted">
+                {zh.scenarioPermAllow}
               </Label>
-              <Input
-                id="scenario-policy-max-starts"
-                data-testid="scenario-policy-max-starts"
-                type="number"
-                min={0}
+              <TextArea
+                id="scenario-allow"
+                data-testid="scenario-allow"
                 fullWidth
-                value={form.policyMaxStarts}
-                onChange={(e) => onChange({ policyMaxStarts: e.target.value })}
+                variant="secondary"
+                className="min-h-20 font-mono text-xs"
+                placeholder={zh.scenarioPermPlaceholder}
+                value={form.allowText}
+                onChange={(e) => onChange({ allowText: e.target.value })}
               />
             </div>
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="scenario-policy-daily-tokens" className="text-xs text-muted">
-                {zh.scenarioPolicyDailyTokensLabel}
+              <Label htmlFor="scenario-deny" className="text-xs text-muted">
+                {zh.scenarioPermDeny}
               </Label>
-              <Input
-                id="scenario-policy-daily-tokens"
-                data-testid="scenario-policy-daily-tokens"
-                type="number"
-                min={0}
+              <TextArea
+                id="scenario-deny"
+                data-testid="scenario-deny"
                 fullWidth
-                value={form.policyDailyMaxTokens}
-                onChange={(e) => onChange({ policyDailyMaxTokens: e.target.value })}
-              />
-            </div>
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="scenario-policy-daily-attempts" className="text-xs text-muted">
-                {zh.scenarioPolicyDailyAttemptsLabel}
-              </Label>
-              <Input
-                id="scenario-policy-daily-attempts"
-                data-testid="scenario-policy-daily-attempts"
-                type="number"
-                min={0}
-                fullWidth
-                value={form.policyDailyMaxAttempts}
-                onChange={(e) => onChange({ policyDailyMaxAttempts: e.target.value })}
-              />
-            </div>
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="scenario-policy-retention" className="text-xs text-muted">
-                {zh.scenarioPolicyRetentionDaysLabel}
-              </Label>
-              <Input
-                id="scenario-policy-retention"
-                data-testid="scenario-policy-retention-days"
-                type="number"
-                min={1}
-                fullWidth
-                value={form.policyRetentionDays}
-                onChange={(e) => onChange({ policyRetentionDays: e.target.value })}
+                variant="secondary"
+                className="min-h-20 font-mono text-xs"
+                placeholder={zh.scenarioPermPlaceholder}
+                value={form.denyText}
+                onChange={(e) => onChange({ denyText: e.target.value })}
               />
             </div>
           </div>
-        </div>
-
-        <div className="flex flex-col gap-2.5 rounded-xl border border-separator bg-surface-secondary/50 p-3">
-          <div className="text-[11px] font-medium tracking-wide text-muted">{zh.scenarioPolicyLimitAttempt}</div>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="scenario-policy-attempt-tokens" className="text-xs text-muted">
-                {zh.scenarioPolicyAttemptTokensLabel}
-              </Label>
-              <Input
-                id="scenario-policy-attempt-tokens"
-                data-testid="scenario-policy-attempt-tokens"
-                type="number"
-                min={0}
-                fullWidth
-                value={form.policyAttemptMaxTokens}
-                onChange={(e) => onChange({ policyAttemptMaxTokens: e.target.value })}
-              />
-            </div>
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="scenario-policy-attempt-reflections" className="text-xs text-muted">
-                {zh.scenarioPolicyAttemptReflectionsLabel}
-              </Label>
-              <Input
-                id="scenario-policy-attempt-reflections"
-                data-testid="scenario-policy-attempt-reflections"
-                type="number"
-                min={0}
-                fullWidth
-                value={form.policyAttemptReflections}
-                onChange={(e) => onChange({ policyAttemptReflections: e.target.value })}
-              />
-            </div>
-          </div>
-        </div>
-
-        <div className="flex flex-col gap-2.5 rounded-xl border border-separator bg-surface-secondary/50 p-3">
-          <div className="text-[11px] font-medium tracking-wide text-muted">{zh.scenarioPolicyPackGroup}</div>
           <div className="flex flex-col gap-1.5">
-            <Label htmlFor="scenario-policy-approved-pack" className="text-xs text-muted">
-              {zh.scenarioPolicyApprovedPackLabel}
+            <Label htmlFor="scenario-prompt" className="text-xs text-muted">
+              {zh.scenarioPrompt}
             </Label>
-            <Input
-              id="scenario-policy-approved-pack"
-              data-testid="scenario-policy-approved-pack"
+            <TextArea
+              id="scenario-prompt"
+              data-testid="scenario-prompt"
               fullWidth
-              value={form.policyApprovedPackRef}
-              onChange={(e) => onChange({ policyApprovedPackRef: e.target.value })}
+              variant="secondary"
+              className="min-h-28"
+              value={form.systemPrompt}
+              onChange={(e) => onChange({ systemPrompt: e.target.value })}
             />
           </div>
-          <CheckboxField
-            testId="scenario-policy-auto-post-check"
-            isSelected={form.policyAutoPostCheck}
-            onChange={(selected) => onChange({ policyAutoPostCheck: selected })}
-          >
-            <span className="text-xs text-foreground">{zh.scenarioPolicyAutoPostCheckLabel}</span>
-          </CheckboxField>
-        </div>
+        </FormSection>
+      )}
 
-        <div
-          data-testid="scenario-policy-summary"
-          className="rounded-lg border border-separator bg-surface px-3 py-2 text-[11px] leading-relaxed text-muted"
-        >
-          <div className="mb-1 font-semibold text-foreground">{zh.scenarioPolicySummaryTitle}</div>
-          <div>{`当前模式：${policyModeLabel(form.policyMode)}`}</div>
-          <div>{policySummaryText(form)}</div>
-        </div>
-      </section>
+      {tab === "policy" && (
+        <section data-testid="scenario-policy-section" className="flex flex-col gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold text-foreground">{zh.scenarioPolicyTitle}</h3>
+            <Chip color={policyModeTone(form.policyMode)} variant="soft" size="sm">
+              {policyShortLabel(form.policyMode)}
+            </Chip>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="flex flex-col gap-1.5">
+              <Label className="text-xs text-muted">{zh.scenarioPolicyModeLabel}</Label>
+              <SelectField
+                testId="scenario-policy-mode"
+                ariaLabel={zh.scenarioPolicyModeLabel}
+                value={form.policyMode}
+                onChange={(value) => onChange({ policyMode: value as ScenarioPolicyMode })}
+                options={[
+                  { value: "off", label: zh.scenarioPolicyModeOff },
+                  { value: "observe", label: zh.scenarioPolicyModeObserve },
+                  { value: "assist", label: zh.scenarioPolicyModeAssist },
+                  { value: "improve", label: zh.scenarioPolicyModeImprove },
+                ]}
+              />
+              <div className="text-[11px] leading-relaxed text-muted">{policyModeDescription(form.policyMode)}</div>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label className="text-xs text-muted">{zh.scenarioPolicySourcesLabel}</Label>
+              <div className="flex flex-wrap gap-3">
+                {(["web", "api"] as const).map((source) => (
+                  <CheckboxField
+                    key={source}
+                    testId={`scenario-policy-source-${source}`}
+                    isSelected={form.policyAllowedSources.includes(source)}
+                    onChange={() =>
+                      onChange({
+                        policyAllowedSources: form.policyAllowedSources.includes(source)
+                          ? form.policyAllowedSources.filter((item) => item !== source)
+                          : [...form.policyAllowedSources, source],
+                      })
+                    }
+                  >
+                    <span className="text-xs text-foreground">
+                      {source === "web" ? zh.scenarioPolicySourceWeb : zh.scenarioPolicySourceApi}
+                    </span>
+                  </CheckboxField>
+                ))}
+              </div>
+              <div className="text-[11px] text-muted">{zh.scenarioPolicyUnknownSource}</div>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-2.5 rounded-xl border border-separator bg-surface-secondary/50 p-3">
+            <div className="text-[11px] font-medium tracking-wide text-muted">{zh.scenarioPolicyLimitDaily}</div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="scenario-policy-max-starts" className="text-xs text-muted">
+                  {zh.scenarioPolicyMaxStartsLabel}
+                </Label>
+                <Input
+                  id="scenario-policy-max-starts"
+                  data-testid="scenario-policy-max-starts"
+                  type="number"
+                  min={0}
+                  fullWidth
+                  value={form.policyMaxStarts}
+                  onChange={(e) => onChange({ policyMaxStarts: e.target.value })}
+                />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="scenario-policy-daily-tokens" className="text-xs text-muted">
+                  {zh.scenarioPolicyDailyTokensLabel}
+                </Label>
+                <Input
+                  id="scenario-policy-daily-tokens"
+                  data-testid="scenario-policy-daily-tokens"
+                  type="number"
+                  min={0}
+                  fullWidth
+                  value={form.policyDailyMaxTokens}
+                  onChange={(e) => onChange({ policyDailyMaxTokens: e.target.value })}
+                />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="scenario-policy-daily-attempts" className="text-xs text-muted">
+                  {zh.scenarioPolicyDailyAttemptsLabel}
+                </Label>
+                <Input
+                  id="scenario-policy-daily-attempts"
+                  data-testid="scenario-policy-daily-attempts"
+                  type="number"
+                  min={0}
+                  fullWidth
+                  value={form.policyDailyMaxAttempts}
+                  onChange={(e) => onChange({ policyDailyMaxAttempts: e.target.value })}
+                />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="scenario-policy-retention" className="text-xs text-muted">
+                  {zh.scenarioPolicyRetentionDaysLabel}
+                </Label>
+                <Input
+                  id="scenario-policy-retention"
+                  data-testid="scenario-policy-retention-days"
+                  type="number"
+                  min={1}
+                  fullWidth
+                  value={form.policyRetentionDays}
+                  onChange={(e) => onChange({ policyRetentionDays: e.target.value })}
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-2.5 rounded-xl border border-separator bg-surface-secondary/50 p-3">
+            <div className="text-[11px] font-medium tracking-wide text-muted">{zh.scenarioPolicyLimitAttempt}</div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="scenario-policy-attempt-tokens" className="text-xs text-muted">
+                  {zh.scenarioPolicyAttemptTokensLabel}
+                </Label>
+                <Input
+                  id="scenario-policy-attempt-tokens"
+                  data-testid="scenario-policy-attempt-tokens"
+                  type="number"
+                  min={0}
+                  fullWidth
+                  value={form.policyAttemptMaxTokens}
+                  onChange={(e) => onChange({ policyAttemptMaxTokens: e.target.value })}
+                />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="scenario-policy-attempt-reflections" className="text-xs text-muted">
+                  {zh.scenarioPolicyAttemptReflectionsLabel}
+                </Label>
+                <Input
+                  id="scenario-policy-attempt-reflections"
+                  data-testid="scenario-policy-attempt-reflections"
+                  type="number"
+                  min={0}
+                  fullWidth
+                  value={form.policyAttemptReflections}
+                  onChange={(e) => onChange({ policyAttemptReflections: e.target.value })}
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-2.5 rounded-xl border border-separator bg-surface-secondary/50 p-3">
+            <div className="text-[11px] font-medium tracking-wide text-muted">{zh.scenarioPolicyPackGroup}</div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="scenario-policy-approved-pack" className="text-xs text-muted">
+                {zh.scenarioPolicyApprovedPackLabel}
+              </Label>
+              <Input
+                id="scenario-policy-approved-pack"
+                data-testid="scenario-policy-approved-pack"
+                fullWidth
+                value={form.policyApprovedPackRef}
+                onChange={(e) => onChange({ policyApprovedPackRef: e.target.value })}
+              />
+            </div>
+            <CheckboxField
+              testId="scenario-policy-auto-post-check"
+              isSelected={form.policyAutoPostCheck}
+              onChange={(selected) => onChange({ policyAutoPostCheck: selected })}
+            >
+              <span className="text-xs text-foreground">{zh.scenarioPolicyAutoPostCheckLabel}</span>
+            </CheckboxField>
+          </div>
+
+          <div
+            data-testid="scenario-policy-summary"
+            className="rounded-lg border border-separator bg-surface px-3 py-2 text-[11px] leading-relaxed text-muted"
+          >
+            <div className="mb-1 font-semibold text-foreground">{zh.scenarioPolicySummaryTitle}</div>
+            <div>{`当前模式：${policyModeLabel(form.policyMode)}`}</div>
+            <div>{policySummaryText(form)}</div>
+          </div>
+        </section>
+      )}
 
       <div className="flex items-center gap-2 border-t border-separator pt-4">
         <Button
@@ -1403,42 +1467,16 @@ function ScenarioViewModal({
       )}
       {!loading && !error && resources && (
         <>
-          <div
-            role="tablist"
-            aria-label={zh.scenariosViewTitle}
-            className="-mt-1 flex flex-wrap items-center gap-1 border-b border-separator"
-          >
-            {tabs.map((item) => {
-              const active = tab === item.key;
-              return (
-                <button
-                  key={item.key}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  data-testid={`scenario-view-tab-${item.key}`}
-                  onClick={() => {
-                    setActionError(null);
-                    setTab(item.key);
-                  }}
-                  className={`-mb-px flex items-center gap-1.5 border-b-2 px-2.5 pb-2 pt-1 text-xs font-medium transition-colors ${
-                    active ? "border-accent text-foreground" : "border-transparent text-muted hover:text-foreground"
-                  }`}
-                >
-                  {item.label}
-                  {item.count !== undefined && (
-                    <span
-                      className={`rounded-full px-1.5 py-0.5 text-[10px] leading-none ${
-                        active ? "bg-accent-soft text-accent-soft-foreground" : "bg-surface-secondary text-muted"
-                      }`}
-                    >
-                      {item.count}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
+          <ModalTabBar
+            tabs={tabs}
+            active={tab}
+            ariaLabel={zh.scenariosViewTitle}
+            testIdPrefix="scenario-view-tab"
+            onChange={(key) => {
+              setActionError(null);
+              setTab(key);
+            }}
+          />
 
           {tab === "rules" && (
             <section data-testid="scenario-view-rules" className="flex flex-col gap-2">
