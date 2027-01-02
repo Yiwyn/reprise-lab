@@ -208,7 +208,7 @@ export function ExperiencePolicyPanel({ scenarioId }: { scenarioId: string }) {
     <section
       data-testid="experience-policy-panel"
       aria-label={zh.m8PolicyTitle}
-      className="flex flex-col gap-3 rounded-2xl border border-separator bg-surface-secondary/40 p-3"
+      className="flex flex-col gap-3"
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
@@ -304,7 +304,7 @@ export function ExperiencePolicyPanel({ scenarioId }: { scenarioId: string }) {
           )}
 
           <div className="flex flex-col gap-3 rounded-xl border border-separator bg-surface p-3 text-xs">
-            <SectionHeading>{zh.m8PolicyTitle}</SectionHeading>
+            <SectionHeading>{zh.m8PolicyEditTitle}</SectionHeading>
             <div className="grid gap-3 sm:grid-cols-2">
               <Field label={zh.m8PolicyModeLabel}>
                 <SelectField

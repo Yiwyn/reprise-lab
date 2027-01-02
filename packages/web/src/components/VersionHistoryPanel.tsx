@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Button, Card, Chip } from "@heroui/react";
+import { ChevronDown, ChevronUp } from "lucide-react";
 import type {
   Release,
   ReleaseDiff,
@@ -91,11 +92,18 @@ export function VersionHistoryPanel({
   scenarioId,
   target: fixedTarget,
   compact = false,
+  collapsible = false,
+  hideWhenEmpty = false,
 }: {
   scenarioId?: string;
   target?: ResourceTarget;
   compact?: boolean;
+  /** When true the panel starts collapsed and only shows its header until expanded. */
+  collapsible?: boolean;
+  /** When true the panel renders nothing while there are no version or release records. */
+  hideWhenEmpty?: boolean;
 }) {
+  const [open, setOpen] = useState(false);
   const [versions, setVersions] = useState<ResourceRevisionView[]>([]);
   const [releases, setReleases] = useState<Release[]>([]);
   const [targetFilter, setTargetFilter] = useState<string>("");
@@ -214,14 +222,42 @@ export function VersionHistoryPanel({
       setNotice(zh.versionActionDone);
     });
 
+  // Scenario page: stay out of the way when there is nothing to restore yet.
+  if (hideWhenEmpty && !error && versions.length === 0 && releases.length === 0) return null;
+
+  const expanded = !collapsible || open || Boolean(error);
+  const summary = [
+    zh.versionPanelSummaryCurrent.replace("{count}", String(heads.length)),
+    zh.versionPanelSummaryReleases.replace("{count}", String(releases.length)),
+  ].join(" · ");
+
   return (
     <Card data-testid="version-panel" className="gap-3 p-4">
       <div className="flex flex-wrap items-start justify-between gap-2">
-        <div>
-          <h3 className="text-sm font-semibold text-foreground">{zh.versionPanelTitle}</h3>
-          <p className="mt-1 text-[11px] leading-relaxed text-muted">{zh.versionPanelHint}</p>
+        <div className="min-w-0 flex-1">
+          {collapsible ? (
+            <button
+              type="button"
+              data-testid="version-panel-toggle"
+              aria-expanded={expanded}
+              onClick={() => setOpen((v) => !v)}
+              className="flex w-full flex-wrap items-center gap-x-2 gap-y-1 text-left"
+            >
+              <span className="text-sm font-semibold text-foreground">{zh.versionPanelTitle}</span>
+              <span data-testid="version-panel-summary" className="text-[11px] text-muted">
+                {summary}
+              </span>
+              <span className="ml-auto flex items-center gap-0.5 text-[11px] text-muted transition-colors hover:text-foreground">
+                {expanded ? zh.versionPanelCollapse : zh.versionPanelExpand}
+                {expanded ? <ChevronUp size={13} aria-hidden /> : <ChevronDown size={13} aria-hidden />}
+              </span>
+            </button>
+          ) : (
+            <h3 className="text-sm font-semibold text-foreground">{zh.versionPanelTitle}</h3>
+          )}
+          {expanded && <p className="mt-1 text-[11px] leading-relaxed text-muted">{zh.versionPanelHint}</p>}
         </div>
-        {!fixedTarget && (
+        {expanded && !fixedTarget && (
           <SelectField
             testId="version-target-filter"
             ariaLabel={zh.versionTargetAll}
@@ -232,6 +268,8 @@ export function VersionHistoryPanel({
           />
         )}
       </div>
+      {expanded && (
+        <>
       {error && <AlertBox status="danger" testId="version-error">{error}</AlertBox>}
       {notice && <AlertBox status="success" testId="version-notice">{notice}</AlertBox>}
       {loading && <div className="text-xs text-muted">{zh.evalIssuesLoading}</div>}
@@ -512,6 +550,8 @@ export function VersionHistoryPanel({
         </div>
       )}
       {!compact && <div className="text-[10px] text-muted">{zh.versionStatFooter}</div>}
+        </>
+      )}
     </Card>
   );
 }

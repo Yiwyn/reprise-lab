@@ -689,6 +689,7 @@ export const m8Zh = {
 
   // policy panel
   m8PolicyTitle: "经验策略",
+  m8PolicyEditTitle: "策略设置",
   m8PolicyHint: "经验策略独立于自动化策略。off → shadow → enabled 须分别明确开启；批准一张经验卡不会静默开启场景策略。",
   m8PolicyLoading: "正在加载经验策略…",
   m8PolicyLoadError: "读取经验策略失败",
